@@ -39,7 +39,6 @@ ACT_TIMEOUT_MS = 5000
 SETTLE_S = 0.5         # after a click or Enter, before looking at what changed
 RESULTS_WAIT_S = 3.0   # a search page's results can be drawn by script after load (Bing: ~1.5 s, measured 2026-09-30)
 BING_RELOAD_WAIT_MS = 2000  # measured 2026-09-30: DOM ready at 0.35 s, Bing's own reload at 1.14 s
-CAPTCHA_HOLD_S = 1800  # after Google asks for a captcha, general web searches go to Bing this long (it would ask again: 1.7-2.8 s lost each time)
 LOG_MAX = 50
 FRAME_QUALITY = 60     # the live view's JPEG quality: a page's text stays readable at ~40-90 KB a frame
 FRAME_MAX = (1600, 1000)  # the largest frame Chrome sends (CSS px); the workspace's panel is smaller
@@ -58,6 +57,25 @@ WEB_ENGINES = ("google", "bing", "duckduckgo")  # whose results must be about th
 # words of a search that say nothing about its subject: results that share only these with it are not about it
 _COMMON = frozenset("the and for with from that this these those what which who whom whose how why when where are was were has have had its his her their "
                     "your you can could would should will does did not but all any some more most about into over under than then them they there here".split())
+# A whole page, read (2026-10-30, the owner: "it does not inspect or scroll through the entire website"; read() takes the first READ_MAX
+# characters of what is drawn): inspect() scrolls the page and its large scroll areas a screen at a time, waits for what loads as it goes,
+# opens what is folded away, and says how far it got.
+STEP_FRACTION = 0.85    # of a screen per scroll step (the steps overlap, so nothing between two screens is skipped)
+STEP_WAIT_S = 0.2       # after a step, before looking whether the page grew
+GROW_WAIT_S = 1.5       # ...and while it still grows, up to this long (lazy content, an endless feed's next batch)
+BOTTOM_WAIT_S = 1.0     # at the bottom, this long for a feed that loads more only there
+STEPS_MAX = 80          # scroll steps on one page, all its scroll areas together
+ENDLESS_SCREENS = 30    # an endless feed: this many screens past its first height, then stop and say so
+INSPECT_S = 45.0        # one page's whole inspection
+SCROLLERS_MAX = 4       # large scroll areas read besides the page itself
+OPEN_MAX = 40           # folded sections opened on one page (<details>, accordions)
+TABS_MAX = 12           # tabs selected on one page
+MORE_MAX = 3            # "Show more" / "Load more" presses on one page
+SNAP_EVERY = 10         # screens between two looks at the text (every screen once the page drops rows scrolled past: a virtual list)
+PAGE_CHARS = 400_000    # of a page's text kept
+SIGNIN_CHARS = 1500     # a page with a password field, or at a sign-in address, with less text than this is a sign-in wall
+# a sign-in address: its host (signin.ollama.com, accounts.google.com, login.microsoftonline.com) or its first path part (/login, /signin)
+SIGNIN_URL = re.compile(r"^https?://(?:(?:signin|sign-in|login|log-in|auth|accounts?|sso|id)\.[^/]+|[^/]+/(?:signin|sign-in|login|log-in|sso)(?:[/?#]|$))", re.I)
 KEYS = {"enter": "Enter", "return": "Enter", "esc": "Escape", "escape": "Escape", "tab": "Tab", "backspace": "Backspace",
         "delete": "Delete", "up": "ArrowUp", "down": "ArrowDown", "left": "ArrowLeft", "right": "ArrowRight",
         "pageup": "PageUp", "pagedown": "PageDown", "home": "Home", "end": "End", "space": "Space",
@@ -122,6 +140,14 @@ YT_FIRST_JS = r"""() => {
     return { title: (a.getAttribute('title') || a.innerText || '').trim().slice(0, 120), url: a.href };
   }
   return null;
+}"""
+MEDIA_JS = r"""() => {
+  const v = document.querySelector('#movie_player video, video.html5-main-video')
+         || [...document.querySelectorAll('video, audio')].find(x => x.currentSrc || x.src);
+  if (!v) return null;
+  const p = document.querySelector('#movie_player');
+  return { playing: !v.paused && !v.ended && v.readyState > 2, time: Math.round(v.currentTime || 0),
+           duration: isFinite(v.duration) ? Math.round(v.duration) : null, ad: !!(p && p.classList.contains('ad-showing')) };
 }"""
 YT_STATE_JS = r"""() => {
   const p = document.querySelector('#movie_player'), v = document.querySelector('#movie_player video, video.html5-main-video');
@@ -209,6 +235,189 @@ FACTS_JS = r"""async (maxLinks) => {
 }"""
 
 
+# inspect()'s look at the page: its text as drawn (innerText: what is hidden stays out), its headings, links (with the part of the page they
+# are in), images' words, a few facts about it. Read only.
+SNAP_JS = r"""(max) => {
+  const clean = (t) => String(t || '').replace(/[ \t ]+/g, ' ').trim();
+  const shown = (e) => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
+  const area = (e) => { const a = e.closest('nav,[role=navigation],header,[role=banner],footer,[role=contentinfo],aside,[role=complementary]');
+    return !a ? 'main' : a.matches('nav,[role=navigation]') ? 'nav' : a.matches('footer,[role=contentinfo]') ? 'footer' : a.matches('header,[role=banner]') ? 'header' : 'aside'; };
+  const body = document.body;
+  if (!body) return { url: location.href, title: document.title, text: '', headings: [], links: [], images: [], description: '', site: '', status: 0, password: false, len: 0 };
+  const headings = [...document.querySelectorAll('h1,h2,h3,h4,h5,h6,[role=heading]')].filter(shown).slice(0, 400)
+    .map((h) => ({ level: /^H[1-6]$/.test(h.tagName) ? +h.tagName[1] : (+h.getAttribute('aria-level') || 2), text: clean(h.innerText).slice(0, 200) })).filter((h) => h.text);
+  const links = [], seen = new Set();
+  for (const a of document.querySelectorAll('a[href]')) {
+    let u; try { u = new URL(a.getAttribute('href'), location.href); } catch (e) { continue; }
+    if (!/^https?:$/.test(u.protocol)) continue;
+    u.hash = ''; if (seen.has(u.href)) continue; seen.add(u.href);
+    links.push({ url: u.href, text: clean(a.innerText || a.getAttribute('aria-label') || a.title).slice(0, 120), area: area(a) });
+    if (links.length >= 400) break;
+  }
+  const images = [...new Set([...document.querySelectorAll('img[alt], figcaption')].map((e) => clean(e.tagName === 'IMG' ? e.alt : e.innerText)).filter((t) => t.length > 2))].slice(0, 40);
+  const meta = (n) => clean((document.querySelector('meta[name="' + n + '"],meta[property="' + n + '"]') || {}).content);
+  const nav = performance.getEntriesByType('navigation')[0];
+  return { url: location.href, title: document.title, text: (body.innerText || '').slice(0, max), headings, links, images,
+           description: (meta('description') || meta('og:description')).slice(0, 400), site: meta('og:site_name').slice(0, 80),
+           status: (nav && nav.responseStatus) || 0, password: [...document.querySelectorAll('input[type=password]')].some(shown), len: body.textContent.length };
+}"""
+# The page's large scroll areas besides the page itself (an app's main pane, a docs site's content column), tagged so each can be scrolled.
+SCROLLERS_JS = r"""(max) => {
+  document.querySelectorAll('[data-monday-scroller]').forEach((e) => e.removeAttribute('data-monday-scroller'));
+  const found = [];
+  for (const e of document.querySelectorAll('body *')) {
+    if (found.length >= max) break;
+    if (e.clientHeight < 200 || e.scrollHeight <= e.clientHeight + 100 || found.some((f) => f.contains(e))) continue;
+    if (!/(auto|scroll|overlay)/.test(getComputedStyle(e).overflowY)) continue;
+    const r = e.getBoundingClientRect();
+    if (r.width < innerWidth * 0.3 || r.height < 150) continue;
+    found.push(e);
+    e.setAttribute('data-monday-scroller', String(found.length));
+  }
+  return found.map((e, i) => i + 1);
+}"""
+# One step down a scroll area (0: the page), or with frac 0 only where it is: {top, height, view, moved, len}. "instant": a page's smooth
+# scrolling would otherwise still be on its way when it is measured.
+STEP_JS = r"""([id, frac]) => {
+  const e = id ? document.querySelector('[data-monday-scroller="' + id + '"]') : (document.scrollingElement || document.documentElement);
+  if (!e) return null;
+  const view = id ? e.clientHeight : innerHeight, before = e.scrollTop, box = id ? e : document.body;
+  if (frac) e.scrollTo({ top: before + Math.max(120, Math.floor(view * frac)), behavior: 'instant' });
+  return { top: e.scrollTop, height: e.scrollHeight, view, moved: e.scrollTop - before, head: box ? box.textContent.slice(0, 300) : '' };
+}"""
+# Folded sections opened: <details>, and buttons that unfold a part of the page (aria-expanded with aria-controls). Never a menu, a pop-up,
+# a form, a dialog, a site's own navigation, or anything that is a link to somewhere else.
+OPEN_JS = r"""(max) => {
+  let n = 0;
+  const skip = (e) => !!e.closest('nav,[role=navigation],header,[role=banner],[role=menubar],[role=menu],[role=listbox],form,[role=dialog],[role=search]');
+  const goes = (e) => { const a = e.closest('a[href]'); return !!a && !/^(#|javascript:)/i.test(a.getAttribute('href') || ''); };
+  for (const d of document.querySelectorAll('details:not([open])')) { if (n >= max) break; if (!skip(d)) { d.open = true; n++; } }
+  for (const b of document.querySelectorAll('[aria-expanded="false"][aria-controls]')) {
+    if (n >= max) break;
+    const pop = b.getAttribute('aria-haspopup');
+    if (skip(b) || goes(b) || (pop && pop !== 'false')) continue;
+    if (!document.getElementById((b.getAttribute('aria-controls') || '').split(/\s+/)[0])) continue;
+    try { b.click(); n++; } catch (e) {}
+  }
+  return n;
+}"""
+# The page's tab lists (not a menu's or a dialog's), tagged: each tab with its words and whether it is the one selected.
+TABS_JS = r"""(max) => {
+  document.querySelectorAll('[data-monday-tabs]').forEach((e) => e.removeAttribute('data-monday-tabs'));
+  const out = [];
+  [...document.querySelectorAll('[role=tablist]')].filter((l) => !l.closest('nav,[role=navigation],header,[role=banner],[role=dialog]')).slice(0, 6).forEach((l, li) => {
+    l.setAttribute('data-monday-tabs', String(li));
+    [...l.querySelectorAll('[role=tab]')].forEach((t, ti) => {
+      const a = t.closest('a[href]');
+      if (out.length < max && !(a && !/^(#|javascript:)/i.test(a.getAttribute('href') || '')))
+        out.push({ list: li, tab: ti, label: (t.innerText || t.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim().slice(0, 80), on: t.getAttribute('aria-selected') === 'true' });
+    });
+  });
+  return out;
+}"""
+TAB_JS = r"""([li, ti, read]) => {
+  const l = document.querySelector('[data-monday-tabs="' + li + '"]'), t = l && l.querySelectorAll('[role=tab]')[ti];
+  if (!t) return null;
+  if (!read) { t.click(); return ''; }
+  const id = (t.getAttribute('aria-controls') || '').split(/\s+/)[0];
+  const p = (id && document.getElementById(id)) || [...document.querySelectorAll('[role=tabpanel]')].find((x) => x.offsetParent !== null);
+  return p ? (p.innerText || '').slice(0, 20000) : '';
+}"""
+# A "Show more" / "Load more" button in the page's content, pressed: its words, or null when there is none.
+MORE_JS = r"""() => {
+  const want = /^(show|load|see|view|read)\s+(more|all)\b/i;
+  for (const b of document.querySelectorAll('button,[role=button]')) {
+    const t = (b.innerText || b.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim(), a = b.closest('a[href]');
+    if (!want.test(t) || t.length > 40 || b.disabled || b.closest('nav,[role=navigation],header,form,[role=dialog]')) continue;
+    if (a && !/^(#|javascript:)/i.test(a.getAttribute('href') || '')) continue;
+    const r = b.getBoundingClientRect();
+    if (!r.width || !r.height) continue;
+    b.click();
+    return t;
+  }
+  return null;
+}"""
+
+
+def _lines(text):
+    """A page's text as its lines, each tidied (spaces collapsed), the empty ones left out."""
+    return [ln for ln in (re.sub(r"[ \t \r\f\v]+", " ", x).strip() for x in str(text or "").split("\n")) if ln]
+
+
+def sectioned(lines, headings):
+    """The page's lines under its headings, in order: [{heading, level, text}] (the lines before the first heading under None). A line is a
+    heading when it is the next of the page's own headings (looked for a few ahead: a heading the text doesn't show is passed over)."""
+    want = [(h["level"], _lines(h["text"])[0]) for h in headings if _lines(h.get("text"))]
+    out, cur, i = [], {"heading": None, "level": 0, "lines": []}, 0
+    for ln in lines:
+        k = next((j for j in range(i, min(i + 8, len(want))) if want[j][1] == ln), None)
+        if k is None:
+            cur["lines"].append(ln)
+            continue
+        if cur["heading"] or cur["lines"]:
+            out.append(cur)
+        cur, i = {"heading": ln, "level": want[k][0], "lines": []}, k + 1
+    out.append(cur)
+    return [{"heading": s["heading"], "level": s["level"], "text": "\n".join(s["lines"])} for s in out if s["heading"] or s["lines"]]
+
+
+def page_view(final, snaps=(), panels=(), cov=None):
+    """One inspected page: {url, title, status, description, sections, chars, links, images, coverage, access}. Its text is the page as it
+    ended (its folded parts opened), then what was seen while scrolling that the page no longer shows (a list that drops the rows scrolled
+    past), then each tab's panel. access: "ok", "signin" (a password field and little else: a sign-in wall) or "error" (HTTP 4xx/5xx)."""
+    lines = _lines(final.get("text"))
+    have, gone = set(lines), []
+    for s in snaps:
+        for ln in _lines(s.get("text")):
+            if ln not in have:
+                have.add(ln)
+                gone.append(ln)
+    secs = sectioned(lines, final.get("headings") or [])
+    if gone:
+        secs.append({"heading": "Seen while scrolling (no longer on the page)", "level": 2, "text": "\n".join(gone)})
+    for p in panels:
+        extra = [ln for ln in _lines(p.get("text")) if ln not in have]
+        have.update(extra)
+        if extra:
+            secs.append({"heading": f"Tab: {p.get('label') or 'untitled'}", "level": 3, "text": "\n".join(extra)})
+    links, seen = [], set()
+    for x in [final] + list(snaps):
+        for ln in x.get("links") or []:
+            if ln["url"] not in seen:
+                seen.add(ln["url"])
+                links.append(ln)
+    status, chars = final.get("status") or None, sum(len(s["text"]) + len(s["heading"] or "") for s in secs)
+    walled = (final.get("password") or SIGNIN_URL.match(final.get("url") or "")) and chars < SIGNIN_CHARS  # (an e-mail-first sign-in has no password field yet)
+    access = "error" if status and status >= 400 else "signin" if walled else "ok"
+    return {"url": final.get("url"), "title": final.get("title") or "", "status": status, "description": final.get("description") or "",
+            "sections": secs, "chars": chars, "links": links, "images": final.get("images") or [], "coverage": dict(cov or {}), "access": access}
+
+
+def coverage_words(p):
+    """How far one page was read, in a few words: "read to the bottom (12 screens; 3 sections and 2 tabs opened)", "stopped after 30
+    screens of an endless feed", "it asked to sign in", "it didn't load: …"."""
+    if p.get("access") == "failed":
+        return f"it didn't load: {p.get('why') or 'no answer'}"
+    if p.get("access") == "signin":
+        host = urllib.parse.urlsplit(p.get("url") or "").hostname
+        return "it asked to sign in" + (f" ({host})" if host and host != urllib.parse.urlsplit(p.get("asked") or "").hostname else "")
+    if p.get("access") == "error":
+        return f"HTTP {p.get('status')}: an error page"
+    c = p.get("coverage") or {}
+    opened = [f"{c[k]} {w}{'s' * (c[k] != 1)}" for k, w in (("opened", "section"), ("tabs", "tab"), ("more", "“show more”")) if c.get(k)]
+    extra = f"; {', '.join(opened[:-1]) + ' and ' if len(opened) > 1 else ''}{opened[-1]} opened" if opened else ""
+    screens = sum(s.get("screens", 0) for s in c.get("scrollers") or [])
+    if c.get("stopped") == "endless":
+        return f"stopped after {screens} screens of an endless feed{extra}"
+    if c.get("stopped") in ("steps", "time"):  # (what the page had loaded was read whole; what it would load further down, not)
+        return f"scrolled {screens} screens, not to the bottom ({'too long' if c['stopped'] == 'steps' else 'out of time'}), its loaded text read{extra}"
+    if c.get("stopped") == "stuck":
+        return f"read {screens} screens; it wouldn't scroll further{extra}"
+    if not screens:
+        return f"read whole (one screen{extra})"
+    return f"read to the bottom ({screens} screen{'s' * (screens != 1)}{extra})"
+
+
 def available():
     """(True, None) when Monday can run its Chrome here, else (False, why)."""
     if not importlib.util.find_spec("playwright"):
@@ -276,8 +485,8 @@ class Chrome:
         self.logs = {}          # page -> its console errors/warnings, uncaught exceptions and failed requests
         self.previous = None    # the last action and what came of it (BrowserState.previous)
         self.pids = {}          # window process id -> is it Monday's Chrome (its command line names Monday's profile)
-        self.captcha_until = 0.0  # monotonic time until which a general web search skips Google (it asked for a captcha)
         self.bing_reloaded = False  # Bing reloads the first search of each browser session (~0.8 s after load, &rdr=1)
+        self.reading = None     # the tab Monday reads the web in (reading_tab): whatever else plays (a video) keeps its own
 
     # -- the browser ------------------------------------------------------------------------------------------------
     async def ensure(self):
@@ -441,7 +650,7 @@ class Chrome:
             self.changed(recast=True)
 
     def _closed(self):
-        self.ctx = self.page = None
+        self.ctx = self.page = self.reading = None
         self.bing_reloaded = False
         self.logs, self.pids = {}, {}
         self._cast, self.frame = None, None
@@ -453,8 +662,11 @@ class Chrome:
             return False
         from .computer import foreground
         w = foreground()
-        if not w:
-            return False
+        return bool(w) and self.mine(w)
+
+    def mine(self, w):
+        """Is this window Monday's own Chrome (its profile in the process's command line)? Then it is never "the owner's browser"
+        (computer.Computer.browser_windows, docs/adr/0035)."""
         if w.pid not in self.pids:
             try:
                 import psutil
@@ -527,6 +739,10 @@ class Chrome:
                                     " vh: innerHeight})", TEXT_MAX)
         except Exception:  # mid-navigation: the page's context is being replaced
             els, info = [], {"ready": "loading", "text": "", "y": 0, "h": 0, "vh": 0}
+        try:  # the page's main video, as the player itself says (2026-10-31: its "Pause (k)" button was read as "paused", ten toggles)
+            media = await p.evaluate(MEDIA_JS)
+        except Exception:
+            media = None
         tabs = []
         for i, t in enumerate(self.ctx.pages):
             tabs.append({"i": i + 1, "title": (await t.title())[:80], "url": t.url[:120], "active": t is p})
@@ -534,7 +750,7 @@ class Chrome:
         return {"url": p.url, "title": await p.title(), "tabs": tabs, "ready": info["ready"], "elements": els,
                 "text": info["text"], "scroll": {"y": info["y"], "height": info["h"], "view": info["vh"]},
                 "errors": len(errors), "captcha": bool(CAPTCHA.search(p.url) or CAPTCHA.search(info["text"][:400])),
-                "previous": self.previous}
+                "previous": self.previous, "media": media}
 
     async def _text(self, limit=READ_MAX):
         return await self.page.evaluate("(n) => (document.body ? document.body.innerText : '').replace(/\\n{3,}/g, '\\n\\n').slice(0, n)", limit)
@@ -611,21 +827,19 @@ class Chrome:
 
     @_acts
     async def search(self, query, site=None):
-        """Search, then read the top results off the page (the brief's "results are read"). A general web search that
-        Google answers with a captcha goes to Bing instead, and says so: another search engine, not a way around the
-        captcha. For CAPTCHA_HOLD_S after that, general searches go straight to Bing (Google would only ask again);
-        a search that names Google still goes to Google."""
-        images = (site or "").lower() in ("images", "google images")  # Google's image search asks for the same captcha: Bing's then
+        """Search, then read the top results off the page (the brief's "results are read"). Google answers an automated Chrome with
+        "prove you're human" every time (6 of 6 searches, 2026-10-30 to 11-01; the owner, 11-01: "I'm getting a capture saying proof that
+        you are a human"), so a general web search or an image search here goes to Bing at once. A search that names Google still goes
+        to Google, and to Bing when Google asks, said so: another search engine, never a way around the check. Most web searches don't
+        come here at all: a background one goes to a search API (executor._api_search), one the owner looks at to their own browser."""
+        images = (site or "").lower() in ("images", "google images")
         bing = SEARCH["bing images" if images else "bing"]
-        q, held = urllib.parse.quote_plus(query), (not site or images) and time.monotonic() < self.captcha_until
-        r = await self.navigate((bing if held else SEARCH.get((site or "").lower() or None) or SEARCH[None]).format(q))
-        if r.get("captcha") and (not site or images):
-            self.captcha_until = time.monotonic() + CAPTCHA_HOLD_S
+        q = urllib.parse.quote_plus(query)
+        r = await self.navigate((bing if not site or images else SEARCH.get(site.lower()) or SEARCH[None]).format(q))
+        if r.get("captcha") and (site or "").lower() == "google":
             r = await self.navigate(bing.format(q))
             if r["ok"]:
-                r["text"] = f"Google asked for a captcha, so I searched with Bing. {r['text']}"
-        elif held and r["ok"]:
-            r["text"] = f"I searched with Bing (Google asked for a captcha a little while ago). {r['text']}"
+                r["text"] = f"Google asked Monday's Chrome to prove it's human, so I searched with Bing. {r['text']}"
         if r["ok"] and not self.bing_reloaded and site_word(self.page.url) == "bing":
             # wait out that reload: else the results read (and the next click's target) are on a page about to vanish
             try:
@@ -1072,6 +1286,116 @@ class Chrome:
         return self._did(f"scroll {direction}", done(f"Scrolled {direction}." if y1 != y0 else f"The page can't scroll further {direction}.",
                                                      verified=y1 != y0))
 
+    # -- reading the web: a whole page, and the tab it is read in (2026-10-30, docs/adr/0014) -------------------------------------
+    @_acts
+    async def reading_tab(self, here=False):
+        """Monday's tab for reading the web (core/research.py explore): the one it read in last time, else a new one, made the tab Chrome
+        draws (a tab behind another doesn't draw, and what a page loads as it is scrolled needs drawing). Whatever else Monday's Chrome
+        shows (a video playing) keeps its own tab. here: the tab in front is the page to read (a plan just opened it): read there."""
+        await self.ensure()
+        if here and self.page is not None and not self.page.is_closed():
+            self.reading = self.page
+        p = self.reading
+        if p is None or p.is_closed():
+            async with self._keep_focus():
+                p = self.reading = await self.ctx.new_page()  # (its console is watched like every new tab: ctx.on("page"))
+        self.page = p
+        await self._front(p, tab=True)
+        return p
+
+    @_acts
+    async def inspect(self, deadline_s=INSPECT_S):
+        """The whole page in front, as a careful reader takes it in: the page and each of its large scroll areas scrolled a screen at a time
+        (STEP_FRACTION), waiting for what loads as it goes (GROW_WAIT_S, BOTTOM_WAIT_S), until the bottom, an endless feed's
+        ENDLESS_SCREENS, STEPS_MAX or deadline_s; then its folded sections opened (OPEN_JS), each tab of its tab lists read (TABS_JS) and
+        "Show more" pressed (MORE_JS, then the page scrolled again); a look at its text every SNAP_EVERY screens, and every screen once it
+        drops rows scrolled past. Nothing is typed, no link is followed, no form is touched; a press that leaves the page is undone (back).
+        -> page_view(...) with its coverage: screens per scroll area, reached the bottom or why it stopped, what was opened."""
+        await self.ensure()
+        p, t0 = self.page, time.monotonic()
+        mark = f"monday-{time.monotonic_ns()}"  # on this document only: gone, a press loaded another page (a URL the page rewrites in place
+        await p.evaluate("(t) => { window.__mondayRead = t; }", mark)  # isn't leaving it: going "back" from there left the page, live 10-30)
+        cov = {"scrollers": [], "steps": 0, "opened": 0, "tabs": 0, "more": 0, "virtual": False, "stopped": None, "left_page": False}
+        late = lambda: time.monotonic() - t0 > deadline_s  # noqa: E731
+        snaps = [await p.evaluate(SNAP_JS, PAGE_CHARS)]
+        for sid in [0] + list(await p.evaluate(SCROLLERS_JS, SCROLLERS_MAX) or []):
+            cov["scrollers"].append(await self._read_down(p, sid, cov, snaps, late))
+        if not late():
+            cov["opened"] = await p.evaluate(OPEN_JS, OPEN_MAX)
+            if cov["opened"]:
+                await asyncio.sleep(STEP_WAIT_S)
+        panels, tabs = [], ([] if late() else await p.evaluate(TABS_JS, TABS_MAX))
+        for t in tabs:
+            if t["on"] or late():
+                continue
+            await p.evaluate(TAB_JS, [t["list"], t["tab"], False])
+            await asyncio.sleep(STEP_WAIT_S + 0.2)
+            text = await p.evaluate(TAB_JS, [t["list"], t["tab"], True])
+            if text:
+                panels.append({"label": t["label"], "text": text})
+                cov["tabs"] += 1
+        for t in tabs if cov["tabs"] else []:  # each tab list back on the tab it showed
+            if t["on"]:
+                await p.evaluate(TAB_JS, [t["list"], t["tab"], False])
+        while cov["more"] < MORE_MAX and not late() and await p.evaluate(MORE_JS):
+            cov["more"] += 1
+            await asyncio.sleep(GROW_WAIT_S)
+            cov["scrollers"].append(await self._read_down(p, 0, cov, snaps, late))
+        try:
+            same = await p.evaluate("(t) => window.__mondayRead === t", mark)
+        except Exception:  # (mid-navigation: its context is being replaced)
+            same = False
+        if not same:  # a press loaded another page: back to the page being read
+            cov["left_page"] = True
+            with contextlib.suppress(Exception):
+                await p.go_back(wait_until="domcontentloaded", timeout=NAV_TIMEOUT_MS)
+        final = await p.evaluate(SNAP_JS, PAGE_CHARS)
+        cov["seconds"] = round(time.monotonic() - t0, 1)
+        return page_view(final, snaps, panels, cov)
+
+    async def _read_down(self, p, sid, cov, snaps, late):
+        """One scroll area (0: the page) read down to its bottom: {"id", "screens", "bottom", "height"}; cov["stopped"] says why not."""
+        st = await p.evaluate(STEP_JS, [sid, 0])
+        if not st:
+            return {"id": sid, "screens": 0, "bottom": False, "height": 0}
+        start, head, screens = st["height"], st["head"], 0
+        while True:
+            if st["top"] + st["view"] >= st["height"] - 4:  # the bottom, unless the page grows there (an endless feed's next batch)
+                await asyncio.sleep(BOTTOM_WAIT_S)
+                again = await p.evaluate(STEP_JS, [sid, 0])
+                if not again or again["height"] <= st["height"]:
+                    return {"id": sid, "screens": screens, "bottom": True, "height": st["height"]}
+                st = again
+            if cov["steps"] >= STEPS_MAX or late():
+                cov["stopped"] = cov["stopped"] or ("steps" if cov["steps"] >= STEPS_MAX else "time")
+                break
+            if st["height"] - start > ENDLESS_SCREENS * max(st["view"], 1):
+                cov["stopped"] = "endless"
+                break
+            moved = await p.evaluate(STEP_JS, [sid, STEP_FRACTION])
+            if not moved:
+                break
+            cov["steps"] += 1
+            screens += 1
+            await asyncio.sleep(STEP_WAIT_S)
+            st = moved
+            end = time.monotonic() + GROW_WAIT_S
+            while time.monotonic() < end:  # what loads because of the step: waited for while the page still grows
+                now = await p.evaluate(STEP_JS, [sid, 0])
+                if not now or now["height"] == st["height"]:
+                    break
+                st = {**now, "moved": moved["moved"]}
+                await asyncio.sleep(0.25)
+            if st["head"] != head:  # what the area begins with changed as it scrolled: a list that drops the rows scrolled past (a
+                cov["virtual"] = True  # virtual list), looked at every screen from now on
+            if cov["virtual"] or screens % SNAP_EVERY == 0:
+                snaps.append(await p.evaluate(SNAP_JS, PAGE_CHARS))
+            head = st["head"]
+            if moved["moved"] <= 0 and st["top"] + st["view"] < st["height"] - 4:
+                cov["stopped"] = cov["stopped"] or "stuck"
+                break
+        return {"id": sid, "screens": screens, "bottom": False, "height": st["height"]}
+
     # -- the owner's browser panel: what it shows, the live view, who has control -------------------------------------
     def changed(self, recast=False):
         """Something the panel shows changed: publish the view once for a burst of events; follow a new front tab."""
@@ -1418,9 +1742,30 @@ if __name__ == "__main__":  # python -m core.chrome [--live]: offline checks; --
     assert short(Exception("Timeout 5000ms exceeded.\nCall log:\n  - waiting for locator")) == "Timeout 5000ms exceeded."
     assert CAPTCHA.search("https://www.google.com/sorry/index?continue=") and not CAPTCHA.search("https://www.google.com/search?q=x")
     assert "E:" in str(PROFILE) or "Monday" in str(PROFILE)
+    # a whole page (2026-10-30): its lines under its own headings, what scrolled away kept, each tab's panel, how far it was read said plainly
+    _f = {"url": "https://a.example/p", "title": "P", "text": "Intro\nPlans\nPro  $29\nFAQ\nNo setup fee", "status": 200,
+          "headings": [{"level": 1, "text": "Plans"}, {"level": 2, "text": "FAQ"}, {"level": 2, "text": "Not drawn"}],
+          "links": [{"url": "https://a.example/docs", "text": "Docs", "area": "main"}]}
+    _v = page_view(_f, [{"text": "Row 1\nIntro", "links": [{"url": "https://a.example/old", "text": "Old", "area": "main"}]}],
+                   [{"label": "Annual", "text": "Pro $290 a year\nPro $29"}], {"scrollers": [{"screens": 3, "bottom": True}], "opened": 2, "tabs": 1})
+    assert [s["heading"] for s in _v["sections"]] == [None, "Plans", "FAQ", "Seen while scrolling (no longer on the page)", "Tab: Annual"], _v["sections"]
+    assert _v["sections"][1]["text"] == "Pro $29" and _v["sections"][3]["text"] == "Row 1" and _v["sections"][4]["text"] == "Pro $290 a year", _v["sections"]
+    assert [x["url"] for x in _v["links"]] == ["https://a.example/docs", "https://a.example/old"] and _v["access"] == "ok"
+    assert coverage_words(_v) == "read to the bottom (3 screens; 2 sections and 1 tab opened)", coverage_words(_v)
+    assert page_view({**_f, "status": 404})["access"] == "error" and page_view({**_f, "text": "Sign in", "headings": [], "password": True})["access"] == "signin"
+    assert coverage_words({"coverage": {"stopped": "endless", "scrollers": [{"screens": 31}]}, "access": "ok"}) == "stopped after 31 screens of an endless feed"
+    assert coverage_words({"coverage": {"stopped": "steps", "scrollers": [{"screens": 80}]}, "access": "ok"}) == \
+        "scrolled 80 screens, not to the bottom (too long), its loaded text read"
+    assert coverage_words({"access": "failed", "why": "net::ERR_NAME_NOT_RESOLVED"}) == "it didn't load: net::ERR_NAME_NOT_RESOLVED"
+    # an e-mail-first sign-in has no password field yet: its address and its few words say it (live 2026-10-30: signin.ollama.com read as a page)
+    _s = page_view({**_f, "url": "https://signin.ollama.com/?client_id=x", "text": "Sign in\nContinue with email", "headings": []})
+    assert _s["access"] == "signin" and coverage_words({**_s, "asked": "https://ollama.com/upgrade?plan=pro"}) == "it asked to sign in (signin.ollama.com)"
+    assert page_view({**_f, "url": "https://x.example/login", "text": "Log in"})["access"] == "signin"
+    assert page_view({**_f, "url": "https://docs.example/auth/overview", "text": "API keys\n" + "How to authenticate. " * 100})["access"] == "ok"
+    assert coverage_words(page_view({**_f, "status": 404})) == "HTTP 404: an error page"
 
-    async def offline_search():  # Google's captcha: Bing now and for a while after; a search naming Google still goes there
-        c, went = Chrome(), []
+    async def offline_search():  # Google asks an automated Chrome to prove it's human every time: a general or image search goes to Bing
+        c, went = Chrome(), []  # at once; one naming Google still goes there, and to Bing when it asks (2026-11-01)
         c.bing_reloaded = True  # (the wait for Bing's reload needs a live page)
 
         async def nav(url, **k):
@@ -1431,16 +1776,11 @@ if __name__ == "__main__":  # python -m core.chrome [--live]: offline checks; --
             return []
         c.navigate, c.results = nav, res
         r = await c.search("jev")
-        assert went == ["google", "bing"] and r["text"].startswith("Google asked for a captcha"), (went, r)
-        r = await c.search("jev")
-        assert went[2:] == ["bing"] and "a little while ago" in r["text"], (went, r)
-        await c.search("jev", site="google")
-        assert went[3:] == ["google"], went
-        await c.search("Dussehra Maidan", site="images")  # Google's image search would ask too: Bing's images while the hold lasts
-        assert went[4:] == ["bing"], went
-        c.captcha_until = 0
-        await c.search("Dussehra Maidan", site="images")
-        assert went[5:] == ["google", "bing"], went
+        assert went == ["bing"] and "Google" not in r["text"], ("a general search never shows Google's check", went, r)
+        r = await c.search("jev", site="google")
+        assert went[1:] == ["google", "bing"] and r["text"].startswith("Google asked Monday's Chrome to prove it's human"), (went, r)
+        await c.search("Dussehra Maidan", site="images")  # Google's image search would ask too: Bing's images
+        assert went[3:] == ["bing"], went
         # results about something else (Bing, to a browser it takes for a robot) are not read out; a check drawn inside the page is a captcha
         junk = [{"title": "Install Flutter", "url": "https://docs.flutter.dev/install"}, {"title": "ChatGPT MD - GitHub", "url": "https://github.com/bramses/chatgpt-md"}]
         shown, body = [junk], ["186,000 results"]

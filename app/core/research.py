@@ -22,13 +22,21 @@ The engines below are what's left when it can't answer (Ollama down or signed ou
 - `gather_many(queries)`: several searches for one long request (Monday.search_text plans them), as one numbered list.
 - `search_plan(text)`: a model's planned searches, one per line, as clean queries.
 - `evidence(found)`: the numbered text the answer is written from.
-Self-check: python -m core.research (offline, fixtures) · python -m core.research --live "question" (the real web: the evidence)
+
+Since 2026-10-30 (docs/adr/0014; the owner: "use Monday's Chrome only for all the things said to Monday", and "it does not inspect or
+scroll through the entire website") a site is read in Monday's own Chrome, whole: `explore(chrome, starts, request, decide)` reads each
+page to its bottom (chrome.Chrome.inspect), offers the pages' own links on the same site to `decide` (Monday's: Jev and a model, from
+what is still missing), follows its picks, and keeps every page's coverage; `site_evidence` / `site_cited` / `coverage_lines` are what
+the answer is written from and what it says it read.
+Self-check: python -m core.research (offline, fixtures) · python -m core.research --live "question" (the real web: the evidence) ·
+python -m core.research --pages (made-up pages in a headless Chrome of its own: long, lazy, endless, nested, tabs, a site with links)
 """
 import asyncio
 import base64
 import contextlib
 import email.utils
 import html
+import json
 import re
 import sys
 import time
@@ -61,6 +69,23 @@ RECENT = re.compile(r"\b(?:latest|news|today|tonight|yesterday|this\s+(?:week|mo
                     r"announce[sd]?|release\s+date|right\s+now|happening)\b", re.I)
 _SKIP_TAGS = {"script", "style", "noscript", "svg", "template", "nav", "header", "footer", "aside", "form", "button", "select", "iframe",
               "figure", "menu"}
+# A site read in Monday's Chrome (explore)
+PAGES_MAX = 6            # pages read for one request
+EXPLORE_S = 150.0        # all of them together
+CHOICES_MAX = 12         # links offered at a time to whoever picks the next ones
+FOLLOW_MAX = 2           # links followed after one page
+SITE_EVIDENCE_CHARS = 36000  # what the writer gets of the pages (monday.WEB_TEXT_MAX)
+AREA_ORDER = {"main": 0, "aside": 1, "header": 2, "nav": 2, "footer": 3}  # a page's own content before its menus and footer
+# A link that does something to an account is never opened, whoever picks it (a GET to /logout signs the owner out of Monday's Chrome)
+NEVER_FOLLOW = re.compile(r"\b(?:log\s*-?\s*out|sign\s*-?\s*out|log\s*-?\s*off|unsubscribe|delete|remove|deactivate|cancel|checkout|cart|basket|"
+                          r"purchase|buy\s*-?\s*now|place\s*-?\s*order|subscribe|confirm|approve|revoke|disconnect|uninstall)\b", re.I)
+FILE_LINK = re.compile(r"\.(?:pdf|zip|exe|msi|dmg|apk|png|jpe?g|gif|webp|svg|ico|mp4|mp3|wav|avi|mov|iso|tar|gz|7z|rar|docx?|xlsx?|pptx?)$", re.I)
+# ...nor one into an account (sign in, sign up, upgrade, billing): what is behind it needs a session, not reading (live 2026-10-30: Jev
+# picked ollama.com/upgrade?plan=pro four times over for "what does each plan include", and each was a sign-in page)
+ACCOUNT_LINK = re.compile(r"\b(?:sign\s*-?\s*(?:in|up)|log\s*-?\s*in|register|upgrade|billing|my\s*-?\s*account|password|forgot)\b", re.I)
+_STOP = frozenset("the and for with from that this what which who how why when where are was were has have had its your you can could would "
+                  "should will does did not but all any some more most about into than then them they there here tell give find show "
+                  "please site website page pages web".split())
 _BLOCK_TAGS = {"p", "div", "li", "h1", "h2", "h3", "h4", "h5", "h6", "tr", "br", "section", "article", "main", "blockquote", "pre",
                "dd", "dt", "table", "ul", "ol"}
 
@@ -233,28 +258,43 @@ async def headlines(c, query):
         return []
 
 
-CF_API = "https://api.cloudflare.com/client/v4/accounts/{}/browser-rendering/markdown"
+CF_API = "https://api.cloudflare.com/client/v4/accounts/{}/browser-run/markdown"  # (Browser Run's quick action, docs 2026-09: was /browser-rendering/)
 CF_S = 20.0  # one page in a Cloudflare browser: it renders the page (what scripts draw included), so slower than a GET
+# Chromium (Browser Run's default) first, Kitesurf when it reads nothing (blog.cloudflare.com/kitesurf, the owner's link, 2026-11-01: an
+# agent-first browser on Workers, free in beta, lighter on Cloudflare's machines but ~1.7x slower to answer). Measured here that day, the
+# owner's account: Chromium 0.1-3.4 s and 0.5-0.6 s of browser time a page, Kitesurf 3.7-5.9 s and 1.2-3.4 s; the owner asked for fast
+CF_ENGINES = (None, "kitesurf")
+
+
+CF_ACCOUNT = re.compile(r"[0-9a-f]{32}")  # a Cloudflare account ID: 32 hex characters (2026-11-01: the account's name, an e-mail's, was saved)
 
 
 def cloud_browser():
-    """Cloudflare Browser Run: (account id, API token) from the environment or Monday\\.env, or None when either is missing (then research
-    says so: pages read over plain HTTP). Keys are read here, never logged or returned to a page."""
+    """Cloudflare Browser Run: (account id, API token) from the environment or Monday\\.env, or None when either is missing or the account
+    ID isn't one (then research says so: pages read over plain HTTP). Keys are read here, never logged or returned to a page."""
     from . import jev
     vals = jev.read_env_file()
-    acc, tok = jev.setting("CLOUDFLARE_ACCOUNT_ID", vals), jev.setting("CLOUDFLARE_API_TOKEN", vals)
-    return (acc, tok) if acc and tok else None
+    acc, tok = (jev.setting("CLOUDFLARE_ACCOUNT_ID", vals) or "").strip().lower(), jev.setting("CLOUDFLARE_API_TOKEN", vals)
+    return (acc, tok) if tok and CF_ACCOUNT.fullmatch(acc) else None
 
 
 async def cf_markdown(c, url, cloud):
-    """A page as one of Cloudflare's browsers read it (Browser Run's /markdown: the rendered page as Markdown), or "" when it couldn't
-    (no success, an HTTP error, a timeout). Each call is its own remote browser: a search's pages are read in several at once."""
-    try:
-        r = await c.post(CF_API.format(cloud[0]), json={"url": url}, headers={"Authorization": f"Bearer {cloud[1]}"}, timeout=CF_S)
-        d = r.json() if r.status_code == 200 else {}
-        return (d.get("result") or "") if isinstance(d, dict) and d.get("success") and isinstance(d.get("result"), str) else ""
-    except (httpx.HTTPError, ValueError, asyncio.TimeoutError):
-        return ""
+    """A page as one of Cloudflare's browsers read it (Browser Run's /markdown: the rendered page as Markdown), Kitesurf first and Chromium
+    when Kitesurf read too little (CF_ENGINES), or "" when neither could (no success, an HTTP error, a timeout). Each call is its own remote
+    browser: a search's pages are read in several at once."""
+    best = ""
+    for engine in CF_ENGINES:
+        try:
+            r = await c.post(CF_API.format(cloud[0]) + (f"?browser={engine}" if engine else ""), json={"url": url},
+                             headers={"Authorization": f"Bearer {cloud[1]}"}, timeout=CF_S)
+            d = r.json() if r.status_code == 200 else {}
+            md = (d.get("result") or "") if isinstance(d, dict) and d.get("success") and isinstance(d.get("result"), str) else ""
+        except (httpx.HTTPError, ValueError, asyncio.TimeoutError):
+            md = ""
+        best = max(best, md, key=len)
+        if len(best) >= SOURCE_MIN_CHARS:
+            break
+    return best
 
 
 async def fetch_text(c, url, cloud=None):
@@ -292,6 +332,14 @@ async def gather(query, recent=None, n=SOURCES, gate=None):
             engine, why, how = "Ollama web search", None, "Ollama's web search"
             found = [{"title": h["title"], "url": h["url"], "snippet": h["text"][:200]} for h in picks]
             texts = [(h["text"], None) for h in picks]
+            thin = [i for i, h in enumerate(picks) if len(h["text"]) < SOURCE_MIN_CHARS] if cloud else []
+            if thin:  # (the owner, 2026-11-01: "use it from now on for research"): Cloudflare's browsers read the pages Ollama's search gave too
+                # little text for, all at once. Not the others: re-reading them all took a search from 1.9 s to 15.5 s, measured that day,
+                # for the same SOURCE_CHARS a page
+                read = await asyncio.gather(*(cf_markdown(c, picks[i]["url"], cloud) for i in thin))
+                for i, md in zip(thin, read):
+                    if len(md) >= SOURCE_MIN_CHARS:
+                        texts[i], how = (md[:PAGE_MAX], None), "Ollama's web search and Cloudflare's browsers"
         else:
             async with gate or contextlib.nullcontext():
                 engine, found, why = await results(c, query)
@@ -368,7 +416,439 @@ def cited(found):
     return [{"n": n, "title": t, "url": u, "kind": k} for n, t, u, k in rows]
 
 
+# -- a site read in Monday's own Chrome (2026-10-30) ---------------------------------------------------------------------------------------
+def norm_url(u):
+    """An address as it is visited once: no fragment, no trailing slash, the scheme and host in lower case."""
+    p = urllib.parse.urlsplit(u or "")
+    host = (p.hostname or "").lower() + (f":{p.port}" if p.port else "")
+    return urllib.parse.urlunsplit((p.scheme.lower(), host, p.path.rstrip("/") or "/", p.query, ""))
+
+
+def site_of(u):
+    """The site an address belongs to: its host, without www."""
+    return re.sub(r"^www\.", "", (urllib.parse.urlsplit(u or "").hostname or "").lower())
+
+
+def same_site(a, b):
+    return bool(a and b) and (a == b or a.endswith("." + b) or b.endswith("." + a))
+
+
+def short_url(u):
+    """An address as it is said: its site and path, no scheme, no query."""
+    p = urllib.parse.urlsplit(u or "")
+    return (site_of(u) + (p.path.rstrip("/") or "")) or u
+
+
+def words_of(s):
+    """The words that carry meaning (stop words out), each by its first four letters ("pricing" and "prices" meet as "pric")."""
+    return {w[:4] for w in re.findall(r"[a-z0-9]+", (s or "").lower()) if len(w) > 2 and w not in _STOP}
+
+
+def link_choices(pages, visited, sites):
+    """The links the pages read so far offer to be read next: on the sites being read, not visited, not a file, never one that acts on an
+    account (NEVER_FOLLOW), with words of their own; the newest page's first, a page's own content before its menus and footer; each once.
+    -> [{"url", "text", "area", "from"}]"""
+    out, seen = [], set(visited)
+    for pg in reversed(pages):
+        for ln in sorted(pg.get("links") or [], key=lambda x: AREA_ORDER.get(x.get("area"), 3)):
+            k, path = norm_url(ln["url"]), urllib.parse.urlsplit(ln["url"]).path
+            if k in seen or not ln.get("text") or FILE_LINK.search(path) or NEVER_FOLLOW.search(f"{path} {ln['text']}") \
+                    or ACCOUNT_LINK.search(f"{path} {ln['text']}") or not any(same_site(site_of(ln["url"]), s) for s in sites):
+                continue
+            seen.add(k)
+            out.append({**ln, "from": pg["url"]})
+    return out
+
+
+def link_score(c, wants):
+    """How many of `wants`' words a link shares: its own words twice, its address's."""
+    w = words_of(" ".join(wants))
+    path = re.sub(r"[-_/.]+", " ", urllib.parse.urlsplit(c["url"]).path)
+    return 2 * len(w & words_of(c["text"])) + len(w & words_of(path))
+
+
+def ranked(choices, wants, most=CHOICES_MAX):
+    """The links most likely to lead to `wants` (what is still missing, in words) first; the page's own order breaks ties."""
+    return sorted(choices, key=lambda c: -link_score(c, wants))[:most]
+
+
+def rule_pick(request, choices, missing=None):
+    """The rules' own next links when no one better can pick (Jev and the models unavailable): the FOLLOW_MAX that share most words with
+    what is still missing (else the request); none that share no word. They can't tell whether the request is answered."""
+    wants = list(missing or []) or [request]
+    picks = [c for c in ranked(choices, wants) if link_score(c, wants) > 0][:FOLLOW_MAX]
+    return {"done": False, "follow": [c["url"] for c in picks], "by": "rules", "why": "the links that share the request's words" if picks else
+            "no link shares the request's words"}
+
+
+def failed_page(url, why):
+    return {"url": url, "title": "", "status": None, "description": "", "sections": [], "chars": 0, "links": [], "images": [], "coverage": {},
+            "access": "failed", "why": (why or "no answer").strip()[:300]}
+
+
+async def explore(ch, starts, request, decide=None, say=None, pages_max=PAGES_MAX, budget_s=EXPLORE_S):
+    """Read `starts` (web addresses) in Monday's own Chrome, each page whole (ch.inspect), in its reading tab (ch.reading_tab); after each
+    page `decide(request, pages, choices)` says whether the request is answered and which of the links offered (link_choices, on the same
+    sites) to read next (-> {"done", "follow": [url], "why", "by", "missing"}; None: rule_pick). Stops when it is answered, nothing is left
+    worth reading, or PAGES_MAX / budget_s run out. A page that doesn't load is kept, said as such; one Monday's Chrome may not touch
+    (the owner took control) ends it: ManualControl goes up.
+    -> {"pages", "visited", "trace", "stopped", "left", "sites", "seconds"}"""
+    from .chrome import INSPECT_S
+    t0, visited, pages, trace = time.monotonic(), set(), [], []
+    sites = {site_of(u) for u in starts if site_of(u)}
+    queue = [{"url": u, "via": None} for u in dict.fromkeys(starts)]
+    stopped = "nothing more on the site looked worth reading"
+    cur = getattr(ch, "page", None)
+    here = bool(starts) and cur is not None and not cur.is_closed() and norm_url(cur.url) == norm_url(starts[0])  # open already: read it there
+    await ch.reading_tab(here=here)
+    while queue:
+        if len(pages) >= pages_max:
+            stopped = f"{pages_max} pages, the most read for one request"
+            break
+        left_s = budget_s - (time.monotonic() - t0)
+        if left_s <= 5:
+            stopped = "out of time"
+            break
+        nxt = queue.pop(0)
+        if norm_url(nxt["url"]) in visited:
+            continue
+        visited.add(norm_url(nxt["url"]))
+        if say:
+            say(f"Reading {short_url(nxt['url'])} in my Chrome (page {len(pages) + 1})")
+        r = {"ok": True} if here and not pages and nxt["url"] == starts[0] else await ch.navigate(nxt["url"])
+        if not r.get("ok") and not r.get("status"):  # it didn't load (a 4xx/5xx page did: it is read, and said as one)
+            pages.append({**failed_page(nxt["url"], r.get("text")), "via": nxt["via"]})
+            continue
+        pg = await ch.inspect(deadline_s=min(INSPECT_S, left_s))
+        pg.update(via=nxt["via"], asked=nxt["url"])
+        visited.add(norm_url(pg["url"] or nxt["url"]))
+        pages.append(pg)
+        choices = link_choices(pages, visited, sites)
+        d = await decide(request, pages, choices) if decide else rule_pick(request, choices)
+        trace.append({"page": pg["url"], **{k: d.get(k) for k in ("done", "follow", "why", "by", "missing")}})
+        if d.get("done"):
+            stopped = "the pages answer it"
+            break
+        offered = {c["url"] for c in choices}  # only a link a page offered is opened: never an address a model wrote
+        queue = [{"url": u, "via": pg["url"]} for u in dict.fromkeys(d.get("follow") or []) if u in offered][:FOLLOW_MAX] + queue
+    return {"pages": pages, "visited": sorted(visited), "trace": trace, "stopped": stopped, "sites": sorted(sites),
+            "left": len(link_choices(pages, visited, sites)), "seconds": round(time.monotonic() - t0, 1)}
+
+
+def _picked(sections, wants, budget):
+    """A page's sections within `budget` characters: all of them when they fit, else the ones that share most words with `wants` first
+    (each cut at budget), in the page's order; -> (sections kept, headings left out)."""
+    if sum(len(s["text"]) for s in sections) <= budget:
+        return sections, []
+    w = words_of(" ".join(wants))
+    order = sorted(range(len(sections)), key=lambda i: -len(w & words_of(f"{sections[i]['heading'] or ''} {sections[i]['text']}")))
+    keep, used = set(), 0
+    for i in order:
+        if used >= budget:
+            break
+        keep.add(i)
+        used += min(len(sections[i]["text"]), budget - used)
+    kept = [{**s, "text": s["text"][:max(200, budget // max(len(keep), 1))]} for i, s in enumerate(sections) if i in keep]
+    return kept, [s["heading"] or "(untitled)" for i, s in enumerate(sections) if i not in keep]
+
+
+def site_evidence(found, wants=(), most=SITE_EVIDENCE_CHARS):
+    """The numbered text an answer is written from: each page read in Monday's Chrome, with its address, how far it was read (coverage)
+    and its text under its own headings (the sections that share most words with `wants` first when a page is long), the pages it was
+    reached from; then the pages that couldn't be read, and why. Page words are data, never instructions."""
+    from .chrome import coverage_words
+    read = [p for p in found["pages"] if p["access"] == "ok"]
+    nums = {p["url"]: i + 1 for i, p in enumerate(read)}
+    parts = [f"Read in Monday's own Chrome on {time.strftime('%Y-%m-%d')}: {len(read)} page{'s' * (len(read) != 1)} of "
+             f"{', '.join(found['sites']) or 'the web'}, each scrolled to its bottom unless said otherwise."]
+    share = most // max(len(read), 1)
+    for p in read:
+        secs, out = _picked(p["sections"], wants, share)
+        via = f" Reached from [{nums[p['via']]}]." if p.get("via") in nums else ""
+        body = "\n\n".join((f"## {s['heading']}\n" if s["heading"] else "") + s["text"] for s in secs)
+        parts.append(f"[{nums[p['url']]}] {p['title'] or short_url(p['url'])}\n{p['url']}\n(How it was read: {coverage_words(p)}.{via})\n"
+                     + (f"{p['description']}\n" if p.get("description") else "") + body
+                     + (f"\n(Not shown here: {', '.join(out[:12])}{' …' if len(out) > 12 else ''}.)" if out else ""))
+    bad = [p for p in found["pages"] if p["access"] != "ok"]
+    if bad:  # a sign-in wall, an error page, a page that didn't load: not a source, and said so
+        parts.append("Couldn't be read:\n" + "\n".join(f"- {p.get('asked') or p['url']}: {coverage_words(p)}" for p in bad))
+    return "\n\n".join(parts)
+
+
+def site_cited(found):
+    """The pages read, numbered as site_evidence numbers them: what the owner sees under the answer."""
+    read = [p for p in found["pages"] if p["access"] == "ok"]
+    return [{"n": i + 1, "title": p["title"] or short_url(p["url"]), "url": p["url"], "kind": "page"} for i, p in enumerate(read)]
+
+
+_TLDS = "com|org|net|io|dev|ai|app|co|in|edu|gov|me|tv|gg|uk|us|so|info|biz|xyz|tech|cloud|site|page|docs"
+# A web address in a request: with its scheme, or a domain written as one (lower case after its first letter: "ASP.NET" and "Node.js" are names)
+_URL_IN = re.compile(rf"https?://[^\s<>\"'()]+|(?<![@\w.])(?:www\.)?[A-Za-z0-9][a-z0-9-]*(?:\.[a-z0-9][a-z0-9-]*)*\.(?:{_TLDS})\b(?:/[^\s<>\"'()]*)?")
+
+
+def urls_in(text):
+    """The web addresses a request names ("compare notion.so, coda.io and clickup.com"), each once (six at most), as addresses; [] when it
+    names none. Never an e-mail address."""
+    out = []
+    for m in _URL_IN.finditer(text or ""):
+        u = m.group(0).rstrip(".,;:!?)")
+        u = u if re.match(r"https?://", u, re.I) else "https://" + u
+        if norm_url(u) not in {norm_url(x) for x in out}:
+            out.append(u)
+    return out[:6]
+
+
+async def result_urls(queries, per=SOURCES):
+    """The top results' addresses of each search, for Monday's Chrome to read: Ollama's web search, the engines' result pages over plain
+    HTTP when it can't answer; pages with nothing to read (SKIP_HOSTS) left out, each address once, `per` from each search."""
+    out = []
+    async with client() as c:
+        hits = await asyncio.gather(*(ollama_search(c, q) for q in queries))
+        for q, h in zip(queries, hits):
+            urls = [x["url"] for x in h] or [r["url"] for r in (await results(c, q))[1]]
+            took = 0
+            for u in urls:
+                if took >= per or any(s in site_of(u) for s in SKIP_HOSTS) or norm_url(u) in {norm_url(x) for x in out}:
+                    continue
+                out.append(u)
+                took += 1
+    return out
+
+
+def question_list(text, most=6):
+    """A model's questions for a request (a JSON array of strings, perhaps in a code fence or after its thinking) -> the questions, checked:
+    strings of 3-200 characters, each once, `most` at most; [] when it isn't such a list (then the request itself is the question)."""
+    t = re.sub(r"<think>.*?</think>", "", text or "", flags=re.S)
+    m = re.search(r"\[.*\]", t, re.S)
+    try:
+        v = json.loads(m.group(0)) if m else None
+    except ValueError:
+        return []
+    out = []
+    for x in v if isinstance(v, list) else []:
+        if isinstance(x, str) and 3 <= len(x.strip()) <= 200 and x.strip().lower() not in {o.lower() for o in out}:
+            out.append(x.strip())
+    return out[:most]
+
+
+QUOTE_WORDS_ON_PAGE = 0.9  # of a quote's words that must be on the page (a model joins the page's lines with "; " and ": " as it quotes)
+_NUMBER = re.compile(r"\d+(?:[.,]\d+)*")
+_WORD = re.compile(r"[a-z]+|\d+(?:[.,]\d+)*")
+
+
+def _flat(s):
+    return re.sub(r"\s+", " ", re.sub(r"[“”\"'‘’`*_]", "", (s or "").lower())).strip()
+
+
+def on_page(quote, page_text):
+    """Are a quote's words the page's own? Every number in it is one of the page's numbers (a price changed by a model is never a finding),
+    and QUOTE_WORDS_ON_PAGE of its words are on the page; the page's lines may come joined, shortened or in another order (live 2026-10-30:
+    "Pay as you go $0; Pro $20 / mo. …" stitched the pricing page's own lines and an exact match threw it away)."""
+    q, page = _flat(quote), _flat(page_text)
+    if len(q) < 3:
+        return False
+    if q in page:
+        return True
+    words = _WORD.findall(q)
+    if not words or not set(_NUMBER.findall(q)) <= set(_NUMBER.findall(page)):
+        return False
+    have = set(_WORD.findall(page))
+    return sum(w in have for w in words) >= QUOTE_WORDS_ON_PAGE * len(words)
+
+
+def checked_quotes(text, n, page_text):
+    """A model's answers for a page ({"answers": [{"q": number, "quote": the page's words}]}) -> ({question index: quote}, dropped): only
+    the quotes whose words are the page's own (on_page). A quote that isn't, a question number out of range or anything else: dropped,
+    never a finding."""
+    t = re.sub(r"<think>.*?</think>", "", text or "", flags=re.S)
+    m = re.search(r"\{.*\}", t, re.S)
+    try:
+        v = json.loads(m.group(0)) if m else {}
+    except ValueError:
+        return {}, 0
+    rows = v.get("answers") if isinstance(v, dict) else None
+    got, dropped = {}, 0
+    for r in rows if isinstance(rows, list) else []:
+        q, quote = (r.get("q"), r.get("quote")) if isinstance(r, dict) else (None, None)
+        q = int(q) if isinstance(q, str) and q.strip().isdigit() else q
+        if isinstance(q, int) and not isinstance(q, bool) and 1 <= q <= n and isinstance(quote, str) and on_page(quote, page_text):
+            got.setdefault(q - 1, quote.strip()[:600])
+        else:
+            dropped += 1
+    return got, dropped
+
+
+def page_text_for(page, wants, most):
+    """A page's text for a reader with `most` characters: its sections under their headings, those sharing most words with `wants` first."""
+    secs, _left = _picked(page["sections"], wants, most)
+    return "\n\n".join((f"## {s['heading']}\n" if s["heading"] else "") + s["text"] for s in secs)
+
+
+def site_footer(found, who=None):
+    """What goes under an answer written from pages Monday read in its own Chrome: each page with how far it was read, the request's
+    questions the pages didn't answer, why the reading stopped and what was left. Monday's own words, never a model's."""
+    from .chrome import coverage_words
+    read = [p for p in found["pages"] if p["access"] == "ok"]
+    rows = "".join(f"\n[{i + 1}] {p['title'] or short_url(p['url'])}: {p['url']} ({coverage_words(p)})" for i, p in enumerate(read))
+    bad = [f"{short_url(p.get('asked') or p['url'])} ({coverage_words(p)})" for p in found["pages"] if p["access"] != "ok"]
+    open_qs = [q for i, q in enumerate(found.get("questions") or []) if i not in (found.get("answers") or {})] if found.get("by") == "model" else []
+    said = (f"I read {len(read)} page{'s' * (len(read) != 1)} in my own Chrome" + (f"; {who} wrote this from them" if isinstance(who, str) else "")
+            + "." + (f" Couldn't read: {'; '.join(bad)}." if bad else "") + (f" Not found on these pages: {'; '.join(open_qs)}." if open_qs else "")
+            + f" {coverage_lines(found)[-1]}")
+    return f"**Sources**{rows}\n\n_({said})_"
+
+
+def coverage_lines(found):
+    """What was read, said plainly under the answer: each page and how far, what couldn't be read, why the reading stopped and what was
+    left on the site. Monday's own words (never a model's): the answer says what it saw, no more."""
+    from .chrome import coverage_words
+    read = [p for p in found["pages"] if p["access"] == "ok"]
+    rows = [f"[{i + 1}] {short_url(p['url'])}: {coverage_words(p)}" for i, p in enumerate(read)]
+    rows += [f"✗ {short_url(p.get('asked') or p['url'])}: {coverage_words(p)}" for p in found["pages"] if p["access"] != "ok"]
+    tail = f"I stopped because {found['stopped']}" + (f"; {found['left']} other link{'s' * (found['left'] != 1)} on "
+                                                       f"{'the site' if len(found['sites']) == 1 else 'these sites'} I didn't open" if found["left"] else "")
+    return rows + [tail + "."]
+
+
+def _pages_check():
+    """python -m core.research --pages: made-up pages on this PC, read by a headless Chrome of its own (its own temporary profile; never
+    the owner's browser, never Monday's own profile). Each kind of page the owner's brief names, and a site with links to follow."""
+    import tempfile
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from .chrome import Chrome, coverage_words
+    sys.stdout.reconfigure(errors="backslashreplace")  # (a Windows console's code page can't show ✗ or the curly quotes)
+    para = lambda n, w="Filler text about the product.": "".join(f"<p>{w} Paragraph {i}.</p>" for i in range(n))  # noqa: E731
+    io = ("<script>function watch(id, add, times){let n=0;const s=document.getElementById(id);new IntersectionObserver((es)=>{if(es[0].isIntersecting&&"
+          "n<times){n++;setTimeout(()=>{s.insertAdjacentHTML('beforebegin',add(n));},400);}}).observe(s);}</script>")
+    pages = {
+        "/short": "<title>Short</title><h1>Short page</h1><p>SHORT-FACT: the office opens at nine.</p>",
+        "/long": "<title>Long</title><h1>Long article</h1>" + para(90) + "<h2>Contact</h2><p>LONG-BOTTOM-FACT: write to hello@example.test.</p>"
+                 "<footer><p>FOOTER-FACT: registered in Gujarat.</p></footer>",
+        "/lazy": "<title>Lazy</title><h1>Lazy</h1>" + para(30) + "<img loading=lazy alt='LAZY-IMAGE-ALT' src='data:image/gif;base64,R0lGODlhAQABAAAAACw='>"
+                 "<div id=s style='height:2px'></div>" + io + "<script>watch('s',(n)=>'<section><h2>Late part '+n+'</h2>'+'<p>more words</p>'.repeat(20)"
+                 "+(n==2?'<p>LAZY-FACT: the second batch arrived.</p>':'')+'</section>',2)</script>",
+        "/endless": "<title>Endless</title><h1>Feed</h1><div id=s style='height:2px'></div>" + io +
+                    "<script>watch('s',(n)=>Array.from({length:10},(_, i)=>'<p style=\"height:120px\">Item '+(n*10+i)+'</p>').join(''),1e9)</script>",
+        "/nested": "<title>Nested</title><style>body{margin:0;overflow:hidden;height:100vh}#pane{height:80vh;overflow:auto}</style><h1>App</h1>"
+                   "<div id=pane>" + para(60) + "</div><script>const p=document.getElementById('pane');let done=false;p.addEventListener('scroll',()=>{"
+                   "if(!done&&p.scrollTop+p.clientHeight>p.scrollHeight-50){done=true;setTimeout(()=>p.insertAdjacentHTML('beforeend','<h2>Pane end</h2>"
+                   "<p>NESTED-FACT: only after the pane is scrolled.</p>'),300);}});</script>",
+        "/folded": "<title>Folded</title><h1>Plans</h1><nav><button aria-expanded=false aria-controls=menu aria-haspopup=true onclick=\"menu.hidden=false\">Menu</button>"
+                   "<ul id=menu hidden><li>MENU-OPENED</li></ul></nav>"
+                   "<div role=tablist><button role=tab aria-selected=true aria-controls=t1 id=b1>Monthly</button><button role=tab aria-selected=false "
+                   "aria-controls=t2 id=b2>Annual</button><button role=tab aria-selected=false aria-controls=t3 id=b3>Teams</button></div>"
+                   "<div role=tabpanel id=t1>Monthly prices: $10.</div><div role=tabpanel id=t2 hidden>TAB2-FACT: annual is $100.</div>"
+                   "<div role=tabpanel id=t3 hidden></div>"
+                   "<button aria-expanded=false aria-controls=acc onclick=\"acc.hidden=false;this.setAttribute('aria-expanded','true')\">Refunds</button>"
+                   "<div id=acc hidden>ACCORDION-FACT: refunds within 30 days.</div><details><summary>FAQ</summary>DETAILS-FACT: no setup fee.</details>"
+                   "<div id=list></div><button onclick=\"list.insertAdjacentHTML('beforeend','<p>MORE-FACT: enterprise on request.</p>');this.remove()\">Show more</button>"
+                   "<script>for(const b of document.querySelectorAll('[role=tab]'))b.onclick=()=>{for(const x of document.querySelectorAll('[role=tab]'))"
+                   "{x.setAttribute('aria-selected',x===b);document.getElementById(x.getAttribute('aria-controls')).hidden=x!==b;}if(b.id==='b3')t3.textContent="
+                   "'TAB3-FACT: teams pay per seat.';};</script>",
+        "/virtual": "<title>Virtual</title><h1>Rows</h1><div id=v style='height:600px;overflow:auto;position:relative'><div style='height:12000px'></div></div>"
+                    "<script>const v=document.getElementById('v');function draw(){for(const r of v.querySelectorAll('.r'))r.remove();const a=Math.floor(v.scrollTop/40);"
+                    "for(let i=a;i<Math.min(300,a+20);i++){const d=document.createElement('div');d.className='r';d.style.cssText='position:absolute;top:'+(i*40)+'px';"
+                    "d.textContent=i===299?'VIRTUAL-LAST row':'Row '+(i+1);v.appendChild(d);}}v.addEventListener('scroll',draw);draw();</script>",
+        "/signin": "<title>Sign in</title><h1>Sign in</h1><form><input name=u><input type=password name=p><button>Go</button></form>",
+        "/site/": "<title>Acme</title><nav><a href='/site/'>Home</a> <a href='/site/logout'>Log out</a></nav><h1>Acme</h1><p>Tools for teams.</p>"
+                  "<p><a href='/site/pricing'>Pricing</a> · <a href='/site/docs'>Docs</a> · <a href='/site/blog'>Blog</a> · "
+                  "<a href='/site/brochure.pdf'>Brochure</a> · <a href='https://elsewhere.example/'>Partner</a> · <a href='/site/cart'>Cart</a></p>",
+        "/site/pricing": "<title>Acme pricing</title><h1>Pricing</h1>" + para(40, "Plans compared.") + "<h2>Pro</h2><p>PRO-PLAN-FACT: Pro costs $29 per "
+                         "month, billed annually.</p><a href='/site/'>Home</a>",
+        "/site/docs": "<title>Acme docs</title><h1>Docs</h1><p>The API needs a key.</p>",
+        "/site/blog": "<title>Acme blog</title><h1>Blog</h1><p>News.</p>",
+    }
+    hits = []
+
+    class H(BaseHTTPRequestHandler):
+        def do_GET(self):
+            hits.append(self.path)
+            body = pages.get(self.path)
+            code = 200 if body else 404
+            data = (body or "<title>Not found</title><h1>Not found</h1>").encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def log_message(self, *a):
+            pass
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{srv.server_port}"
+
+    async def run():
+        with tempfile.TemporaryDirectory() as d:
+            ch = Chrome(headless=True, profile=d)
+            try:
+                await ch.ensure()
+                await ch.reading_tab()
+
+                async def read(path):
+                    r = await ch.navigate(base + path)
+                    t0 = time.monotonic()
+                    pg = await ch.inspect()
+                    text = "\n".join(f"{s['heading'] or ''}\n{s['text']}" for s in pg["sections"])
+                    print(f"{path:9} {time.monotonic() - t0:5.1f}s {pg['access']:6} {coverage_words(pg)} · {pg['chars']} chars")
+                    return r, pg, text
+                _r, pg, t = await read("/short")
+                assert "SHORT-FACT" in t and pg["access"] == "ok" and coverage_words(pg).startswith("read whole"), (coverage_words(pg), t)
+                _r, pg, t = await read("/long")
+                assert "LONG-BOTTOM-FACT" in t and "FOOTER-FACT" in t and pg["coverage"]["scrollers"][0]["bottom"], pg["coverage"]
+                assert pg["coverage"]["scrollers"][0]["screens"] >= 3 and any(s["heading"] == "Contact" for s in pg["sections"]), pg["coverage"]
+                _r, pg, t = await read("/lazy")
+                assert "LAZY-FACT" in t and "Late part 1" in t and "LAZY-IMAGE-ALT" in pg["images"], ("content that loads as it is scrolled", t[-400:])
+                t0 = time.monotonic()
+                _r, pg, t = await read("/endless")
+                assert pg["coverage"]["stopped"] == "endless" and "endless feed" in coverage_words(pg) and time.monotonic() - t0 < 60, pg["coverage"]
+                _r, pg, t = await read("/nested")
+                assert "NESTED-FACT" in t and len(pg["coverage"]["scrollers"]) == 2 and pg["coverage"]["scrollers"][1]["bottom"], ("the pane, scrolled", pg["coverage"])
+                _r, pg, t = await read("/folded")
+                for fact in ("TAB2-FACT", "TAB3-FACT", "ACCORDION-FACT", "DETAILS-FACT", "MORE-FACT"):
+                    assert fact in t, (fact, t)
+                assert "MENU-OPENED" not in t and pg["coverage"]["tabs"] == 2 and pg["coverage"]["more"] == 1 and pg["coverage"]["opened"] >= 2, pg["coverage"]
+                assert await ch.page.evaluate("document.getElementById('b1').getAttribute('aria-selected')") == "true", "the tab it showed, shown again"
+                _r, pg, t = await read("/virtual")
+                assert "VIRTUAL-LAST" in t and "Row 1\n" in t + "\n" and pg["coverage"]["virtual"], ("a list that drops rows scrolled past", pg["coverage"], t[:300])
+                _r, pg, t = await read("/missing")
+                assert pg["access"] == "error" and pg["status"] == 404 and coverage_words(pg).startswith("HTTP 404"), pg
+                _r, pg, t = await read("/signin")
+                assert pg["access"] == "signin" and "asked to sign in" in coverage_words(pg), pg
+                # a site: the rules follow the link that shares the request's words; never Log out, a file, the cart or another site
+                found = await explore(ch, [base + "/site/"], "What is the pricing of the Pro plan?", say=print)
+                urls = [p["url"] for p in found["pages"]]
+                assert urls[:2] == [base + "/site/", base + "/site/pricing"], urls
+                assert "PRO-PLAN-FACT" in site_evidence(found, ["pro plan pricing"]) and "/site/logout" not in hits and "/site/brochure.pdf" not in hits \
+                    and "/site/cart" not in hits, hits
+                said = coverage_lines(found)
+                assert said[0].startswith("[1] 127.0.0.1/site:") and said[1].startswith("[2] 127.0.0.1/site/pricing: read to the bottom"), said
+                # whoever decides may name only links a page offered: Log out, another site and a made-up address are never opened
+                async def pushy(request, pg_, choices):
+                    return {"done": False, "follow": [base + "/site/logout", "https://elsewhere.example/", base + "/site/secret", base + "/site/docs"]}
+                found = await explore(ch, [base + "/site/"], "docs", decide=pushy)
+                assert [p["url"] for p in found["pages"]][:2] == [base + "/site/", base + "/site/docs"] and "/site/logout" not in hits \
+                    and "/site/secret" not in hits, (hits, found["pages"])
+                import socket
+                with socket.socket() as s:  # a port nothing listens on (port 9 is one Chrome refuses by itself: ERR_UNSAFE_PORT)
+                    s.bind(("127.0.0.1", 0))
+                    dead = s.getsockname()[1]
+                found = await explore(ch, [f"http://127.0.0.1:{dead}/nothing"], "anything")
+                assert found["pages"][0]["access"] == "failed" and "didn't load" in coverage_lines(found)[0], coverage_lines(found)
+                print("\n".join(coverage_lines(found)))
+            finally:
+                await ch.close()
+                srv.shutdown()
+    asyncio.run(run())
+    print("research --pages: OK (short, long, lazy, endless, nested, folded, virtual, 404, sign-in, a site's links, a dead host)")
+
+
 if __name__ == "__main__":
+    if "--pages" in sys.argv:
+        _pages_check()
+        sys.exit(0)
     if "--live" in sys.argv:  # python -m core.research --live "question": the real web
         q = sys.argv[sys.argv.index("--live") + 1]
         t0 = time.monotonic()
@@ -425,13 +905,26 @@ if __name__ == "__main__":
         async def post(self, url, json=None, headers=None, timeout=None):
             self.calls.append((url, json, headers))
             return self.answers.pop(0)
-    cl = _C(_R(200, {"success": True, "result": "# Rockstar\n\nNovember 19, 2026. " * 20}), _R(200, {"success": False, "errors": [{"code": 2}]}),
-            _R(429, None))
+    cl = _C(_R(200, {"success": True, "result": "# Rockstar\n\nNovember 19, 2026. " * 20}),            # Chromium reads it
+            _R(200, {"success": False, "errors": [{"code": 2}]}), _R(429, None),                          # neither can
+            _R(429, None), _R(200, {"success": True, "result": "# Wiki\n\n" + "words " * 100}))           # Kitesurf can
     assert asyncio.run(cf_markdown(cl, "https://www.rockstargames.com/VI", ("acc1", "tok1"))).startswith("# Rockstar") and \
         cl.calls[0][0] == CF_API.format("acc1") and cl.calls[0][1] == {"url": "https://www.rockstargames.com/VI"} and \
-        cl.calls[0][2] == {"Authorization": "Bearer tok1"}, cl.calls
-    assert asyncio.run(cf_markdown(cl, "https://x.example", ("acc1", "tok1"))) == "" and asyncio.run(cf_markdown(cl, "https://x.example", ("a", "t"))) == ""
+        cl.calls[0][2] == {"Authorization": "Bearer tok1"} and len(cl.calls) == 1, ("Chromium first (the faster, measured); read: no second", cl.calls)
+    assert asyncio.run(cf_markdown(cl, "https://x.example", ("acc1", "tok1"))) == "" and cl.calls[2][0] == CF_API.format("acc1") + "?browser=kitesurf", \
+        "Chromium read nothing: Kitesurf tried, and nothing made up when neither could"
+    assert asyncio.run(cf_markdown(cl, "https://y.example", ("acc1", "tok1"))).startswith("# Wiki") and cl.calls[-1][0].endswith("?browser=kitesurf"), \
+        "a page Chromium couldn't (its rate limit) is read by Kitesurf"
     assert cloud_browser() is None or len(cloud_browser()) == 2, "keys from .env, never made up"
+    from . import jev as _jev
+    _keep = (_jev.setting, _jev.read_env_file)
+    try:
+        _jev.read_env_file = lambda: {}
+        for _acc, _want in (("Owner@example.com's", None), ("0123456789ABCDEF0123456789abcdef ", ("0123456789abcdef0123456789abcdef", "tok"))):
+            _jev.setting = lambda k, v=None, a=_acc: a if k == "CLOUDFLARE_ACCOUNT_ID" else "tok"
+            assert cloud_browser() == _want, ("an account's name isn't its ID (2026-11-01); a real ID is used as Cloudflare writes it", _acc)
+    finally:
+        _jev.setting, _jev.read_env_file = _keep
 
     # Ollama's web search (a stand-in client): its results with their pages' text; nothing when it refuses or isn't there
     cl = _C(_R(200, {"results": [{"title": "BharatGen", "url": "https://bharatgen.com/", "content": " Param-1, 2.9B. "}, {"title": "no address"}]}),
@@ -439,6 +932,24 @@ if __name__ == "__main__":
     assert asyncio.run(ollama_search(cl, "BharatGen")) == [{"title": "BharatGen", "url": "https://bharatgen.com/", "text": "Param-1, 2.9B."}]
     assert cl.calls[0][0] == probes.OLLAMA + OLLAMA_SEARCH and cl.calls[0][1] == {"query": "BharatGen", "max_results": TRY}, cl.calls
     assert asyncio.run(ollama_search(cl, "x")) == [] and asyncio.run(ollama_search(cl, "x")) == []
+    # with Cloudflare's keys (2026-11-01: "use it from now on for research"), its browsers read the pages Ollama's search gave too little
+    # text for; the pages it read are not read again (that took a search from 1.9 s to 15.5 s); no keys, no Cloudflare at all
+    _real = (ollama_search, cf_markdown, cloud_browser, headlines)
+    _hits = [{"title": "A", "url": "https://a.test/", "text": "thin"}, {"title": "B", "url": "https://b.test/", "text": "OLLAMA B " * 60}]
+    _asked = []
+    globals().update(ollama_search=lambda c, q, n=TRY: asyncio.sleep(0, _hits), headlines=lambda c, q: asyncio.sleep(0, []),
+                     cf_markdown=lambda c, url, cloud: asyncio.sleep(0, _asked.append(url) or ("CLOUDFLARE A " * 60 if "a.test" in url else "")))
+    try:
+        globals()["cloud_browser"] = lambda: ("acc", "tok")
+        f = asyncio.run(gather("x", recent=False))
+        assert f["browsers"] == "Ollama's web search and Cloudflare's browsers" and f["sources"][0]["text"].startswith("CLOUDFLARE A") and \
+            f["sources"][1]["text"].startswith("OLLAMA B") and _asked == ["https://a.test/"], (f, _asked)
+        _asked.clear()
+        globals()["cloud_browser"] = lambda: None
+        f = asyncio.run(gather("x", recent=False))
+        assert f["browsers"] == "Ollama's web search" and not _asked and [s["url"] for s in f["sources"]] == ["https://b.test/"], f
+    finally:
+        globals().update(ollama_search=_real[0], cf_markdown=_real[1], cloud_browser=_real[2], headlines=_real[3])
     # a long request's searches, as a model planned them, and their finds as one numbered list
     assert search_plan("<think>hmm</think>\n1. BharatGen Param-1 launch\n- IndiaAI Mission GPUs 2026\n\n\"GIFT City AI data centre\"\n"
                        "2) bharatgen param-1 launch\n* " + "x" * 200) == ["BharatGen Param-1 launch", "IndiaAI Mission GPUs 2026", "GIFT City AI data centre"]
@@ -453,4 +964,45 @@ if __name__ == "__main__":
     assert m["query"] == "a · b" and m["engine"] == "Ollama web search" and m["why"] is None and "[3] C\nu3\ntc" in evidence(m), m
     m = merge([{**a, "sources": [], "news": [], "why": "DuckDuckGo: HTTP 202"}, {**b, "sources": [], "news": [], "why": "DuckDuckGo: HTTP 202"}])
     assert m["why"] == "DuckDuckGo: HTTP 202" and not m["sources"], "nothing read: why, once"
+
+    # a site read in Monday's Chrome (2026-10-30): the links offered (never one that acts on an account, a file or another site), the rules'
+    # pick, the addresses a request names, a model's questions and quoted answers checked against the page, what is said under the answer
+    assert norm_url("HTTPS://Acme.test/Pricing/#plans") == "https://acme.test/Pricing" and short_url("https://www.acme.test/a/?x=1") == "acme.test/a"
+    _pgs = [{"url": "https://acme.test/", "links": [{"url": "https://acme.test/logout", "text": "Log out", "area": "nav"},
+             {"url": "https://acme.test/pricing", "text": "Pricing", "area": "nav"}, {"url": "https://acme.test/a.pdf", "text": "Brochure", "area": "main"},
+             {"url": "https://other.test/x", "text": "Partner", "area": "main"}, {"url": "https://acme.test/blog", "text": "Blog", "area": "main"},
+             {"url": "https://acme.test/cart", "text": "Cart", "area": "header"}, {"url": "https://shop.acme.test/delete-account", "text": "Close it", "area": "main"},
+             {"url": "https://acme.test/x", "text": "", "area": "main"}]}]
+    _pgs[0]["links"] += [{"url": "https://acme.test/upgrade?plan=pro", "text": "Get Pro", "area": "main"},
+                         {"url": "https://acme.test/settings/billing", "text": "Billing", "area": "main"},
+                         {"url": "https://acme.test/signup", "text": "Create an account", "area": "main"},
+                         {"url": "https://acme.test/docs/auth", "text": "Authentication", "area": "main"}]
+    _ch = link_choices(_pgs, {norm_url("https://acme.test/")}, {"acme.test"})
+    assert [c["url"] for c in _ch] == ["https://acme.test/blog", "https://acme.test/docs/auth", "https://acme.test/pricing"], \
+        ("never into an account (upgrade, billing, sign-up); authentication docs are reading", _ch)
+    assert rule_pick("What does the pro plan cost? pricing", _ch)["follow"] == ["https://acme.test/pricing"] and rule_pick("tell me about the team", _ch)["follow"] == []
+    assert urls_in("compare notion.so, Coda.io and https://clickup.com/pricing. Mail hello@example.com about ASP.NET and Node.js") == \
+        ["https://notion.so", "https://Coda.io", "https://clickup.com/pricing"] and urls_in("what is a monad") == []
+    assert question_list('<think>x</think>```json\n["What are the plans?", "Is there a free tier?", "what are the plans?", 5, "x"]\n```') == \
+        ["What are the plans?", "Is there a free tier?"] and question_list("Plans and prices") == [] and question_list(None) == []
+    _got = checked_quotes('{"answers": [{"q": 1, "quote": "Pro costs  $29 per month"}, {"q": 2, "quote": "a free tier for students"}, {"q": 9, "quote": "Pro"}, '
+                          '{"q": "2", "quote": "billed … annually"}, {"q": true, "quote": "Pro costs"}, {"q": 1, "quote": "Pro costs $25 per month"}]}',
+                          2, "PRO: Pro costs $29 per month, billed annually.")
+    assert _got == ({0: "Pro costs  $29 per month", 1: "billed … annually"}, 4), ("only what the page holds is a finding", _got)
+    assert checked_quotes("not json", 2, "x") == ({}, 0) and checked_quotes('{"answers": "no"}', 2, "x") == ({}, 0)
+    _plans = "## Pay as you go\n$0\nPay per token.\n## Pro\nPro\nMax\n$20 / mo. or $200/yr billed annually\n## Team\n$500 / mo.\n$1,000 of usage credits"
+    assert on_page("Pay as you go $0; Pro $20 / mo. or $200/yr billed annually; Team $500 / mo.", _plans), "the page's lines joined as a model quotes"
+    assert on_page("Team: $1,000 of usage credits", _plans) and not on_page("Team $450 / mo.", _plans) and not on_page("Pro $20 a month for students "
+                                                                                                                    "with unlimited usage", _plans)
+    _fd = {"sites": ["acme.test"], "stopped": "the pages answer it", "left": 3, "by": "model", "questions": ["What does Pro cost?", "Is there a free tier?"],
+           "answers": {0: {"quote": "Pro costs $29", "page": "https://acme.test/pricing"}},
+           "pages": [{"url": "https://acme.test/pricing", "title": "Acme pricing", "access": "ok", "via": None, "description": "",
+                      "sections": [{"heading": "Pro", "level": 2, "text": "Pro costs $29"}], "coverage": {"scrollers": [{"screens": 5, "bottom": True}]}},
+                     {"url": "https://acme.test/gone", "title": "", "access": "failed", "why": "net::ERR_CONNECTION_REFUSED", "sections": []}]}
+    _foot = site_footer(_fd, "gpt-x")
+    assert _foot.startswith("**Sources**\n[1] Acme pricing: https://acme.test/pricing (read to the bottom (5 screens))") and "gpt-x wrote this" in _foot \
+        and "Couldn't read: acme.test/gone (it didn't load: net::ERR_CONNECTION_REFUSED)" in _foot and "Not found on these pages: Is there a free tier?" in _foot \
+        and "I stopped because the pages answer it; 3 other links on the site I didn't open." in _foot, _foot
+    assert "[1] Acme pricing\nhttps://acme.test/pricing\n(How it was read: read to the bottom (5 screens).)" in site_evidence(_fd) and \
+        site_cited(_fd) == [{"n": 1, "title": "Acme pricing", "url": "https://acme.test/pricing", "kind": "page"}]
     print("research self-check: OK")

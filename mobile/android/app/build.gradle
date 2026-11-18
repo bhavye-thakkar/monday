@@ -7,7 +7,7 @@ plugins {
 
 android {
     namespace = "ai.monday.monday_companion"
-    compileSdk = flutter.compileSdkVersion
+    compileSdk = 36  // flutter_secure_storage compiles against 36 (the 2026-10-31 build asked for it); targetSdk stays Flutter's
     ndkVersion = flutter.ndkVersion
 
     compileOptions {

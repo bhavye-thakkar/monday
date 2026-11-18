@@ -20,6 +20,7 @@ import ast
 import filecmp
 import hashlib
 import importlib
+import json
 import os
 import re
 import shutil
@@ -197,6 +198,29 @@ def put_back(before, keep, changed, added, gone, root=ROOT):
         (root / f).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(before / f, root / f)
     return len(set(changed + added + gone))
+
+
+def apply_kept(folder, root=ROOT):
+    """A verified fix the owner said yes to (2026-11-12, the owner's brief: Monday never keeps a change to its own code without that yes):
+    folder/after goes in place, and what the fix deleted (proposal.json `gone`) goes, but only where the tree still holds exactly what
+    folder/before had: a file that moved on since is the owner's newer work, never overwritten. -> (applied, moved_on): all or nothing."""
+    folder, root = Path(folder), Path(root)
+    after, before = folder / "after", folder / "before"
+    gone = (json.loads((folder / "proposal.json").read_text("utf-8")) if (folder / "proposal.json").is_file() else {}).get("gone") or []
+    files = sorted(p.relative_to(after).as_posix() for p in after.rglob("*") if p.is_file())
+
+    def as_before(f):
+        now, then = root / f, before / f
+        return (not now.exists() and not then.exists()) or (now.is_file() and then.is_file() and now.read_bytes() == then.read_bytes())
+    moved = [f for f in files + gone if not as_before(f)]
+    if moved:
+        return [], moved
+    for f in files:
+        (root / f).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(after / f, root / f)
+    for f in gone:
+        (root / f).unlink(missing_ok=True)
+    return files + gone, []
 
 
 def _defs(path):
@@ -509,6 +533,19 @@ if __name__ == "__main__":  # python -m core.repair: offline. (python <copy>/cor
         assert (root / "Monday" / "Preferences.md").read_text(encoding="utf-8").endswith("- Chrome\n") and (root / "Monday" / "Memories.md").is_file(), "Monday's own notes stay"
         assert (folder / "after" / "core" / "a.py").read_text(encoding="utf-8").startswith("A = 2") and (folder / "after" / "core" / "c.py").is_file(), "the agent's version is kept"
         assert (root / "data" / "monday.db").read_text(encoding="utf-8") == "db grew", "runtime data is never put back"
+        # 2026-11-12: a verified fix waits for the owner's yes; applied only over what is still as it was, all or nothing
+        (root / "core" / "a.py").write_text("A = 1  # the owner's newer edit\n", encoding="utf-8")
+        assert apply_kept(folder, root) == ([], ["core/a.py"]) and not (root / "core" / "c.py").exists(), "a file that moved on is never overwritten"
+        shutil.copy2(before / "core" / "a.py", root / "core" / "a.py")
+        assert apply_kept(folder, root) == (["core/a.py", "core/c.py"], []) and (root / "core" / "a.py").read_text(encoding="utf-8").startswith("A = 2") \
+            and (root / "core" / "c.py").is_file(), "the fix as verified, every file of it"
+        put_back(before, Path(d) / "repairs" / "t3" / "after", ["core/a.py"], ["core/c.py"], [], root)  # (as before, for the checks below)
+        (folder / "proposal.json").write_text(json.dumps({"gone": ["notes.md"]}), encoding="utf-8")  # a fix that also deleted a file...
+        (root / "notes.md").write_text("the owner kept writing", encoding="utf-8")  # ...which the owner has written in since
+        assert apply_kept(folder, root) == ([], ["notes.md"]) and (root / "notes.md").is_file() and not (root / "core" / "c.py").exists(), \
+            "a file the fix deletes that moved on: nothing applied, nothing deleted"
+        (root / "notes.md").write_text("keep me", encoding="utf-8")
+        (folder / "proposal.json").unlink()
         # the old self-check, run inside the new module: a changed assert doesn't excuse a changed behaviour
         (root / "core" / "__init__.py").write_text("", encoding="utf-8")
         (root / "core" / "a.py").write_text("A = 2\nif __name__ == '__main__':\n    assert A == 2\n", encoding="utf-8")

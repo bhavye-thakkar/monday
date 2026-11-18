@@ -14,7 +14,8 @@ AVAILABLE, UNAVAILABLE, UNSUPPORTED, NOT_AUTHENTICATED, ERROR = (
     "available", "unavailable", "detected_unsupported", "not_authenticated", "error")
 STATUSES = (AVAILABLE, UNAVAILABLE, UNSUPPORTED, NOT_AUTHENTICATED, ERROR)
 # Tools whose capabilities core/executor.py runs as plan steps; the rest are Monday Core's own handlers.
-EXECUTOR_TOOLS = ("computer", "browser", "applications", "filesystem", "terminal", "coding_agents", "google", "vision", "office", "power")
+EXECUTOR_TOOLS = ("computer", "browser", "applications", "filesystem", "terminal", "coding_agents", "google", "vision", "office", "power", "mcp",
+                  "notes")
 
 TOOLS = {
     "computer": {"label": "Computer", "description": "Open, close and switch apps and windows; click, type, press keys, drag and "
@@ -87,6 +88,12 @@ TOOLS = {
                                 "calendar_agenda": SAFE, "calendar_free": SAFE, "calendar_create": "your own calendar only, no guests",
                                 "tasks_list": SAFE, "task_create": "adds a task (never twice)", "sheet_create": "adds a sheet",
                                 "mail_find": "read only, when you turn Gmail on", "contact_find": "read only, when you turn Contacts on"}},
+    "notes": {"label": "Notes", "description": "Your notes in Monday's notch (core/notes.py, 2026-11-03), kept in Monday's own database on "
+              "this PC: make one from what you say or from what we discussed, add to one, turn its lines into a checklist and back, write "
+              "on where it stops (a language model), find one by its words and open it in the notch. Google Keep only when you name Keep.",
+              "capabilities": {"create": "adds a note", "append": "adds to the end of a note", "find": SAFE,
+                               "checklist": "turns a note's lines into checkboxes, or back", "continue": "writes more of a note (a model)",
+                               "open": SAFE}},
     "office": {"label": "Documents (Office)", "description": "Word, PowerPoint and Excel files made on this PC (core/office.py): a model writes "
                "them, from the web's sources when online, and Office builds them in front of you with Monday's cursor on each slide; "
                "PDFs through Word. Saved as a new file in your Documents (never over one), counted, and left open.",
@@ -96,13 +103,20 @@ TOOLS = {
                  "feature goal. It drives FreeCAD only, through FreeCAD's own API; no chat, no screen, no other app. FreeCAD isn't installed "
                  "here, so it is detected, not supported.",
                  "capabilities": {"freecad_next_command": "proposes only; a FreeCAD step would go through the permission rules"}},
+    "mcp": {"label": "Connectors (MCP)", "description": "The connectors (MCP servers) you added (Settings → Connectors, core/mcphub.py, "
+            "docs/adr/0016, 0017, 0018): their tools, resources and prompts, and Monday's own browser as tools. Monday uses them without "
+            "being told which (Jev picks among all of them by what each tool does), checks every call's arguments against the tool's "
+            "schema, and makes it through Monday; agents you give a "
+            "server reach it the same way, never directly.",
+            "capabilities": {"call": "by what the tool does: reads run; network, files, apps and changes ask you; sending, system and "
+                                     "anything destructive ask every time", "goal": "plans calls with the tools you allowed; each is ruled on as it comes"}},
 }
 # Registered but not built: offered to nobody, listed as "not built" (Phase 8 builds the browser ones). The executor
 # self-check fails if one of these starts reaching a handler unannounced.
 NOT_BUILT = {("applications", "list"), ("applications", "find"), ("taiga_s1", "freecad_next_command")}
 # The spec's other names for the same capabilities (so a lookup by any of them works).
 ALIASES = {"keyboard": "computer", "mouse": "computer", "screenshot": "computer", "window_manager": "computer", "clipboard": "computer",
-           "chrome": "browser", "web_search": "browser", "files": "filesystem", "obsidian": "memory", "ai": "ai_clients"}
+           "chrome": "browser", "web_search": "browser", "files": "filesystem", "obsidian": "memory", "ai": "ai_clients", "note": "notes"}
 # What Jev chooses between: one line each, literal, with the browser/computer boundary spelled out (measured
 # 2026-09-28: "open Chrome and search for X" was read as `computer` when the browser line was only "open a website").
 JEV_TOOLS = {
@@ -125,6 +139,10 @@ JEV_TOOLS = {
     "calendar": "Calendar events, meetings or reminders.",
     "none": "No tool: a conversation or a question answered in words.",
 }
+# Jev's `tool` question offers this only when the owner has integration tools near the request's words (jev.build_questions; the tools
+# themselves are its live `mcp_tool` question): an option for a capability that isn't there would only draw picks away from the real ones.
+JEV_MCP = ("One of the owner's own integrations (MCP servers they connected, listed in `integrations`): their services' data and actions, "
+           "such as their notes, issues, a database or their company's API. Not the web in general, and not this PC's apps.")
 
 
 def built(tool, capability):

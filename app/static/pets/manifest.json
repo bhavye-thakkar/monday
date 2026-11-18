@@ -1,0 +1,4 @@
+{
+  "about": "Monday's own pixel pets (docs/integration/mini-and-pets/pet_asset_architecture.md). One file per pet; this is the gallery's order.",
+  "pets": ["beep", "prompt", "drip", "flick", "otto", "pebble", "seedling", "stack", "glitch", "nimbus"]
+}

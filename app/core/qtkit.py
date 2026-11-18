@@ -28,7 +28,7 @@ if os.path.isdir(PYLIB) and PYLIB not in sys.path:  # E:\monday\pylib here, <ins
 
 from PySide6.QtCore import (QByteArray, QEasingCurve, QEvent, QObject, QPointF, QRectF, QSize, Qt, QTimer,  # noqa: E402
                             QVariantAnimation, Signal)
-from PySide6.QtGui import (QBrush, QColor, QFont, QFontDatabase, QFontMetricsF, QGuiApplication, QIcon,  # noqa: E402
+from PySide6.QtGui import (QBrush, QColor, QFont, QFontDatabase, QFontMetricsF, QGuiApplication, QIcon, QImage,  # noqa: E402
                            QLinearGradient, QPainter, QPainterPath, QPalette, QPen, QPixmap, QPolygonF, QRadialGradient, QTransform)
 from PySide6.QtSvg import QSvgRenderer  # noqa: E402
 from PySide6.QtWidgets import (QAbstractButton, QApplication, QComboBox, QDialog, QFrame, QHBoxLayout, QLabel,  # noqa: E402
@@ -36,6 +36,7 @@ from PySide6.QtWidgets import (QAbstractButton, QApplication, QComboBox, QDialog
 
 from .notch import (BAD as BAD_PET, DIZZY_S, DP_K, DP_PRESETS, DP_SHAPES, DP_Y, EAT_S, HATS, POKE_WINDOW_S, POKES,  # noqa: E402
                     REACT_S, WARN as WARN_PET, prefs as pet_prefs, wear_now)
+from . import pets as PX  # noqa: E402  (the pixel pets of the owner's 2026-11-02 "Mini & Pets" recording)
 
 APP = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -182,110 +183,207 @@ def reduced_motion() -> bool:
 
 
 # -- icons (Lucide's outlines, ISC licence: THIRD_PARTY_NOTICES.md) --------------------------------------------------------
-ICONS = {
-    "home": '<path d="M15 21v-8a1 1 0 0 0-1-1h-4a1 1 0 0 0-1 1v8"/><path d="M3 10a2 2 0 0 1 .709-1.528l7-5.999a2 2 0 0 1 2.582 0l7 '
-            '5.999A2 2 0 0 1 21 10v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',
-    "chat": '<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>',
+ICONS = {  # Lucide 1.67's outlines (ISC: THIRD_PARTY_NOTICES.md), as unpkg's lucide-static ships them; `github` and `music` as it
+          # shipped them before (2026-11-03: every notch icon from one table, one stroke)
+    "home": '<path d="M15 21v-8a1 1 0 0 0-1-1h-4a1 1 0 0 0-1 1v8"/><path d="M3 10a2 2 0 0 1 .709-1.528l7-6a2 2 0 0 1 2.582 0l7 6A2 '
+              '2 0 0 1 21 10v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',
+    "chat": '<path d="M22 17a2 2 0 0 1-2 2H6.828a2 2 0 0 0-1.414.586l-2.202 2.202A.71.71 0 0 1 2 21.286V5a2 2 0 0 1 2-2h16a2 2 0 0 '
+              '1 2 2z"/>',
+    "github": '<path d="M15 22v-4a4.8 4.8 0 0 0-1-3.5c3 0 6-2 6-5.5.08-1.25-.27-2.48-1-3.5.28-1.15.28-2.35 0-3.5 0 0-1 0-3 1.5-2.64-.5-5.36-.5-8 '
+              '0C6 2 5 2 5 2c-.3 1.15-.3 2.35 0 3.5A5.403 5.403 0 0 0 4 9c0 3.5 3 5.5 6 5.5-.39.49-.68 1.05-.85 1.65-.17.6-.22 1.23-.15 1.85v4"/>'
+              '<path d="M9 18c-4.51 2-5-2-7-2"/>',
     "plus": '<path d="M5 12h14"/><path d="M12 5v14"/>',
-    "copy": '<rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/>',
-    "gear": '<path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 '
-            '2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 '
-            '2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 '
-            '2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-'
-            '.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/>',
-    "volume": '<path d="M11 4.702a.705.705 0 0 0-1.203-.498L6.413 7.587A1.4 1.4 0 0 1 5.416 8H3a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2.416a1.4 '
-              '1.4 0 0 1 .997.413l3.383 3.384A.705.705 0 0 0 11 19.298z"/><path d="M16 9a5 5 0 0 1 0 6"/>'
-              '<path d="M19.364 18.364a9 9 0 0 0 0-12.728"/>',
-    "mute": '<path d="M11 4.702a.705.705 0 0 0-1.203-.498L6.413 7.587A1.4 1.4 0 0 1 5.416 8H3a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2.416a1.4 '
-            '1.4 0 0 1 .997.413l3.383 3.384A.705.705 0 0 0 11 19.298z"/><path d="m22 9-6 6"/><path d="m16 9 6 6"/>',
+    "copy": '<rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2'
+              ' 2"/>',
+    "gear": '<path d="M9.671 4.136a2.34 2.34 0 0 1 4.659 0 2.34 2.34 0 0 0 3.319 1.915 2.34 2.34 0 0 1 2.33 4.033 2.34 2.34 0 0 0 0'
+              ' 3.831 2.34 2.34 0 0 1-2.33 4.033 2.34 2.34 0 0 0-3.319 1.915 2.34 2.34 0 0 1-4.659 0 2.34 2.34 0 0 0-3.32-1.915 2.34 '
+              '2.34 0 0 1-2.33-4.033 2.34 2.34 0 0 0 0-3.831A2.34 2.34 0 0 1 6.35 6.051a2.34 2.34 0 0 0 3.319-1.915"/><circle cx="12"'
+              ' cy="12" r="3"/>',
+    "volume": '<path d="M11 4.702a.705.705 0 0 0-1.203-.498L6.413 7.587A1.4 1.4 0 0 1 5.416 8H3a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2.416a1'
+              '.4 1.4 0 0 1 .997.413l3.383 3.384A.705.705 0 0 0 11 19.298z"/><path d="M16 9a5 5 0 0 1 0 6"/><path d="M19.364 18.364a9'
+              ' 9 0 0 0 0-12.728"/>',
+    "mute": '<path d="M11 4.702a.7.7 0 0 0-1.203-.498L6.413 7.587A1.4 1.4 0 0 1 5.416 8H3a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2.416a1.4 1'
+              '.4 0 0 1 .997.413l3.383 3.384A.7.7 0 0 0 11 19.298z"/><path d="m16.5 14.5 5-5"/><path d="m16.5 9.5 5 5"/>',
     "mic": '<path d="M12 19v3"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><rect x="9" y="2" width="6" height="13" rx="3"/>',
-    "stats": '<path d="M5 21v-6"/><path d="M10 21V9"/><path d="M15 21v-9"/><path d="M20 21V5"/>',
+    "stats": '<path d="M5 21v-6"/><path d="M12 21V9"/><path d="M19 21V3"/>',
     "book": '<path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H19a1 1 0 0 1 1 1v18a1 1 0 0 1-1 1H6.5a1 1 0 0 1 0-5H20"/>',
-    "zap": '<path d="M4 14a1 1 0 0 1-.78-1.63l9.9-10.2a.5.5 0 0 1 .86.46l-1.92 6.02A1 1 0 0 0 13 10h7a1 1 0 0 1 .78 1.63l-9.9 '
-           '10.2a.5.5 0 0 1-.86-.46l1.92-6.02A1 1 0 0 0 11 14z"/>',
-    "sliders": '<path d="M21 4h-7"/><path d="M10 4H3"/><path d="M21 12h-9"/><path d="M8 12H3"/><path d="M21 20h-5"/>'
-               '<path d="M12 20H3"/><path d="M14 2v4"/><path d="M8 10v4"/><path d="M16 18v4"/>',
-    "sun": '<circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/>'
-           '<path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/>'
-           '<path d="m19.07 4.93-1.41 1.41"/>',
-    "grid": '<rect width="7" height="7" x="3" y="3" rx="1"/><rect width="7" height="7" x="14" y="3" rx="1"/>'
-            '<rect width="7" height="7" x="14" y="14" rx="1"/><rect width="7" height="7" x="3" y="14" rx="1"/>',
+    "zap": '<path d="M15.914 4a1.5 1.5 0 00-2.474-1.561l-9 9A1.5 1.5 0 005.5 14h4.002a.5.5 0 01.471.666L8.086 20a1.5 1.5 0 002.475'
+              ' 1.56l9-9A1.5 1.5 0 0018.5 10h-3.997a.5.5 0 01-.472-.667z"/>',
+    "sliders": '<path d="M10 5H3"/><path d="M12 19H3"/><path d="M14 3v4"/><path d="M16 17v4"/><path d="M21 12h-9"/><path d="M21 19h-5"'
+              '/><path d="M21 5h-7"/><path d="M8 10v4"/><path d="M8 12H3"/>',
+    "sun": '<circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 '
+              '17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.'
+              '41"/>',
+    "grid": '<rect width="7" height="7" x="3" y="3" rx="1"/><rect width="7" height="7" x="14" y="3" rx="1"/><rect width="7" height='
+              '"7" x="14" y="14" rx="1"/><rect width="7" height="7" x="3" y="14" rx="1"/>',
     "terminal": '<path d="m7 11 2-2-2-2"/><path d="M11 13h4"/><rect width="18" height="18" x="3" y="3" rx="2" ry="2"/>',
     "wave": '<path d="M2 10v3"/><path d="M6 6v11"/><path d="M10 3v18"/><path d="M14 8v7"/><path d="M18 5v13"/><path d="M22 10v3"/>',
-    "puzzle": '<path d="M15.39 4.39a1 1 0 0 0 1.68-.474 2.5 2.5 0 1 1 3.014 3.015 1 1 0 0 0-.474 1.68l1.683 1.682a2.414 2.414 0 0 1 0 '
-              '3.414L19.61 15.39a1 1 0 0 1-1.68-.474 2.5 2.5 0 1 0-3.014 3.015 1 1 0 0 1 .474 1.68l-1.683 1.682a2.414 2.414 0 0 1-3.414 '
-              '0L8.61 19.61a1 1 0 0 0-1.68.474 2.5 2.5 0 1 1-3.014-3.015 1 1 0 0 0 .474-1.68l-1.683-1.682a2.414 2.414 0 0 1 0-3.414L4.39 '
-              '8.61a1 1 0 0 1 1.68.474 2.5 2.5 0 1 0 3.014-3.015 1 1 0 0 1-.474-1.68l1.683-1.682a2.414 2.414 0 0 1 3.414 0z"/>',
-    "keyboard": '<path d="M10 8h.01"/><path d="M12 12h.01"/><path d="M14 8h.01"/><path d="M16 12h.01"/><path d="M18 8h.01"/>'
-                '<path d="M6 8h.01"/><path d="M7 16h10"/><path d="M8 12h.01"/><rect width="20" height="16" x="2" y="4" rx="2"/>',
-    "bell": '<path d="M10.268 21a2 2 0 0 0 3.464 0"/><path d="M3.262 15.326A1 1 0 0 0 4 17h16a1 1 0 0 0 .74-1.673C19.41 13.956 18 '
-            '12.499 18 8A6 6 0 0 0 6 8c0 4.499-1.411 5.956-2.738 7.326"/>',
-    "dot": '<circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="1"/>',
-    "tasks": '<path d="m3 17 2 2 4-4"/><path d="m3 7 2 2 4-4"/><path d="M13 6h8"/><path d="M13 12h8"/><path d="M13 18h8"/>',
-    "activity": '<path d="M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 '
-                '8.36A2 2 0 0 1 4.49 12H2"/>',
+    "puzzle": '<path d="M15.39 4.39a1 1 0 0 0 1.68-.474 2.5 2.5 0 1 1 3.014 3.015 1 1 0 0 0-.474 1.68l1.683 1.682a2.414 2.414 0 0 1 0'
+              ' 3.414L19.61 15.39a1 1 0 0 1-1.68-.474 2.5 2.5 0 1 0-3.014 3.015 1 1 0 0 1 .474 1.68l-1.683 1.682a2.414 2.414 0 0 1-3.'
+              '414 0L8.61 19.61a1 1 0 0 0-1.68.474 2.5 2.5 0 1 1-3.014-3.015 1 1 0 0 0 .474-1.68l-1.683-1.682a2.414 2.414 0 0 1 0-3.4'
+              '14L4.39 8.61a1 1 0 0 1 1.68.474 2.5 2.5 0 1 0 3.014-3.015 1 1 0 0 1-.474-1.68l1.683-1.682a2.414 2.414 0 0 1 3.414 0z"/'
+              '>',
+    "keyboard": '<path d="M10 8h.01"/><path d="M12 12h.01"/><path d="M14 8h.01"/><path d="M16 12h.01"/><path d="M18 8h.01"/><path d="M6'
+              ' 8h.01"/><path d="M7 16h10"/><path d="M8 12h.01"/><rect width="20" height="16" x="2" y="4" rx="2"/>',
+    "bell": '<path d="M10.268 21a2 2 0 0 0 3.464 0"/><path d="M3.262 15.326A1 1 0 0 0 4 17h16a1 1 0 0 0 .74-1.673C19.41 13.956 18 1'
+              '2.499 18 8A6 6 0 0 0 6 8c0 4.499-1.411 5.956-2.738 7.326"/>',
+    "dot": '<circle cx="12" cy="12" r="1"/><circle cx="12" cy="12" r="10"/>',
+    "tasks": '<path d="M13 5h8"/><path d="M13 12h8"/><path d="M13 19h8"/><path d="m3 17 2 2 4-4"/><path d="m3 7 2 2 4-4"/>',
+    "activity": '<path d="M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 '
+              '0 1 4.49 12H2"/>',
     "globe": '<circle cx="12" cy="12" r="10"/><path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20"/><path d="M2 12h20"/>',
     "shield": '<path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 '
               '1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="m9 12 2 2 4-4"/>',
-    "bot": '<path d="M12 8V4H8"/><rect width="16" height="12" x="4" y="8" rx="2"/><path d="M2 14h2"/><path d="M20 14h2"/>'
-           '<path d="M15 13v2"/><path d="M9 13v2"/>',
+    "bot": '<path d="M12 8V4H8"/><rect width="16" height="12" x="4" y="8" rx="2"/><path d="M2 14h2"/><path d="M20 14h2"/><path d="'
+              'M15 13v2"/><path d="M9 13v2"/>',
     "clock": '<circle cx="12" cy="12" r="10"/><path d="M12 6v6l4 2"/>',
-    "camera": '<path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3z"/>'
-              '<circle cx="12" cy="13" r="3"/>',
-    "flask": '<path d="M14 2v6a2 2 0 0 0 .245.96l5.51 10.08A2 2 0 0 1 18 22H6a2 2 0 0 1-1.755-2.96l5.51-10.08A2 2 0 0 0 10 8V2"/>'
-             '<path d="M6.453 15h11.094"/><path d="M8.5 2h7"/>',
-    "folder": '<path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 '
-              '2 0 0 0 2 2Z"/>',
+    "camera": '<path d="M13.997 4a2 2 0 0 1 1.76 1.05l.486.9A2 2 0 0 0 18.003 7H20a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V9a2 '
+              '2 0 0 1 2-2h1.997a2 2 0 0 0 1.759-1.048l.489-.904A2 2 0 0 1 10.004 4z"/><circle cx="12" cy="13" r="3"/>',
+    "flask": '<path d="M14 2v6a2 2 0 0 0 .245.96l5.51 10.08A2 2 0 0 1 18 22H6a2 2 0 0 1-1.755-2.96l5.51-10.08A2 2 0 0 0 10 8V2"/><pa'
+              'th d="M6.453 15h11.094"/><path d="M8.5 2h7"/>',
+    "folder": '<path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0'
+              ' 0 0 2 2Z"/>',
     "up": '<path d="m5 12 7-7 7 7"/><path d="M12 19V5"/>',
     "check": '<path d="M20 6 9 17l-5-5"/>',
     "x": '<path d="M18 6 6 18"/><path d="m6 6 12 12"/>',
     "down": '<path d="m6 9 6 6 6-6"/>',
-    "stop": '<rect width="14" height="14" x="5" y="5" rx="2"/>',
-    "pause": '<rect x="14" y="4" width="4" height="16" rx="1"/><rect x="6" y="4" width="4" height="16" rx="1"/>',
-    "play": '<polygon points="6 3 20 12 6 21 6 3"/>',
-    "hand": '<path d="M18 11V6a2 2 0 0 0-2-2a2 2 0 0 0-2 2"/><path d="M14 10V4a2 2 0 0 0-2-2a2 2 0 0 0-2 2v2"/><path d="M10 '
-            '10.5V6a2 2 0 0 0-2-2a2 2 0 0 0-2 2v8"/><path d="M18 8a2 2 0 1 1 4 0v6a8 8 0 0 1-8 8h-2c-2.8 0-4.5-.86-5.99-2.34l-3.6-3.6a2 '
-            '2 0 0 1 2.83-2.82L7 15"/>',
+    "stop": '<rect width="18" height="18" x="3" y="3" rx="2"/>',
+    "pause": '<rect x="14" y="3" width="5" height="18" rx="1"/><rect x="5" y="3" width="5" height="18" rx="1"/>',
+    "play": '<path d="M5 5a2 2 0 0 1 3.008-1.728l11.997 6.998a2 2 0 0 1 .003 3.458l-12 7A2 2 0 0 1 5 19z"/>',
+    "hand": '<path d="M18 11V6a2 2 0 0 0-2-2a2 2 0 0 0-2 2"/><path d="M14 10V4a2 2 0 0 0-2-2a2 2 0 0 0-2 2v2"/><path d="M10 10.5V6a'
+              '2 2 0 0 0-2-2a2 2 0 0 0-2 2v8"/><path d="M18 8a2 2 0 1 1 4 0v6a8 8 0 0 1-8 8h-2c-2.8 0-4.5-.86-5.99-2.34l-3.6-3.6a2 2 '
+              '0 0 1 2.83-2.82L7 15"/>',
     "open": '<path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>',
-    "upload": '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m17 8-5-5-5 5"/><path d="M12 3v12"/>',
-    "search": '<circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>',
-    "trash": '<path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/>',
-    "refresh": '<path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 '
-               '9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/>',
-    "brain": '<path d="M12 5a3 3 0 1 0-5.997.125 4 4 0 0 0-2.526 5.77 4 4 0 0 0 .556 6.588A4 4 0 1 0 12 18Z"/><path d="M12 5a3 3 0 1 '
-             '1 5.997.125 4 4 0 0 1 2.526 5.77 4 4 0 0 1-.556 6.588A4 4 0 1 1 12 18Z"/><path d="M15 13a4.5 4.5 0 0 1-3-4 4.5 4.5 0 0 '
-             '1-3 4"/>',
-    "file": '<path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/>',
-    "link": '<path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 '
-            '0 7.07 7.07l1.71-1.71"/>',
-    "wrench": '<path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 '
-              '1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/>',
+    "upload": '<path d="M12 3v12"/><path d="m17 8-5-5-5 5"/><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>',
+    "search": '<path d="m21 21-4.34-4.34"/><circle cx="11" cy="11" r="8"/>',
+    "trash": '<path d="M10 11v6"/><path d="M14 11v6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M3 6h18"/><path d'
+              '="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/>',
+    "refresh": '<path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75'
+              ' 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/>',
+    "brain": '<path d="M12 18V5"/><path d="M15 13a4.17 4.17 0 01-3-4 4.17 4.17 0 01-3 4"/><path d="M17.707 6.294A3 3 0 1012 5a3 3 0 '
+              '10-5.707 1.294"/><path d="M17.996 5.125a4 4 0 012.526 5.77"/><path d="M18 18a4 4 0 002-7.465"/><path d="M19.967 17.482'
+              'a4 4 0 11-7.967.517 4 4 0 11-7.967-.517"/><path d="M6 18a4 4 0 01-2-7.465"/><path d="M6.004 5.125a4 4 0 00-2.526 5.77"'
+              '/>',
+    "file": '<path d="M6 22a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h8a2.4 2.4 0 0 1 1.704.706l3.588 3.588A2.4 2.4 0 0 1 20 8v12a2 2 0 0 1-2 2'
+              'z"/><path d="M14 2v5a1 1 0 0 0 1 1h5"/>',
+    "link": '<path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0'
+              ' 0 7.07 7.07l1.71-1.71"/>',
+    "wrench": '<path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.106-3.105c.32-.322.863-.22.983.218a6 6 0 0 1-8.259 7.057l'
+              '-7.91 7.91a1 1 0 0 1-2.999-3l7.91-7.91a6 6 0 0 1 7.057-8.259c.438.12.54.662.219.984z"/>',
     "left": '<path d="m12 19-7-7 7-7"/><path d="M19 12H5"/>',
-    "chevron_left": '<path d="m15 18-6-6 6-6"/>',  # (Lucide's chevron-left: the GitHub card's "‹ Activity", "‹ My PRs")
+    "chevron_left": '<path d="m15 18-6-6 6-6"/>',
     "right": '<path d="M5 12h14"/><path d="m12 5 7 7-7 7"/>',
     "more": '<circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/><circle cx="5" cy="12" r="1"/>',
-    "pin": '<path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 '
-           '2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/>',
-    # the island's (2026-10-24): its edit badges, Collapse and Power, the music's transport, the widgets' own
+    "pin": '<path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v'
+              '-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/>',
     "minus": '<path d="M5 12h14"/>',
     "resize": '<path d="M15 3h6v6"/><path d="m21 3-7 7"/><path d="m3 21 7-7"/><path d="M9 21H3v-6"/>',
     "collapse": '<circle cx="12" cy="12" r="10"/><path d="m8 14 4-4 4 4"/>',
     "power": '<path d="M12 2v10"/><path d="M18.4 6.6a9 9 0 1 1-12.77.04"/>',
-    "back": '<polygon points="19 20 9 12 19 4 19 20"/><path d="M5 19V5"/>',
-    "forward": '<polygon points="5 4 15 12 5 20 5 4"/><path d="M19 5v14"/>',
-    "timer": '<path d="M10 2h4"/><path d="m12 14 3-3"/><circle cx="12" cy="14" r="8"/>',
-    "clipboard": '<rect width="8" height="4" x="8" y="2" rx="1" ry="1"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 '
-                 '0 0 1 2-2h2"/>',
-    "note": '<path d="M15.5 3H5a2 2 0 0 0-2 2v14c0 1.1.9 2 2 2h14a2 2 0 0 0 2-2V8.5L15.5 3Z"/><path d="M15 3v6h6"/>',
+    "back": '<path d="M17.971 4.285A2 2 0 0 1 21 6v12a2 2 0 0 1-3.029 1.715l-9.997-5.998a2 2 0 0 1-.003-3.432z"/><path d="M3 20V4"/'
+              '>',
+    "forward": '<path d="M21 4v16"/><path d="M6.029 4.285A2 2 0 0 0 3 6v12a2 2 0 0 0 3.029 1.715l9.997-5.998a2 2 0 0 0 .003-3.432z"/>',
+    "rewind": '<path d="M12 6a2 2 0 0 0-3.414-1.414l-6 6a2 2 0 0 0 0 2.828l6 6A2 2 0 0 0 12 18z"/><path d="M22 6a2 2 0 0 0-3.414-1.414l-6 6a2 2 0 0 0 0 '
+              '2.828l6 6A2 2 0 0 0 22 18z"/>',
+    "fast_forward": '<path d="M12 6a2 2 0 0 1 3.414-1.414l6 6a2 2 0 0 1 0 2.828l-6 6A2 2 0 0 1 12 18z"/><path d="M2 6a2 2 0 0 1 3.414-1.414l6 6a2 2 0 0 1 0 '
+                    '2.828l-6 6A2 2 0 0 1 2 18z"/>',
+    "timer": '<line x1="10" x2="14" y1="2" y2="2"/><line x1="12" x2="15" y1="14" y2="11"/><circle cx="12" cy="14" r="8"/>',
+    "clipboard": '<rect width="8" height="4" x="8" y="2" rx="1" ry="1"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V'
+              '6a2 2 0 0 1 2-2h2"/>',
+    "note": '<path d="M21 9a2.4 2.4 0 0 0-.706-1.706l-3.588-3.588A2.4 2.4 0 0 0 15 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 '
+              '2-2z"/><path d="M15 3v5a1 1 0 0 0 1 1h5"/>',
     "music": '<path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/>',
-    "inbox": '<path d="M22 12h-6l-2 3h-4l-2-3H2"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 '
-             '0 0 0-1.79 1.11z"/>',
+    "inbox": '<polyline points="22 12 16 12 14 15 10 15 8 12 2 12"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.'
+              '45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/>',
     "undo": '<path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/>',
+    "sparkles": '<path d="M11.017 2.814a1 1 0 0 1 1.966 0l1.051 5.558a2 2 0 0 0 1.594 1.594l5.558 1.051a1 1 0 0 1 0 1.966l-5.558 1.051a'
+              '2 2 0 0 0-1.594 1.594l-1.051 5.558a1 1 0 0 1-1.966 0l-1.051-5.558a2 2 0 0 0-1.594-1.594l-5.558-1.051a1 1 0 0 1 0-1.966'
+              'l5.558-1.051a2 2 0 0 0 1.594-1.594z"/><path d="M20 2v4"/><path d="M22 4h-4"/><circle cx="4" cy="20" r="2"/>',
+    "star": '<path d="M11.525 2.295a.53.53 0 0 1 .95 0l2.31 4.679a2.123 2.123 0 0 0 1.595 1.16l5.166.756a.53.53 0 0 1 .294.904l-3.7'
+              '36 3.638a2.123 2.123 0 0 0-.611 1.878l.882 5.14a.53.53 0 0 1-.771.56l-4.618-2.428a2.122 2.122 0 0 0-1.973 0L6.396 21.0'
+              '1a.53.53 0 0 1-.77-.56l.881-5.139a2.122 2.122 0 0 0-.611-1.879L2.16 9.795a.53.53 0 0 1 .294-.906l5.165-.755a2.122 2.12'
+              '2 0 0 0 1.597-1.16z"/>',
+    "pin_off": '<path d="M12 17v5"/><path d="M15 9.34V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H7.89"/><path d="m2 2 20 20"/><path d="M9 9v1.76a2 '
+              '2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h11"/>',
+    "archive": '<rect width="20" height="5" x="2" y="3" rx="1"/><path d="M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8"/><path d="M10 12h4"'
+              '/>',
+    "archive_restore": '<rect width="20" height="5" x="2" y="3" rx="1"/><path d="M4 8v11a2 2 0 0 0 2 2h2"/><path d="M20 8v11a2 2 0 0 1-2 2h-2"'
+              '/><path d="m9 15 3-3 3 3"/><path d="M12 12v9"/>',
+    "duplicate": '<line x1="15" x2="15" y1="12" y2="18"/><line x1="12" x2="18" y1="15" y2="15"/><rect width="14" height="14" x="8" y="8"'
+              ' rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/>',
+    "tag": '<path d="M12.586 2.586A2 2 0 0 0 11.172 2H4a2 2 0 0 0-2 2v7.172a2 2 0 0 0 .586 1.414l8.704 8.704a2.426 2.426 0 0 0 3.4'
+              '2 0l6.58-6.58a2.426 2.426 0 0 0 0-3.42z"/><circle cx="7.5" cy="7.5" r=".5" fill="currentColor"/>',
+    "eye": '<path d="M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0"/><circ'
+              'le cx="12" cy="12" r="3"/>',
+    "eye_off": '<path d="M10.58 10.58a2 2 0 0 0 2.83 2.83"/><path d="M16.68 16.68A10.87 10.87 0 0 1 12 18c-4.5 0-8.27-2.94-9.54-7a1 1 0 0 1 0-.69 10.91 10.91 0 0 1 5.06-5.97"/><path d="m2 2 20 20"/><path d="M6.61 6.61A10.87 10.87 0 0 1 12 6c4.5 0 8.27 2.94 9.54 7a1 1 0 0 1 0 .69 10.91 10.91 0 0 1-4.12 5.03"/>',
+    "image": '<rect width="18" height="18" x="3" y="3" rx="2" ry="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.086-3.086a2 2 0'
+              ' 0 0-2.828 0L6 21"/>',
+    "film": '<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M7 3v18"/><path d="M3 7.5h4"/><path d="M3 12h18"/><path d="M'
+              '3 16.5h4"/><path d="M17 3v18"/><path d="M17 7.5h4"/><path d="M17 16.5h4"/>',
+    "video": '<path d="m16 13 5.223 3.482a.5.5 0 0 0 .777-.416V7.87a.5.5 0 0 0-.752-.432L16 10.5"/><rect x="2" y="6" width="14" heig'
+              'ht="12" rx="2"/>',
+    "file_text": '<path d="M6 22a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h8a2.4 2.4 0 0 1 1.704.706l3.588 3.588A2.4 2.4 0 0 1 20 8v12a2 2 0 0 1-2 2'
+              'z"/><path d="M14 2v5a1 1 0 0 0 1 1h5"/><path d="M10 9H8"/><path d="M16 13H8"/><path d="M16 17H8"/>',
+    "bold": '<path d="M6 12h9a4 4 0 0 1 0 8H7a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1h7a4 4 0 0 1 0 8"/>',
+    "italic": '<line x1="19" x2="10" y1="4" y2="4"/><line x1="14" x2="5" y1="20" y2="20"/><line x1="15" x2="9" y1="4" y2="20"/>',
+    "underline": '<path d="M6 4v6a6 6 0 0 0 12 0V4"/><line x1="4" x2="20" y1="20" y2="20"/>',
+    "strike": '<path d="M16 4H9a3 3 0 0 0-2.83 4"/><path d="M14 12a4 4 0 0 1 0 8H6"/><line x1="4" x2="20" y1="12" y2="12"/>',
+    "highlighter": '<path d="m9 11-6 6v3h9l3-3"/><path d="m22 12-4.6 4.6a2 2 0 0 1-2.8 0l-5.2-5.2a2 2 0 0 1 0-2.8L14 4"/>',
+    "heading_1": '<path d="M4 12h8"/><path d="M4 18V6"/><path d="M12 18V6"/><path d="m17 12 3-2v8"/>',
+    "heading_2": '<path d="M4 12h8"/><path d="M4 18V6"/><path d="M12 18V6"/><path d="M21 18h-4c0-4 4-3 4-6 0-1.5-2-2.5-4-1"/>',
+    "heading_3": '<path d="M4 12h8"/><path d="M4 18V6"/><path d="M12 18V6"/><path d="M17.5 10.5c1.7-1 3.5 0 3.5 1.5a2 2 0 0 1-2 2"/><pat'
+              'h d="M17 17.5c2 1.5 4 .3 4-1.5a2 2 0 0 0-2-2"/>',
+    "list": '<path d="M3 5h.01"/><path d="M3 12h.01"/><path d="M3 19h.01"/><path d="M8 5h13"/><path d="M8 12h13"/><path d="M8 19h13'
+              '"/>',
+    "list_ordered": '<path d="M11 5h10"/><path d="M11 12h10"/><path d="M11 19h10"/><path d="M4 4h1v5"/><path d="M4 9h2"/><path d="M6.5 20H3'
+              '.4c0-1 2.6-1.925 2.6-3.5a1.5 1.5 0 0 0-2.6-1.02"/>',
+    "list_todo": '<path d="M13 5h8"/><path d="M13 12h8"/><path d="M13 19h8"/><path d="m3 17 2 2 4-4"/><rect x="3" y="4" width="6" height'
+              '="6" rx="1"/>',
+    "indent_more": '<path d="M21 5H11"/><path d="M21 12H11"/><path d="M21 19H11"/><path d="m3 8 4 4-4 4"/>',
+    "indent_less": '<path d="M21 5H11"/><path d="M21 12H11"/><path d="M21 19H11"/><path d="m7 8-4 4 4 4"/>',
+    "code": '<path d="m16 18 6-6-6-6"/><path d="m8 6-6 6 6 6"/>',
+    "code_block": '<path d="m10 9-3 3 3 3"/><path d="m14 15 3-3-3-3"/><rect x="3" y="3" width="18" height="18" rx="2"/>',
+    "undo_2": '<path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 5.5 5.5a5.5 5.5 0 0 1-5.5 5.5H11"/>',
+    "redo_2": '<path d="m15 14 5-5-5-5"/><path d="M20 9H9.5A5.5 5.5 0 0 0 4 14.5A5.5 5.5 0 0 0 9.5 20H13"/>',
+    "paste": '<path d="M11 14h10"/><path d="M16 4h2a2 2 0 0 1 2 2v1.344"/><path d="m17 18 4-4-4-4"/><path d="M8 4H6a2 2 0 0 0-2 2v14'
+              'a2 2 0 0 0 2 2h12a2 2 0 0 0 1.793-1.113"/><rect x="8" y="2" width="8" height="4" rx="1"/>',
+    "text": '<path d="M12 4v16"/><path d="M4 7V5a1 1 0 0 1 1-1h14a1 1 0 0 1 1 1v2"/><path d="M9 20h6"/>',
+    "shrink": '<path d="m14 10 7-7"/><path d="M20 10h-6V4"/><path d="m3 21 7-7"/><path d="M4 14h6v6"/>',
+    "pencil": '<path d="M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a'
+              '2 2 0 0 0 .83-.497z"/><path d="m15 5 4 4"/>',
+    "history": '<path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l4 2"/>',
+    "chevron_right": '<path d="m9 18 6-6-6-6"/>',
+    "chevron_up": '<path d="m18 15-6-6-6 6"/>',
+    "notebook": '<path d="M2 6h4"/><path d="M2 10h4"/><path d="M2 14h4"/><path d="M2 18h4"/><rect width="16" height="20" x="4" y="2" rx'
+              '="2"/><path d="M9.5 8h5"/><path d="M9.5 12H16"/><path d="M9.5 16H14"/>',
+    "folder_open": '<path d="m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 '
+              '2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2"/>',
+    "circle_x": '<circle cx="12" cy="12" r="10"/><path d="m15 9-6 6"/><path d="m9 9 6 6"/>',
+    "square_check": '<rect width="18" height="18" x="3" y="3" rx="2"/><path d="m16 9-5.5 5.5L8 12"/>',
+    "arrow_down": '<path d="M12 5v14"/><path d="m19 12-7 7-7-7"/>',
+    "loader": '<path d="M21 12a9 9 0 1 1-6.219-8.56"/>',
+    "pause_circle": '<circle cx="12" cy="12" r="10"/><line x1="10" x2="10" y1="15" y2="9"/><line x1="14" x2="14" y1="15" y2="9"/>',
+    "play_circle": '<path d="M9 9.003a1 1 0 0 1 1.517-.859l4.997 2.997a1 1 0 0 1 0 1.718l-4.997 2.997A1 1 0 0 1 9 14.996z"/><circle cx="12'
+              '" cy="12" r="10"/>',
+    "stop_circle": '<circle cx="12" cy="12" r="10"/><rect x="9" y="9" width="6" height="6" rx="1"/>',
+    "filter": '<path d="M10 20a1 1 0 0 0 .553.895l2 1A1 1 0 0 0 14 21v-7a2 2 0 0 1 .517-1.341L21.74 4.67A1 1 0 0 0 21 3H3a1 1 0 0 0-.'
+              '742 1.67l7.225 7.989A2 2 0 0 1 10 14z"/>',
+    "paperclip": '<path d="m16 6-8.414 8.586a2 2 0 0 0 2.829 2.829l8.414-8.586a4 4 0 1 0-5.657-5.657l-8.379 8.551a6 6 0 1 0 8.485 8.485l'
+              '8.379-8.551"/>',
+    "maximize": '<path d="M8 3H5a2 2 0 0 0-2 2v3"/><path d="M21 8V5a2 2 0 0 0-2-2h-3"/><path d="M3 16v3a2 2 0 0 0 2 2h3"/><path d="M16 '
+              '21h3a2 2 0 0 0 2-2v-3"/>',
+    "minimize": '<path d="M8 3v3a2 2 0 0 1-2 2H3"/><path d="M21 8h-3a2 2 0 0 1-2-2V3"/><path d="M3 16h3a2 2 0 0 1 2 2v3"/><path d="M16 '
+              '21v-3a2 2 0 0 1 2-2h3"/>',
+    "grip": '<circle cx="9" cy="12" r="1"/><circle cx="9" cy="5" r="1"/><circle cx="9" cy="19" r="1"/><circle cx="15" cy="12" r="1"'
+              '/><circle cx="15" cy="5" r="1"/><circle cx="15" cy="19" r="1"/>',
+    "check_check": '<path d="M18 6 7 17l-5-5"/><path d="m22 10-7.5 7.5L13 16"/>',
 }
 _ICON_CACHE: dict = {}
+ICON_PX = 16       # an icon in a row of buttons or tabs (the notch's tabs, its gear, sound and fold): one size for all of them
+ICON_STROKE = 2.0  # Lucide's stroke, in its 24-unit grid: the same weight at every size (2026-11-03, one weight everywhere)
 
 
-def icon_renderer(name: str, color: str = ICON, width: float = 2.0) -> QSvgRenderer:
+def icon_renderer(name: str, color: str = ICON, width: float = ICON_STROKE) -> QSvgRenderer:
     key = (name, QColor(color).name(QColor.NameFormat.HexArgb), width)
     if key not in _ICON_CACHE:
         c = QColor(color)
@@ -296,7 +394,7 @@ def icon_renderer(name: str, color: str = ICON, width: float = 2.0) -> QSvgRende
     return _ICON_CACHE[key]
 
 
-def paint_icon(p: QPainter, name: str, rect: QRectF, color: str = ICON, width: float = 2.0):
+def paint_icon(p: QPainter, name: str, rect: QRectF, color: str = ICON, width: float = ICON_STROKE):
     icon_renderer(name, color, width).render(p, QRectF(rect))
 
 
@@ -333,12 +431,52 @@ def _star_points(x, y, r):
 PUMPKIN = "#F28C28"        # the wardrobe's pumpkin: the pet's body in its orange
 
 
+# -- pixel pets (core/pets.py; the owner's 2026-11-02 "Mini & Pets" recording): a frame's pixels once, each scale once ----------------
+_PX_IMG: dict = {}   # (pet id, frame) -> QImage at 1:1
+_PX_PIX: dict = {}   # (pet id, frame, k) -> QPixmap at k device pixels a sprite pixel
+
+
+def pixel_forget():
+    """The caches emptied: the pet files were read again (Create pet, the page's refresh)."""
+    _PX_IMG.clear()
+    _PX_PIX.clear()
+
+
+def pixel_image(pet, frame) -> QImage:
+    """One frame at 1:1, see-through where the file says "."."""
+    key = (pet.id, frame)
+    img = _PX_IMG.get(key)
+    if img is None:
+        img = QImage(pet.w, pet.h, QImage.Format.Format_ARGB32)
+        img.fill(0)
+        for y, row in enumerate(pet.rgba(frame)):
+            for x, c in enumerate(row):
+                if c is not None:
+                    img.setPixelColor(x, y, QColor(*c))
+        _PX_IMG[key] = img
+    return img
+
+
+def pixel_frame(pet, frame, k: int, dpr: float) -> QPixmap:
+    """The frame at k device pixels a sprite pixel (nearest neighbour: crisp), as a pixmap of the device's ratio, so drawn at a point
+    on the device grid it lands pixel for pixel."""
+    key = (pet.id, frame, k)
+    pm = _PX_PIX.get(key)
+    if pm is None:
+        pm = QPixmap.fromImage(pixel_image(pet, frame).scaled(pet.w * k, pet.h * k, Qt.AspectRatioMode.IgnoreAspectRatio,
+                                                               Qt.TransformationMode.FastTransformation))
+        _PX_PIX[key] = pm
+    pm.setDevicePixelRatio(dpr)
+    return pm
+
+
 class PetArt:
     """One pet's look and motion, as notch.py's Pet draws it (the owner's witch by default): draw(p, rect, now, mood) paints a frame
     into a square; poke() and eat() start motions; look_at() turns its eyes towards the pointer. The kinds, colours and the owner's
     choices are notch.py's (PETS, prefs), so both notches and the window show the same pet."""
 
     def __init__(self, p=None):
+        self.hover = False  # the pointer on it (the desk pet, a gallery card): a pixel pet shows its hover frames
         self.set(p or {})
         self.reaction, self.react_at, self.pokes, self.dizzy_at, self.eat_at = None, -99.0, [], -99.0, -99.0
         self.blink_at, self.motion, self.look = time.monotonic() + 2.0, not reduced_motion(), (0.0, 0.0)
@@ -346,9 +484,13 @@ class PetArt:
     def set(self, p):
         self.p = pet_prefs(p)
         self.body, self.accent, self.ink = QColor(self.p["body"]), QColor(self.p["accent"]), QColor("#16181B")
+        self.px = PX.load().get(self.p["kind"])  # a pixel pet (core/pets.py) of this kind, or None: one of Monday's drawn pets
 
     def look_at(self, dx, dy):
         """Its eyes towards the pointer (dx, dy: the pointer's px from its middle): a little way, all the way once it is ~160 px off."""
+        if self.px is not None:  # (a pixel pet's eyes are in its frames)
+            self.look = (0.0, 0.0)
+            return
         d = math.hypot(dx, dy)
         k = min(1.0, d / 160.0) / (d or 1.0)
         self.look = (dx * k * 2.6, dy * k * 1.8) if self.motion else (0.0, 0.0)
@@ -378,6 +520,10 @@ class PetArt:
             mood = "dizzy"
         elif now - self.eat_at < EAT_S:
             mood = "eating"
+        if self.px is not None:  # a pixel pet: its frames, whole pixels (core/pets.py), none of the curves below
+            self._pixel(p, rect, now, mood, self.p["size"] if scale is None else scale, amp)
+            p.restore()
+            return
         dy, rot, scale, wave = 0.0, 0.0, self.p["size"] if scale is None else scale, 0.0
         if self.p["idle"] == "bob":
             dy += math.sin(now * 2.1) * 2.2 * amp
@@ -419,6 +565,64 @@ class PetArt:
         p.restore()
         self._extras(p, now, mood, dy)
         p.restore()
+
+    def pixel_state(self, now, mood):
+        """The frames a pixel pet shows for a mood: its click reaction while it lasts, hover with the pointer on it at rest, a sleepy
+        temper at rest, else the mood itself (core/pets.py falls back to a state the pet has)."""
+        r = (now - self.react_at) / REACT_S
+        if mood == "dizzy":
+            return "dizzy"
+        if 0 <= r < 1 and self.reaction != "none":
+            return "click"
+        if mood in ("idle", "listening", "flat") and self.hover:
+            return "hover"
+        if mood == "idle" and self.p["temper"] == "sleepy":
+            return "sleepy"
+        return mood
+
+    def frame_key(self, now, mood):
+        """What a pixel pet's next paint would show (its frame and its bob), or None for a drawn pet, whose bob and blink move every
+        frame. Two equal keys need no repaint: a pixel pet at rest changes its picture a few times a cycle, not 10 or 30 times a second."""
+        if self.px is None:
+            return None
+        state = self.pixel_state(now, mood)
+        r = (now - self.react_at) / REACT_S
+        moving = (0 <= r < 1) or self.dizzy(now)
+        bob = 1 if (self.motion and self.p["idle"] == "bob" and math.sin(now * 2.1) > 0) else 0
+        return (self.px.frame_at(state, now if self.motion else 0.0), bob, moving and round(now * 30))
+
+    def _pixel(self, p, rect, now, mood, scale, amp):
+        """A pixel pet's frame, crisp: each sprite pixel a whole number of device pixels (as many as the box allows), the picture
+        snapped to the device grid; a box smaller than the sprite (the rail's 30 px logo) gets a smooth reduction. Its motion is in
+        its frames; the owner's Gentle bob is one sprite pixel, a Bounce a few, a Spin its mirror image half-way."""
+        pet, state = self.px, self.pixel_state(now, mood)
+        frame = pet.frame_at(state, now if self.motion else 0.0)
+        dev = p.device()
+        dpr = float(dev.devicePixelRatioF()) if dev is not None else 1.0
+        k = int(min(rect.width() * dpr / pet.w, rect.height() * dpr / pet.h) * scale)
+        r = (now - self.react_at) / REACT_S
+        dy = 1 if (amp and self.p["idle"] == "bob" and state in ("idle", "hover") and math.sin(now * 2.1) > 0) else 0
+        if 0 <= r < 1 and amp and self.reaction == "bounce":
+            dy -= round(math.sin(r * math.pi) * 3)
+        mirror = 0 <= r < 1 and amp and self.reaction == "spin" and 0.25 < r < 0.75
+        if k >= 1:
+            pm = pixel_frame(pet, frame, k, dpr)
+            lw, lh = pet.w * k / dpr, pet.h * k / dpr
+            x = round((rect.x() + (rect.width() - lw) / 2) * dpr) / dpr
+            y = round((rect.y() + (rect.height() - lh) / 2 + dy * k / dpr) * dpr) / dpr
+            p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, False)
+            if mirror:
+                p.translate(x + lw, y)
+                p.scale(-1.0, 1.0)
+                p.drawPixmap(QPointF(0.0, 0.0), pm)
+            else:
+                p.drawPixmap(QPointF(x, y), pm)
+        else:
+            s = min(rect.width() / pet.w, rect.height() / pet.h) * scale
+            lw, lh = pet.w * s, pet.h * s
+            p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+            p.drawImage(QRectF(rect.x() + (rect.width() - lw) / 2, rect.y() + (rect.height() - lh) / 2 + dy * s, lw, lh),
+                        pixel_image(pet, frame))
 
     # bodies, centred on (0, 0), about 70 px across
     @staticmethod
@@ -1074,6 +1278,129 @@ class LogoPal:
         self.icon.paint(p, int(rect.center().x() - s / 2), int(rect.center().y() - s / 2 + bob), int(s), int(s))
 
 
+# -- genuine icons (2026-10-30, the owner: "the notch uses AI-generated-looking icons instead of genuine application and service icons") -----
+# One registry for every look (classic, island, limits) and every place (the dock's pills, a session's mascot, the island's tiles, the limits
+# cards): an app's mark is its own program's icon, read from Windows once (an exe's own icon, a Store app's package logo), and only when that
+# program is on this PC and its file carries an icon of its own (Windows' generic program icon is never shown as a brand); Claude Code's is
+# its own mascot (Clawd: the owner, 2026-10-21); anything else a Lucide outline (ISC, as ICONS) on its colour. Never a drawn copy of a brand,
+# never Monday's pal standing in for another app.
+APP_MARKS = {  # key -> (its name, its Lucide outline, its colour): what shows when its own program's icon isn't on this PC
+    "github": ("GitHub", "github", "#E35D5B"), "codex": ("Codex", "terminal", "#3FB38A"), "claude_code": ("Claude Code", "terminal", "#D77757"),
+    "ollama": ("Ollama", "bot", "#F2C94C"), "openrouter": ("OpenRouter", "globe", "#7C83F2"), "jev": ("Jev", "zap", "#9E83F2"),
+    "copilot": ("GitHub Copilot", "bot", "#C8CCD2"), "kiro": ("Kiro", "terminal", "#8B6CF0"), "kilo": ("Kilo Code", "terminal", "#F2C94C"),
+    "gemini": ("Gemini CLI", "terminal", "#4A8DF6"), "cursor": ("Cursor", "terminal", "#C8CCD2"), "antigravity": ("Antigravity", "terminal", "#4A8DF6"),
+    "windsurf": ("Windsurf", "terminal", "#3FC1A4"), "vscode": ("VS Code", "terminal", "#3B8EEA"), "chrome": ("Chrome", "globe", "#4A8DF6"),
+}
+APP_PROGRAMS = {  # key -> where its own program is on this PC, the first that exists: a path (with %VARS%), or "probes:<finder>"
+    "github": (r"%LOCALAPPDATA%\GitHubDesktop\GitHubDesktop.exe",), "codex": ("probes:codex_exe",), "claude_code": ("probes:claude_exe",),
+    "ollama": (r"%LOCALAPPDATA%\Programs\Ollama\app.ico", r"%LOCALAPPDATA%\Programs\Ollama\ollama app.exe", "probes:ollama_exe"),  # (its exes
+    #   carry no icon of their own: the llama is the app.ico it installs beside them)
+    "vscode": (r"%LOCALAPPDATA%\Programs\Microsoft VS Code\Code.exe", r"%ProgramFiles%\Microsoft VS Code\Code.exe"),
+    "kiro": (r"%LOCALAPPDATA%\Programs\Kiro\Kiro.exe",), "cursor": (r"%LOCALAPPDATA%\Programs\cursor\Cursor.exe",),
+    "windsurf": (r"%LOCALAPPDATA%\Programs\Windsurf\Windsurf.exe",), "antigravity": (r"%LOCALAPPDATA%\Programs\Antigravity\Antigravity.exe",),
+    "chrome": (r"%ProgramFiles%\Google\Chrome\Application\chrome.exe", r"%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe"),
+}
+_PROGRAM_ICONS, _APP_PATHS = {}, {}
+
+
+def store_logo(exe):
+    """A Store app's own logo for a dark ground (the notch is black): its package (the folder holding AppxManifest.xml above its program,
+    under WindowsApps) names its Square44x44Logo, and the "altform-unplated" size of it is the one Windows puts on a dark taskbar. The
+    program's icon read from there came back grey with a padlock (the Codex app's, 2026-10-21: "the codex mascot still not showing"). None:
+    not a Store app, or no such file."""
+    import glob
+    if "windowsapps" not in str(exe or "").lower():
+        return None
+    d = os.path.dirname(str(exe))
+    while os.path.dirname(d) != d and not os.path.isfile(os.path.join(d, "AppxManifest.xml")):
+        d = os.path.dirname(d)
+    try:
+        with open(os.path.join(d, "AppxManifest.xml"), encoding="utf-8", errors="replace") as f:
+            m = re.search(r'Square44x44Logo="([^"]+)"', f.read())
+    except OSError:
+        return None
+    stem, ext = os.path.splitext(m.group(1).replace("\\", "/")) if m else ("", "")
+    found = glob.glob(os.path.join(d, stem + "*" + ext)) if stem else []
+    return max(found, key=lambda f: ("altform-unplated" in f.lower(), os.path.getsize(f)), default=None)
+
+
+def own_icon(path):
+    """Does this file carry an icon of its own? (A program without one gets Windows' generic icon, which is no brand.) True off Windows."""
+    if sys.platform != "win32":
+        return True
+    try:
+        import ctypes
+        return ctypes.windll.shell32.ExtractIconExW(str(path), -1, None, None, 0) > 0
+    except Exception:  # (can't tell: the OS's icon as before)
+        return True
+
+
+def program_icon(exe):
+    """A program's own icon (a Store app's package logo first; an icon file the app installs is its own too), read from the OS once; None
+    without a file or an icon of its own."""
+    exe = str(exe or "")
+    if not exe or not os.path.isfile(exe):
+        return None
+    if exe not in _PROGRAM_ICONS:
+        from PySide6.QtCore import QFileInfo
+        from PySide6.QtWidgets import QFileIconProvider
+        png = store_logo(exe) or (exe if exe.lower().endswith((".ico", ".png", ".svg")) else None)
+        ic = QIcon(png) if png else QFileIconProvider().icon(QFileInfo(exe)) if own_icon(exe) else QIcon()
+        _PROGRAM_ICONS[exe] = None if ic.isNull() else ic
+    return _PROGRAM_ICONS[exe]
+
+
+def app_program(key):
+    """Where an app's own program is on this PC (APP_PROGRAMS, looked for once), or None."""
+    if key not in _APP_PATHS:
+        found = None
+        for where in APP_PROGRAMS.get(key, ()):
+            try:
+                if where.startswith("probes:"):
+                    from . import probes
+                    where = getattr(probes, where.split(":", 1)[1])() or ""
+                path = os.path.expandvars(str(where))
+            except Exception:  # (a finder that can't run here)
+                continue
+            if path and "%" not in path and os.path.isfile(path):
+                found = path
+                break
+        _APP_PATHS[key] = found
+    return _APP_PATHS[key]
+
+
+class GlyphMark:
+    """An app with no icon of its own on this PC: its Lucide outline (ISC) on its colour, where a mascot or a logo goes (`draw` as PetArt's)."""
+
+    def __init__(self, glyph: str, color: str):
+        self.glyph, self.color = glyph if glyph in ICONS else "puzzle", color
+
+    def draw(self, p: QPainter, rect: QRectF, now: float = 0.0, mood: str = "idle", scale=None):
+        s = min(rect.width(), rect.height()) * 0.76
+        r = QRectF(rect.center().x() - s / 2, rect.center().y() - s / 2, s, s)
+        p.save()
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(self.color))
+        p.drawRoundedRect(r, s * 0.28, s * 0.28)
+        paint_icon(p, self.glyph, r.adjusted(s * 0.2, s * 0.2, -s * 0.2, -s * 0.2), "#FFFFFF" if QColor(self.color).lightness() < 170 else "#111214")
+        p.restore()
+
+
+_MARKS = {}
+
+
+def app_mark(key, exe=None, color=None, glyph=None):
+    """What stands for an app or a service in the notch: its own program's icon (`exe`, else APP_PROGRAMS') as a LogoPal; Claude Code's own
+    mascot for Claude Code; else its Lucide outline on its colour (APP_MARKS; `glyph` / `color` for one not listed). Cached per key and file."""
+    k = (str(key or "").lower().replace(" ", "_"), str(exe or ""), color, glyph)
+    k = ("claude_code",) + k[1:] if k[0] == "claude" else k  # (an agent named just "claude" is Claude Code: its own mascot)
+    if k not in _MARKS:
+        name, g, c = APP_MARKS.get(k[0], (key, glyph or "terminal", color or "#8B6CF0"))
+        ic = None if k[0] == "claude_code" else program_icon(exe) or program_icon(app_program(k[0]))
+        _MARKS[k] = Clawd() if k[0] == "claude_code" else LogoPal(ic) if ic is not None else GlyphMark(glyph or g, color or c)
+    return _MARKS[k]
+
+
 ICON_SIZES = (16, 20, 24, 32, 40, 48, 64, 128, 256)
 
 
@@ -1109,7 +1436,7 @@ class Pet(QWidget):
     face from a real state; live=True keeps it moving (blinks, the bob) while it shows and motion is allowed, else it is drawn once."""
 
     def __init__(self, size: int = 40, art: PetArt | None = None, mood: str = "idle", live: bool = False, name: str = "Monday",
-                 parent=None):
+                 parent=None, ms: int = 33):
         super().__init__(parent)
         self.setFixedSize(size, size)
         self.art = art or PetArt()
@@ -1117,12 +1444,20 @@ class Pet(QWidget):
         self.setAccessibleName(name)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self._t = QTimer(self)
-        self._t.setInterval(33)
-        self._t.timeout.connect(self.update)
+        self._t.setInterval(ms)  # (a gallery of many pets: 200, enough for their blinks)
+        self._t.timeout.connect(self._tick)
+        self._key = None
 
     def mood(self, mood: str):
         if mood != self._mood:
             self._mood = mood
+            self.update()
+
+    def _tick(self):
+        """A frame: a drawn pet every time (its bob and blink), a pixel pet only when its frame changes (PetArt.frame_key)."""
+        key = self.art.frame_key(time.monotonic(), self._mood)
+        if key is None or key != self._key:
+            self._key = key
             self.update()
 
     def showEvent(self, e):
@@ -1389,6 +1724,71 @@ class Button(_Keyed, QAbstractButton):
         p.end()
 
 
+class OptionRow(Button):
+    """One of a question's options as Claude's own question cards show it (the owner, 2026-11-03: "along with the questions and answer,
+    there is a small line"): its label, and under it its description in a small grey line, wrapped whole. Picked: the light colours and a
+    check. Its height follows its width; `measure` gives it before the card is laid out."""
+    PAD_X, PAD_Y, GAP, SMALL, RADIUS = 10, 5, 1, 10.5, 9
+    WRAP = (Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop).value | Qt.TextFlag.TextWordWrap.value
+
+    def __init__(self, text: str, description: str = "", on: bool = False, name: str | None = None, size: float = 11.5, parent=None):
+        super().__init__(text, "light" if on else "secondary", icon_name="check" if on else None, name=name, size=size, parent=parent)
+        self.description = description
+        self.setMinimumHeight(0)
+        self.setMaximumHeight(16777215)  # (a Button's height is fixed; this one's isn't)
+        policy = self.sizePolicy()
+        policy.setHeightForWidth(True)
+        self.setSizePolicy(policy)
+
+    @classmethod
+    def measure(cls, description: str, width: float, size: float = 11.5) -> int:
+        """Its height at this width, as paintEvent lays it out."""
+        h = 2 * cls.PAD_Y + QFontMetricsF(font(size, 600)).height()
+        if description:
+            room = QRectF(0, 0, max(40.0, width - 2 * cls.PAD_X), 100000)
+            h += cls.GAP + QFontMetricsF(font(cls.SMALL)).boundingRect(room, cls.WRAP, description).height()
+        return int(math.ceil(h))
+
+    def hasHeightForWidth(self):
+        return True
+
+    def heightForWidth(self, w):
+        return self.measure(self.description, w, self.size)
+
+    def sizeHint(self):
+        w = max(self.width(), 200)
+        return QSize(w, self.heightForWidth(w))
+
+    def minimumSizeHint(self):
+        return QSize(120, self.heightForWidth(max(self.width(), 200)))
+
+    def paintEvent(self, _e):
+        bg, hover, fg, _pill = self.KINDS[self.kind]
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        r = QRectF(self.rect()).adjusted(1, 1, -1, -1)
+        fill = mix(bg, hover, self._hover.value)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(fill.darker(112) if self._down else fill)
+        p.drawRoundedRect(r, self.RADIUS, self.RADIUS)
+        p.setFont(font(self.size, 600))
+        fm = QFontMetricsF(p.font())
+        x = self.PAD_X
+        if self.icon_name:
+            paint_icon(p, self.icon_name, QRectF(x, self.PAD_Y + (fm.height() - 14) / 2, 14, 14), fg, 2.0)
+            x += 19
+        room = self.width() - x - self.PAD_X
+        p.setPen(QColor(fg))
+        p.drawText(QRectF(x, self.PAD_Y, room, fm.height()), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                   fm.elidedText(self.text(), Qt.TextElideMode.ElideRight, max(0.0, room)))
+        if self.description:
+            p.setFont(font(self.SMALL))
+            p.setPen(QColor("#55585c" if self.kind == "light" else TEXT_2))
+            p.drawText(QRectF(self.PAD_X, self.PAD_Y + fm.height() + self.GAP, self.width() - 2 * self.PAD_X, self.height()), self.WRAP, self.description)
+        self._ring(p, r, self.RADIUS)
+        p.end()
+
+
 class IconButton(_Keyed, QAbstractButton):
     """A small round icon button (the notch's tabs, its gear and sound, a row's ×). lit draws it as the chosen tab."""
 
@@ -1420,14 +1820,39 @@ class IconButton(_Keyed, QAbstractButton):
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         r = QRectF(self.rect()).adjusted(1, 1, -1, -1)
         if not self.isEnabled():
-            p.setOpacity(0.4)
+            p.setOpacity(0.45)
         if self.lit or self._hover.value:
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(QColor("#26292d") if self.lit else alpha("#26292d", self._hover.value * 0.8))
             p.drawRoundedRect(r, r.height() / 2, r.height() / 2)
-        s = r.height() * 0.5
-        paint_icon(p, self.icon_name, QRectF(r.center().x() - s / 2, r.center().y() - s / 2, s, s),
-                   TEXT if (self.lit or self._hover.value > 0.5) else ICON, 2.2)
+        s = ICON_PX if r.height() >= 24 else round(r.height() * 0.6)  # (one icon size in every row of buttons; smaller only in a tiny one)
+        paint_icon(p, self.icon_name, QRectF(round(r.center().x() - s / 2), round(r.center().y() - s / 2), s, s),
+                   mix(ICON, TEXT, max(self._hover.value, 1.0 if self.lit else 0.0)))
+        self._ring(p, r, r.height() / 2)
+        p.end()
+
+
+class UpButton(_Keyed, QAbstractButton):
+    """The round white send button with its dark ↑ (the composer's, qtnotch.SendButton), for any box whose words are sent (the owner,
+    2026-10-31: "in all the ui there should have the upward arrow"): beside a one-line field, Enter or a click sends."""
+
+    def __init__(self, name: str = "Send", size: int = 28, parent=None):
+        super().__init__(parent)
+        self.setFixedSize(size, size)
+        self.setAccessibleName(name)
+        self.setToolTip(f"{name} (Enter)")
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+
+    def paintEvent(self, _e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        r = QRectF(self.rect()).adjusted(1, 1, -1, -1)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor("#f4f4f5" if self.isEnabled() else "#5a5b60"))
+        p.drawEllipse(r)
+        s = r.height() * 0.46
+        paint_icon(p, "up", QRectF(r.center().x() - s / 2, r.center().y() - s / 2, s, s), "#111214", 2.6)
         self._ring(p, r, r.height() / 2)
         p.end()
 
@@ -1650,6 +2075,52 @@ def label(text: str = "", px: float = 13, weight: int = 400, color: str = TEXT, 
     if select:
         lb.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
     return lb
+
+
+class IconLabel(QWidget):
+    """A word with a Lucide outline before it ("Done" with a check, "3.9k" with a star) where a typed sign (✓ ★ ↻) stood (2026-11-03: one
+    icon family, no glyphs from the text font). `text()` is the word alone; the icon is drawn, never read out."""
+
+    def __init__(self, icon_name: str | None = None, text: str = "", px: float = 13, weight: int = 600, color: str = TEXT, parent=None):
+        super().__init__(parent)
+        self.icon_name, self._text, self.px, self.weight, self.color = icon_name, text, px, weight, color
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self._fit()
+
+    def set(self, icon_name: str | None, text: str, color: str | None = None):
+        self.icon_name, self._text = icon_name if text else None, str(text or "")
+        if color:
+            self.color = color
+        self.setAccessibleName(self._text)
+        self._fit()
+        self.update()
+
+    def setText(self, text: str):
+        self.set(self.icon_name, text)
+
+    def text(self) -> str:
+        return self._text
+
+    def _icon_px(self) -> int:
+        return int(round(self.px * 1.15))
+
+    def _fit(self):
+        fm = QFontMetricsF(font(self.px, self.weight))
+        s = self._icon_px()
+        w = fm.horizontalAdvance(self._text) + (s + 4 if self.icon_name else 0) + 2
+        self.setFixedSize(int(math.ceil(w)), int(math.ceil(max(fm.height(), s))) + 2)
+
+    def paintEvent(self, _e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        x, s = 1.0, self._icon_px()
+        if self.icon_name:
+            paint_icon(p, self.icon_name, QRectF(x, (self.height() - s) / 2, s, s), self.color)
+            x += s + 4
+        p.setPen(QColor(self.color))
+        p.setFont(font(self.px, self.weight))
+        p.drawText(QRectF(x, 0, self.width() - x, self.height()), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, self._text)
+        p.end()
 
 
 class Elided(QLabel):
@@ -2386,7 +2857,7 @@ def _sheet() -> QWidget:
         pets.addWidget(Pet(72, PetArt({"kind": "witch"}), mood=mood, name=mood))
     v.addLayout(pets)
     kinds = QHBoxLayout()
-    for kind in ("blob", "bot", "cat", "fox", "gem", "maus", "blu", "hop", "sunny", "lovi", "muse", "grok", "nova", "byte", "webby"):
+    for kind in ("blob", "bot", "cat", "fox", "gem", "maus", "blu", "hop", "sunny", "lovi", "muse", "grok", "nova", "byte", "webby", *PX.load()):
         kinds.addWidget(Pet(72, PetArt({"kind": kind}), name=kind))
     v.addLayout(kinds)
     v.addWidget(Empty("Your conversations will show here. Say something to Monday."))
@@ -2440,6 +2911,81 @@ def _check():
     for w in (q, host, plain, page):
         w.deleteLater()
     check("every icon renders", all(icon_renderer(n).isValid() for n in ICONS), ", ".join(n for n in ICONS if not icon_renderer(n).isValid()))
+    # every icon reads on the dark card and on a white ground (2026-11-03): its strokes leave marks on both, at the notch's 16 px
+    from PySide6.QtGui import QImage as _Img
+    faint = []
+    for ground, ink in ((CARD, ICON), ("#FFFFFF", "#111214")):
+        for n in ICONS:
+            im = _Img(16, 16, _Img.Format.Format_ARGB32)
+            im.fill(QColor(ground))
+            pp = QPainter(im)
+            pp.setRenderHint(QPainter.RenderHint.Antialiasing)
+            paint_icon(pp, n, QRectF(0, 0, 16, 16), ink)
+            pp.end()
+            marked = sum(1 for x in range(16) for y in range(16) if im.pixelColor(x, y) != QColor(ground))
+            if marked < 12:
+                faint.append(f"{n} on {ground} ({marked} px)")
+    check("every icon reads at 16 px on the dark card and on white", not faint, ", ".join(faint))
+    check("no two icons share one outline (each name is its own shape)", len(set(ICONS.values())) == len(ICONS),
+          ", ".join(sorted({k for k, v in ICONS.items() if list(ICONS.values()).count(v) > 1})))
+    # genuine icons (2026-10-30): a program's own icon only when it has one; Claude Code's own mascot; else an outline, never a pal or a letter
+    import tempfile as _tf
+    with _tf.NamedTemporaryFile(suffix=".exe", delete=False) as _f:
+        _f.write(b"MZ not a real program")
+    blank = _f.name
+    try:
+        check("a file with no icon of its own gets none (Windows' generic program icon is no brand)",
+              program_icon(blank) is None and program_icon(None) is None and not own_icon(blank))
+    finally:
+        os.unlink(blank)
+    check("a program with its own icon: that icon", program_icon(sys.executable) is not None and own_icon(sys.executable))
+    want = lambda k: Clawd if k == "claude_code" else LogoPal if program_icon(app_program(k)) is not None else GlyphMark  # noqa: E731
+    check("Claude Code's mark is its own mascot; an app's own icon when it is on this PC, else its outline on its colour",
+          isinstance(app_mark("nothing-here", color="#3FB38A", glyph="bot"), GlyphMark) and all(isinstance(app_mark(k), want(k)) for k in APP_MARKS),
+          ", ".join(f"{k}: {type(app_mark(k)).__name__}" for k in APP_MARKS))
+    from PySide6.QtGui import QImage
+    img = QImage(40, 40, QImage.Format.Format_ARGB32_Premultiplied)
+    img.fill(Qt.GlobalColor.transparent)
+    gp = QPainter(img)
+    GlyphMark("bot", "#3FB38A").draw(gp, QRectF(0, 0, 40, 40))
+    gp.end()
+    check("an outline mark draws: its colour, the glyph on it", img.pixelColor(20, 6).alpha() > 200 and img.pixelColor(1, 1).alpha() == 0)
+    # pixel pets (core/pets.py; the owner's 2026-11-02 recording): every one draws in every mood, crisp at a whole scale, smooth when tiny
+    pxs = PX.load()
+    check("pixel pets: Monday's own are in static/pets, each a PETS kind with its name and colours", len(pxs) >= 10
+          and all(pet_prefs({"kind": k})["kind"] == k for k in pxs) and pet_prefs({"kind": "beep"})["name"] == "Beep")
+    art = PetArt({"kind": "beep"})
+    art.motion = False
+    big = QImage(96, 128, QImage.Format.Format_ARGB32_Premultiplied)  # 4 device pixels a sprite pixel (Beep is 24 x 32)
+    seen = set()
+    for mood in PET_MOODS + ("hearing", "speaking", "listening", "eating", "offline", "flat"):
+        big.fill(Qt.GlobalColor.transparent)
+        bp = QPainter(big)
+        art.draw(bp, QRectF(0, 0, 96, 128), 1.0, mood, scale=1.0)
+        bp.end()
+        seen.add(big.pixelColor(48, 64).name())
+    check("pixel pets: every mood draws (under Beep's eyes its screen is blue, its mouth near-black)",
+          seen and all(c in ("#2f8dff", "#0b1020") for c in seen), str(seen))
+    big.fill(Qt.GlobalColor.transparent)
+    bp = QPainter(big)
+    art.draw(bp, QRectF(0, 0, 96, 128), 1.0, "idle", scale=1.0)
+    bp.end()
+    beep = pxs["beep"]
+    exact = all(big.pixelColor(x * 4 + 1, y * 4 + 1).name() == QColor(*beep.rgba("base")[y][x]).name() for y, x in ((10, 4), (13, 9), (29, 9)))
+    check("pixel pets: at a whole scale each sprite pixel is 4 x 4 device pixels of its own colour (crisp, no blur)", exact)
+    small = QImage(30, 30, QImage.Format.Format_ARGB32_Premultiplied)
+    small.fill(Qt.GlobalColor.transparent)
+    sp = QPainter(small)
+    art.draw(sp, QRectF(0, 0, 30, 30), 1.0, "idle")
+    sp.end()
+    check("pixel pets: a box smaller than the sprite (the rail's logo) still shows it", any(small.pixelColor(15, y).alpha() > 0 for y in range(30)))
+    art.hover = True
+    check("pixel pets: the pointer on it at rest shows its hover frames, a click its click frames, dizzy its dizzy ones",
+          art.pixel_state(1.0, "idle") == "hover" and art.pixel_state(1.0, "working") == "working"
+          and (art.poke(5.0) or art.pixel_state(5.1, "idle") == "click") and art.pixel_state(5.1, "dizzy") == "dizzy")
+    art.hover = False
+    check("pixel pets: a state a pet lacks falls back to one it has (core/pets.py FALLBACK)",
+          beep.state("notify") == "waiting" and pxs["drip"].state("offline") == "sad")
     fam, mono = _families()
     check("fonts resolved", bool(fam and mono), f"{fam} / {mono}")
     app.processEvents()

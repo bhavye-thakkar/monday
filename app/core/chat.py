@@ -15,11 +15,26 @@ SUGGESTIONS = ("What can you do?", "Open Notepad and write a shopping list", "Pl
                "Search the web for today's news")
 STATES = {  # a task's state -> (words, palette key)
     "QUEUED": ("Queued", "AZURE"), "PLANNING": ("Planning", "AZURE"), "RUNNING": ("Running", "AZURE"), "EXECUTING": ("Running", "AZURE"),
-    "WAITING_FOR_PERMISSION": ("Waiting for you", "AMBER"), "COMPLETED": ("Done", "GOOD"), "FAILED": ("Failed", "BAD"),
-    "CANCELLED": ("Stopped", "GREY")}
-RUNNING = ("QUEUED", "PLANNING", "RUNNING", "EXECUTING", "WAITING_FOR_PERMISSION")
+    "WAITING_FOR_PERMISSION": ("Waiting for you", "AMBER"), "VERIFYING": ("Checking", "AZURE"), "COMPLETED": ("Done", "GOOD"),
+    "FAILED": ("Failed", "BAD"), "CANCELLED": ("Stopped", "GREY"), "INTERRUPTED": ("Interrupted", "AMBER")}
+RUNNING = ("QUEUED", "PLANNING", "RUNNING", "EXECUTING", "WAITING_FOR_PERMISSION", "VERIFYING")
 STEPS_SHOWN = 6  # a task card's latest steps (Codex's live list); the count says how many there were
 STEP_MARK = {"done": "✓", "completed": "✓", "ok": "✓", "running": "●", "failed": "✗", "error": "✗", "skipped": "–"}
+PLAN_SHOWN = 8   # a task card shows an agent's whole to-do (docs/adr/0029), up to this many lines, around the step it is on
+PLAN_MARK = {"pending": "○", "running": "●", "done": "✓", "failed": "✗", "skipped": "–",
+             "in_progress": "●", "completed": "✓", "cancelled": "–"}  # (the second row: an agent's own words for them, as its log has them: watch.plan_rows)
+
+
+def plan_lines(plan, shown=PLAN_SHOWN):
+    """An agent's to-do as its card lists it: (mark, label) for every item; a longer list shows `shown` around the step it is on (None: all)."""
+    rows = [(PLAN_MARK.get(str(p.get("status") or "pending").lower(), "○"), str(p.get("label") or "").strip())
+            for p in plan or () if isinstance(p, dict)]
+    rows = [r for r in rows if r[1]]
+    if shown and len(rows) > shown:
+        on = next((k for k, r in enumerate(rows) if r[0] == "●"), 0)
+        start = max(0, min(on - shown // 2, len(rows) - shown))
+        rows = rows[start:start + shown]
+    return rows
 
 
 # -- the pure parts ------------------------------------------------------------------------------------------------------------------
@@ -205,6 +220,10 @@ if __name__ == "__main__":
         assert step_lines([{"label": "Open Notepad", "status": "done"}, {"label": "Type it", "status": "running"}, {"status": "done"}]) == \
             [("✓", "Open Notepad"), ("●", "Type it")], "a step with no words isn't listed"
         assert len(step_lines([{"label": f"s{i}", "status": "done"} for i in range(9)])) == STEPS_SHOWN
+        assert plan_lines([{"label": "Read", "status": "done"}, {"label": "Edit", "status": "running"}, {"label": "Test", "status": "pending"},
+                           {"label": "", "status": "pending"}, "x"]) == [("✓", "Read"), ("●", "Edit"), ("○", "Test")]
+        long_plan = plan_lines([{"label": f"p{i}", "status": "done" if i < 9 else "running" if i == 9 else "pending"} for i in range(14)])
+        assert len(long_plan) == PLAN_SHOWN and ("●", "p9") in long_plan, long_plan
         # a coding task's tests (the integration session's TASK_TESTS, 2026-10-17): Core's line, marked; nothing when no code changed
         assert tests_line({}) is None and tests_line({"tests": None}) is None
         assert tests_line({"tests": {"state": "passing", "changed": False, "line": "Tests passed · 3 passed (Monday ran them; no code changed)"}}) is None

@@ -162,6 +162,7 @@ Color stateColor(String state) {
     case 'planning':
     case 'thinking':
     case 'working':
+    case 'verifying':
       return Tokens.orange;
     case 'done':
     case 'completed':
@@ -178,6 +179,7 @@ Color stateColor(String state) {
     case 'revoked':
       return Tokens.redText;
     case 'waiting':
+    case 'interrupted': // the PC stopped under it; its safe rest can resume (the window's amber, docs/adr/0021)
     case 'waiting_for_permission':
     case 'connecting':
     case 'reconnecting':

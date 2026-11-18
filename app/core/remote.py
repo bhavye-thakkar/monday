@@ -7,15 +7,22 @@ and keeps no state of its own but the `devices` table (db migration 12) and, in 
 streams.
 
 - Transport: HTTPS with a self-signed certificate made once (data/remote/cert.pem + key.pem); the phone pins its SHA-256 fingerprint,
-  learned in the pairing answer. Across networks ngrok runs as a child only when NGROK_AUTHTOKEN is set (the environment or .env) and
-  MONDAY_TUNNEL isn't "0"; without it the companion works on the LAN only, and state() says so in words.
-- Pairing: an 8-digit code from `secrets`, PAIR_CODE_S long, single use, kept only as a hash; PAIR_TRIES wrong codes a minute per
-  address, then a PAIR_LOCKOUT_S lockout. The phone receives, once, a device id and a secret; only sha256(secret) is stored.
+  verified BEFORE it sends anything secret (docs/adr/0033). Across networks ngrok runs as a child only when NGROK_AUTHTOKEN is set (the
+  environment or .env) and MONDAY_TUNNEL isn't "0"; without it the companion works on the LAN only, and state() says so in words.
+- Pairing (docs/adr/0033, 2026-11-12): the window shows a 12-digit code: a 6-digit secret from `secrets` and a 6-digit check,
+  pair_check(secret, fingerprint). The phone learns the certificate on the wire (and GET /remote/identity), recomputes the check from the
+  secret typed, and only when it matches sends the secret, over a connection pinned to that certificate. A relay with another certificate
+  never sees the secret: it can't make the check without it. The secret: PAIR_CODE_S long, single use, kept only as a hash; PAIR_TRIES
+  wrong codes a minute per address, then a PAIR_LOCKOUT_S lockout; PAIR_CODE_TRIES wrong codes from anywhere burn the live code. The
+  phone receives, once, a device id and a secret; only sha256(secret) is stored.
 - Every other route: `Authorization: Bearer <device_id>.<secret>`, a constant-time compare; 401 "unknown" | "revoked" | "expired";
   RATE requests a minute per device. The allow-list below is the whole surface: no settings, keys, files, engines, shutdown, pages.
 - A phone's decision is the owner's Approve / Deny on one pending ask (only with the device's `approve` capability); never "always":
   router.permit and the standing grants stay Monday's own (AGENTS.md rule 3).
 - Audit: every mutation writes a receipt with the device's name and the route, never a token, a secret or a code.
+- The screen (docs/adr/0031): GET /remote/screen streams JPEG frames of what the PC shows (multipart/x-mixed-replace) to a phone with
+  `control`, one request however long it watches; nothing is kept on either side. /remote/hello names the PC's addresses now (the LAN
+  ones, the tunnel's), so a phone follows a PC that moved to another router address or a VPN without a sweep.
 
 python -m core.remote    self-check: the sub-app driven in-process against a stand-in Core (a real core.db on a scratch path).
 """
@@ -47,6 +54,10 @@ REMOTE_PORT = 8790               # MONDAY_REMOTE_PORT overrides it
 PAIR_CODE_S = 120                # a pairing code lives this long
 PAIR_TRIES = 5                   # wrong codes a minute per address before the lockout
 PAIR_LOCKOUT_S = 300
+PAIR_CODE_TRIES = 5              # wrong codes from any address before the live code is burned (many spoofed addresses get 5, not 5 each)
+PAIR_SECRET_DIGITS = 6           # the code shown: the secret, then the check (docs/adr/0033)
+PAIR_CHECK_DIGITS = 6            # a relay's certificate passes the check by luck once in 10**6
+PAIR_CHECK_LABEL = b"monday-pair-v2|"
 RATE = (60, 60.0)                # requests per device in a window of seconds
 ROTATE_GRACE_S = 120             # the previous secret stays good this long after a rotation
 SSE_PING_S = 15
@@ -54,22 +65,31 @@ AGENTS_EVERY_S = 1.0             # the AGENTS snapshot a stream gets at most thi
 SEEN_EVERY_S = 60.0              # last_seen / last_address written at most this often
 REFUSED_RECEIPT_S = 60.0         # refusals are counted; one receipt per address per this many seconds
 RECENT_S = 600                   # finished tasks still shown among the agents
-TEXT_MAX = 20000                 # a command's length
+TEXT_MAX = 200_000               # a command's length (2026-11-12: 20,000 refused the owner's own 43,741-character brief; the agents read 128k tokens)
+FILES_SHOWN = 20                 # a task's files on the phone (names and paths only; never their contents)
 NAME_MAX = 40                    # a device's name
 CERT_DAYS = 3650                 # the self-signed certificate's life
 CERT_CN = "Monday"
 NGROK_EXE = ROOT.parent / "ngrok" / "ngrok.exe"   # E:\monday\ngrok\ngrok.exe (2026-10-10); else `ngrok` on PATH
 TUNNEL_RETRY_S = 15              # ngrok gone: started again after this
+TOKEN_POLL_S = 30                # no ngrok token yet: .env read again this often, so saving it is all it takes
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 TEST_SOURCE = "preflight"        # Monday.TEST: the preflight's rows never reach the phone
 CAPABILITIES = ("approve", "control")
 CODERS = ("claude_code", "codex", "gemini_cli", "kilo", "grok_build")  # agents.HEADLESS; the rest are computer agents or engines
 STATUS_WORDS = {"QUEUED": "queued", "STARTING": "running", "RUNNING": "running", "WAITING": "waiting", "WAITING_FOR_PERMISSION": "waiting",
-                "WAITING_FOR_USER": "waiting", "COMPLETED": "done", "FAILED": "failed", "CANCELLED": "cancelled"}
-STEP_WORDS = {"running": "running", "done": "done", "failed": "failed", "stopped": "stopped"}  # anything else is pending
-TASK_TYPES = ("TASK_CREATED", "TASK_STARTED", "TASK_COMPLETED", "TASK_FAILED", "TASK_CANCELLED")
+                "WAITING_FOR_USER": "waiting", "VERIFYING": "verifying", "COMPLETED": "done", "FAILED": "failed", "CANCELLED": "cancelled",
+                "INTERRUPTED": "interrupted"}  # (2026-10-31: Core stopped under it, docs/adr/0021)
+STEP_WORDS = {"running": "running", "done": "done", "failed": "failed", "stopped": "stopped", "interrupted": "stopped"}  # anything else is pending
+TASK_TYPES = ("TASK_CREATED", "TASK_STARTED", "TASK_COMPLETED", "TASK_FAILED", "TASK_CANCELLED", "TASK_INTERRUPTED")
 PERMISSION_ENDS = ("PERMISSION_GRANTED", "PERMISSION_DENIED", "PERMISSION_EXPIRED")
 CLOSE = "_CLOSE"                 # a stream's own stop word (never sent)
+SCREEN_W, SCREEN_Q, SCREEN_EVERY_S = 720, 55, 0.7   # a phone's live view of the screen: the width, the JPEG quality, the interval
+SCREEN_W_MAX, SCREEN_EVERY_MIN_S = 1280, 0.25
+SCREEN_BOUNDARY = "frame"
+INPUT_RATE = (30, 1.0)           # the screen view's taps and scroll steps per device per second (a drag sends ~12): its own budget
+INPUT_RECEIPT_S = 10.0           # the owner's input from the phone: one receipt per device per this many seconds, with its counts
+SCROLL_PER_HEIGHT = 15.0         # wheel notches for a drag across the picture's whole height (the finger down: up the page)
 
 
 def _log(text):
@@ -78,6 +98,13 @@ def _log(text):
 
 def _sha(text):
     return hashlib.sha256((text or "").encode("utf-8")).hexdigest()
+
+
+def pair_check(secret, fingerprint):
+    """The code's last PAIR_CHECK_DIGITS: HMAC-SHA256(secret, label | the certificate's hex SHA-256), its first 6 bytes mod 10**k.
+    The phone computes the same (lib/core/api.dart pairCheck) from what it sees on the wire before it sends the secret."""
+    mac = hmac.new(secret.encode("utf-8"), PAIR_CHECK_LABEL + fingerprint.lower().encode("ascii"), hashlib.sha256).digest()
+    return f"{int.from_bytes(mac[:6], 'big') % 10 ** PAIR_CHECK_DIGITS:0{PAIR_CHECK_DIGITS}d}"
 
 
 def _sse(eid, typ, payload):
@@ -89,6 +116,14 @@ def placeholder_id(stream_id):
     """A streamed reply's negative placeholder id on the phone: stable for one stream id, below 2^31 in size, never 0."""
     n = int.from_bytes(hashlib.sha256(str(stream_id or "").encode()).digest()[:4], "big")
     return -((n % (2 ** 31 - 1)) + 1)
+
+
+def ngrok_argv(exe, port, domain=None):
+    """ngrok's command line (the token goes by environment, never here). The listener speaks HTTPS with its self-signed certificate, so the
+    upstream is https:// (ngrok doesn't verify it unless told to; plain 127.0.0.1:port would talk HTTP to a TLS port). --url for the owner's
+    fixed address: ngrok 3.39's help lists no --domain. (2026-11-04: neither had ever met a real token.)"""
+    host = str(domain or "").strip().removeprefix("https://").removeprefix("http://").rstrip("/")
+    return [exe, "http", "--inspect=false", "--log=stdout", "--log-format=json", *([f"--url=https://{host}"] if host else []), f"https://127.0.0.1:{port}"]
 
 
 def lan_ips():
@@ -107,7 +142,94 @@ def lan_ips():
                 out.append(ip)
     except (OSError, ValueError):
         pass
-    return [ip for ip in out if not ipaddress.ip_address(ip).is_loopback]
+    try:  # every adapter's (a VPN's, Tailscale's 100.x: the phone reaches it from any network, docs/adr/0031); 169.254 is no address
+        import psutil
+        for addrs in psutil.net_if_addrs().values():
+            for a in addrs:
+                if a.family == socket.AF_INET and a.address not in out and not a.address.startswith("169.254."):
+                    out.append(a.address)
+    except Exception:
+        pass
+    return order_ips([ip for ip in out if not ipaddress.ip_address(ip).is_loopback])
+
+
+VPN_NET = ipaddress.ip_network("100.64.0.0/10")  # Tailscale's addresses (the CGNAT range): on a PC, a Tailscale (or like) adapter
+
+
+def order_ips(ips):
+    """The default route's address first (as given), a Tailscale address next (the one that works from anywhere), the rest after."""
+    vpn = [ip for ip in ips[1:] if ipaddress.ip_address(ip) in VPN_NET]
+    return ips[:1] + vpn + [ip for ip in ips[1:] if ip not in vpn]
+
+
+def vpn_ips():
+    return [ip for ip in lan_ips() if ipaddress.ip_address(ip) in VPN_NET]
+
+
+FW_PROFILES = {1: "Domain", 2: "Private", 4: "Public"}  # Windows Defender Firewall's network types (NET_FW_PROFILE2_*)
+FW_TTL_S = 30.0
+_fw = {}  # (program, port) -> (when, words): the firewall is read at most every FW_TTL_S
+
+
+def firewall_words(rules, current, port=REMOTE_PORT, enabled=lambda bit: True, default_block=lambda bit: True, exe="Monday"):
+    """What keeps a phone out, in words ("" when nothing does), from the firewall's enabled inbound rules for the program that listens
+    ({"action": 1 allow | 0 block, "profiles": a mask of FW_PROFILES, "protocol": 6 TCP | 256 any, "ports": "*" | "8790,…"}) and the
+    network types active now (`current`, a mask). A block wins over an allow; with neither, the network's default (block) holds."""
+    def applies(r):
+        ports = str(r.get("ports") or "*")
+        return r["protocol"] in (6, 256) and (ports == "*" or str(port) in ports.split(","))
+    rules = [r for r in rules if applies(r)]
+    now, also = [], []
+    for bit, name in FW_PROFILES.items():
+        mine = [r for r in rules if r["profiles"] & bit]
+        blocked = any(r["action"] == 0 for r in mine)
+        if current & bit and enabled(bit):
+            if blocked:
+                now.append(f"a rule blocks Monday on {name} networks")
+            elif not any(r["action"] == 1 for r in mine) and default_block(bit):
+                now.append(f"nothing lets Monday in on {name} networks")
+        elif blocked and bit != 1:
+            also.append(name)
+    if not now:
+        return ""
+    here = " and ".join(name for bit, name in FW_PROFILES.items() if current & bit)
+    fix = ("each “Monday” rule → Properties → General: Allow the connection; Advanced: tick Private and Public" if rules else
+           f"New Rule → Program: {exe} → Allow the connection → Private and Public")
+    return (f"Windows Firewall keeps your phone out: {'; '.join(now)}, and this network is {here}"
+            + (f" (a rule also blocks it on {' and '.join(also)} networks)" if also else "")
+            + f". To let it in: Windows Defender Firewall with Advanced Security → Inbound Rules → {fix}.")
+
+
+def firewall(port=REMOTE_PORT, exe=None):
+    """Windows Defender Firewall's words on a phone reaching this Core now (firewall_words): read only, through its COM API (0.4 s for
+    ~750 rules), at most every FW_TTL_S; "" elsewhere or when it can't be read. Changing the firewall is the owner's, never Monday's
+    (2026-10-31: two Block rules for Monday's Core, left by a cancelled allow prompt, and a Wi-Fi set to Public had kept the owner's
+    phone out; the emulator, on the PC's own loopback, never met them)."""
+    if os.name != "nt":
+        return ""
+    exe = os.path.normcase(os.path.abspath(exe or sys.executable))
+    hit = _fw.get((exe, port))
+    if hit and time.time() - hit[0] < FW_TTL_S:
+        return hit[1]
+    try:
+        import pythoncom
+        import win32com.client
+        pythoncom.CoInitialize()
+        try:
+            fw = win32com.client.Dispatch("HNetCfg.FwPolicy2")
+            rules = [{"action": r.Action, "profiles": r.Profiles, "protocol": r.Protocol, "ports": r.LocalPorts} for r in fw.Rules
+                     if r.Enabled and r.Direction == 1 and os.path.normcase(str(r.ApplicationName or "")) == exe]
+            current = fw.CurrentProfileTypes
+            on = {bit: bool(fw.FirewallEnabled(bit)) for bit in FW_PROFILES}
+            block = {bit: fw.DefaultInboundAction(bit) == 0 for bit in FW_PROFILES}
+            fw = None  # released before COM is (else pywin32 prints "Win32 exception occurred releasing IUnknown")
+        finally:
+            pythoncom.CoUninitialize()
+        words = firewall_words(rules, current, port, on.get, block.get, exe)
+    except Exception:  # not readable here: nothing is said rather than guessed
+        return ""
+    _fw[(exe, port)] = (time.time(), words)
+    return words
 
 
 def _words(detail):
@@ -132,6 +254,29 @@ class PairIn(BaseModel):
 class CommandIn(BaseModel):
     text: str = ""
     client_id: str | None = None
+
+
+class ScreenInputIn(BaseModel):
+    kind: Literal["tap", "scroll"]
+    x: float                 # where, as fractions of the picture the phone shows (0..1, left to right, top to bottom)
+    y: float
+    dy: float = 0.0          # scroll: the finger's travel as a fraction of the picture's height, down positive
+
+
+class McpEnabledIn(BaseModel):
+    enabled: bool
+
+
+class ModelSelectIn(BaseModel):
+    id: str = ""
+
+
+MCP_SHOWN = ("id", "name", "description", "transport", "enabled", "state", "error", "since", "last_ok", "counts", "requested", "runs_on", "source")
+
+
+def mcp_view(v):
+    """A server as the phone sees it (core/mcphub.py view): its state and what it offers; never its command, address, headers or secrets."""
+    return {k: v.get(k) for k in MCP_SHOWN} | {"runs_on": "this PC" if v.get("runs_on") == "this PC" else "remote (reached by this PC)"}
 
 
 class _Nosniff:
@@ -164,13 +309,15 @@ class Remote:
         self.tunnel = ("not_configured", "")
         self.env = None              # (name) -> value for NGROK_*: jev.setting (the environment, then .env); a self-check sets its own
         self.server = self._serve_task = self._sock = None
-        self._ngrok = self._ngrok_task = None
+        self._ngrok = self._ngrok_task = self._token_wait = None
         self._ngrok_err = None
-        self._pairing = None         # (sha256 of the live code, expires_at); the code itself is never kept
+        self._pairing = None         # [sha256 of the live secret, expires_at, wrong tries]; the secret itself is never kept
         self._pair_fails, self._pair_lock = {}, {}   # address -> recent wrong tries; address -> locked until
         self._rate, self._seen = {}, {}              # device id -> recent request times; device id -> last_seen written at
+        self._inputs, self._input_log = {}, {}       # device id -> recent input times (INPUT_RATE); -> its receipt's counts (_input_receipt)
         self._streams = {}                           # device id -> its open event streams' queues
         self._refused = {}                           # address -> {"since", "counts"}: refusals, one receipt a minute
+        self.grab = None                             # the screen as a PIL image (computer.grab); a self-check sets a stand-in
 
     # -- the PC ---------------------------------------------------------------------------------------------------------------------
     def pc(self):
@@ -261,11 +408,15 @@ class Remote:
     def state(self):
         """Settings → Phone's words: on, the addresses, the tunnel, how many devices, the fingerprint. Nothing claimed that isn't so."""
         on = bool(self.on and self.server)
-        tunnel, why = self.tunnel if on else self._tunnel_plan()
+        tunnel, why = self.tunnel if (on and self.tunnel[0] != "not_configured") else self._tunnel_plan()  # (Tailscale installed meanwhile shows)
         n = (self.core.db.one("SELECT COUNT(*) AS n FROM devices WHERE revoked_at IS NULL") or {}).get("n") or 0
         return {"on": on, "port": self.port, "lan": [f"https://{ip}:{self.port}" for ip in lan_ips()] if on else [],
                 "public": self.public if on else None, "tunnel": tunnel, "why": why, "devices": n, "fingerprint": self.fingerprint,
                 "error": self.error}
+
+    def firewall(self):
+        """What Windows Firewall would keep out of this listener's port, in words, or "" (module firewall(); 0.4 s: call it in a thread)."""
+        return firewall(self.port)
 
     # -- the certificate ----------------------------------------------------------------------------------------------------------------
     def _ensure_cert(self):
@@ -306,8 +457,13 @@ class Remote:
         if os.environ.get("MONDAY_TUNNEL") == "0":
             return "not_configured", "MONDAY_TUNNEL=0: no tunnel; the phone reaches this PC on its LAN only."
         if not self._env("NGROK_AUTHTOKEN"):
-            return "not_configured", (f"On the LAN only: no NGROK_AUTHTOKEN. For other networks add NGROK_AUTHTOKEN=<your ngrok authtoken> "
-                                      f"to {ROOT / '.env'} (ngrok dashboard → Your Authtoken), then turn Phone off and on.")
+            vpn = vpn_ips()
+            if vpn:
+                return "online", (f"From any network through Tailscale: https://{vpn[0]}:{self.port} is this PC's Tailscale address; the phone, "
+                                  f"signed in to the same Tailscale account, tries it when the Wi-Fi fails (docs/adr/0031).")
+            return "not_configured", (f"On the LAN only. For other networks add NGROK_AUTHTOKEN=<your ngrok authtoken> to {ROOT / '.env'} (ngrok "
+                                      f"dashboard → Your Authtoken): Monday reads it within {TOKEN_POLL_S} s and starts ngrok itself; the free plan "
+                                      f"carries 1 GB a month. Or Tailscale on this PC and on the phone, signed in to the same account (no quota).")
         if not (NGROK_EXE.is_file() or shutil.which("ngrok")):
             return "failed", f"ngrok isn't at {NGROK_EXE} or on PATH; on the LAN only."
         return "starting", "ngrok starts with the listener."
@@ -316,15 +472,24 @@ class Remote:
         self.tunnel = self._tunnel_plan()
         if self.tunnel[0] != "starting":
             _log(f"tunnel: {self.tunnel[1]}")
+            if os.environ.get("MONDAY_TUNNEL") != "0" and not self._env("NGROK_AUTHTOKEN"):
+                self._token_wait = self.core.spawn(self._wait_for_token())
             return
         exe = NGROK_EXE if NGROK_EXE.is_file() else shutil.which("ngrok")
         self._ngrok_task = self.core.spawn(self._tunnel_loop(str(exe), self._env("NGROK_AUTHTOKEN")))
 
+    async def _wait_for_token(self):
+        """No token yet: .env read again every TOKEN_POLL_S, so the owner saving it is all it takes (no restart, no switch)."""
+        while self.on:
+            await asyncio.sleep(TOKEN_POLL_S)
+            if self.on and self._env("NGROK_AUTHTOKEN"):
+                self._token_wait = None
+                _log("tunnel: the ngrok token is in .env now: starting ngrok")
+                return self._tunnel_start()
+
     async def _tunnel_loop(self, exe, token):
-        domain = self._env("NGROK_DOMAIN")
-        argv = [exe, "http", "--inspect=false", "--log=stdout", "--log-format=json", *([f"--domain={domain}"] if domain else []),
-                f"127.0.0.1:{self.port}"]
-        from . import probes
+        argv = ngrok_argv(exe, self.port, self._env("NGROK_DOMAIN"))
+        from . import probes, workers
         env = {**probes.worker_env(), "NGROK_AUTHTOKEN": token}  # the token in the child's environment, never on its command line
         while self.on:
             try:
@@ -334,6 +499,7 @@ class Remote:
                 self.tunnel = ("failed", f"ngrok couldn't start: {e}")
                 _log(self.tunnel[1])
                 return
+            workers.contain(proc.pid)  # (it dies with Core however Core ends: a leftover agent would hold the account's fixed address)
             self._ngrok, self._ngrok_err, self.public = proc, None, None
             self.tunnel = ("starting", "ngrok is starting")
             while True:
@@ -355,14 +521,18 @@ class Remote:
             j = json.loads(text)
         except ValueError:
             j = {}
-        if j.get("msg") == "started tunnel" and str(j.get("url", "")).startswith("https://"):
+        if "start" in str(j.get("msg") or "") and str(j.get("url", "")).startswith("https://"):  # ("started tunnel", as ngrok 3 says it)
             self.public = j["url"]
-            self.tunnel = ("online", f"ngrok: {self.public}")
+            self.tunnel = ("online", f"From any network through ngrok: {self.public}. The phone tries it when the Wi-Fi fails; ngrok's free plan "
+                                     "carries 1 GB a month, and ngrok's servers can read what passes through them.")
         elif j.get("err") or j.get("lvl") in ("eror", "crit"):
             self._ngrok_err = str(j.get("err") or j.get("msg"))[:300]
         _log(f"ngrok: {text[:400]}")
 
     async def _tunnel_stop(self):
+        if self._token_wait:
+            self._token_wait.cancel()
+            self._token_wait = None
         proc, self._ngrok = self._ngrok, None
         if proc and proc.returncode is None:
             try:
@@ -378,11 +548,14 @@ class Remote:
 
     # -- the owner's side (Monday's window, through core/app.py with the window token) -----------------------------------------------
     def start_pairing(self):
-        """A new 8-digit code, PAIR_CODE_S long, single use; only its hash stays here. The window shows the code and the addresses."""
-        code = f"{secrets.randbelow(10 ** 8):08d}"
+        """A new 12-digit code: the secret (single use, PAIR_CODE_S long, only its hash kept) and the check that binds it to this
+        listener's certificate (docs/adr/0033). The window shows the code and the addresses. ValueError while the listener is off."""
+        if not (self.on and self.fingerprint):
+            raise ValueError("Phone access is off: turn it on first.")
+        secret = f"{secrets.randbelow(10 ** PAIR_SECRET_DIGITS):0{PAIR_SECRET_DIGITS}d}"
         until = time.time() + PAIR_CODE_S
-        self._pairing = (_sha(code), until)
-        return {"code": code, "expires_at": until, "on": bool(self.on),
+        self._pairing = [_sha(secret), until, 0]
+        return {"code": secret + pair_check(secret, self.fingerprint), "expires_at": until, "on": True,
                 "addresses": {"lan": [f"https://{ip}:{self.port}" for ip in lan_ips()], "public": self.public}}
 
     def devices(self):
@@ -410,6 +583,7 @@ class Remote:
         caps = {**self._caps(row), key: bool(value)}
         self.core.db.update("devices", "id", row["id"], capabilities=caps)
         self.core.receipt(None, "remote.capability", "success", {"device": row.get("name"), key: bool(value)})
+        self.core.emit("DEVICE_CHANGED", {"device_id": str(row["id"]), "capabilities": caps}, persist=False)  # live on that phone
         return caps
 
     # -- helpers ------------------------------------------------------------------------------------------------------------------------
@@ -465,8 +639,21 @@ class Remote:
         p = self._pairing
         return bool(p and p[1] >= time.time() and hmac.compare_digest(_sha((code or "").strip()), p[0]))
 
-    async def _device(self, request):
-        """The device behind `Authorization: Bearer <id>.<secret>`, or 401 {"detail": unknown | revoked | expired}; then the rate limit."""
+    def _code_wrong(self):
+        """One more wrong code against the live one, from any address: the PAIR_CODE_TRIES-th burns it (the window says so)."""
+        p = self._pairing
+        if not p or p[1] < time.time():
+            return
+        p[2] += 1
+        if p[2] >= PAIR_CODE_TRIES:
+            self._pairing = None
+            _log(f"pairing code burned after {PAIR_CODE_TRIES} wrong tries")
+            self.core.receipt(None, "remote.pair", "burned", {"wrong_tries": PAIR_CODE_TRIES, "route": "POST /remote/pair"})
+            self.core.emit("PAIRING_ENDED", {"why": "burned", "wrong_tries": PAIR_CODE_TRIES}, persist=False)
+
+    async def _device(self, request, limit=True):
+        """The device behind `Authorization: Bearer <id>.<secret>`, or 401 {"detail": unknown | revoked | expired}; then the rate limit
+        (limit=False: a route with a budget of its own, the screen view's input)."""
         scheme, _, cred = (request.headers.get("authorization") or "").partition(" ")
         did, _, secret = cred.strip().partition(".")
         if scheme.lower() != "bearer" or not did.isdigit() or not secret:
@@ -483,7 +670,7 @@ class Remote:
                 self._refuse(request, "unknown", 401, "unknown")
         if row.get("revoked_at"):
             self._refuse(request, "revoked", 401, "revoked")
-        if self._limited(row["id"]):
+        if limit and self._limited(row["id"]):
             self._refuse(request, "rate", 429, "too many requests")
         if now - self._seen.get(row["id"], 0) >= SEEN_EVERY_S:
             self._seen[row["id"]] = now
@@ -494,12 +681,26 @@ class Remote:
     def _receipt(self, task_id, tool, status, device, route, **more):
         self.core.receipt(task_id, tool, status, {"device": device.get("name"), "route": route, **more})
 
+    def _input_receipt(self, device_id):
+        """The owner's taps and scrolls from one phone since its last receipt, in one (POST /remote/screen/input)."""
+        log = self._input_log[device_id]
+        if log["later"]:
+            log["later"].cancel()
+        if log["counts"]:
+            self._receipt(None, "remote.input", "done", log["device"], "POST /remote/screen/input", counts=dict(log["counts"]))
+        log.update(since=time.time(), counts={}, later=None)
+
     # -- the phone's shapes (lib/core/models.dart) -----------------------------------------------------------------------------------
     @staticmethod
     def _skip(m):
         meta = m.get("meta") if isinstance(m.get("meta"), dict) else {}
         return (m.get("source") == TEST_SOURCE or meta.get("chatroom") or m.get("kind") == "permission"
                 or (m.get("kind") == "system" and meta.get("quiet")))
+
+    @staticmethod
+    def _test(t):
+        """A preflight task (Monday.TEST): never on the phone, like its messages (2026-10-31: its "READY" tasks were in the list)."""
+        return (t or {}).get("source") == TEST_SOURCE
 
     @staticmethod
     def _message(m):
@@ -510,7 +711,9 @@ class Remote:
             t = m.get("task") if isinstance(m.get("task"), dict) else {}
             text = t.get("title") or m.get("task_title") or t.get("prompt") or m.get("task_prompt") or ""
         return {"id": m["id"], "role": role, "text": text, "ts": m.get("created_at"), "task_id": m.get("task_id"),
-                "source": m.get("source") or "", "model": meta.get("model")}
+                "source": m.get("source") or "", "model": meta.get("model"),
+                "reply_to": meta.get("reply_to"),  # the prompt this row answers: the phone's Prompts (docs/adr/0023)
+                "intent": meta.get("intent") if role == "user" else None}  # set once the PC took the prompt up (ROUTED)
 
     @staticmethod
     def _progress(steps):
@@ -529,9 +732,14 @@ class Remote:
 
     def _task(self, t):
         steps = [s for s in (t.get("steps") or []) if isinstance(s, dict)]
+        plan = [p for p in (t.get("plan") or []) if isinstance(p, dict)]  # an agent's to-do (docs/adr/0029): its rows, and the count from it
         return {"id": t["id"], "prompt": t.get("prompt") or t.get("title") or "", "status": STATUS_WORDS.get(t.get("status"), str(t.get("status") or "").lower()),
                 "agent": t.get("agent") or "", "started": t.get("started_at"), "ended": t.get("finished_at"), "result": _text(t.get("result")),
-                "error": t.get("error"), "steps": [self._step(s) for s in steps], "progress": self._progress(steps), "source": t.get("source") or ""}
+                "error": t.get("error"), "steps": [self._step(s) for s in steps], "source": t.get("source") or "",
+                "plan": [{"n": p.get("index"), "label": p.get("label"), "status": p.get("status")} for p in plan],
+                "progress": {"done": sum(1 for p in plan if p.get("status") == "done"), "total": len(plan)} if plan else self._progress(steps),
+                "now": t.get("current_action") or None,  # what Monday is doing right now (docs/adr/0023)
+                "files": [str(f.get("path") if isinstance(f, dict) else f)[:300] for f in (t.get("files_changed") or [])[:FILES_SHOWN]]}  # what it made or changed
 
     @staticmethod
     def _approval(p):
@@ -562,6 +770,8 @@ class Remote:
         runs = getattr(core, "runs", {})
         for tid, run in reversed(list(runs.items())):
             t = db.task(tid) or {}
+            if self._test(t):
+                continue
             steps = [s for s in (t.get("steps") or []) if isinstance(s, dict)]
             last = steps[-1] if steps else {}
             waiting = tid in pending
@@ -570,8 +780,8 @@ class Remote:
                          "state": "waiting" if waiting or str(getattr(run, "status", "")).startswith("WAITING") else "working",
                          "step": t.get("current_action") or last.get("label") or "", "tool": last.get("tool") or "", "waiting": waiting,
                          "progress": self._progress(steps), "result": None, "error": None})
-        for t in db.all("SELECT * FROM tasks WHERE finished_at > ? AND status IN ('COMPLETED','FAILED','CANCELLED') "
-                        "ORDER BY finished_at DESC LIMIT 10", now - RECENT_S):
+        for t in db.all("SELECT * FROM tasks WHERE finished_at > ? AND status IN ('COMPLETED','FAILED','CANCELLED','INTERRUPTED') "
+                        "AND COALESCE(source, '') != ? ORDER BY finished_at DESC LIMIT 10", now - RECENT_S, TEST_SOURCE):
             if t["id"] in runs:
                 continue
             route = t.get("route") if isinstance(t.get("route"), dict) else {}
@@ -579,7 +789,7 @@ class Remote:
                          "kind": "bot" if route.get("bot") else "coder" if t.get("agent") in CODERS else "computer", "task_id": t["id"],
                          "state": "done" if t["status"] == "COMPLETED" else "failed", "step": t.get("current_action") or "", "tool": "",
                          "waiting": False, "progress": self._progress(t.get("steps")), "result": _text(t.get("result")),
-                         "error": t.get("error") or ("Stopped" if t["status"] == "CANCELLED" else None)})
+                         "error": t.get("error") or ("Stopped" if t["status"] in ("CANCELLED", "INTERRUPTED") else None)})
         try:
             from . import bots
             for b in bots.all_(db):
@@ -612,12 +822,13 @@ class Remote:
         elif typ == "MESSAGE_DELTA":
             if d.get("chatroom") or not d.get("stream_id"):
                 return []
-            out = {"message_id": placeholder_id(d["stream_id"]), "delta": d.get("delta") or "", "model": d.get("model"), "done": False}
-        elif typ in TASK_TYPES or typ in ("TASK_STEP", "TASK_PROGRESS"):
+            out = {"message_id": placeholder_id(d["stream_id"]), "delta": d.get("delta") or "", "model": d.get("model"), "done": False,
+                   "reply_to": d.get("reply_to")}
+        elif typ in TASK_TYPES or typ in ("TASK_STEP", "TASK_PLAN", "TASK_PROGRESS"):
             view = d.get("task") if typ in TASK_TYPES and isinstance(d.get("task"), dict) else (core.task_view(ev.get("task_id")) if ev.get("task_id") else None)
-            if not view:
+            if not view or self._test(view):
                 return []
-            typ = "TASK_PROGRESS" if typ == "TASK_STEP" else typ
+            typ = "TASK_PROGRESS" if typ in ("TASK_STEP", "TASK_PLAN") else typ
             out = self._task(view)
         elif typ == "PERMISSION_REQUIRED":
             if not isinstance(d.get("permission"), dict):
@@ -629,10 +840,21 @@ class Remote:
                 return []
             typ = "PERMISSION_EXPIRED" if p.get("status") == "EXPIRED" else typ
             out = {"id": str(p["id"])}
+        elif typ == "ROUTED":  # the PC took a prompt up (2026-11-12): the phone shows WORKING from the PC's word, never from a timer of its own
+            r = d.get("route") or {}
+            if not r.get("message_id") or r.get("chatroom"):
+                return []
+            typ, out = "PROMPT_ROUTED", {"message_id": r["message_id"], "intent": r.get("intent") or "", "parts": len(r.get("parts") or []) or None}
         elif typ == "CORE_STATE":
             out = {"state": d.get("state"), "tasks_running": self._running()}
         elif typ == "DEVICE_REVOKED":
             out = {"device_id": d.get("device_id")}
+        elif typ == "MCP_CHANGED":  # the phone's MCP page reloads on it: its state and tool count only, never an error's text
+            out = {"id": d.get("id"), "state": d.get("state"), "tools": d.get("tools")}
+        elif typ == "MODEL_CHANGED":  # the phone sees the selected registry id and label, never provider credentials
+            out = {k: d.get(k) for k in ("chat_model", "previous", "label", "remote")}
+        elif typ == "DEVICE_CHANGED":  # this phone's permissions, changed on the PC (_stream sends it to that device only)
+            typ, out = "CAPABILITIES", {"capabilities": d.get("capabilities") or {}}
         else:
             return []
         return [_sse(ev.get("id"), typ, {"type": typ, "id": ev.get("id"), "ts": ev.get("ts"), "task_id": ev.get("task_id"), "data": out})]
@@ -678,6 +900,8 @@ class Remote:
                     for frame in self._frames(ev):
                         yield frame
                     return
+                if typ == "DEVICE_CHANGED" and (ev.get("data") or {}).get("device_id") != str(did):
+                    continue  # another device's permissions
                 if ev.get("id") and ev["id"] <= seen:
                     continue
                 for frame in self._frames(ev):
@@ -691,6 +915,43 @@ class Remote:
         finally:
             core.bus.unsubscribe(q)
             self._streams.get(did, set()).discard(q)
+
+    def _addresses(self):
+        """Where this PC answers now: its LAN addresses (a VPN's among them) and the tunnel's; hello carries it, the phone keeps it."""
+        return {"lan": [f"https://{ip}:{self.port}" for ip in lan_ips()], "public": self.public}
+
+    # -- the screen (docs/adr/0031): what the PC shows, as JPEG frames, to a phone with control -----------------------------------------
+    def _frame(self, w, q):
+        """One JPEG of the screen now (every display), at most `w` wide with its aspect, quality `q`; -> (bytes, (width, height))."""
+        from io import BytesIO
+        grab = self.grab
+        if grab is None:
+            from . import computer
+            grab = computer.grab
+        im = grab().convert("RGB")
+        im.thumbnail((w, w * 4))  # (the width bounds it)
+        out = BytesIO()
+        im.save(out, "JPEG", quality=q, optimize=True)
+        return out.getvalue(), im.size
+
+    async def _screen(self, device, w, q, every):
+        """The frames, one every `every` s, until the phone hangs up (or the listener stops, which cancels every response)."""
+        n = 0
+        _log(f"screen: {device.get('name')} watches ({w} px wide, every {every} s)")
+        try:
+            while True:
+                try:
+                    jpeg, size = await asyncio.to_thread(self._frame, w, q)
+                except Exception as e:  # no frame now (a secure desktop, no display): said, tried again
+                    _log(f"screen: no frame: {e!r}"[:200])
+                    await asyncio.sleep(max(every, 1.0))
+                    continue
+                n += 1
+                yield (f"--{SCREEN_BOUNDARY}\r\nContent-Type: image/jpeg\r\nContent-Length: {len(jpeg)}\r\nX-Frame: {n}\r\n"
+                       f"X-Size: {size[0]}x{size[1]}\r\n\r\n".encode() + jpeg + b"\r\n")
+                await asyncio.sleep(every)
+        finally:
+            _log(f"screen: {device.get('name')} stopped watching after {n} frame{'' if n == 1 else 's'}")
 
     # -- the sub-application: the allow-list ----------------------------------------------------------------------------------------------
     def _build(self):
@@ -707,14 +968,24 @@ class Remote:
         async def ping():
             return Response(status_code=204)
 
+        @app.get("/remote/identity")
+        async def identity():
+            """Before pairing, no credential: the certificate this listener presents, which the phone checks against the code's check
+            digits before it sends the secret (docs/adr/0033). Through ngrok the phone sees ngrok's certificate, so it asks here."""
+            return {"fingerprint": self.fingerprint, "pairing": 2}
+
         @app.post("/remote/pair")
         async def pair(body: PairIn, request: Request):
             addr = self._addr(request)
             left = self._locked_for(addr)
             if left:
                 self._refuse(request, "locked", 429, f"too many wrong codes: try again in {int(left) + 1} s")
-            if not self._code_ok(body.code):
+            code = (body.code or "").strip()
+            if not self._code_ok(code):
                 self._pair_failed(addr)
+                self._code_wrong()
+                if len(code) == 8 and code.isdigit():  # a companion from before 2026-11-12 sends the code unverified: it may not pair
+                    self._refuse(request, "old_app", 401, "This companion app is too old to pair safely: update it, then use a new code.")
                 self._refuse(request, "wrong_code", 401, "wrong or expired code")
             self._pairing = None  # single use
             secret, now = secrets.token_urlsafe(32), time.time()
@@ -723,15 +994,40 @@ class Remote:
             did = db.insert("devices", token_hash=_sha(secret), name=name, platform=body.platform.strip()[:40], app_version=body.app_version.strip()[:40],
                             capabilities=caps, created_at=now, last_seen=now, last_address=addr)
             core.receipt(None, "remote.pair", "success", {"device": name, "platform": body.platform.strip()[:40], "route": "POST /remote/pair"})
+            core.emit("PAIRING_ENDED", {"why": "paired", "device": name}, persist=False)
             lan = lan_ips()
             return {"device_id": str(did), "secret": secret, "pc": self.pc(), "fingerprint": self.fingerprint,
-                    "addresses": {"lan": f"https://{lan[0]}:{self.port}" if lan else None, "public": self.public}, "capabilities": caps}
+                    "addresses": {"lan": f"https://{lan[0]}:{self.port}" if lan else None, "lans": [f"https://{ip}:{self.port}" for ip in lan],
+                                  "public": self.public}, "capabilities": caps}
 
         @app.get("/remote/hello")
         async def hello(request: Request):
             d = await dev(request)
             return {"ok": True, "pc": self.pc(), "state": core.state, "tasks_running": self._running(), "capabilities": d["capabilities"],
-                    "time": time.time()}
+                    "time": time.time(), "addresses": self._addresses()}
+
+        @app.get("/remote/models")
+        async def models(request: Request):
+            await dev(request)
+            reg = await core.models(wait=False)
+            shown = ("id", "provider", "provider_label", "name", "where", "available", "vision", "tools", "thinking", "for_chat", "detail", "selected")
+            return {"selected": reg.get("selected"), "previous": reg.get("previous"), "effective": reg.get("effective"),
+                    "effective_id": reg.get("effective_id"), "internet": reg.get("internet"),
+                    "models": [{k: row.get(k) for k in shown} for row in reg.get("models", [])]}
+
+        @app.post("/remote/models/select")
+        async def select_model(body: ModelSelectIn, request: Request):
+            d = await dev(request)
+            if not d["capabilities"]["control"]:
+                self._refuse(request, "control", 403, "this phone may not change the chat model")
+            choice = body.id.strip()[:200]
+            if not choice:
+                raise HTTPException(400, "Choose a model.")
+            result = await core.select_model(choice, by=f"phone:{d['name']}")
+            if not result.get("ok"):
+                raise HTTPException(409, result.get("text") or "The model wasn't changed.")
+            self._receipt(None, "remote.model", "selected", d, "POST /remote/models/select", model=choice)
+            return result
 
         @app.post("/remote/command")
         async def command(body: CommandIn, request: Request):
@@ -742,7 +1038,8 @@ class Remote:
             if not text:
                 raise HTTPException(400, "empty")
             if len(text) > TEXT_MAX:
-                raise HTTPException(413, f"longer than {TEXT_MAX} characters")
+                raise HTTPException(413, f"This message is {len(text):,} characters; Monday takes up to {TEXT_MAX:,} at once. Nothing was "
+                                         "sent: split it into parts, or put the long part in a file on the PC and name it.")
             client_id = (body.client_id or "").strip()[:64] or None
             try:
                 r = await core.command(text, source=f"phone:{d['name']}", client_id=client_id)
@@ -772,7 +1069,8 @@ class Remote:
         @app.get("/remote/tasks")
         async def tasks(request: Request, limit: int = 30):
             await dev(request)
-            return {"tasks": [self._task(t) for t in db.tasks(None, max(1, min(limit, 200)))]}
+            n = max(1, min(limit, 200))
+            return {"tasks": [self._task(t) for t in db.tasks(None, n + 20) if not self._test(t)][:n]}  # (+20: room for preflight's)
 
         def task_or_404(tid):
             t = core.task_view(tid)
@@ -820,6 +1118,35 @@ class Remote:
             await dev(request)
             return {"agents": self.agents()}
 
+        # the owner's MCP servers (docs/adr/0016): what they are, their state, their tools and where they run (always this PC: a phone
+        # starts nothing); switching one on or off needs the device's control. No command, address, header or secret ever goes to the phone.
+        @app.get("/remote/mcp")
+        async def mcp_list(request: Request):
+            await dev(request)
+            return {"summary": core.mcp.summary(), "servers": [mcp_view(v) for v in core.mcp.servers()]}
+
+        @app.get("/remote/mcp/{sid}")
+        async def mcp_one(sid: str, request: Request):
+            await dev(request)
+            try:
+                v = core.mcp.view(sid, full=True)
+            except KeyError:
+                raise HTTPException(404, "No such MCP server.")
+            return {**mcp_view(v), "tools": [{"name": t["name"], "description": (t.get("description") or "")[:300], "category": t["category_words"],
+                                              "usable": t["usable"]} for t in v.get("tools") or []],
+                    "resources": len(v.get("resources") or []), "prompts": [p.get("name") for p in v.get("prompts") or []]}
+
+        @app.post("/remote/mcp/{sid}/enabled")
+        async def mcp_enabled(sid: str, body: McpEnabledIn, request: Request):
+            d = await dev(request)
+            if not d["capabilities"]["control"]:
+                self._refuse(request, "control", 403, "this phone may not switch integrations")
+            if sid not in core.mcp.servers_cfg:
+                raise HTTPException(404, "No such MCP server.")
+            await core.mcp.set_enabled(sid, body.enabled)
+            self._receipt(None, "remote.mcp", "on" if body.enabled else "off", d, "POST /remote/mcp/{id}/enabled")
+            return mcp_view(core.mcp.view(sid))
+
         @app.post("/remote/rotate")
         async def rotate(request: Request):
             d = await dev(request)
@@ -833,6 +1160,48 @@ class Remote:
         async def forget(request: Request):
             d = await dev(request)
             self.revoke(d["id"], by=f"phone:{d['name']}")
+            return {"ok": True}
+
+        @app.get("/remote/screen")
+        async def screen(request: Request, w: int = SCREEN_W, q: int = SCREEN_Q, every: float = SCREEN_EVERY_S):
+            d = await dev(request)
+            if not d["capabilities"]["control"]:
+                self._refuse(request, "control", 403, "this phone may not watch the screen")
+            w, q, every = max(240, min(int(w), SCREEN_W_MAX)), max(30, min(int(q), 85)), max(SCREEN_EVERY_MIN_S, min(float(every), 5.0))
+            self._receipt(None, "remote.screen", "watching", d, "GET /remote/screen", width=w, every=every)
+            return StreamingResponse(self._screen(d, w, q, every), media_type=f"multipart/x-mixed-replace; boundary={SCREEN_BOUNDARY}",
+                                     headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+        @app.post("/remote/screen/input")
+        async def screen_input(body: ScreenInputIn, request: Request):
+            """The owner's own hands on the PC from the screen view (2026-11-13): a tap clicks there, a drag scrolls there. Like their
+            mouse, not an agent's step: no approval asked, but only for a device with `control`, never on the lock screen, its own rate,
+            and receipts with the counts. The point is a fraction of the picture, which is the whole virtual desktop (computer.grab)."""
+            d = await device_of(request, limit=False)
+            if not d["capabilities"]["control"]:
+                self._refuse(request, "control", 403, "this phone may not control the PC")
+            q, now = self._inputs.setdefault(d["id"], deque()), time.time()
+            while q and q[0] < now - INPUT_RATE[1]:
+                q.popleft()
+            if len(q) >= INPUT_RATE[0]:
+                self._refuse(request, "rate", 429, "too many taps and scrolls at once")
+            q.append(now)
+            if not (0.0 <= body.x <= 1.0 and 0.0 <= body.y <= 1.0):
+                raise HTTPException(400, "That point is outside the picture.")
+            from . import computer
+            if await asyncio.to_thread(computer.locked):
+                raise HTTPException(409, "The PC is locked: nothing can click on its lock screen.")
+            clicks = max(-40.0, min(40.0, body.dy * SCROLL_PER_HEIGHT)) if body.kind == "scroll" else 0.0
+            if body.kind == "scroll" and not clicks:
+                return {"ok": True, "done": "nothing to scroll"}
+            await asyncio.to_thread(computer.at_fraction, body.x, body.y, "left" if body.kind == "tap" else None, clicks)
+            log = self._input_log.setdefault(d["id"], {"since": 0.0, "counts": {}, "later": None})
+            log["device"] = d
+            log["counts"][body.kind] = log["counts"].get(body.kind, 0) + 1
+            if now - log["since"] >= INPUT_RECEIPT_S:
+                self._input_receipt(d["id"])  # a burst's first input shows at once...
+            elif log["later"] is None:  # ...what follows within INPUT_RECEIPT_S of it, in one receipt when that time is up
+                log["later"] = asyncio.get_running_loop().call_later(log["since"] + INPUT_RECEIPT_S - now, self._input_receipt, d["id"])
             return {"ok": True}
 
         @app.get("/remote/events")
@@ -886,6 +1255,7 @@ def _selfcheck():
 
         def __init__(self):
             self.db, self.bus, self.state, self.runs, self.watched, self.stops = db, Bus(), "IDLE", {}, [], []
+            self.chat_model, self.events = "auto", []
 
         name = "Monday"
 
@@ -893,6 +1263,7 @@ def _selfcheck():
             return asyncio.ensure_future(coro)
 
         def emit(self, type_, data=None, task_id=None, persist=True):
+            self.events.append((type_, data or {}))
             return self.bus.publish(type_, data or {}, task_id, persist)
 
         def receipt(self, task_id, tool, status, detail, started_at=None):
@@ -923,6 +1294,22 @@ def _selfcheck():
         def task_view(self, tid):
             return db.task(tid)
 
+        async def models(self, wait=False):
+            rows = [{"id": "auto", "provider": "monday", "provider_label": "Monday", "name": "Automatic", "where": "auto",
+                     "available": True, "detail": "Uses an available model", "selected": self.chat_model == "auto"},
+                    {"id": "qwen3:4b", "provider": "ollama", "provider_label": "Ollama", "name": "qwen3:4b", "where": "local",
+                     "available": True, "for_chat": True, "detail": "runs on this PC", "selected": self.chat_model == "qwen3:4b"}]
+            return {"selected": self.chat_model, "previous": None, "effective": "qwen3:4b", "effective_id": "qwen3:4b",
+                    "internet": "offline", "models": rows}
+
+        async def select_model(self, choice, by="owner"):
+            reg = await self.models(wait=False)
+            if choice not in {row["id"] for row in reg["models"]}:
+                return {"ok": False, "text": "Unknown model."}
+            previous, self.chat_model = self.chat_model, choice
+            self.emit("MODEL_CHANGED", {"chat_model": choice, "previous": previous, "label": choice, "remote": False, "by": by}, persist=False)
+            return {"ok": True, "chat_model": choice, "previous": previous, "text": "Selected."}
+
     core = Core()
     r = Remote(core, host="127.0.0.1", port=0)
     r.env = lambda name: {"NGROK_DOMAIN": "example.ngrok-free.dev"}.get(name)
@@ -937,35 +1324,59 @@ def _selfcheck():
     assert r.fingerprint == fp1 and len(fp1) == 64 and int(fp1, 16) and key.stat().st_mtime_ns == stamp, "the certificate is made once"
     assert cert.is_file() and key.is_file() and b"BEGIN PRIVATE KEY" in key.read_bytes()
 
-    # pairing: a good code once, wrong, reused, expired, the lockout
+    # pairing (docs/adr/0033): no code while the listener is off; the code = the secret + its check bound to this certificate
+    try:
+        r.start_pairing()
+        raise AssertionError("a code while Phone access is off")
+    except ValueError as e:
+        assert "off" in str(e)
+    r.on = True  # (the listener, as start() leaves it; this check drives the app in-process)
+    assert pair_check("482109", "AB" * 32) == pair_check("482109", "ab" * 32) == "144352", "the vector mobile/test/pairing_test.dart shares"
+    assert c.get("/remote/identity").json() == {"fingerprint": fp1, "pairing": 2}, "the certificate, before any credential"
     pairing = r.start_pairing()
-    code = pairing["code"]
-    assert len(code) == 8 and code.isdigit() and pairing["expires_at"] > time.time() and "lan" in pairing["addresses"]
-    assert c.post("/remote/pair", json={"code": "00000000", "name": "x"}).status_code == 401
+    full = pairing["code"]
+    code = full[:PAIR_SECRET_DIGITS]
+    assert len(full) == 12 and full.isdigit() and full[PAIR_SECRET_DIGITS:] == pair_check(code, fp1), "the check binds the code to the certificate"
+    assert pair_check(code, "cd" * 32) != full[PAIR_SECRET_DIGITS:] or pair_check(code, "ef" * 32) != full[PAIR_SECRET_DIGITS:], "another certificate, another check"
+    assert pairing["expires_at"] > time.time() and "lan" in pairing["addresses"]
+    old = c.post("/remote/pair", json={"code": "00000000", "name": "x"})
+    assert old.status_code == 401 and "too old" in old.json()["detail"], "an 8-digit code is a companion that pairs unverified"
+    assert c.post("/remote/pair", json={"code": full, "name": "x"}).status_code == 401, "the phone sends the secret alone, never the check"
     p = c.post("/remote/pair", json={"code": code, "name": "  Bhavy's  Pixel  ", "platform": "android", "app_version": "0.1.0"})
     assert p.status_code == 200, p.text
     p = p.json()
     assert p["device_id"] == "1" and len(p["secret"]) > 30 and p["fingerprint"] == fp1 and p["pc"]["name"] == socket.gethostname()
     assert p["pc"]["version"] == "test" and p["capabilities"] == {"approve": True, "control": True} and p["addresses"]["public"] is None
+    assert p["addresses"]["lans"] == [f"https://{ip}:{r.port}" for ip in lan_ips()] and (p["addresses"]["lan"] or "") == (p["addresses"]["lans"] or [""])[0]
     assert p["pc"]["id"] == r.pc()["id"] and db.setting("pc_id") == p["pc"]["id"], "the PC id is a setting made once"
     assert db.one("SELECT name, platform, capabilities FROM devices WHERE id=1") == {"name": "Bhavy's Pixel", "platform": "android", "capabilities": {"approve": True, "control": True}}
     secrets_seen += [code, p["secret"]]
     bearer1 = {"authorization": f"Bearer 1.{p['secret']}"}
     assert c.post("/remote/pair", json={"code": code, "name": "again"}).status_code == 401, "single use"
     r.start_pairing()
-    r._pairing = (r._pairing[0], time.time() - 1)
+    r._pairing[1] = time.time() - 1
     assert c.post("/remote/pair", json={"code": code, "name": "late"}).status_code == 401, "expired"
-    for _ in range(2):  # 3 wrong tries so far; the 5th locks the address
-        assert c.post("/remote/pair", json={"code": "1", "name": "x"}).status_code == 401
+    assert c.post("/remote/pair", json={"code": "1", "name": "x"}).status_code == 401  # the 5th wrong try a minute locks the address
     locked = c.post("/remote/pair", json={"code": "1", "name": "x"})
     assert locked.status_code == 429 and "try again" in locked.json()["detail"], locked.text
     r._pair_lock.clear()  # the lockout, lifted for the rest of the check
-    good = r.start_pairing()["code"]
+    r._pair_fails.clear()
+    # wrong codes from many addresses burn the live code (the per-address lockout alone would give each spoofed address 5)
+    burned, ends = r.start_pairing()["code"][:PAIR_SECRET_DIGITS], len(core.events)
+    for i in range(PAIR_CODE_TRIES):
+        r._pair_fails.clear()  # (as if each try came from an address of its own)
+        assert c.post("/remote/pair", json={"code": f"{(int(burned) + 1 + i) % 10 ** 6:06d}", "name": "x"}).status_code == 401
+    assert r._pairing is None and c.post("/remote/pair", json={"code": burned, "name": "x"}).status_code == 401, "burned: even the right secret"
+    assert [e for e in core.events[ends:] if e[0] == "PAIRING_ENDED"] == [("PAIRING_ENDED", {"why": "burned", "wrong_tries": PAIR_CODE_TRIES})]
+    assert db.one("SELECT status FROM receipts WHERE tool='remote.pair' ORDER BY id DESC LIMIT 1")["status"] == "burned"
+    r._pair_fails.clear()
+    good = r.start_pairing()["code"][:PAIR_SECRET_DIGITS]
     assert c.post("/remote/pair", json={"code": good, "name": "x"}).status_code == 200, "after the lockout a good code pairs"
+    assert core.events[-1] == ("PAIRING_ENDED", {"why": "paired", "device": "x"}), "the window hides the code once it is used"
     secrets_seen.append(good)
     pairing2 = r.start_pairing()
     secrets_seen.append(pairing2["code"])
-    p2 = c.post("/remote/pair", json={"code": pairing2["code"], "name": "Tablet", "platform": "ios"}).json()
+    p2 = c.post("/remote/pair", json={"code": pairing2["code"][:PAIR_SECRET_DIGITS], "name": "Tablet", "platform": "ios"}).json()
     secrets_seen.append(p2["secret"])
     bearer2 = {"authorization": f"Bearer {p2['device_id']}.{p2['secret']}"}
 
@@ -980,6 +1391,7 @@ def _selfcheck():
     h = h.json()
     assert h["ok"] is True and h["state"] == "IDLE" and h["tasks_running"] == 0 and h["capabilities"] == {"approve": True, "control": True}
     assert h["pc"]["name"] == socket.gethostname() and h["time"] > 0
+    assert h["addresses"] == {"lan": [f"https://{ip}:{r.port}" for ip in lan_ips()], "public": None}, "hello names the PC's addresses (adr/0031)"
     assert db.one("SELECT last_address FROM devices WHERE id=1")["last_address"] == "testclient"
     # the allow-list: nothing else answers
     for path in ("/", "/docs", "/openapi.json", "/api/settings", "/api/keys", "/api/shutdown", "/remote/settings", "/remote/keys",
@@ -988,6 +1400,19 @@ def _selfcheck():
         assert c.post(path, headers=bearer1).status_code in (404, 405), path
     assert c.get("/remote/hello", headers={"host": "192.168.1.9:8790", **bearer1}).status_code == 200, "the Host header isn't restricted"
     assert "text/html" not in c.get("/nothing").headers.get("content-type", "")
+
+    # model registry and selection: read requires pairing; changing a model requires this device's control capability
+    assert c.get("/remote/models").status_code == 401
+    mr = c.get("/remote/models", headers=bearer1)
+    assert mr.status_code == 200 and mr.json()["internet"] == "offline" and mr.json()["effective_id"] == "qwen3:4b"
+    assert mr.json()["models"][1]["id"] == "qwen3:4b" and "key" not in mr.text.lower()
+    changed = c.post("/remote/models/select", json={"id": "qwen3:4b"}, headers=bearer1)
+    assert changed.status_code == 200 and changed.json()["chat_model"] == "qwen3:4b"
+    event = r._frames({"id": 1, "type": "MODEL_CHANGED", "ts": time.time(), "data": {"chat_model": "qwen3:4b", "label": "Qwen", "api_key": "must-not-leak"}})
+    assert len(event) == 1 and "must-not-leak" not in event[0] and "qwen3:4b" in event[0]
+    r.set_capability(int(p2["device_id"]), "control", False)
+    assert c.post("/remote/models/select", json={"id": "auto"}, headers=bearer2).status_code == 403
+    r.set_capability(int(p2["device_id"]), "control", True)
 
     # the rate limit
     r._rate[1] = deque([time.time()] * RATE[0])
@@ -1005,11 +1430,14 @@ def _selfcheck():
     # messages: roles mapped, the rest skipped
     now = time.time()
     db.insert("tasks", id="TASK-1", title="Open Notepad", prompt="open notepad", agent="hermes", status="RUNNING", created_at=now, started_at=now,
+              current_action="Typing hello",
               steps=[{"index": 1, "total": 2, "tool": "computer", "action": "open", "label": "Open Notepad", "status": "done", "verified": True, "ms": 1500},
                      {"index": 2, "total": 2, "tool": "computer", "action": "type", "label": "Type", "status": "running"}])
     db.insert("tasks", id="TASK-2", title="Summarize", prompt="summarize the page", agent="claude_code", status="COMPLETED", created_at=now - 5,
               started_at=now - 4, finished_at=now - 1, result="Done: two lines", steps=[{"index": 1, "tool": "browser", "action": "read", "label": "Read", "status": "done"}])
     db.insert("tasks", id="TASK-3", title="Old", prompt="old", agent="codex", status="CANCELLED", created_at=now - 5000, finished_at=now - 4000)
+    db.insert("tasks", id="TASK-P", title="Ready", prompt="reply with the single word READY [preflight]", agent="hermes", status="COMPLETED",
+              source=TEST_SOURCE, created_at=now - 2, started_at=now - 2, finished_at=now - 1)  # preflight's: never on the phone
     db.insert("messages", role="monday", kind="text", text="Sure.", meta={"model": "llama3.2:1b", "reply_to": a["message_id"]}, created_at=now)
     db.insert("messages", role="monday", kind="task", text="", task_id="TASK-1", created_at=now)
     db.insert("messages", role="monday", kind="permission", text="May I?", permission_id=1, created_at=now)
@@ -1021,6 +1449,7 @@ def _selfcheck():
     got = [(m["role"], m["text"]) for m in ms["messages"]]
     assert got == [("user", "open notepad"), ("assistant", "Sure."), ("assistant", "Open Notepad"), ("system", "New chat")], got
     assert ms["messages"][1]["model"] == "llama3.2:1b" and ms["messages"][0]["model"] is None and ms["messages"][2]["task_id"] == "TASK-1"
+    assert ms["messages"][1]["reply_to"] == a["message_id"] and ms["messages"][0]["reply_to"] is None, "a reply names its prompt (adr/0023)"
     assert ms["messages"][0]["source"] == "phone:Bhavy's Pixel" and ms["messages"][0]["ts"] > 0 and ms["latest_id"] >= 8
     assert [m["id"] for m in c.get("/remote/messages?limit=1", headers=bearer1).json()["messages"]] == [ms["messages"][-1]["id"]], "the newest page"
     older = c.get(f"/remote/messages?before={ms['messages'][1]['id']}&limit=10", headers=bearer1).json()["messages"]
@@ -1032,6 +1461,7 @@ def _selfcheck():
     assert [t["id"] for t in ts] == ["TASK-1", "TASK-2", "TASK-3"] and [t["status"] for t in ts] == ["running", "done", "cancelled"]
     t1 = c.get("/remote/tasks/TASK-1", headers=bearer1).json()
     assert t1["progress"] == {"done": 1, "total": 2} and t1["started"] == now and t1["ended"] is None and t1["agent"] == "hermes"
+    assert t1["now"] == "Typing hello", "what Monday is doing now (adr/0023)"
     assert t1["steps"][0] == {"n": 1, "tool": "computer", "action": "open", "target": None, "status": "done", "verified": "true", "took": 1.5}
     assert t1["steps"][1]["status"] == "running" and t1["steps"][1]["verified"] is None and t1["steps"][1]["took"] is None
     t2 = c.get("/remote/tasks/TASK-2", headers=bearer1).json()
@@ -1052,6 +1482,8 @@ def _selfcheck():
     assert ag[0]["id"] == "TASK-1" and ag[0]["state"] == "waiting" and ag[0]["waiting"] is True and ag[0]["kind"] == "computer" and ag[0]["progress"] == {"done": 1, "total": 2}
     assert ag[1]["id"] == "TASK-2" and ag[1]["state"] == "done" and ag[1]["kind"] == "coder" and ag[1]["result"] == "Done: two lines"
     assert all(a["id"] != "TASK-3" for a in ag), "an old task isn't an agent row"
+    assert all(a["id"] != "TASK-P" for a in ag) and r._frames({"type": "TASK_COMPLETED", "data": {"task": db.task("TASK-P")}}) == [], \
+        "preflight's task is in no list, no agent row and no event the phone gets (2026-10-31)"
     r.set_capability(p2["device_id"], "approve", False)
     assert c.post(f"/remote/approvals/{pid}/allow", headers=bearer2).status_code == 403
     assert c.post(f"/remote/approvals/{pid}/always", headers=bearer1).status_code in (404, 422)
@@ -1088,6 +1520,17 @@ def _selfcheck():
     assert st["fingerprint"] == fp1 and st["lan"] == [] and st["public"] is None
 
     # events: replay, translation, the placeholder ids, the AGENTS snapshot, revocation closes the stream
+    planned = r._task({"id": "TASK-P", "title": "t", "status": "RUNNING", "agent": "deepseek_harness", "steps": [], "plan": [
+        {"index": 1, "total": 3, "label": "Read", "status": "done"}, {"index": 2, "total": 3, "label": "Edit", "status": "running"},
+        {"index": 3, "total": 3, "label": "Test", "status": "pending"}]})
+    assert planned["progress"] == {"done": 1, "total": 3} and [p["status"] for p in planned["plan"]] == ["done", "running", "pending"], planned
+    # 2026-11-12: Monday checking the work is "verifying", what a task made is listed (paths only), a prompt taken up is said by the PC
+    checking = r._task({"id": "TASK-V", "title": "t", "status": "VERIFYING", "files_changed": [{"path": "E:/p/a.py", "diff": "secret body"}, "E:/p/b.py"]})
+    assert checking["status"] == "verifying" and checking["files"] == ["E:/p/a.py", "E:/p/b.py"] and "secret body" not in json.dumps(checking)
+    routed = r._frames({"id": 9, "type": "ROUTED", "ts": 1, "data": {"route": {"message_id": 42, "intent": "RESEARCH", "request": "x" * 5000}}})
+    assert len(routed) == 1 and '"PROMPT_ROUTED"' in routed[0] and '"message_id": 42' in routed[0] and "xxxxx" not in routed[0], routed
+    assert r._frames({"id": 9, "type": "ROUTED", "ts": 1, "data": {"route": {"message_id": 42, "chatroom": "r1"}}}) == []
+
     async def stream_check():
         db.set_setting("remote_access", False)
         assert await r.start() is False and r.on is False and r.server is None, "off by default: nothing listens"
@@ -1125,6 +1568,10 @@ def _selfcheck():
         core.emit("DEVICE_REVOKED", {"device_id": "2"}, persist=False)  # another phone's: not this stream's
         await asyncio.sleep(0.1)
         assert not task.done()
+        core.emit("MCP_CHANGED", {"id": "fc", "state": "connected", "error": "bad key sk-123", "tools": 31}, persist=False)
+        r.set_capability(2, "approve", False)  # another phone's permissions: not this stream's
+        r.set_capability(1, "control", True)   # this phone's: CAPABILITIES at once
+        await asyncio.sleep(0.1)
         assert r.revoke(1, by="window") is True
         await asyncio.wait_for(task, 5)
         return b"".join(chunks).decode(), last_id, mid
@@ -1146,13 +1593,15 @@ def _selfcheck():
     assert evs[6][2]["data"]["replayed_to"] == last_id and evs[6][1] is None and evs[6][2]["data"]["tasks_running"] == 1
     live = evs[7:]
     want = ["MESSAGE_DELTA", "MESSAGE_DELTA", "MESSAGE_CREATED", "CORE_STATE", "TASK_PROGRESS", "AGENTS", "PERMISSION_EXPIRED", "TASK_PROGRESS",
-            "AGENTS", "DEVICE_REVOKED"]
+            "AGENTS", "MCP_CHANGED", "CAPABILITIES", "DEVICE_REVOKED"]
     assert [e[0] for e in live] == want, [e[0] for e in live]
     d1, d2, created = live[0][2]["data"], live[1][2]["data"], live[2][2]["data"]
     assert d1["message_id"] == d2["message_id"] < 0 and d1["message_id"] > -(2 ** 31) and d1["delta"] + d2["delta"] == "Hello" and d1["done"] is False
     assert created["replaces"] == d1["message_id"] and created["id"] == mid and created["role"] == "assistant" and created["model"] == "m"
     assert live[0][1] is None and live[2][1] and live[3][2]["data"] == {"state": "EXECUTING", "tasks_running": 1}
-    assert live[4][2]["data"]["id"] == "TASK-1" and live[6][2]["data"] == {"id": str(pid)} and live[9][2]["data"] == {"device_id": "1"}
+    assert live[4][2]["data"]["id"] == "TASK-1" and live[6][2]["data"] == {"id": str(pid)} and live[11][2]["data"] == {"device_id": "1"}
+    assert live[9][2]["data"] == {"id": "fc", "state": "connected", "tools": 31} and "sk-123" not in body, "MCP live, never an error's text"
+    assert live[10][2]["data"]["capabilities"]["control"] is True and "reply_to" in d1, "this phone's permissions live; a delta names its prompt"
     assert [x["id"] for x in live[5][2]["data"]["agents"]][:2] == ["TASK-1", "TASK-2"]
     assert live[8][2]["ts"] - live[5][2]["ts"] >= AGENTS_EVERY_S - 0.1, "the second snapshot waited its second"
     assert "NOT_FOR_PHONES" not in body and "token_hash" not in body
@@ -1178,24 +1627,221 @@ def _selfcheck():
         db.set_setting("remote_access", False)
     asyncio.run(listen_check())
 
+    # the token as ngrok's own page gives it: `export NGROK_AUTHTOKEN=…` in .env (2026-11-04, the owner's line; jev.read_env_file)
+    from . import jev
+    env_file = folder / "env-check"
+    env_file.write_text('export NGROK_AUTHTOKEN=abc_1\nNGROK_DOMAIN="x.ngrok-free.dev"\n# NOPE=1\nEMPTY=\n', encoding="utf-8")
+    assert jev.read_env_file(env_file) == {"NGROK_AUTHTOKEN": "abc_1", "NGROK_DOMAIN": "x.ngrok-free.dev"}, jev.read_env_file(env_file)
+    env_file.unlink()
+
+    # ngrok as it has to run (2026-11-04): the HTTPS upstream, the fixed address by --url, the token picked up without a restart, its words
+    argv = ngrok_argv("ngrok", 8790, "https://viewpoint-quote-bucket.ngrok-free.dev/")
+    assert argv[-1] == "https://127.0.0.1:8790" and "--url=https://viewpoint-quote-bucket.ngrok-free.dev" in argv and not any("--domain" in a for a in argv), argv
+    assert ngrok_argv("ngrok", 1)[-2:] == ["--log-format=json", "https://127.0.0.1:1"], "no fixed address: ngrok names one"
+    assert not any("tok" in a for a in argv), "the token never on the command line"
+    kept = r.public, r.tunnel
+    r._ngrok_line(json.dumps({"lvl": "info", "msg": "started tunnel", "name": "command_line", "url": "https://x.ngrok-free.dev"}), "tok")
+    assert r.public == "https://x.ngrok-free.dev" and r.tunnel[0] == "online" and "1 GB" in r.tunnel[1], (r.public, r.tunnel)
+    r._ngrok_line(json.dumps({"lvl": "eror", "err": "authentication failed: tok is bad"}), "tok")
+    assert "tok" not in r._ngrok_err and "[redacted]" in r._ngrok_err, r._ngrok_err
+    r.public, r.tunnel = kept
+    if os.environ.get("MONDAY_TUNNEL") != "0" and (NGROK_EXE.is_file() or shutil.which("ngrok")):
+        async def token_check():
+            keys, started = {}, []
+            real_env, real_loop, real_poll = r.env, r._tunnel_loop, globals()["TOKEN_POLL_S"]
+            r.env, r.on, r._tunnel_loop = keys.get, True, (lambda exe, token: asyncio.sleep(0, started.append(token)))
+            globals()["TOKEN_POLL_S"] = 0.02
+            try:
+                r._tunnel_start()
+                assert r._token_wait and not started and "NGROK_AUTHTOKEN" in r.tunnel[1] and "1 GB" in r.tunnel[1], r.tunnel
+                await asyncio.sleep(0.1)
+                assert not started, "no token: nothing starts"
+                keys["NGROK_AUTHTOKEN"] = "tok"
+                await asyncio.sleep(0.1)
+                assert started == ["tok"] and r._token_wait is None, "the token saved is all it takes"
+                r._tunnel_start()
+                keys.clear()
+                r._tunnel_start()
+                waiting = r._token_wait
+                await r._tunnel_stop()
+                assert waiting.cancelling() or waiting.cancelled() or waiting.done(), "stopping ends the wait"
+            finally:
+                r.on, r.env, r._tunnel_loop = False, real_env, real_loop
+                globals()["TOKEN_POLL_S"] = real_poll
+        asyncio.run(token_check())
+
+    # the owner's MCP servers (docs/adr/0016): state and tools to the phone, never a command, address, header or secret; on/off needs control
+    class Mcp:
+        servers_cfg = {"notes": {}}
+        on = True
+
+        def summary(self):
+            return {"servers": 1, "connected": int(self.on)}
+
+        def view(self, sid, full=False):
+            if sid != "notes":
+                raise KeyError(sid)
+            v = {"id": "notes", "name": "Notes", "transport": "stdio", "enabled": self.on, "state": "connected" if self.on else "disabled",
+                 "command": "C:\\tools\\notes-server.exe", "url": None, "env": {"NOTES_TOKEN": "«secret»"}, "runs_on": "this PC", "counts": {"tools": 1}}
+            return {**v, "tools": [{"name": "find_notes", "description": "Finds notes", "category_words": "Reads only", "usable": True}],
+                    "resources": [], "prompts": [{"name": "summary"}]} if full else v
+
+        def servers(self):
+            return [self.view("notes")]
+
+        async def set_enabled(self, sid, on):
+            self.on = on
+    core.mcp = Mcp()
+    r._pair_lock.clear()
+    r.on = True  # (start() and stop() above left it off)
+    code3 = r.start_pairing()["code"][:PAIR_SECRET_DIGITS]
+    p3 = c.post("/remote/pair", json={"code": code3, "name": "MCP phone"}).json()
+    secrets_seen += [code3, p3["secret"]]
+    bearer3 = {"authorization": f"Bearer {p3['device_id']}.{p3['secret']}"}
+    got = c.get("/remote/mcp", headers=bearer3).json()
+    assert got["servers"][0]["state"] == "connected" and got["servers"][0]["runs_on"] == "this PC", got
+    assert "notes-server" not in json.dumps(got) and "NOTES_TOKEN" not in json.dumps(got) and "command" not in got["servers"][0]
+    one = c.get("/remote/mcp/notes", headers=bearer3).json()
+    assert one["tools"] == [{"name": "find_notes", "description": "Finds notes", "category": "Reads only", "usable": True}] and one["prompts"] == ["summary"]
+    assert c.get("/remote/mcp/nope", headers=bearer3).status_code == 404
+    r.set_capability(p3["device_id"], "control", False)
+    assert c.post("/remote/mcp/notes/enabled", json={"enabled": False}, headers=bearer3).status_code == 403 and core.mcp.on, "no control: no switch"
+    r.set_capability(p3["device_id"], "control", True)
+    assert c.post("/remote/mcp/notes/enabled", json={"enabled": False}, headers=bearer3).json()["state"] == "disabled" and not core.mcp.on
+
+    # the screen (docs/adr/0031): JPEG frames of what the PC shows, to a phone with control only; one request, a frame per interval
+    from io import BytesIO
+    from PIL import Image
+    r.grab = lambda: Image.new("RGB", (1600, 900), (20, 120, 200))
+    r.set_capability(p3["device_id"], "control", False)
+    assert c.get("/remote/screen", headers=bearer3).status_code == 403, "no control: no screen"
+    r.set_capability(p3["device_id"], "control", True)
+    async def screen_check():
+        chunks, done = [], asyncio.Event()
+
+        async def receive():
+            await asyncio.Event().wait()
+
+        async def send(msg):
+            if msg["type"] == "http.response.start":
+                chunks.append(f"[{msg['status']}] " + dict((k.decode(), v.decode()) for k, v in msg["headers"]).get("content-type", ""))
+            elif msg["type"] == "http.response.body":
+                chunks.append(msg.get("body", b""))
+                if sum(1 for x in chunks if isinstance(x, bytes) and x.startswith(f"--{SCREEN_BOUNDARY}".encode())) >= 2:
+                    done.set()
+        scope = {"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "GET", "scheme": "https", "path": "/remote/screen",
+                 "raw_path": b"/remote/screen", "query_string": b"w=320&q=40&every=0.05", "root_path": "", "client": ("10.0.0.2", 4243),
+                 "server": ("10.0.0.1", 8790), "headers": [(b"authorization", bearer3["authorization"].encode())]}
+        task = asyncio.create_task(r.app(scope, receive, send))
+        await asyncio.wait_for(done.wait(), 10)
+        task.cancel()  # the phone hangs up
+        try:
+            await task
+        except (asyncio.CancelledError, Exception):
+            pass
+        return chunks
+    chunks = asyncio.run(screen_check())
+    assert chunks[0] == f"[200] multipart/x-mixed-replace; boundary={SCREEN_BOUNDARY}", chunks[0]
+    buf, frames = b"".join(x for x in chunks if isinstance(x, bytes)), []
+    while True:
+        end = buf.find(b"\r\n\r\n")
+        if end < 0:
+            break
+        head = buf[:end].decode()
+        n = int(head.split("Content-Length: ")[1].split("\r\n")[0])
+        if len(buf) < end + 4 + n + 2:
+            break
+        assert head.startswith(f"--{SCREEN_BOUNDARY}\r\nContent-Type: image/jpeg") and "X-Size: 320x180" in head, head
+        frames.append(buf[end + 4:end + 4 + n])
+        buf = buf[end + 4 + n + 2:]
+    assert len(frames) >= 2, len(frames)
+    with Image.open(BytesIO(frames[0])) as im:
+        assert im.format == "JPEG" and im.size == (320, 180) and im.getpixel((10, 10))[2] > 150, (im.format, im.size)
+    assert frames[1][:2] == b"\xff\xd8" and 1 < len(frames[1]) < 60000, len(frames[1])
+    r.grab = None
+
+    # the screen view's hands (2026-11-13): a tap clicks at that fraction of the desktop, a drag scrolls; control only; never on the lock
+    # screen; its own rate; one receipt per INPUT_RECEIPT_S with counts. A stand-in mouse: this check never clicks the PC it runs on
+    from . import computer as _computer
+    hands, real_hands, real_locked, lock = [], _computer.at_fraction, _computer.locked, [False]
+    _computer.at_fraction = lambda u, v, button=None, wheel_clicks=0.0: hands.append((round(u, 3), round(v, 3), button, round(wheel_clicks, 2)))
+    _computer.locked = lambda: lock[0]
+    try:
+        tap = lambda **b: c.post("/remote/screen/input", json=b, headers=bearer3)  # noqa: E731
+        before = db.one("SELECT MAX(id) AS m FROM receipts")["m"]
+        assert tap(kind="tap", x=0.25, y=0.5).json() == {"ok": True} and hands[-1] == (0.25, 0.5, "left", 0.0), hands
+        assert tap(kind="scroll", x=0.5, y=0.5, dy=0.2).status_code == 200 and hands[-1] == (0.5, 0.5, None, 3.0), "finger down a fifth: 3 notches up"
+        assert tap(kind="scroll", x=0.5, y=0.5, dy=-9).status_code == 200 and hands[-1][3] == -40.0, "one step is bounded"
+        assert tap(kind="scroll", x=0.5, y=0.5, dy=0).json()["done"] == "nothing to scroll" and len(hands) == 3
+        assert tap(kind="tap", x=1.2, y=0.5).status_code == 400 and tap(kind="drag", x=0.5, y=0.5).status_code == 422
+        lock[0] = True
+        assert tap(kind="tap", x=0.5, y=0.5).status_code == 409 and len(hands) == 3, "never on the lock screen"
+        lock[0] = False
+        r.set_capability(p3["device_id"], "control", False)
+        assert tap(kind="tap", x=0.5, y=0.5).status_code == 403 and len(hands) == 3, "no control: no hands"
+        r.set_capability(p3["device_id"], "control", True)
+        assert c.post("/remote/screen/input", json={"kind": "tap", "x": 0.5, "y": 0.5}).status_code == 401, "a credential first"
+        r._inputs[int(p3["device_id"])] = deque([time.time()] * INPUT_RATE[0])
+        assert tap(kind="tap", x=0.5, y=0.5).status_code == 429 and len(hands) == 3, "its own rate"
+        r._inputs.clear()
+        got = db.all("SELECT tool, detail FROM receipts WHERE id > ? AND tool='remote.input'", before)
+        assert len(got) == 1 and got[0]["detail"]["counts"] == {"tap": 1} and got[0]["detail"]["device"] == "MCP phone", \
+            ("a burst's first input shows at once, the rest wait for the window (2026-11-13: 37 receipts for one scroll)", got)
+        r._input_receipt(int(p3["device_id"]))  # the window's end: a timer on the running Core's loop (none outlives a TestClient call)
+        got = db.all("SELECT tool, detail FROM receipts WHERE id > ? AND tool='remote.input'", before)
+        assert len(got) == 2 and got[1]["detail"]["counts"] == {"scroll": 2}, ("the rest of the burst in one receipt", got)
+    finally:
+        _computer.at_fraction, _computer.locked = real_hands, real_locked
+
     # receipts: names and routes, never a secret or a code
     rows = db.all("SELECT tool, status, detail FROM receipts ORDER BY id")
     tools = {x["tool"] for x in rows}
-    assert {"remote.pair", "remote.command", "remote.stop", "remote.decide", "remote.rotate", "remote.revoke", "remote.refused", "remote.capability"} <= tools, tools
+    assert {"remote.pair", "remote.command", "remote.stop", "remote.decide", "remote.rotate", "remote.revoke", "remote.refused", "remote.capability",
+            "remote.screen"} <= tools, tools
     dump = json.dumps(rows)
     assert all(s not in dump for s in secrets_seen), "a secret or a code in a receipt"
-    assert all(s not in json.dumps(db.all("SELECT * FROM devices")) for s in secrets_seen), "a secret stored in clear"
+    words = json.dumps([{k: v for k, v in d.items() if isinstance(v, str)} for d in db.all("SELECT * FROM devices")])  # (a 6-digit secret can sit in a float)
+    assert all(s not in words for s in secrets_seen), "a secret stored in clear"
     stop_r = next(x for x in rows if x["tool"] == "remote.stop")
     assert stop_r["detail"]["device"] == "Bhavy's Pixel" and stop_r["detail"]["route"].startswith("POST /remote/tasks")
     refused = [x for x in rows if x["tool"] == "remote.refused"]
     assert refused and refused[0]["detail"]["counts"] and refused[0]["detail"]["address"] == "testclient"
     assert sum(x["status"] == "duplicate" for x in rows if x["tool"] == "remote.command") == 1
 
+    # Windows Firewall (2026-10-31): the owner's Core had two Block rules on Private and none on Public, on a Public Wi-Fi
+    tcp_block, udp_block = {"action": 0, "profiles": 2, "protocol": 6, "ports": "*"}, {"action": 0, "profiles": 2, "protocol": 17, "ports": "*"}
+    out = firewall_words([tcp_block, udp_block], 4)
+    assert out.startswith("Windows Firewall keeps your phone out: nothing lets Monday in on Public networks, and this network is Public "
+                          "(a rule also blocks it on Private networks).") and "each “Monday” rule" in out, out
+    assert firewall_words([tcp_block], 2).startswith("Windows Firewall keeps your phone out: a rule blocks Monday on Private networks")
+    allow = {"action": 1, "profiles": 6, "protocol": 6, "ports": "*"}
+    assert firewall_words([allow], 4) == "" and firewall_words([allow, tcp_block], 4) == "", "allowed where it is now: nothing to say"
+    assert firewall_words([allow, tcp_block], 2) != "", "a block wins over an allow"
+    assert firewall_words([], 4, enabled=lambda bit: False) == "" and firewall_words([], 4, default_block=lambda bit: False) == ""
+    assert "New Rule → Program: x.exe" in firewall_words([{**allow, "ports": "8000"}], 4, exe="x.exe"), "another port's rule doesn't count"
+    assert firewall_words([{**allow, "protocol": 17}], 4) != "", "a UDP rule doesn't let a TCP phone in"
+    assert isinstance(firewall(), str), "the real firewall reads as words or nothing"
+
+    # from anywhere (docs/adr/0031): a Tailscale address among the PC's own is the way in; without one, the easy way is named
+    assert order_ips(["192.168.1.9", "172.20.0.1", "100.101.102.103", "10.0.0.5"]) == ["192.168.1.9", "100.101.102.103", "172.20.0.1", "10.0.0.5"]
+    assert order_ips(["100.64.0.9"]) == ["100.64.0.9"] and order_ips([]) == []
+    assert all(not ipaddress.ip_address(ip).is_loopback for ip in lan_ips())
+    real_lan_ips, r.env = lan_ips, (lambda name: None)
+    globals()["lan_ips"] = lambda: ["192.168.1.9", "100.101.102.103"]
+    try:
+        state, why = r._tunnel_plan()
+        assert state == "online" and "https://100.101.102.103:" in why and "Tailscale" in why, (state, why)
+        globals()["lan_ips"] = lambda: ["192.168.1.9"]
+        state, why = r._tunnel_plan()
+        assert state == "not_configured" and "Tailscale" in why and "NGROK_AUTHTOKEN" in why and ".env" in why, (state, why)
+    finally:
+        globals()["lan_ips"] = real_lan_ips
+
     db.c.close()
     if not os.environ.get("MONDAY_DB"):
         shutil.rmtree(folder, ignore_errors=True)  # the temp folder (its database, certificate and key) goes with the check
-    print("remote self-check: OK (14 parts: certificate, pairing, lockout, auth, allow-list, rate limit, command, messages, tasks, approvals, "
-          "rotation, revocation, events, listener; receipts without secrets)")
+    print("remote self-check: OK (16 parts: certificate, pairing, lockout, auth, allow-list, rate limit, model registry/selection, command, messages, tasks, approvals, "
+          "rotation, revocation, events, listener, the screen; receipts without secrets)")
 
 
 if __name__ == "__main__":

@@ -1,5 +1,6 @@
-// The paired app: a status line that always says whether the PC is reachable, the pending approvals above everything, and four
-// pages: Chat, Tasks, Agents, Settings.
+// The paired app: a status line that always says whether the PC is reachable, the pending approvals above everything, and five
+// pages: Chat, Prompts (2026-11-01, docs/adr/0023), Tasks, Agents, Settings. The PC's screen (docs/adr/0031): a button in the bar,
+// and a small live window over the pages while a task runs (✕ hides it until the next task).
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
@@ -8,6 +9,8 @@ import '../theme.dart';
 import 'agents_page.dart';
 import 'approvals.dart';
 import 'chat_page.dart';
+import 'prompts_page.dart';
+import 'screen_page.dart';
 import 'settings_page.dart';
 import 'tasks_page.dart';
 
@@ -19,11 +22,15 @@ class Shell extends StatefulWidget {
 
 class _ShellState extends State<Shell> {
   int _page = 0;
+  Set<String>? _pipHiddenFor; // the live tasks when ✕ hid the screen window; a task not among them shows it again
 
   @override
   Widget build(BuildContext context) {
     final s = context.watch<Session>();
-    final pages = const [ChatPage(), TasksPage(), AgentsPage(), SettingsPage()];
+    final pages = const [ChatPage(), PromptsPage(), TasksPage(), AgentsPage(), SettingsPage()];
+    final live = s.liveTasks.map((t) => t.id).toSet();
+    final hidden = _pipHiddenFor;
+    final pip = s.online && live.isNotEmpty && !(hidden != null && live.every(hidden.contains));
     return Scaffold(
       appBar: AppBar(
         title: Row(
@@ -34,16 +41,27 @@ class _ShellState extends State<Shell> {
           ],
         ),
         actions: [
+          if (s.online)
+            IconButton(
+              tooltip: "The PC's screen",
+              onPressed: () => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => const ScreenPage())),
+              icon: const Icon(Icons.desktop_windows_outlined),
+            ),
           if (s.state != Connection.connected && s.state != Connection.authRequired)
             IconButton(tooltip: 'Retry now', onPressed: s.retryNow, icon: const Icon(Icons.refresh)),
         ],
         bottom: PreferredSize(preferredSize: const Size.fromHeight(1), child: Container(height: 1, color: Tokens.panelEdge)),
       ),
-      body: Column(
+      body: Stack(
         children: [
-          ConnectionBanner(session: s),
-          if (s.approvals.isNotEmpty) ApprovalBanner(session: s),
-          Expanded(child: IndexedStack(index: _page, children: pages)),
+          Column(
+            children: [
+              ConnectionBanner(session: s),
+              if (s.approvals.isNotEmpty) ApprovalBanner(session: s),
+              Expanded(child: IndexedStack(index: _page, children: pages)),
+            ],
+          ),
+          if (pip) Positioned.fill(child: ScreenPip(onHide: () => setState(() => _pipHiddenFor = live))),
         ],
       ),
       bottomNavigationBar: NavigationBar(
@@ -51,6 +69,7 @@ class _ShellState extends State<Shell> {
         onDestinationSelected: (i) => setState(() => _page = i),
         destinations: [
           const NavigationDestination(icon: Icon(Icons.chat_bubble_outline), selectedIcon: Icon(Icons.chat_bubble), label: 'Chat'),
+          const NavigationDestination(icon: Icon(Icons.history), label: 'Prompts'), // (docs/adr/0023)
           NavigationDestination(
             icon: Badge.count(count: s.liveTasks.length, isLabelVisible: s.liveTasks.isNotEmpty, child: const Icon(Icons.task_alt_outlined)),
             selectedIcon: const Icon(Icons.task_alt),

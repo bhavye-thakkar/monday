@@ -18,13 +18,45 @@ import sys
 # voice"), never as a fallback. voice_* is the voice chosen there; choices remembers the pick in each provider so switching back restores it.
 DEFAULT = {"tts_provider": "custom", "voice_provider": "custom", "voice_id": "owner", "voice_name": "Your voice", "language": None,
            "speed": 1.0, "pitch": 1.0, "enabled": True, "patience": "normal", "follow_up": True, "filming": False, "choices": {},
-           "interaction_mode": "pure_agent", "wake": True, "wake_sure": 0.80}
-# wake: the open microphone acts only on what starts with "okay Monday" (router.wake_rest; the owner, 2026-10-19: "then and then only it'll
-# work"); "okay Monday" alone and the next sentence counts too (monday.WAKE_S). Push-to-talk and typing never need it.
+           "interaction_mode": "pure_agent", "wake": True, "wake_sure": 0.80, "only_me": True}
+# wake: the open microphone acts only on what starts with the assistant's name or "Buddy" (router.wake_rest); either name alone opens the
+# next sentence too (monday.WAKE_S). Push-to-talk and typing never need it.
 # wake_sure (2026-10-27): the bare name's sensitivity, 0-1. "Monday, …" alone (not "okay Monday") opens the ear with the sentence marked
 # (hear.py `named`), and Jev is asked whether that sentence is said to Monday (Monday._gesture_doubt): it goes through when Jev is at least
 # this sure. Lower lets more of the room in; higher asks for a clearer "to me". POST /api/voice/settings sets it (Monday.set_voice).
 WAKE_SURE_MIN, WAKE_SURE_MAX = 0.0, 1.0
+# only_me (2026-11-07): once the owner has taught Monday their voice (setting my_voiceprint), the open microphone's wake phrase counts only in that voice (hear.Engine.same_voice).
+WAKE_ALIASES = ("Buddy",)
+
+
+def wake_names(name="Monday"):
+    """The configured assistant name and its built-in spoken aliases, with duplicates removed."""
+    out, seen = [], set()
+    for value in (name or "Monday", *WAKE_ALIASES):
+        value = re.sub(r"\s+", " ", str(value)).strip()
+        if value and value.casefold() not in seen:
+            out.append(value)
+            seen.add(value.casefold())
+    return tuple(out)
+
+
+def wake_name_pattern(name="Monday"):
+    """A regex alternation for the configured assistant name and spoken aliases."""
+    return "(?:" + "|".join(re.escape(n).replace(r"\ ", r"\s+") for n in wake_names(name)) + ")"
+
+
+def wake_phrases(name="Monday"):
+    """Human-readable microphone wake phrases for status and settings."""
+    return " or ".join(f"“{n}, …” or “okay {n}”" for n in wake_names(name))
+
+
+# Three modes of one audio path (docs/adr/0032), none of which can start another: "voice" (the ear reads sentences, Monday answers by to_say's rules), "mom" (the room is recorded: the
+# ear stands down, its words are never commands, nothing is spoken), "silent" (pure agent or debug: it acts, and speaks only to answer what was asked out loud).
+
+
+def mode_now(interaction_mode, meeting_on):
+    """Which of the three the owner's settings and a running MOM make it."""
+    return "mom" if meeting_on else ("voice" if interaction_mode == "assistant" else "silent")
 # How Monday meets the owner (their brief, 2026-10-06: "pure agentic computer use"). pure_agent: it acts and says nothing, the HUD is
 # one strip and the computer changing is the reply; debug: the whole HUD (Jev's decisions, the tool chain, the strip), still silent;
 # assistant: spoken replies, as before. The HUD reads it; the server never speaks.
@@ -231,6 +263,7 @@ if __name__ == "__main__":  # python -m core.voice
     assert adjust({}, "follow_up_off")["follow_up"] is False and adjust({"follow_up": False}, "follow_up_on")["follow_up"] is True
     assert DEFAULT["filming"] is False and adjust({}, "filming_on")["filming"] is True and adjust({"filming": True}, "filming_off")["filming"] is False
     assert DEFAULT["wake"] is True, "the open microphone waits for “okay Monday” unless the owner turns that off"
+    assert mode_now("assistant", False) == "voice" and mode_now("pure_agent", False) == mode_now("debug", False) == "silent" and mode_now("assistant", True) == "mom", "a MOM wins"
     assert WAKE_SURE_MIN <= DEFAULT["wake_sure"] <= WAKE_SURE_MAX and DEFAULT["wake_sure"] == 0.80, \
         "the bare name's sentence goes through when Jev is this sure it is said to Monday (jev.ADDRESSED_ROOM's 0.80 until 2026-10-27)"
     assert DEFAULT["interaction_mode"] == "pure_agent" and set(_MODE_OPS.values()) == set(MODES), "silent by default: the computer is the reply"

@@ -2,11 +2,17 @@
 // a missing progress is null, not 0 %, and a missing state is the empty word.
 
 String _s(Object? v) => v == null ? '' : v.toString();
-int? _i(Object? v) => v is int ? v : (v is num ? v.toInt() : int.tryParse(_s(v)));
+int? _i(Object? v) =>
+    v is int ? v : (v is num ? v.toInt() : int.tryParse(_s(v)));
 double? _d(Object? v) => v is num ? v.toDouble() : double.tryParse(_s(v));
 bool _b(Object? v) => v == true || v == 1 || v == 'true';
-Map<String, dynamic> _m(Object? v) => v is Map ? Map<String, dynamic>.from(v) : <String, dynamic>{};
-List<Map<String, dynamic>> _ml(Object? v) => v is List ? v.map(_m).toList() : const [];
+Map<String, dynamic> _m(Object? v) =>
+    v is Map ? Map<String, dynamic>.from(v) : <String, dynamic>{};
+List<Map<String, dynamic>> _ml(Object? v) =>
+    v is List ? v.map(_m).toList() : const [];
+List<String> _sl(Object? v) => v is List
+    ? v.map(_s).where((x) => x.isNotEmpty).toList()
+    : (v is String && v.isNotEmpty ? [v] : const []);
 
 class PcInfo {
   final String id;
@@ -20,11 +26,15 @@ class PcInfo {
 /// What `GET /remote/hello` says: reachability, Core's state word, how many tasks run, what this device may do.
 class Hello {
   final PcInfo pc;
-  final String state; // Core's own state word: IDLE, PLANNING, THINKING, EXECUTING, WAITING_FOR_PERMISSION
+  final String
+      state; // Core's own state word: IDLE, PLANNING, THINKING, EXECUTING, WAITING_FOR_PERMISSION
   final int tasksRunning;
   final bool canApprove;
   final bool canControl;
   final double serverTime;
+  final List<String>
+      lanUrls; // where the PC answers now, its own addresses (docs/adr/0031); an older PC names none
+  final String? publicUrl; // the tunnel's, when one is up
   const Hello({
     required this.pc,
     required this.state,
@@ -32,9 +42,12 @@ class Hello {
     required this.canApprove,
     required this.canControl,
     required this.serverTime,
+    this.lanUrls = const [],
+    this.publicUrl,
   });
   factory Hello.fromJson(Map<String, dynamic> j) {
     final caps = _m(j['capabilities']);
+    final a = _m(j['addresses']);
     return Hello(
       pc: PcInfo.fromJson(_m(j['pc'])),
       state: _s(j['state']),
@@ -42,6 +55,8 @@ class Hello {
       canApprove: _b(caps['approve']),
       canControl: _b(caps['control']),
       serverTime: _d(j['time']) ?? 0,
+      lanUrls: _sl(a['lan']),
+      publicUrl: a['public'] == null ? null : _s(a['public']),
     );
   }
 }
@@ -54,7 +69,10 @@ class Message {
   final String? taskId;
   final String source; // window, phone:<name>, voice…
   final String? model;
+  final int?
+      replyTo; // the prompt this row answers, as the PC linked them (docs/adr/0023)
   bool streaming;
+  String intent; // a prompt the PC took up: what it read it as (CHAT, RESEARCH, TOOL…); '' until the PC says (PROMPT_ROUTED)
   Message({
     required this.id,
     required this.role,
@@ -63,7 +81,9 @@ class Message {
     this.taskId,
     this.source = '',
     this.model,
+    this.replyTo,
     this.streaming = false,
+    this.intent = '',
   });
   factory Message.fromJson(Map<String, dynamic> j) => Message(
         id: _i(j['id']) ?? 0,
@@ -73,6 +93,8 @@ class Message {
         taskId: j['task_id'] == null ? null : _s(j['task_id']),
         source: _s(j['source']),
         model: j['model'] == null ? null : _s(j['model']),
+        replyTo: _i(j['reply_to']),
+        intent: j['intent'] == null ? '' : _s(j['intent']),
       );
 }
 
@@ -107,7 +129,7 @@ class Step {
 class Task {
   final String id;
   final String prompt;
-  String status; // queued | running | waiting | done | failed | cancelled
+  String status; // queued | running | waiting | verifying | done | failed | cancelled | interrupted
   final String agent;
   final double? started;
   double? ended;
@@ -117,6 +139,9 @@ class Task {
   int? progressDone; // only when the PC counted real steps
   int? progressTotal;
   final String source;
+  final String
+      now; // what Monday is doing right now, as the PC said it ('' when it didn't)
+  final List<String> files; // what the task made or changed on the PC: paths only, never contents
   Task({
     required this.id,
     required this.prompt,
@@ -130,6 +155,8 @@ class Task {
     this.progressDone,
     this.progressTotal,
     this.source = '',
+    this.now = '',
+    this.files = const [],
   });
   factory Task.fromJson(Map<String, dynamic> j) {
     final p = _m(j['progress']);
@@ -146,9 +173,15 @@ class Task {
       progressDone: _i(p['done']),
       progressTotal: _i(p['total']),
       source: _s(j['source']),
+      now: _s(j['now']),
+      files: _sl(j['files']),
     );
   }
-  bool get live => status == 'queued' || status == 'running' || status == 'waiting';
+  bool get live =>
+      status == 'queued' ||
+      status == 'running' ||
+      status == 'waiting' ||
+      status == 'verifying'; // (the PC checks the screen or the tests before it says done)
 }
 
 /// A permission request waiting for the owner (router.permit asked): one decision, allow or deny, nothing in between.
@@ -159,7 +192,13 @@ class Approval {
   final String risk;
   final double askedAt;
   final String? agent;
-  const Approval({required this.id, this.taskId, required this.what, required this.risk, required this.askedAt, this.agent});
+  const Approval(
+      {required this.id,
+      this.taskId,
+      required this.what,
+      required this.risk,
+      required this.askedAt,
+      this.agent});
   factory Approval.fromJson(Map<String, dynamic> j) => Approval(
         id: _s(j['id']),
         taskId: j['task_id'] == null ? null : _s(j['task_id']),
@@ -224,13 +263,110 @@ class RemoteEvent {
   final double ts;
   final String? taskId;
   final Map<String, dynamic> data;
-  const RemoteEvent({this.id, required this.type, required this.ts, this.taskId, required this.data});
+  const RemoteEvent(
+      {this.id,
+      required this.type,
+      required this.ts,
+      this.taskId,
+      required this.data});
   factory RemoteEvent.fromJson(Map<String, dynamic> j) => RemoteEvent(
         id: _i(j['id']),
         type: _s(j['type']),
         ts: _d(j['ts']) ?? 0,
         taskId: j['task_id'] == null ? null : _s(j['task_id']),
         data: _m(j['data']),
+      );
+}
+
+/// A chat model reported by Monday Core's live registry (`GET /remote/models`).
+class ChatModel {
+  final String id;
+  final String provider;
+  final String providerLabel;
+  final String name;
+  final String where;
+  final bool available;
+  final bool? vision;
+  final bool? tools;
+  final bool? thinking;
+  final bool forChat;
+  final String detail;
+  final bool selected;
+  const ChatModel({
+    required this.id,
+    required this.provider,
+    required this.providerLabel,
+    required this.name,
+    required this.where,
+    required this.available,
+    required this.forChat,
+    required this.detail,
+    required this.selected,
+    this.vision,
+    this.tools,
+    this.thinking,
+  });
+  factory ChatModel.fromJson(Map<String, dynamic> j) => ChatModel(
+        id: _s(j['id']),
+        provider: _s(j['provider']),
+        providerLabel: _s(j['provider_label']),
+        name: _s(j['name']),
+        where: _s(j['where']),
+        available: _b(j['available']),
+        vision: j['vision'] == null ? null : _b(j['vision']),
+        tools: j['tools'] == null ? null : _b(j['tools']),
+        thinking: j['thinking'] == null ? null : _b(j['thinking']),
+        forChat: j['for_chat'] == null || _b(j['for_chat']),
+        detail: _s(j['detail']),
+        selected: _b(j['selected']),
+      );
+}
+
+/// The selected preference and what Core will actually try first, including local offline fallback.
+class ModelRegistry {
+  final String selected;
+  final String? previous;
+  final String? effective;
+  final String? effectiveId;
+  final String internet;
+  final List<ChatModel> models;
+  const ModelRegistry(
+      {required this.selected,
+      this.previous,
+      this.effective,
+      this.effectiveId,
+      required this.internet,
+      required this.models});
+  factory ModelRegistry.fromJson(Map<String, dynamic> j) => ModelRegistry(
+        selected: _s(j['selected']),
+        previous: j['previous'] == null ? null : _s(j['previous']),
+        effective: j['effective'] == null ? null : _s(j['effective']),
+        effectiveId: j['effective_id'] == null ? null : _s(j['effective_id']),
+        internet: _s(j['internet']),
+        models: _ml(j['models']).map(ChatModel.fromJson).toList(),
+      );
+  ModelRegistry withSelection(String id) => ModelRegistry(
+        selected: id,
+        previous: selected,
+        effective: effective,
+        effectiveId: effectiveId,
+        internet: internet,
+        models: models
+            .map((m) => ChatModel(
+                  id: m.id,
+                  provider: m.provider,
+                  providerLabel: m.providerLabel,
+                  name: m.name,
+                  where: m.where,
+                  available: m.available,
+                  vision: m.vision,
+                  tools: m.tools,
+                  thinking: m.thinking,
+                  forChat: m.forChat,
+                  detail: m.detail,
+                  selected: m.id == id,
+                ))
+            .toList(),
       );
 }
 
@@ -241,6 +377,7 @@ class Pairing {
   final PcInfo pc;
   final String fingerprint; // SHA-256 of the PC's self-signed certificate, hex
   final String? lanUrl;
+  final List<String> lanUrls; // every LAN address the PC has (docs/adr/0031)
   final String? publicUrl;
   const Pairing({
     required this.deviceId,
@@ -248,6 +385,7 @@ class Pairing {
     required this.pc,
     required this.fingerprint,
     this.lanUrl,
+    this.lanUrls = const [],
     this.publicUrl,
   });
   factory Pairing.fromJson(Map<String, dynamic> j) {
@@ -258,7 +396,114 @@ class Pairing {
       pc: PcInfo.fromJson(_m(j['pc'])),
       fingerprint: _s(j['fingerprint']).toLowerCase().replaceAll(':', ''),
       lanUrl: a['lan'] == null ? null : _s(a['lan']),
+      lanUrls: _sl(a['lans']),
       publicUrl: a['public'] == null ? null : _s(a['public']),
     );
   }
+
+  /// The same pairing with the certificate the phone checked against the code (docs/adr/0033) as the one it pins.
+  Pairing pinned(String fp) => Pairing(
+      deviceId: deviceId, secret: secret, pc: pc, fingerprint: fp, lanUrl: lanUrl, lanUrls: lanUrls, publicUrl: publicUrl);
+}
+
+/// The PC's MCP servers (`GET /remote/mcp`, docs/adr/0016): counts as the PC's hub reported them.
+class McpSummary {
+  final int servers;
+  final int enabled;
+  final int connected;
+  final int tools;
+  final int attention;
+  const McpSummary(
+      {required this.servers,
+      required this.enabled,
+      required this.connected,
+      required this.tools,
+      required this.attention});
+  factory McpSummary.fromJson(Map<String, dynamic> j) => McpSummary(
+        servers: _i(j['servers']) ?? 0,
+        enabled: _i(j['enabled']) ?? 0,
+        connected: _i(j['connected']) ?? 0,
+        tools: _i(j['tools']) ?? 0,
+        attention:
+            (j['attention'] is List) ? (j['attention'] as List).length : 0,
+      );
+}
+
+/// One server: its state, what it offers, where it runs. Never its command, address, headers or secrets (the PC doesn't send them).
+class McpServer {
+  final String id;
+  final String name;
+  final String description;
+  final String transport;
+  final bool enabled;
+  final String
+      state; // connected | connecting | disabled | disconnected | auth_required | invalid | error
+  final String? error;
+  final String runsOn;
+  final int tools;
+  final int usable;
+  const McpServer({
+    required this.id,
+    required this.name,
+    required this.description,
+    required this.transport,
+    required this.enabled,
+    required this.state,
+    this.error,
+    required this.runsOn,
+    required this.tools,
+    required this.usable,
+  });
+  factory McpServer.fromJson(Map<String, dynamic> j) {
+    final c = _m(j['counts']);
+    return McpServer(
+      id: _s(j['id']),
+      name: _s(j['name']),
+      description: _s(j['description']),
+      transport: _s(j['transport']),
+      enabled: _b(j['enabled']),
+      state: _s(j['state']),
+      error: j['error'] == null ? null : _s(j['error']),
+      runsOn: _s(j['runs_on']).isEmpty ? 'the PC' : _s(j['runs_on']),
+      tools: _i(c['tools']) ?? 0,
+      usable: _i(c['usable']) ?? 0,
+    );
+  }
+}
+
+class McpTool {
+  final String name;
+  final String description;
+  final String category; // in the owner's words: "Reads only", "Changes data"…
+  final bool usable;
+  const McpTool(
+      {required this.name,
+      required this.description,
+      required this.category,
+      required this.usable});
+  factory McpTool.fromJson(Map<String, dynamic> j) => McpTool(
+      name: _s(j['name']),
+      description: _s(j['description']),
+      category: _s(j['category']),
+      usable: _b(j['usable']));
+}
+
+class McpServerDetail {
+  final McpServer server;
+  final List<McpTool> tools;
+  final int resources;
+  final List<String> prompts;
+  const McpServerDetail(
+      {required this.server,
+      required this.tools,
+      required this.resources,
+      required this.prompts});
+  factory McpServerDetail.fromJson(Map<String, dynamic> j) => McpServerDetail(
+        server: McpServer.fromJson(j),
+        tools: _ml(j['tools']).map(McpTool.fromJson).toList(),
+        resources: _i(j['resources']) ?? 0,
+        prompts: (j['prompts'] is List)
+            ? (j['prompts'] as List).map(_s).toList()
+            : const [],
+      );
 }

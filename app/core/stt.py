@@ -22,6 +22,8 @@ import os
 import sys
 import time
 
+from . import voice as voices
+
 if sys.platform == "win32":
     import winreg
 else:  # macOS / Linux (2026-10-19): no Windows dictation there; Core still imports this module, and every reader says "unknown"
@@ -471,6 +473,8 @@ class Local:
         self.model, self.failed = None, None   # the model that loaded; (monotonic time, words) of the last failed start
         self.mic_lost = None              # (epoch time, words) of a lasting microphone refusal the ear is retrying by itself (2026-10-27)
         self.on_microphone = lambda: None  # Core's hook (Monday): the ear got the microphone back, the window may listen again
+        self.on_barge = lambda: None       # Core's hook (Monday): speech over Monday's own voice: it stops at once
+        self.voiceprint = lambda: None     # Core's: the owner's voice when the ear is to wake only for it
         self.sid, self.cur, self.queues, self.gone = None, None, {}, set()
         self.recent = collections.deque(maxlen=HISTORY)
 
@@ -532,11 +536,28 @@ class Local:
             self._close("the engine stopped")
             self._push(sid, {"type": "end"})
 
+    async def release(self):
+        """The engine leaves memory while a MOM records (Monday.meeting_room); the next session starts it again."""
+        if self.sid:
+            await self.stop(self.sid, "a MOM records")
+        proc = self.proc
+        if proc is not None and proc.returncode is None:
+            self._send({"op": "quit"})
+            try:
+                await asyncio.wait_for(proc.wait(), 5)
+            except asyncio.TimeoutError:
+                proc.kill()
+
     def _send(self, cmd):
         try:
             self.proc.stdin.write((json.dumps(cmd) + "\n").encode())
         except (AttributeError, OSError, RuntimeError):  # gone between the check and the write: its reader says so
             pass
+
+    def speaking(self, on):
+        """Monday's own voice started or stopped (the window, POST /api/voice): the ear hears speech over it as the owner interrupting (core/hear.py)."""
+        if self.proc is not None and self.proc.returncode is None:
+            self._send({"op": "speaking", "on": bool(on)})
 
     def awake(self, seconds):
         """Core heard the owner's name another way (two claps, a snap; Monday.gesture_awake, 2026-10-21): the ear lets the open sentence,
@@ -549,6 +570,11 @@ class Local:
         if t == "log":
             self.log(ev.get("text", ""))
             return
+        if t == "barge":
+            self.log("ear: speech over Monday's voice: it stops")  # (a line in core.log: how a barge-in is checked after the fact, 2026-11-10)
+            self.on_barge()
+            if sid is None:
+                return
         if t == "microphone":  # the ear tried the microphone again by itself after a lasting refusal (hear.MIC_RETRY_S) and it is back
             self.mic_lost = None
             self.log("ear: the microphone is back")
@@ -617,7 +643,7 @@ class Local:
         self.sid = sid
         self.cur = {"opened_at": time.time(), "captured": False, "speech": 0, "partial": 0, "final": 0, "last_at": None, "empty": 0}
         self._send({"op": "start", "sid": sid, "patience": "hold" if hold else self.patience(), "vocab": vocab, "reader": self.word_reader(),
-                    "lang": self.lang(), "wake": None if hold else self.wake()})
+                    "lang": self.lang(), "wake": None if hold else self.wake(), "voiceprint": None if hold else self.voiceprint()})
         return True
 
     def heard_wake(self, sid):
@@ -678,17 +704,25 @@ class Local:
         while len(self.gone) > QUEUE_MAX:
             self.gone.pop()
 
+    async def warm(self):
+        """The engine started now, not at the next session (after a MOM let go of its memory: Monday.meeting_room) -> None, or why not."""
+        return await self._engine()
+
     def status(self):
         ok = os.path.exists(self.python)
         why = None if ok else f"The ear's Python isn't installed ({self.python})."
-        if self.failed and not self.model:
-            why = self.failed[1]
+        # a failed start counts only ENGINE_RETRY_S: after that it may be tried again, and saying "unavailable" for good kept the window from ever asking (2026-11-10:
+        # the ear stayed down after one start found no memory, until Core restarted)
+        failed = self.failed if self.failed and not self.model and time.monotonic() - self.failed[0] < ENGINE_RETRY_S else None
+        if failed:
+            why = failed[1]
         reads, name = self._reads(), self.wake()
+        phrases = voices.wake_phrases(name) if name else None
         privacy = "each phrase goes to Google's recognizer" if reads == "google" else "not needed (heard on this PC)"
         if name and reads == "google":
-            privacy = f"after “{name}, …” or “okay {name}”, each phrase goes to Google's recognizer (before it, nothing leaves this PC)"
-        st = {"available": ok and not (self.failed and not self.model), "detail": why, "listening": self.sid is not None,
-              "privacy": privacy, "reader": self.word_reader(), "reads": reads, "wake": f"“{name}, …” or “okay {name}”" if name else None,
+            privacy = f"after {phrases}, each phrase goes to Google's recognizer (before it, nothing leaves this PC)"
+        st = {"available": ok and not failed, "detail": why, "listening": self.sid is not None,
+              "privacy": privacy, "reader": self.word_reader(), "reads": reads, "wake": phrases,
               "microphone": microphone(), "microphone_lost": self.mic_lost[1] if self.mic_lost else None,
               "capturing": bool(self.cur and self.cur["captured"]),
               "session": dict(self.cur, open_s=round(time.time() - self.cur["opened_at"], 1)) if self.cur else None,
@@ -706,7 +740,7 @@ class Local:
             words = st["detail"] or f"{STAGES[k]}: the microphone is {st['microphone']}."
         elif k != "final":
             words += " " + recent_words(st["recent"])
-        live = f" (live words: Whisper {self.model}" + (f"; only after “{self.wake()}, …” or “okay {self.wake()}”)" if self.wake() else ")")
+        live = f" (live words: Whisper {self.model}" + (f"; only after {voices.wake_phrases(self.wake())})" if self.wake() else ")")
         return k, f"{self.label}{live if self.model else ''}: {words}"
 
 
@@ -910,6 +944,8 @@ if __name__ == "__main__":  # python -m core.stt: the session bookkeeping with a
                   "            + str(c.get('reader')) + ' in ' + str(c.get('lang')) + ', wake ' + str(c.get('wake')) + ')')\n"
                   "        for t, x in (('start', {}), ('speech', {}), ('partial', {'text': 'open note'}), ('final', {'text': 'Open Notepad.'}), ('end', {})):\n"
                   "            say(type=t, sid=c['sid'], **x)\n"
+                  "    elif c['op'] == 'speaking':\n"
+                  "        say(type='barge', sid=None)\n"
                   "    elif c['op'] == 'cancel':\n"
                   "        say(type='end', sid=c['sid'])\n"
                   "    elif c['op'] == 'finish':\n"
@@ -930,6 +966,11 @@ if __name__ == "__main__":  # python -m core.stt: the session bookkeeping with a
         assert [reader_for(c) for c in (None, "browser", "google", "local", "auto")] == ["google", "google", "google", "whisper", "auto"], \
             "Google reads the words (after the phrase) unless the owner chose this PC alone (\"local\") or Parakeet first (\"auto\")"
         assert loc.label == "Google's free recognizer" and "Google" in loc.status()["privacy"], "where the words go is said"
+        loc.failed = (time.monotonic(), "no memory for the model")
+        assert not loc.status()["available"], "a start that just failed: unavailable"
+        loc.failed = (time.monotonic() - ENGINE_RETRY_S - 1, "no memory for the model")
+        assert loc.status()["available"], "after ENGINE_RETRY_S it may be tried again: the window asks only once the ear is available (2026-11-10: down for good)"
+        loc.failed = None
         assert await loc.start("s1")
         q, got = loc.queue("s1"), []
         while not got or got[-1]["type"] != "end":
@@ -939,6 +980,14 @@ if __name__ == "__main__":  # python -m core.stt: the session bookkeeping with a
         assert loc.sid is None and loc.recent[-1]["final"] == 1 and loc.recent[-1]["captured"], loc.recent
         assert any("patience relaxed" in s for s in said) and any("stand-in" in s for s in said), said
         assert any("read by google in en-US" in s for s in said), ("each sentence tells the ear who reads it", said)
+        barged = []
+        loc.on_barge = lambda: barged.append(1)
+        loc.speaking(True)
+        for _ in range(100):
+            if barged:
+                break
+            await asyncio.sleep(0.01)
+        assert barged == [1], "speech over Monday's own voice reaches Core"
         reader[0] = "whisper"
         assert loc.label == "Whisper on this PC" and loc.status()["privacy"].startswith("not needed"), "a change needs no restart"
         reader[0] = "google"

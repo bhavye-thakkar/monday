@@ -32,13 +32,15 @@ It runs in the voice environment's Python (E:\\monday\\voice\\env: faster-whispe
          `speech` with `before_wake` is counted, never shown; a `wake` with `carried` came from "okay Monday" said alone just before)
 
 A sentence (Endpointer, pure: the self-check drives it with made-up speech):
-- the microphone (winmm; core/wake.py's structures) in 32 ms chunks; Silero VAD (faster-whisper's ONNX copy) says speech or not, with
+- the microphone (core/audio.py: Windows' WASAPI, high-passed) in 32 ms chunks; Silero VAD (faster-whisper's ONNX copy) says speech or not, with
   hysteresis (SPEECH_ON / SPEECH_OFF), and START_S of speech in a row begins a phrase (a click or a cough is shorter);
 - a pause of PAUSE_S commits the phrase so far (transcribed once, carefully); while the owner speaks, the open phrase is transcribed
   every PARTIAL_EVERY_S for the words on screen;
 - silence of END_S[patience] after speech ends the sentence: its final words, then the session ends (the window opens the next);
   a phrase with no pause for PHRASE_MAX_S is committed anyway, so a minute-long sentence is read in pieces, none lost;
-- no audio for DEAD_S is a failed microphone (said so, never taken for silence); exact zeros for ZERO_S is a muted or blocked one.
+- no audio for a moment is a failed microphone (said so, never taken for silence); exact zeros for seconds is a muted or blocked one (core/audio.py DEAD_S, ZERO_S).
+- speech over Monday's own voice (`speaking`, from Core) is the owner interrupting: a `barge` event stops the voice at once, and that sentence is let in, marked (BARGE_S).
+- a wake phrase in another voice than the owner's is the room's, once they have taught Monday their voice (`voiceprint`, same_voice).
 
     python -m core.hear --check                 the endpointing, offline (any Python)
     python -m core.hear --wav F [--patience P] [--vocab "Notepad, Kiro, …"] [--reader auto|google|whisper] [--wake Monday] [--fast]
@@ -55,6 +57,9 @@ import time
 from collections import deque
 from pathlib import Path
 
+from . import voice as voices
+from .audio import Capture, Cleaner, Voices, loud, similar
+
 RATE = 16000
 CHUNK = 512                         # 32 ms: Silero VAD's window at 16 kHz
 SPEECH_ON, SPEECH_OFF = 0.5, 0.35   # VAD probability that is speech / under which a chunk is silence again (hysteresis)
@@ -69,8 +74,6 @@ PARTIAL_EVERY_S = 0.6               # the open phrase is read this often while t
 PHRASE_MAX_S = 24.0                 # a phrase with no pause this long is committed anyway (Whisper reads 30 s at a time)
 WAIT_S = 120.0                      # a session with no speech this long ends quietly (the window opens the next)
 HOLD_END_S = 60.0                   # push-to-talk (patience "hold"): the release ends the sentence (finish); a minute of silence anyway
-DEAD_S = 1.5                        # no audio this long while the microphone is open: its stream failed
-ZERO_S = 4.0                        # only exact zeros this long: muted, or a privacy switch blocks desktop apps
 MIC_IDLE_S = 3.0                    # the microphone closes when no sentence has wanted it this long
 MIC_RETRY_S = 15.0                  # after a lasting microphone failure (none, muted, blocked) the ear tries it again this often by itself
 #                                     (2026-10-27; until then the window stood down and the owner had to press Ctrl+M)
@@ -78,7 +81,6 @@ GAP_MAX_S = 30.0                    # what is said between one sentence's end an
 #                                     its VAD verdicts) for the next sentence. 2026-10-27, the deaf gap: the microphone closed when a
 #                                     sentence was over while its phrases were still being read, 1-15 s after every room phrase, and
 #                                     "Monday" said then was never heard
-NBUF = 48                           # buffers queued at Windows (48 x 32 ms = 1.5 s): a busy moment loses nothing
 MODEL_DIR = Path(os.environ.get("MONDAY_EAR_DIR", r"E:\monday\voice"))  # whisper-<name> folders (plain files, on E:)
 # ponytail: base.en by default. small.en reads names and accents better, but needs ~1 GB more free memory than this PC has had
 # (2026-10-15: commit 0.5-1.5 GB free, its load failed in MKL); "MONDAY_EAR_MODEL=small.en,base.en" tries it first, once its
@@ -100,7 +102,7 @@ def env_key(name):
     try:
         for line in (Path(__file__).resolve().parent.parent / ".env").read_text(encoding="utf-8-sig").splitlines():
             k, sep, val = line.strip().partition("=")
-            if sep and k.strip() == name:
+            if sep and k.strip().removeprefix("export ").strip() == name:  # (jev.read_env_file reads the shell's form too)
                 return val.strip().strip('"').strip("'")
     except OSError:
         pass
@@ -115,6 +117,13 @@ GOOGLE_TIMEOUT_S = 6.0              # measured 2026-10-15 from this PC: 0.8 s fo
 #  its folder is in the Recycle Bin. Whisper stays: the live words while the owner speaks, the wake phrase on this PC, and the reading
 #  when Google answers nothing.)
 WAKE_S = 8.0                        # "okay Monday" said alone: the next sentence that begins this soon is let in (core/monday.py WAKE_S)
+BARGE_S = 0.24                      # speech this long in a row over Monday's own voice is the owner interrupting: it stops, and what they say is for Monday (2026-11-07, ADR-0032).
+#                                     Over the speakers it is safe to hear: this laptop's driver cancels them in the microphone's default mode (measured, the ADR)
+VOICE_SAME = 0.15                   # a phrase with the wake phrase in it passes the voice gate at this similarity to the owner's voiceprint or over. Measured 2026-11-10 on
+#                                     their reading (default mic mode, cut as the ear cuts a phrase): 1 s of their speech scored .26-.73, 1.5 s .47-.82; other voices
+#                                     (3 synthetic, a Windows voice) never over .09. The old .25 threshold rejected a logged owner-like wake at .21.
+VOICE_GATE_MIN_S = 1.85             # a phrase shorter than this (under ~1 s of speech with the ear's 0.4 s before and 0.45 s after it) is too little voice to refuse on:
+#                                     a bare half-second "Monday" of theirs scored anywhere from .05 to .65
 _WAKE_LEAD = r"(?:o\.?\s?k\.?|okay|okey|oh\s?kay|hey|hi|hello|yo)"
 _ROOM_AFTER = r"(?:\W+(?:is|was|are|were|will|would|has|had|and|or|the|next|last|this|to|till|until|through|morning|night|afternoon|evening)\b|'s\b)"
 FILLERS = re.compile(r"(?<![\w.])(?:u+m+|u+h+|e+r+m+|h+m+)\b[,.]?\s*", re.I)  # the sounds between words, not words ("mm" stays: 5 mm)
@@ -148,7 +157,10 @@ def wake_rx(name):
 
 def _name_rx(name, plural=True):
     """The name as the readers write it: Monday's own spellings ("Mon-day", "Munday"), else the owner's name for it, exactly."""
-    return (r"m[ou]n[\s-]?d[aeiy]{1,2}" + ("s?" if plural else "")) if (name or "").lower() == "monday" else re.escape(name or "Monday")
+    parts = []
+    for n in voices.wake_names(name):
+        parts.append(r"m[ou]n[\s-]?d[aeiy]{1,2}" + ("s?" if plural else "") if n.lower() == "monday" else re.escape(n))
+    return "(?:" + "|".join(parts) + ")"
 
 
 def after_wake(text, name):
@@ -254,14 +266,14 @@ def emit(**ev):
             os._exit(0)
 
 
-def load_model():
-    """The first of MODELS that loads -> (model, name, seconds); raises with every reason when none does."""
+def load_model(names=None, threads=THREADS):
+    """The first of `names` (MODELS: the ear's) that loads -> (model, name, seconds); raises with every reason when none does."""
     from faster_whisper import WhisperModel
     why = []
-    for name in MODELS:
+    for name in names or MODELS:
         t = time.monotonic()
         try:
-            return WhisperModel(str(MODEL_DIR / f"whisper-{name}"), device="cpu", compute_type="int8", cpu_threads=THREADS), name, \
+            return WhisperModel(str(MODEL_DIR / f"whisper-{name}"), device="cpu", compute_type="int8", cpu_threads=threads), name, \
                 round(time.monotonic() - t, 2)
         except Exception as e:  # missing, or no memory for it (MKL's "failed to allocate"): the next one
             why.append(f"{name}: {str(e)[:160]}")
@@ -285,7 +297,49 @@ class Vad:
 
 def has_words(text):
     """Whisper writes "..." for a sound it can't read: that isn't words, and is never sent as a sentence (2026-10-15 it was)."""
-    return bool(re.search(r"[A-Za-z0-9]", text or ""))
+    return bool(re.search(r"[^\W_]", text or ""))  # (a letter or a digit of any script: the minutes hear every language, 2026-11-04)
+
+
+# What Whisper writes for a sound that isn't speech (measured 2026-11-07, docs/adr/0032: hiss, a fan, keys and silence all read "you" from Whisper small, no-speech 0.8,
+# log-probability -0.7, which the old test (no-speech over 0.6 AND log-probability under -1.0) let through; real words read no-speech under 0.01, log-probability over -0.2).
+NOISE_NO_SPEECH = 0.5        # at or over this, and less sure than SURE_LOGPROB, it is noise
+SURE_LOGPROB = -0.35
+LOOP_RATIO = 2.4             # compression ratio over this: the same phrase looping, Whisper's other way of making things up
+DROP_CONFIDENCE = 0.15       # under this a reading is dropped, not shown as unclear
+STOCK = re.compile(r"^\W*(?:you|thank you|thanks|thanks for watching|thank you for watching|please subscribe|subscribe|bye|okay|ok|hmm|um|uh|ah|oh|"
+                   r"धन्यवाद|शुक्रिया|सब्सक्राइब|ધન્યવાદ)\W*$", re.I)  # the phrases it reaches for on noise: believed only when it is sure
+
+
+def confidence_of(seg):
+    """A segment's confidence, 0-1: how sure of its words, times how sure it is speech at all."""
+    import math
+    return math.exp(min(0.0, float(seg.avg_logprob))) * (1.0 - float(seg.no_speech_prob))
+
+
+def trust(segs, vocab=None):
+    """A reading's segments -> (the words Whisper can stand behind, their confidence, why not when there are none). Noise's "you", a looping phrase and a stock phrase it
+    isn't sure of are dropped here: silence never becomes confident text. The confidence is by each segment's length."""
+    kept, score, chars, why = [], 0.0, 0, None
+    for g in segs:
+        t = (g.text or "").strip()
+        if not t:
+            continue
+        if g.no_speech_prob >= NOISE_NO_SPEECH and g.avg_logprob < SURE_LOGPROB:
+            why = "no speech in it"
+            continue
+        if getattr(g, "compression_ratio", 0.0) > LOOP_RATIO:
+            why = "a looping reading"
+            continue
+        conf = confidence_of(g)
+        if conf < DROP_CONFIDENCE or (STOCK.match(t) and conf < 0.6):
+            why = "too unsure"
+            continue
+        kept.append(t)
+        score, chars = score + conf * len(t), chars + len(t)
+    text = unglue(" ".join(kept).strip(), vocab)
+    if not has_words(text):
+        return "", 0.0, why or "no words"
+    return text, (score / chars if chars else 0.0), None
 
 
 def unglue(text, vocab):
@@ -340,9 +394,12 @@ def google_read(audio, lang="en-US"):
 class Sentence:
     def __init__(self, sid, end_s, vocab=None, reader="whisper", lang="en-US", wake=None):
         self.sid, self.ep, self.words, self.gone, self.t0 = sid, Endpointer(end_s), [], False, time.monotonic()
+        self.voiceprint = None  # the owner's voice, when the ear is to wake only for it (Engine.same_voice)
+        self.voice_due = None  # the name said alone, too short to tell whose voice: told with the phrase after it (2026-11-10: the owner pauses after "Monday")
         self.vocab = (vocab or "").strip() or None
         self.reader, self.lang, self.read_by, self.note = reader, lang, set(), None  # read_by: who read its phrases
         self.wake, self.awake = wake or None, not wake  # the name the wake phrase holds; heard yet (always, with no phrase asked)
+        self.heard_phrase = False  # the wake phrase was heard in this sentence itself (not carried in by a clap or an earlier "okay Monday")
         self.named = False  # opened by the bare name alone, not "okay Monday" (`led`): what it lets in is asked about (Core, Jev)
         self.end_s, self.bare = end_s, False  # its own patience; waiting for the rest ("okay Monday" alone, or words that stop on "and")
         self.n = {"speech": 0, "partial": 0, "commit": 0, "room": 0}
@@ -357,20 +414,24 @@ class Engine:
         self.np, self.model, self.vad = np, model, vad
         self.cur, self.jobs, self.partial, self.cv, self.reading = None, deque(), None, threading.Condition(), False
         self.finishing = None  # a sentence over at the microphone, waiting for its reader (its final): the microphone stays open meanwhile
+        self.talking, self.barge_run, self.barged = False, 0, False  # Monday's own voice is playing; speech heard over it so far; said once per stretch
+        self.voices = None  # the speaker model, loaded the first time the voice gate needs it
         self.gap = deque(maxlen=round(GAP_MAX_S * RATE / CHUNK))  # (chunk, VAD verdict) heard while no sentence is open: the next one's
         self.awake_until = 0.0  # "okay Monday" said alone: the next sentence that begins before this is let in
         self.awake_named = False  # ...and it was the bare name alone: that sentence is marked `named` as it is let in
+        self.voice_due = None  # ...and its voice, still to be told with that sentence's first phrase (Sentence.voice_due)
         self.mic = mic_factory(self)
         threading.Thread(target=self._reader, name="ear-reader", daemon=True).start()
 
     # the owner's side (Core's commands)
-    def start(self, sid, patience, vocab=None, reader="whisper", lang="en-US", wake=None):
+    def start(self, sid, patience, vocab=None, reader="whisper", lang="en-US", wake=None, voiceprint=None):
         self.cancel(None, "another session starts (one ear)")  # (the sentence capturing now; one waiting for its reader keeps its final)
         hold = patience == "hold"  # push-to-talk is said to Monday on purpose: no phrase
         if hold:
             self.gap.clear()  # ...and begins at the key, not with what the room said before it
         s = self.cur = Sentence(sid, HOLD_END_S if hold else END_S.get(patience, END_S["normal"]), vocab,
                                 reader if reader in ("google", "auto") else "whisper", lang or "en-US", None if hold else wake)
+        s.voiceprint = voiceprint or None
         err = self.mic.want()
         if err:
             self.cur = None
@@ -379,11 +440,12 @@ class Engine:
             return
         emit(type="start", sid=sid)
         if s.wake and time.monotonic() < self.awake_until:  # "okay Monday" alone, a moment ago: this sentence is let in
-            s.awake, s.named, self.awake_until = True, self.awake_named, 0.0
+            s.awake, s.named, self.awake_until, s.voice_due = True, self.awake_named, 0.0, self.voice_due
             emit(type="wake", sid=sid, carried=True, **({"named": True} if s.named else {}))
+        self.voice_due = None
         emit(type="log", text=f"ear: session open (patience {patience or 'normal'}, end after {s.ep.end_s} s of silence, "
                               f"{len(s.vocab.split(', ')) if s.vocab else 0} names expected, read by {self._who(s)}"
-                              + (f", only after “{s.wake}, …” or “okay {s.wake}”)" if s.wake and not s.awake else ")"))
+                              + (f", only after {voices.wake_phrases(s.wake)})" if s.wake and not s.awake else ")"))
 
     def awake(self, seconds):
         """Core heard the owner's name another way (two claps, a snap: Monday.gesture_awake, 2026-10-21): the sentence open now is let in,
@@ -395,7 +457,7 @@ class Engine:
                 s.awake, self.awake_until = True, 0.0
                 emit(type="wake", sid=s.sid, carried=True)
             else:
-                self.awake_until, self.awake_named = time.monotonic() + float(seconds or WAKE_S), False
+                self.awake_until, self.awake_named, self.voice_due = time.monotonic() + float(seconds or WAKE_S), False, None
 
     def _who(self, s):
         """Who reads this sentence's phrases: Google ("google", and "auto" since Parakeet went, 2026-10-20 night), or Whisper on this PC."""
@@ -432,9 +494,31 @@ class Engine:
     def feed(self, x):
         """Every chunk the microphone gives, open sentence or not: it joins `gap`, and a sentence takes the gap in order (what was said
         while the last sentence was still being read is heard first by the next one; with no sentence open, it waits there)."""
-        self.gap.append((x, self.vad(x)))
+        p = self.vad(x)
+        self.gap.append((x, p))
+        self._barge(p)
         while self.gap and self.cur is not None:
             self._feed(self.cur, *self.gap.popleft())
+
+    def speaking(self, on):
+        """Core: Monday's own voice started or stopped."""
+        self.talking, self.barge_run, self.barged = bool(on), 0, False
+
+    def _barge(self, p):
+        """Speech over Monday's own voice is the owner interrupting: Core stops the voice at once, and the sentence they are saying is let in, marked (Jev is asked whether it is
+        said to Monday, as after the bare name): it needs no name, because Monday was talking to them."""
+        if not self.talking or self.barged:
+            return
+        self.barge_run = self.barge_run + 1 if p >= SPEECH_ON else 0
+        if self.barge_run * CHUNK / RATE >= BARGE_S:
+            self.barged = True
+            s = self.cur
+            emit(type="barge", sid=s.sid if s else None)
+            if s is not None and s.wake and not s.awake:
+                s.awake, s.named = True, True
+                emit(type="wake", sid=s.sid, carried=True, named=True)
+            elif s is None:
+                self.awake_until, self.awake_named, self.voice_due = time.monotonic() + WAKE_S, True, None
 
     def _feed(self, s, x, p):
         for act in s.ep.feed(x, p):
@@ -515,15 +599,18 @@ class Engine:
             if has_words(text):
                 emit(type="final", sid=s.sid, text=text, reader="+".join(sorted(s.read_by)) or self._who(s), note=s.note,
                      **({"woke": True} if s.wake else {}))
-            if s.wake and s.awake and not has_words(text):  # "okay Monday" (or the name) alone: the next sentence is let in
-                self.awake_until, self.awake_named = time.monotonic() + WAKE_S, s.named
-            self._summary(s, "ended" if has_words(text) else "only the name (Jev asked about what follows)" if s.named and s.awake else
+            if s.wake and s.awake and s.heard_phrase and not has_words(text):  # "okay Monday" (or the name) alone: the next sentence is let in. Only
+                # the phrase heard in it: a sentence a clap carried in that ended with no words opened the next, and the next (2026-11-17: four
+                # wordless phrases, then the room's "I don't know what you're saying" answered out loud)
+                self.awake_until, self.awake_named, self.voice_due = time.monotonic() + WAKE_S, s.named, s.voice_due
+            self._summary(s, "ended" if has_words(text) else "not your voice" if s.n.get("other") and not s.awake else "only the name (Jev asked about what follows)" if s.named and s.awake else
                           "only the wake phrase" if s.wake and s.awake else "nothing for me (no wake phrase)" if s.n["room"] else "no words")
             if self.finishing is s:
                 self.finishing = None
             emit(type="end", sid=s.sid)
             return
-        audio = self.np.concatenate(job[2])
+        audio = self.np.concatenate(job[2])  # (as heard, for Whisper: its level-sensitivity is what keeps a far-off talker out of the wake phrase. Brought up, the wake-check's TV
+        #                                       at -25 dB was read as words: 26 of 28 wakes and a false one, 2026-11-07)
         text = None
         if k == "commit":
             heard = None
@@ -533,23 +620,37 @@ class Engine:
                 if rest is None:  # not read as the phrase: once more, carefully, told to expect it (a reading missed "okay Monday",
                     #               2026-10-20; the name alone, 2026-10-27: second_look says what counts)
                     first, second = heard, True
-                    heard = self.read(audio, BEAM_COMMIT, f"Okay {s.wake}, {s.wake}", s.wake)
+                    names = voices.wake_names(s.wake)
+                    hotwords = ", ".join([*(f"Okay {n}" for n in names), *names])
+                    heard = self.read(audio, BEAM_COMMIT, hotwords, s.wake)
                     rest = second_look(first, heard, s.wake)
                 if rest is None:
                     s.n["room"] += 1
                     return
+                if not self.same_voice(s, audio):  # the name, but not in the owner's voice: the room's, or a video's
+                    s.n["room"] += 1
+                    s.n["other"] = s.n.get("other", 0) + 1
+                    return
+                s.voice_due = audio if s.voiceprint and len(audio) < VOICE_GATE_MIN_S * RATE else None
                 if rest and not second:  # the name and more in one breath, at a glance: read carefully for the words (and whether
                     again = after_wake(self.careful(audio, s.vocab), s.wake)  # there are any: the room's TV after "Monday" isn't)
                     if again is not None:
                         rest = again
                 # "Monday." alone opens it as "okay Monday" does, marked (Jev is asked about what follows)
-                s.awake, s.named = True, not rest and not led(heard, s.wake)
+                s.awake, s.named, s.heard_phrase = True, not rest and not led(heard, s.wake), True
                 emit(type="wake", sid=s.sid, **({"named": True} if s.named else {}))
                 heard = rest[:1].upper() + rest[1:]
                 if not heard and not s.ep.speaking:  # "okay Monday" alone: the same sentence waits for the rest (no gap between sessions)
                     s.bare, s.ep.end_s = True, max(s.ep.end_s, WAKE_S)
+            elif s.voice_due is not None:  # the name came alone, too short to tell whose voice: told now, with this phrase, before it is read or sent anywhere
+                both, s.voice_due = self.np.concatenate([s.voice_due, audio]), None
+                if not self.same_voice(s, both):
+                    s.awake, s.named, s.words = False, False, []
+                    s.n["room"] += 1
+                    s.n["other"] = s.n.get("other", 0) + 1
+                    return
             if self._who(s) == "google" and heard is None:  # (the phrase that woke is this PC's reading: room talk may open it)
-                text, why = google_read(audio, s.lang)
+                text, why = google_read(loud(audio, self.np), s.lang)  # (the words after the wake phrase: one gain over the phrase, the built-in microphone's voice is at -48 dBFS)
                 if text == "":  # Google heard no words in speech the VAD heard (2026-10-20: a whole sentence came back empty): this PC reads it
                     text, why = None, "Google's recognizer heard no words"
                 if text is None:  # Google didn't answer: this PC reads this phrase, and the sentence says so
@@ -579,9 +680,21 @@ class Engine:
         (NO_SPEECH): a half-second "Monday" was dropped as noise (2026-10-27)."""
         segs, _ = self.model.transcribe(audio, language="en", beam_size=beam, vad_filter=False, condition_on_previous_text=False,
                                         without_timestamps=True, hotwords=vocab, **({} if beam > 1 else {"temperature": 0.0}))
-        short = bool(name) and len(audio) <= NAME_CLIP_S * RATE
-        return unglue(" ".join(g.text.strip() for g in segs if not (g.no_speech_prob > NO_SPEECH and g.avg_logprob < -1.0)
-                               or (short and after_wake(g.text, name) is not None)).strip(), vocab)
+        short = bool(name) and len(audio) <= NAME_CLIP_S * RATE  # a half-second name is kept even when Whisper doubts it is speech (2026-10-27); anything else answers to `trust`
+        return " ".join(w for w in (g.text.strip() if short and after_wake(g.text, name) is not None else trust([g], vocab)[0] for g in segs) if w).strip()
+
+    def same_voice(self, s, audio):
+        """The wake gate's other half, when the owner taught Monday their voice (setting my_voiceprint, Settings → Voice; a clip too short to compare passes): is this phrase theirs?"""
+        if not s.voiceprint or len(audio) < VOICE_GATE_MIN_S * RATE:
+            return True
+        if self.voices is None:
+            self.voices = Voices(self.np)
+        v = self.voices.of(audio)
+        if v is None:
+            return True
+        score = similar(v, s.voiceprint)
+        emit(type="log", text=f"ear: the wake phrase, voice {score:.2f} against the owner's ({VOICE_SAME} passes)")
+        return score >= VOICE_SAME
 
     def glance(self, audio, vocab=None, name=None):
         """A quick look at a phrase before the wake (beam 1, the names to expect): most phrases are the room's, and this costs about half
@@ -607,7 +720,7 @@ def mic_back():
 
 
 class Mic:
-    """The default microphone through winmm (core/wake.py's structures), open while a sentence wants it, or is over and still being read
+    """The default microphone through the shared capture (core/audio.py), open while a sentence wants it, or is over and still being read
     (2026-10-27: the next sentence's words are heard meanwhile, Engine.gap), closed MIC_IDLE_S after."""
 
     def __init__(self, engine):
@@ -646,61 +759,35 @@ class Mic:
         return self.error
 
     def _run(self):
-        import ctypes
-        from ctypes import wintypes
-        from .wake import MM_ERRORS, WHDR_DONE, WHDR_PREPARED, _WaveFormat, _WaveHdr
-        np, winmm, hwi = self.engine.np, ctypes.WinDLL("winmm"), wintypes.HANDLE()
-        fmt = _WaveFormat(1, 1, RATE, RATE * 2, 2, 16, 0)
-        rc = winmm.waveInOpen(ctypes.byref(hwi), ctypes.c_uint(0xFFFFFFFF), ctypes.byref(fmt), None, None, 0)
-        if rc:
-            self.error = ("audio-capture" if rc in (2, 6) else "network", f"The microphone didn't open: {MM_ERRORS.get(rc, f'Windows said {rc}')}.")
+        """The shared capture (core/audio.py: WASAPI since 2026-11-07, winmm before), open while a sentence wants it."""
+        clean = Cleaner(self.engine.np, suppress=False)  # the high-pass (ADR-0032: a spectral suppressor costs the readers as many words as it saves)
+        cap = Capture("mic", lambda c, _t: self.engine.feed(clean(c))).start()
+        cap.first_error.wait(3)
+        if cap.state != "on":
+            self.error = ("audio-capture", f"The microphone didn't open: {cap.why or 'Windows gave no answer'}.")
             self.decided.set()
-            if self.error[0] == "audio-capture":
-                self._lost()
+            cap.stop()
+            self._lost()
             return
-        bufs = [ctypes.create_string_buffer(CHUNK * 2) for _ in range(NBUF)]
-        hdrs = [_WaveHdr(ctypes.cast(b, ctypes.c_void_p), CHUNK * 2, 0, None, 0, 0, None, None) for b in bufs]
-        size, i = ctypes.sizeof(_WaveHdr), 0
+        self.decided.set()
+        emit(type="log", text=f"ear: microphone open ({cap.name})")
         try:
-            for h in hdrs:
-                winmm.waveInPrepareHeader(hwi, ctypes.byref(h), size)
-                winmm.waveInAddBuffer(hwi, ctypes.byref(h), size)
-            winmm.waveInStart(hwi)
-            self.decided.set()
-            emit(type="log", text="ear: microphone open")
-            last = zero_since = time.monotonic()
             while True:
                 if self.engine.cur is not None or self.engine.finishing is not None:
                     self.wanted = time.monotonic()  # a sentence is open, or over and being read: the next one is heard meanwhile (gap)
                 elif time.monotonic() - self.wanted >= MIC_IDLE_S:
                     break
-                h = hdrs[i]
-                if not h.dwFlags & WHDR_DONE:
-                    if time.monotonic() - last > DEAD_S:
-                        self.engine.mic_failed("network", "The microphone stopped sending sound (unplugged, or another program took it).")
-                        return
-                    time.sleep(0.004)
-                    continue
-                x = np.frombuffer(ctypes.string_at(bufs[i], h.dwBytesRecorded), np.int16)
-                h.dwFlags = WHDR_PREPARED
-                winmm.waveInAddBuffer(hwi, ctypes.byref(h), size)
-                i, last = (i + 1) % NBUF, time.monotonic()
-                if len(x) != CHUNK:
-                    continue
-                if x.any():
-                    zero_since = last
-                elif last - zero_since > ZERO_S and self.engine.cur is not None:
-                    zero_since = last
-                    self.engine.mic_failed("audio-capture", "The microphone gives only exact silence: it is muted, or Windows' microphone "
-                                                            "privacy switch blocks desktop apps (Settings > Privacy & security > Microphone).")
+                if cap.state == "lost":
+                    self.engine.mic_failed("network", f"The microphone stopped ({cap.why}).")
+                    return
+                if cap.state == "silent" and self.engine.cur is not None:
+                    self.engine.mic_failed("audio-capture", cap.why)
                     self._lost()
-                self.engine.feed(x.astype(np.float32) / 32768.0)
+                    return
+                time.sleep(0.05)
         finally:
+            cap.stop()
             self.engine.gap.clear()  # nothing heard is kept while no one listens
-            winmm.waveInReset(hwi)
-            for h in hdrs:
-                winmm.waveInUnprepareHeader(hwi, ctypes.byref(h), size)
-            winmm.waveInClose(hwi)
             emit(type="log", text="ear: microphone closed")
 
 
@@ -754,6 +841,11 @@ def serve():
         return 1
     t = time.monotonic()
     eng = Engine(model, vad, Mic)
+    try:  # the microphone's filter loads scipy: here, before stdin is read. Loaded by the mic's thread while a read on stdin was pending, its Fortran
+        # runtime waited for good (Windows; MOM's engine 2026-11-10): the ear's first session after every start heard nothing for hours (2026-11-16..18)
+        Cleaner(eng.np, suppress=False)
+    except Exception as e:
+        emit(type="log", text=f"ear: the microphone's filter didn't load: {e!r}"[:200])
     emit(type="ready", model=name, careful=None, load_s=round(secs + time.monotonic() - t, 2), threads=THREADS)
     for line in sys.stdin:
         try:
@@ -762,7 +854,9 @@ def serve():
             continue
         op = cmd.get("op")
         if op == "start":
-            eng.start(cmd.get("sid"), cmd.get("patience"), cmd.get("vocab"), cmd.get("reader"), cmd.get("lang"), cmd.get("wake"))
+            eng.start(cmd.get("sid"), cmd.get("patience"), cmd.get("vocab"), cmd.get("reader"), cmd.get("lang"), cmd.get("wake"), cmd.get("voiceprint"))
+        elif op == "speaking":  # Monday's own voice started or stopped (Core: POST /api/voice): speech over it is the owner interrupting
+            eng.speaking(cmd.get("on"))
         elif op == "finish":
             eng.finish(cmd.get("sid"))
         elif op == "cancel":
@@ -1062,6 +1156,27 @@ if __name__ == "__main__":
         eng.start("w3", "normal", None, "auto", "en-IN", "Monday")
         assert eng.cur.awake and any(e.get("sid") == "w3" and e["type"] == "wake" and e.get("carried") for e in got) and not eng.awake_until
         eng.cancel("w3")
+        # the voice gate when the name comes alone, too short to judge (2026-11-10: the owner pauses after "Monday"): told with the phrase after it, before
+        # that phrase is read or sent anywhere; in this sentence, or the next one the bare name lets in. A stand-in voice: the owner's samples are positive.
+        voices_was, eng.voices = eng.voices, type("V", (), {"of": lambda self, a: [float((a > 0).mean()), float((a < 0).mean())]})()
+        for who, sign, carried in (("vo", 1.0, False), ("vx", -1.0, False), ("vc", -1.0, True), ("vd", 1.0, True)):
+            name, then = np.full(int(1.1 * RATE), sign, np.float32), np.full(int(1.0 * RATE), sign, np.float32)
+            heard, eng.awake_until = iter(["Monday."]), 0.0
+            sent.clear()
+            eng.start(who, "normal", None, "google", "en-IN", "Monday", voiceprint=[1.0, 0.0])
+            s = eng.cur
+            eng._do(("commit", s, [name]))
+            assert s.awake and s.voice_due is not None and not sent, (who, "the name alone: let in, its voice told with what follows")
+            if carried:  # the sentence ends on the name: the next one is let in, its first phrase told with the name
+                eng._do(("final", s))
+                eng.start(who + "2", "normal", None, "google", "en-IN", "Monday", voiceprint=[1.0, 0.0])
+                s = eng.cur
+                assert s.awake and s.voice_due is not None and eng.voice_due is None, (who, "carried, with its voice still to tell")
+            eng._do(("commit", s, [then]))
+            mine = sign > 0
+            assert s.awake == mine and bool(sent) == mine and (s.n.get("other", 0) == 0) == mine and s.voice_due is None, (who, s.awake, sent, s.n)
+            eng.cancel(None)
+        eng.voices = voices_was
         eng.start("p2", "hold", None, "auto", "en-IN", "Monday")
         assert eng.cur.awake and eng.cur.wake is None, "push-to-talk needs no phrase"
         eng.cancel("p2")
@@ -1268,6 +1383,9 @@ if __name__ == "__main__":
                             "h.emit(type='ready'); print('still here')", str(Path(__file__).resolve().parents[1])],
                            capture_output=True, text=True, timeout=60)
         assert r.returncode == 0 and "Traceback" not in r.stderr and "still here" not in r.stdout, (r.returncode, r.stderr[-300:])
+        import inspect
+        _srv = inspect.getsource(serve)
+        assert _srv.index("Cleaner(eng.np") < _srv.index("for line in sys.stdin"), "the filter (scipy) loads before stdin is read: loaded meanwhile, it hung the ear for good"
         print("hear self-check: OK")
     elif "--wav" in sys.argv:
         f = sys.argv[sys.argv.index("--wav") + 1]

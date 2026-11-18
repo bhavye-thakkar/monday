@@ -6,6 +6,7 @@ import 'package:provider/provider.dart';
 import '../core/api.dart';
 import '../core/session.dart';
 import '../theme.dart';
+import 'mcp_page.dart';
 
 class SettingsPage extends StatelessWidget {
   const SettingsPage({super.key});
@@ -28,7 +29,11 @@ class SettingsPage extends StatelessWidget {
             _row('State', h?.state ?? 'N/A', color: h == null ? null : stateColor(h.state.toLowerCase())),
             _row('Connection', s.state.word, color: stateColor(s.state.key)),
             _row('On the LAN', c?.lanUrl?.isNotEmpty == true ? c!.lanUrl! : 'not set'),
-            _row('Across networks', c?.publicUrl?.isNotEmpty == true ? c!.publicUrl! : 'not set up on the PC (ngrok)'),
+            InkWell(
+              onTap: c == null ? null : () => _typeAddress(context, c.publicUrl ?? ''),
+              child: _row('Across networks', c?.publicUrl?.isNotEmpty == true ? c!.publicUrl! : 'not set: tap to type it'),
+            ),
+            _row('Reached through', !s.online ? 'not reached now' : (s.api?.viaPublic == true ? 'across networks (saving data)' : 'the PC\'s own address')),
             _row('Certificate', c?.fingerprint.isNotEmpty == true ? '${c!.fingerprint.substring(0, 16)}… (pinned)' : 'not pinned (public address only)', last: true),
           ]),
         ),
@@ -43,6 +48,17 @@ class SettingsPage extends StatelessWidget {
         ),
         const SizedBox(height: 6),
         Text('These are set on the PC in Settings → Phone, per device.', style: t.bodySmall),
+        const SizedBox(height: 18),
+        Text('INTEGRATIONS', style: t.labelSmall),
+        const SizedBox(height: 8),
+        Card(
+          child: ListTile(
+            title: const Text('MCP servers'),
+            subtitle: const Text('Their state and tools, as the PC reports them'),
+            trailing: const Icon(Icons.chevron_right),
+            onTap: s.online ? () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const McpPage())) : null,
+          ),
+        ),
         const SizedBox(height: 18),
         Text('CREDENTIAL', style: t.labelSmall),
         const SizedBox(height: 8),
@@ -85,6 +101,39 @@ class SettingsPage extends StatelessWidget {
         ],
       ),
     );
+  }
+
+  /// The address Monday shows on the PC in Settings → Phone: for a phone that can't reach the PC to hear it.
+  Future<void> _typeAddress(BuildContext context, String now) async {
+    final field = TextEditingController(text: now);
+    final s = context.read<Session>();
+    final text = await showDialog<String>(
+      context: context,
+      builder: (c) => AlertDialog(
+        backgroundColor: Tokens.card,
+        title: const Text('The PC across networks'),
+        content: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+          const Text('The address Monday shows on the PC in Settings → Phone, ending in ngrok-free.dev.'),
+          const SizedBox(height: 12),
+          TextField(
+            controller: field,
+            keyboardType: TextInputType.url,
+            autocorrect: false,
+            decoration: const InputDecoration(hintText: 'https://your-name.ngrok-free.dev'),
+          ),
+        ]),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(c), child: const Text('Cancel')),
+          FilledButton(onPressed: () => Navigator.pop(c, field.text), child: const Text('Save')),
+        ],
+      ),
+    );
+    field.dispose();
+    if (text == null) return;
+    final err = await s.setPublicAddress(text);
+    if (context.mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(err ?? 'Connected across networks.')));
+    }
   }
 
   Future<void> _rotate(BuildContext context) async {

@@ -83,12 +83,12 @@ def outcome(ev, mid, st):
         if m.get("kind") in ("text", "completion") and not tasks:
             return ("asked", m.get("text") or "") if st.get("intent") in ("TASK", "TOOL") else ("done", m.get("text") or "")
         return None, None
-    if k in ("TASK_COMPLETED", "TASK_FAILED", "TASK_CANCELLED"):
+    if k in ("TASK_COMPLETED", "TASK_FAILED", "TASK_CANCELLED", "TASK_INTERRUPTED"):
         t = d.get("task") or {}
         if t.get("id") in tasks or (t.get("route") or {}).get("message_id") == mid:
             if k == "TASK_COMPLETED":
                 return "done", t.get("result") or ""
-            return "failed", t.get("error") or ("stopped" if k == "TASK_CANCELLED" else "it failed")
+            return "failed", t.get("error") or ("stopped" if k == "TASK_CANCELLED" else "it failed")  # (interrupted: its error says Core stopped)
     return None, None
 
 

@@ -14,7 +14,14 @@ import 'api.dart';
 import 'credentials.dart';
 import 'models.dart';
 
-enum Connection { unpaired, connecting, connected, reconnecting, disconnected, authRequired }
+enum Connection {
+  unpaired,
+  connecting,
+  connected,
+  reconnecting,
+  disconnected,
+  authRequired
+}
 
 extension ConnectionWords on Connection {
   String get word => switch (this) {
@@ -44,7 +51,9 @@ class PendingSend {
 }
 
 const _backoff = [1, 2, 4, 8, 15];
-const _streamSilence = Duration(seconds: 45); // the PC pings every 15 s; three missed pings is a dead stream
+const _streamSilence = Duration(
+    seconds:
+        45); // the PC pings every 15 s; three missed pings is a dead stream
 
 class Session extends ChangeNotifier {
   Session({CredentialStore? store}) : _store = store ?? CredentialStore();
@@ -56,12 +65,20 @@ class Session extends ChangeNotifier {
   Connection state = Connection.unpaired;
   String? lastError; // the last connection or PC error, in words
   Hello? hello;
+  ModelRegistry? modelRegistry;
+  bool modelsLoading = false;
+  bool _modelsRefreshAgain = false;
+  bool modelSelectionBusy = false;
+  String? modelsError;
   final List<Message> messages = [];
   final Map<String, Task> tasks = {};
   final List<Approval> approvals = [];
   List<AgentRow> agents = [];
   final List<PendingSend> pending = [];
   int? lastEventId;
+  int mcpVersion =
+      0; // one up per MCP_CHANGED: the MCP page reloads on it (docs/adr/0023)
+  DateTime? _swept;
   int _tempId = -1;
   int _tries = 0;
   bool _closing = false;
@@ -71,10 +88,14 @@ class Session extends ChangeNotifier {
   final _rng = Random.secure();
 
   RemoteApi? get api => _api;
+  @visibleForTesting
+  set api(RemoteApi? a) => _api = a; // a stand-in PC for widget tests
   bool get paired => creds != null;
   bool get online => state == Connection.connected;
-  List<Task> get liveTasks => tasks.values.where((t) => t.live).toList()..sort((a, b) => (b.started ?? 0).compareTo(a.started ?? 0));
-  List<Task> get recentTasks => tasks.values.toList()..sort((a, b) => (b.started ?? 0).compareTo(a.started ?? 0));
+  List<Task> get liveTasks => tasks.values.where((t) => t.live).toList()
+    ..sort((a, b) => (b.started ?? 0).compareTo(a.started ?? 0));
+  List<Task> get recentTasks => tasks.values.toList()
+    ..sort((a, b) => (b.started ?? 0).compareTo(a.started ?? 0));
 
   // -- lifecycle ------------------------------------------------------------------------------------------------------
   Future<void> start() async {
@@ -103,12 +124,22 @@ class Session extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> connect() async {
+  Future<void> connect({bool quiet = false}) async {
     if (_api == null) return;
     _retry?.cancel();
-    _set(_tries == 0 ? Connection.connecting : Connection.reconnecting);
+    if (!quiet) {
+      _set(_tries == 0 ? Connection.connecting : Connection.reconnecting);
+    }
     try {
+      if (!await _api!.pick()) {
+        final c = creds!;
+        throw ApiException(
+            0,
+            unreachableWords(c.pc.name.isNotEmpty ? c.pc.name : 'The PC',
+                hasPublic: c.publicUrl?.isNotEmpty == true));
+      }
       hello = await _api!.hello();
+      await _learnAddresses(hello!);
       final loaded = await Future.wait([
         _api!.messages(limit: 50),
         _api!.tasks(),
@@ -126,6 +157,7 @@ class Session extends ChangeNotifier {
       _tries = 0;
       lastError = null;
       _set(Connection.connected);
+      unawaited(refreshModels());
       await _openStream();
       await _flushPending();
     } on ApiException catch (e) {
@@ -146,12 +178,70 @@ class Session extends ChangeNotifier {
     _set(_tries >= 3 ? Connection.disconnected : Connection.reconnecting, why);
     _retry?.cancel();
     _retry = Timer(Duration(seconds: wait), connect);
+    if (_tries >= 1) {
+      unawaited(
+          _rediscover()); // (2026-11-04: at the first failure, not the third: the PC changed address three times in a day)
+    }
   }
 
-  /// Called by the UI when the app comes back to the foreground or the owner taps Retry.
+  /// Where the PC answers now, as hello names it (docs/adr/0031): kept beside the address typed at pairing, so the phone follows the
+  /// PC to a new router address, a VPN address or a tunnel's new name without a sweep. The typed address stays first; a tunnel the
+  /// PC doesn't name now keeps its last name (it may come back).
+  Future<void> _learnAddresses(Hello h) async {
+    final c = creds;
+    if (c == null) return;
+    final lans = h.lanUrls.where((a) => a != c.lanUrl).toList();
+    final public = h.publicUrl ?? c.publicUrl;
+    if (listEquals(lans, c.lanUrls) && public == c.publicUrl) return;
+    creds = c.withAddresses(lans: lans, public: public);
+    _api?.creds = creds!;
+    await _store.save(creds!);
+  }
+
+  /// The PC no longer answers where it was: look for it on this Wi-Fi by its pinned certificate, at most once a minute, and move to
+  /// where it is now (a new address from the router). docs/adr/0023
+  Future<void> _rediscover() async {
+    final c = creds;
+    if (c == null ||
+        c.fingerprint.isEmpty ||
+        (_swept != null &&
+            DateTime.now().difference(_swept!) < const Duration(minutes: 1))) {
+      return;
+    }
+    _swept = DateTime.now();
+    final port = Uri.tryParse(c.lanUrl ?? '')?.port ?? 8790;
+    final found = (await findPcs(fingerprint: c.fingerprint, port: port))
+        .where((a) => a != c.lanUrl)
+        .toList();
+    if (found.isEmpty || _closing || !identical(creds, c)) return;
+    creds = c.withAddresses(lan: found.first);
+    await _store.save(creds!);
+    _api?.close();
+    _api = RemoteApi(creds!);
+    await retryNow();
+  }
+
+  /// Called by the UI when the app comes back to the foreground or the owner taps Retry. Connected already, it reloads quietly: the
+  /// "Connecting" banner no longer flashes on every return to the app or pull to refresh (2026-10-31); a failure still says so.
   Future<void> retryNow() async {
     _tries = 0;
-    await connect();
+    await connect(quiet: state == Connection.connected);
+  }
+
+  /// The PC's address across networks, typed here (docs/adr/0031): a phone away from the PC can't hear it from hello. Empty clears it.
+  /// -> null, or why not.
+  Future<String?> setPublicAddress(String text) async {
+    final c = creds;
+    if (c == null || _api == null) return 'Not paired.';
+    final a = text.trim().isEmpty ? '' : cleanAddress(text);
+    if (a == null) {
+      return 'That isn\'t an address: it looks like https://your-name.ngrok-free.dev.';
+    }
+    creds = c.withAddresses(public: a);
+    _api!.creds = creds!;
+    await _store.save(creds!);
+    await retryNow();
+    return state == Connection.connected ? null : lastError;
   }
 
   // -- the event stream -----------------------------------------------------------------------------------------------
@@ -186,12 +276,17 @@ class Session extends ChangeNotifier {
           if (data.isNotEmpty) data.write('\n');
           data.write(value);
       }
-    }, onError: (Object e) => _streamDropped('$e'), onDone: () => _streamDropped('The PC closed the stream.'));
+    },
+        onError: (Object e) => _streamDropped('$e'),
+        onDone: () => _streamDropped('The PC closed the stream.'));
   }
 
   void _armSilence() {
     _silence?.cancel();
-    _silence = Timer(_streamSilence, () => _streamDropped('No sign of the PC for ${_streamSilence.inSeconds} s.'));
+    _silence = Timer(
+        _streamSilence,
+        () => _streamDropped(
+            'No sign of the PC for ${_streamSilence.inSeconds} s.'));
   }
 
   void _streamDropped(String why) {
@@ -211,7 +306,8 @@ class Session extends ChangeNotifier {
       return;
     }
     if (id != null) lastEventId = id;
-    final ev = RemoteEvent.fromJson({...j, if (type != null && j['type'] == null) 'type': type});
+    final ev = RemoteEvent.fromJson(
+        {...j, if (type != null && j['type'] == null) 'type': type});
     apply(ev);
   }
 
@@ -221,7 +317,8 @@ class Session extends ChangeNotifier {
     switch (ev.type) {
       case 'MESSAGE_CREATED':
         final m = Message.fromJson(d);
-        final replaces = (d['replaces'] as num?)?.toInt(); // the streamed placeholder this stored reply stands for
+        final replaces = (d['replaces'] as num?)
+            ?.toInt(); // the streamed placeholder this stored reply stands for
         if (replaces != null) messages.removeWhere((x) => x.id == replaces);
         _upsertMessage(m);
         _settlePending(d['client_id'] as String?, m.id);
@@ -230,9 +327,18 @@ class Session extends ChangeNotifier {
         final text = d['text'] as String?;
         final delta = d['delta'] as String?;
         if (mid == null) return;
-        var m = messages.cast<Message?>().firstWhere((x) => x!.id == mid, orElse: () => null);
+        var m = messages
+            .cast<Message?>()
+            .firstWhere((x) => x!.id == mid, orElse: () => null);
         if (m == null) {
-          m = Message(id: mid, role: 'assistant', text: '', ts: ev.ts, taskId: ev.taskId, streaming: true);
+          m = Message(
+              id: mid,
+              role: 'assistant',
+              text: '',
+              ts: ev.ts,
+              taskId: ev.taskId,
+              streaming: true,
+              replyTo: (d['reply_to'] as num?)?.toInt());
           _upsertMessage(m);
         }
         if (text != null) {
@@ -241,6 +347,11 @@ class Session extends ChangeNotifier {
           m.text += delta;
         }
         m.streaming = d['done'] != true;
+      case 'PROMPT_ROUTED': // the PC took the prompt up: from now on its state is the PC's word (WORKING), not a timer here
+        final pid = (d['message_id'] as num?)?.toInt();
+        for (final p in messages) {
+          if (p.id == pid) p.intent = (d['intent'] ?? '').toString();
+        }
       case 'TASK_CREATED':
       case 'TASK_STARTED':
       case 'TASK_PROGRESS':
@@ -248,6 +359,7 @@ class Session extends ChangeNotifier {
       case 'TASK_COMPLETED':
       case 'TASK_FAILED':
       case 'TASK_CANCELLED':
+      case 'TASK_INTERRUPTED':
       case 'TASK_WAITING':
         if (d['id'] != null) tasks[d['id'].toString()] = Task.fromJson(d);
       case 'PERMISSION_REQUIRED':
@@ -259,17 +371,40 @@ class Session extends ChangeNotifier {
       case 'PERMISSION_EXPIRED':
         approvals.removeWhere((x) => x.id == d['id']?.toString());
       case 'AGENTS':
-        agents = ((d['agents'] as List?) ?? const []).map((a) => AgentRow.fromJson(Map<String, dynamic>.from(a))).toList();
+        agents = ((d['agents'] as List?) ?? const [])
+            .map((a) => AgentRow.fromJson(Map<String, dynamic>.from(a)))
+            .toList();
       case 'CORE_STATE':
         if (hello != null && d['state'] != null) {
           hello = Hello(
             pc: hello!.pc,
             state: d['state'].toString(),
-            tasksRunning: (d['tasks_running'] as num?)?.toInt() ?? hello!.tasksRunning,
+            tasksRunning:
+                (d['tasks_running'] as num?)?.toInt() ?? hello!.tasksRunning,
             canApprove: hello!.canApprove,
             canControl: hello!.canControl,
             serverTime: ev.ts,
           );
+        }
+      case 'MCP_CHANGED':
+        mcpVersion++;
+      case 'MODEL_CHANGED':
+        final id = d['chat_model']?.toString();
+        if (id != null && modelRegistry != null) {
+          modelRegistry = modelRegistry!.withSelection(id);
+        }
+        unawaited(refreshModels());
+      case 'CAPABILITIES': // this phone's permissions, changed on the PC: live, not at the next pairing
+        final caps =
+            Map<String, dynamic>.from(d['capabilities'] as Map? ?? const {});
+        if (hello != null) {
+          hello = Hello(
+              pc: hello!.pc,
+              state: hello!.state,
+              tasksRunning: hello!.tasksRunning,
+              canApprove: caps['approve'] == true,
+              canControl: caps['control'] == true,
+              serverTime: ev.ts);
         }
       case 'DEVICE_REVOKED':
         _cancelStream?.call();
@@ -306,7 +441,10 @@ class Session extends ChangeNotifier {
   /// Older history, on demand (the thread never caps itself; it loads back in pages).
   Future<bool> loadOlder() async {
     if (_api == null) return false;
-    final oldest = messages.where((m) => m.id > 0).map((m) => m.id).fold<int?>(null, (a, b) => a == null ? b : min(a, b));
+    final oldest = messages
+        .where((m) => m.id > 0)
+        .map((m) => m.id)
+        .fold<int?>(null, (a, b) => a == null ? b : min(a, b));
     if (oldest == null) return false;
     final older = await _api!.messages(before: oldest, limit: 50);
     if (older.isEmpty) return false;
@@ -316,14 +454,20 @@ class Session extends ChangeNotifier {
   }
 
   // -- sending --------------------------------------------------------------------------------------------------------
-  String _clientId() => List.generate(16, (_) => _rng.nextInt(256).toRadixString(16).padLeft(2, '0')).join();
+  String _clientId() => List.generate(
+      16, (_) => _rng.nextInt(256).toRadixString(16).padLeft(2, '0')).join();
 
   Future<void> send(String text) async {
     final t = text.trim();
     if (t.isEmpty || _api == null) return;
     final p = PendingSend(_clientId(), t, _tempId--);
     pending.add(p);
-    messages.add(Message(id: p.tempId, role: 'user', text: t, ts: DateTime.now().millisecondsSinceEpoch / 1000, source: 'phone'));
+    messages.add(Message(
+        id: p.tempId,
+        role: 'user',
+        text: t,
+        ts: DateTime.now().millisecondsSinceEpoch / 1000,
+        source: 'phone'));
     notifyListeners();
     await _deliver(p);
   }
@@ -333,8 +477,12 @@ class Session extends ChangeNotifier {
       final r = await _api!.command(p.text, p.clientId);
       _settlePending(p.clientId, r.messageId);
     } on ApiException catch (e) {
-      p.error = e.unreachable ? 'Not sent: the PC is unreachable. It will be sent when the PC is back.' : 'The PC refused it: ${e.reason}';
-      if (!e.unreachable) pending.remove(p); // a refusal is final; the owner can send again
+      p.error = e.unreachable
+          ? 'Not sent: the PC is unreachable. It will be sent when the PC is back.'
+          : 'The PC refused it: ${e.reason}';
+      if (!e.unreachable) {
+        pending.remove(p); // a refusal is final; the owner can send again
+      }
       notifyListeners();
       if (e.unauthorized) _set(Connection.authRequired, e.reason);
     }
@@ -349,9 +497,15 @@ class Session extends ChangeNotifier {
     if (mi >= 0) {
       final old = messages[mi];
       if (messageId > 0 && messages.any((m) => m.id == messageId)) {
-        messages.removeAt(mi); // the PC's own copy already arrived over the stream
+        messages
+            .removeAt(mi); // the PC's own copy already arrived over the stream
       } else {
-        messages[mi] = Message(id: messageId > 0 ? messageId : old.id, role: 'user', text: old.text, ts: old.ts, source: 'phone');
+        messages[mi] = Message(
+            id: messageId > 0 ? messageId : old.id,
+            role: 'user',
+            text: old.text,
+            ts: old.ts,
+            source: 'phone');
         messages.sort((a, b) => a.id.compareTo(b.id));
       }
     }
@@ -364,7 +518,31 @@ class Session extends ChangeNotifier {
     }
   }
 
-  String? pendingError(int messageId) => pending.cast<PendingSend?>().firstWhere((p) => p!.tempId == messageId, orElse: () => null)?.error;
+  String? pendingError(int messageId) => pending
+      .cast<PendingSend?>()
+      .firstWhere((p) => p!.tempId == messageId, orElse: () => null)
+      ?.error;
+
+  // -- prompts (docs/adr/0023): the owner's own rows of the thread and what answers them, linked by reply_to --------------------------
+  /// The owner's prompts in the loaded thread, newest first (one still being sent included).
+  List<Message> get prompts => messages.where((m) => m.role == 'user').toList()
+    ..sort((a, b) => b.ts.compareTo(a.ts));
+
+  /// The task a prompt started: its own task id, or a row answering it that names one.
+  Task? taskFor(Message p) {
+    final id = p.taskId ??
+        messages
+            .cast<Message?>()
+            .firstWhere((m) => m!.replyTo == p.id && m.taskId != null,
+                orElse: () => null)
+            ?.taskId;
+    return id == null ? null : tasks[id];
+  }
+
+  /// What Monday answered it, as it arrives (a reply still streaming included).
+  List<Message> answersFor(Message p) => messages
+      .where((m) => m.replyTo == p.id && m.role != 'user' && m.taskId == null)
+      .toList();
 
   // -- actions on the PC ----------------------------------------------------------------------------------------------
   Future<String?> stop(String taskId) => _guard(() => _api!.stop(taskId));
@@ -383,6 +561,66 @@ class Session extends ChangeNotifier {
       notifyListeners();
     } on ApiException {
       // the stream will say; the last list stays
+    }
+  }
+
+  /// Refreshes the registry from the paired PC. It is safe to call on reconnect or when the model menu opens; no model is hardcoded here.
+  Future<void> refreshModels() async {
+    if (_api == null || state != Connection.connected) return;
+    if (modelsLoading) {
+      _modelsRefreshAgain = true;
+      return;
+    }
+    modelsLoading = true;
+    notifyListeners();
+    try {
+      modelRegistry = await _api!.models();
+      modelsError = null;
+    } on ApiException catch (e) {
+      modelsError = e.reason;
+      if (e.unauthorized) {
+        _set(Connection.authRequired, e.reason);
+      }
+    } catch (e) {
+      modelsError = '$e';
+    } finally {
+      modelsLoading = false;
+      notifyListeners();
+      if (_modelsRefreshAgain) {
+        _modelsRefreshAgain = false;
+        unawaited(refreshModels());
+      }
+    }
+  }
+
+  /// A phone model change uses the same Core preference as the PC's notch and composer.
+  Future<String?> selectModel(String id) async {
+    if (_api == null || state != Connection.connected) {
+      return 'The PC is not connected.';
+    }
+    if (hello?.canControl != true) {
+      return 'This phone may not change the chat model.';
+    }
+    if (modelSelectionBusy) return null;
+    modelSelectionBusy = true;
+    notifyListeners();
+    try {
+      final message = await _api!.selectModel(id);
+      if (modelRegistry != null) {
+        modelRegistry = modelRegistry!.withSelection(id);
+      }
+      await refreshModels();
+      return message;
+    } on ApiException catch (e) {
+      if (e.unauthorized) {
+        _set(Connection.authRequired, e.reason);
+      }
+      return e.reason;
+    } catch (e) {
+      return '$e';
+    } finally {
+      modelSelectionBusy = false;
+      notifyListeners();
     }
   }
 
@@ -424,9 +662,13 @@ class Session extends ChangeNotifier {
   }
 
   // -- pairing --------------------------------------------------------------------------------------------------------
-  Future<String?> pair({required String address, required String code, required String deviceName}) async {
+  Future<String?> pair(
+      {required String address,
+      required String code,
+      required String deviceName}) async {
     try {
-      final p = await PairingClient.pair(address: address, code: code, deviceName: deviceName);
+      final p = await PairingClient.pair(
+          address: address, code: code, deviceName: deviceName);
       // The address the owner typed is the one that demonstrably reached the PC (on an emulator it is the host's loopback alias,
       // which the PC cannot know), so it stays the LAN address; the PC's public address (ngrok) is the fallback.
       creds = Credentials.fromPairing(p).withAddresses(lan: address.trim());
@@ -438,6 +680,9 @@ class Session extends ChangeNotifier {
       return null;
     } on ApiException catch (e) {
       return e.reason;
+    } catch (e) {
+      // anything else is said too, never left as a pairing that spins forever
+      return 'Not paired: $e';
     }
   }
 

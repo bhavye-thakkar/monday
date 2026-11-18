@@ -1,22 +1,28 @@
 // The pairing with one PC, kept in the platform's secure storage (Android Keystore / iOS Keychain): the device id, the secret,
 // the PC's identity, its addresses and the pinned certificate fingerprint. Nothing of this goes in plain preferences or logs.
+import 'dart:convert';
+
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 
 import 'models.dart';
+
+const kAddressesMax = 6; // addresses tried for one PC: the typed one, the PC's own (a VPN's among them), the tunnel's
 
 class Credentials {
   final String deviceId;
   final String secret;
   final PcInfo pc;
   final String fingerprint;
-  final String? lanUrl;
-  final String? publicUrl;
+  final String? lanUrl; // the address typed or picked at pairing: the one that demonstrably reached the PC
+  final List<String> lanUrls; // the PC's own addresses as hello last named them (docs/adr/0031)
+  final String? publicUrl; // the tunnel's address (ngrok), as pairing or hello last named it
   const Credentials({
     required this.deviceId,
     required this.secret,
     required this.pc,
     required this.fingerprint,
     this.lanUrl,
+    this.lanUrls = const [],
     this.publicUrl,
   });
 
@@ -26,17 +32,31 @@ class Credentials {
         pc: p.pc,
         fingerprint: p.fingerprint,
         lanUrl: p.lanUrl,
+        lanUrls: p.lanUrls,
         publicUrl: p.publicUrl,
       );
 
-  Credentials withSecret(String s) =>
-      Credentials(deviceId: deviceId, secret: s, pc: pc, fingerprint: fingerprint, lanUrl: lanUrl, publicUrl: publicUrl);
+  Credentials withSecret(String s) => Credentials(
+      deviceId: deviceId, secret: s, pc: pc, fingerprint: fingerprint, lanUrl: lanUrl, lanUrls: lanUrls, publicUrl: publicUrl);
 
-  Credentials withAddresses({String? lan, String? public}) => Credentials(
-      deviceId: deviceId, secret: secret, pc: pc, fingerprint: fingerprint, lanUrl: lan ?? lanUrl, publicUrl: public ?? publicUrl);
+  Credentials withAddresses({String? lan, List<String>? lans, String? public}) => Credentials(
+      deviceId: deviceId,
+      secret: secret,
+      pc: pc,
+      fingerprint: fingerprint,
+      lanUrl: lan ?? lanUrl,
+      lanUrls: lans ?? lanUrls,
+      publicUrl: public ?? publicUrl);
 
-  /// The addresses to try, in order: the LAN first (fast, no third party), then the public one through ngrok.
-  List<String> get addresses => [if (lanUrl != null && lanUrl!.isNotEmpty) lanUrl!, if (publicUrl != null && publicUrl!.isNotEmpty) publicUrl!];
+  /// The addresses to try, in order: the one that reached the PC at pairing, the PC's own, then the tunnel's; each once, at most
+  /// [kAddressesMax]. Off the PC's Wi-Fi a private address fails at once (no route) and the next is tried.
+  List<String> get addresses {
+    final out = <String>[];
+    for (final a in [lanUrl, ...lanUrls, publicUrl]) {
+      if (a != null && a.isNotEmpty && !out.contains(a)) out.add(a);
+    }
+    return out.take(kAddressesMax).toList();
+  }
 
   String get bearer => '$deviceId.$secret';
 }
@@ -50,7 +70,7 @@ class CredentialStore {
             );
   final FlutterSecureStorage _s;
 
-  static const _keys = ('device_id', 'secret', 'pc_id', 'pc_name', 'pc_version', 'fingerprint', 'lan_url', 'public_url');
+  static const _keys = ('device_id', 'secret', 'pc_id', 'pc_name', 'pc_version', 'fingerprint', 'lan_url', 'public_url', 'lan_urls');
 
   Future<Credentials?> load() async {
     final all = await _s.readAll();
@@ -63,6 +83,7 @@ class CredentialStore {
       fingerprint: all[_keys.$6] ?? '',
       lanUrl: all[_keys.$7],
       publicUrl: all[_keys.$8],
+      lanUrls: _list(all[_keys.$9]),
     );
   }
 
@@ -75,7 +96,18 @@ class CredentialStore {
     await _s.write(key: _keys.$6, value: c.fingerprint);
     await _s.write(key: _keys.$7, value: c.lanUrl ?? '');
     await _s.write(key: _keys.$8, value: c.publicUrl ?? '');
+    await _s.write(key: _keys.$9, value: jsonEncode(c.lanUrls));
   }
 
   Future<void> clear() => _s.deleteAll();
+
+  static List<String> _list(String? raw) {
+    if (raw == null || raw.isEmpty) return const [];
+    try {
+      final v = jsonDecode(raw);
+      return v is List ? v.map((x) => x.toString()).where((x) => x.isNotEmpty).toList() : const [];
+    } catch (_) {
+      return const [];
+    }
+  }
 }

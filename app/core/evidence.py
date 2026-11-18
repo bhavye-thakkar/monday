@@ -1008,8 +1008,18 @@ def claims_pass(text):
     return next((x[:200] for x in _sentences(text) if _claims(x, _SAID_PASS.search(x))), None)
 
 
-_COULDNT = re.compile(r"^(?:(?:i'?m\s+)?sorry[,.!]?\s*(?:but\s+)?|unfortunately,?\s+)?i\s+(?:can(?:no|['’])t|can\s+not|could(?:n['’]t|\s+not)|"
+_COULDNT = re.compile(r"^(?:(?:i'?m\s+)?sorry[,.!]?\s*(?:but\s+)?|unfortunately,?\s+)?i(?:\s+|(?=['’]m\b))(?:can(?:no|['’])t|can\s+not|could(?:n['’]t|\s+not)|"
                       r"was(?:n['’]t|\s+not)\s+able|(?:am|['’]m)\s+(?:not\s+able|unable|not\s+allowed)|was\s+unable|won['’]t\s+be\s+able)\b", re.I)
+
+
+_ASKS = re.compile(r"\?\s*$")
+
+
+def asks_owner(said):
+    """The agent's closing words end in a question to the owner (which option, which file, go on?): it waits for an answer; not done, and
+    not failed either: the owner's reply goes back into its session (2026-11-03, DeepSeek Harness)."""
+    t = re.sub(r"\s+", " ", _ANSI.sub("", str(said or ""))).strip()
+    return bool(t) and len(t) <= 1200 and bool(_ASKS.search(t))
 
 
 def gave_up(said, steps):
@@ -1309,6 +1319,9 @@ if __name__ == "__main__":  # python -m core.evidence
     refused = [{"tool": "terminal", "action": "run", "label": "$ terminal: shutdown /s /t 0", "status": "failed"}]
     assert gave_up(hermes_0309, refused) and gave_up(hermes_0309, []), "TASK-2026-0309: its only step refused, and its words say it couldn't"
     assert gave_up("Sorry, I can't open that app.", None) and gave_up("Unfortunately, I was unable to find the file.", [])
+    assert gave_up("I’m unable to run `node -v` (or any other command) in the current sandbox", []) and gave_up("I'm not able to reach it.", []), \
+        "“I'm unable …”, with either apostrophe (2026-10-31: DeepSeek Harness, its command denied, was stored COMPLETED)"
+    assert not gave_up("I’m done: Node is v24.22.2.", []) and not gave_up("Image saved.", []), "only words of not being able"
     assert not gave_up(hermes_0309, refused + [{"status": "done"}]), "a step that worked keeps the run's own words"
     assert not gave_up("Opened Notepad. I couldn't find a Save button, so I pressed Ctrl+S.", refused), "a later 'couldn't' isn't giving up"
     assert not gave_up("Done: Notepad is open.", refused) and not gave_up("", refused) and not gave_up(None, None)

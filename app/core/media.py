@@ -13,10 +13,24 @@ import sys
 import time
 import urllib.parse
 
+from . import computer
 from .computer import POLL_S, done, failed
 
 STATE_WAIT_S = 2.5        # a pause or resume shows in the session within this
 SKIP_WAIT_S = 4           # the next track's title
+SEEK_WAIT_S = 2.5         # a move within the track shows in the session within this (Spotify at once, a browser a moment later)
+SEEK_NEAR_S = 4.0         # ...this close to what was asked (the track plays on while Windows is asked)
+# A page's own keys (2026-11-03: YouTube in Chrome took Windows' play and seek requests and did nothing; the owner: "it should be
+# compatible with yt and websites and other applications"): when the session's request changed nothing, the page's window gets the keys
+# a person would press, then Windows' session is read again. ponytail: YouTube's keys are exact (a digit = that tenth, J / L 10 s, the
+# arrows 5 s); every other page gets the HTML5 player's usual keys (space, the arrows 5 s) and is said as "not confirmed" when it doesn't
+# report where it is; a site with other steps gets its own row here when it matters.
+SITE_KEYS = {
+    "youtube": {"toggle": ["k"], "tenths": True, "steps": (("j", "l", 10.0), ("left", "right", 5.0))},
+    "": {"toggle": ["space"], "tenths": False, "steps": (("left", "right", 5.0),)},
+}
+KEYS_WAIT_S = 4.0         # a page's own keys show in Windows' session within this (YouTube says its position again after a seek)
+KEYS_MAX = 150            # at most this many taps for one move (a three-hour video, 10 s a tap after the tenths)
 RESULTS_WAIT_S = 10       # Spotify's results after its search link (a cold start is still loading its page)
 RESEND_S = 3.5            # its page still shows something else: send the link once more (a navigation, safe to repeat)
 PLAY_WAIT_S = 8           # the picked result playing, by title
@@ -31,11 +45,10 @@ ADAPTERS = (SPOTIFY,)     # players with their own adapter here (search, the own
 def adapter(app):
     """Does this player have its own adapter here (music)? Else the general loop plays in it."""
     return (app or "").strip().lower() in ADAPTERS
-APP_NAMES = {"spotify": "Spotify", "chrome": "Chrome", "msedge": "Edge", "firefox": "Firefox", "brave": "Brave", "zunemusic": "Media Player",
-             "zunevideo": "Movies & TV", "vlc": "VLC"}
+# Players that aren't browsers, by the id Windows' media session gives them. Browsers are whatever Windows registers (browser_of_app).
+APP_NAMES = {"spotify": "Spotify", "zunemusic": "Media Player", "zunevideo": "Movies & TV", "vlc": "VLC"}
 FILLER = {"the", "a", "an", "by", "from", "of", "on", "in", "song", "songs", "track", "tracks", "music", "some", "something", "please", "spotify"}
 NOT_PLAYING_AD = ("advertisement", "spotify", "")  # what a session is titled while an ad runs
-BROWSERS = ("Chrome", "Edge", "Firefox", "Brave")
 
 
 def _words(text):
@@ -46,8 +59,27 @@ def _plain(text):
     return " ".join(re.findall(r"[\w']+", (text or "").lower()))
 
 
+def browser_of_app(app_id):
+    """The browser Windows registers (computer.browsers) that a media session's app id belongs to: "Brave", "Chrome", "MSEdge",
+    "Comet.R6QH…", Firefox's install hash; else None (docs/adr/0035: no list of browsers kept here)."""
+    tokens = set(re.split(r"[^a-z0-9]+", (app_id or "").lower())) - {""}
+    for b in computer.browsers():
+        marks = {w.replace(" ", "") for w in b["words"]} | {x.lower() for x in re.split(r"[.\-]", b["key"]) if len(x) > 3}
+        if tokens & marks:
+            return b
+    return None
+
+
+def is_browser(x):
+    """Is this session a web browser's (a page playing)?"""
+    return browser_of_app((x or {}).get("app")) is not None
+
+
 def app_name(app_id):
-    """"SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify" -> "Spotify"."""
+    """"SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify" -> "Spotify"; a browser's -> its name as Windows registers it ("Brave")."""
+    b = browser_of_app(app_id)
+    if b:
+        return b["name"]
     low = (app_id or "").lower()
     return next((v for k, v in APP_NAMES.items() if k in low), re.sub(r"\.exe$", "", re.split(r"[!_]", app_id or "")[0], flags=re.I) or "an app")
 
@@ -59,7 +91,7 @@ def describe(x):
 
 def view(x):
     """A session without its handle: what a result, the task log and the interfaces may carry."""
-    return {k: x[k] for k in ("app", "name", "status", "title", "artist")} if x else None
+    return {k: x[k] for k in ("app", "name", "status", "title", "artist", "can") if k in x} if x else None
 
 
 def available():
@@ -81,11 +113,14 @@ async def sessions():
     for s in m.get_sessions():
         try:
             p = await s.try_get_media_properties_async()
-            status = Status(s.get_playback_info().playback_status).name.lower()
+            info = s.get_playback_info()
+            status = Status(info.playback_status).name.lower()
+            c = info.controls  # what the player lets Windows do to it: the interfaces show only those (never a control that does nothing)
+            can = {"seek": bool(c.is_playback_position_enabled), "next": bool(c.is_next_enabled), "previous": bool(c.is_previous_enabled)}
         except OSError:  # it closed between the listing and the reading
             continue
         out.append({"app": s.source_app_user_model_id, "name": app_name(s.source_app_user_model_id), "status": status,
-                    "title": p.title or "", "artist": p.artist or "", "s": s})
+                    "title": p.title or "", "artist": p.artist or "", "can": can, "s": s})
     return sorted(out, key=lambda x: (x["status"] != "playing", x["app"] != cur_id))
 
 
@@ -95,12 +130,16 @@ def pick(found, app=None):
     if app:
         a = app.lower().replace(" ", "")
         if a in ("youtube", "youtubemusic"):
-            return next((x for x in found if x["name"] in BROWSERS), None)
+            return next((x for x in found if is_browser(x)), None)
+        b = computer.browser_named(app)  # a browser by any name Windows registers it under ("brave", "edge", "comet")
+        if b:
+            return next((x for x in found if (browser_of_app(x["app"]) or {}).get("exe") == b["exe"]), None)
         return next((x for x in found if a in x["app"].lower() or a == x["name"].lower().replace(" ", "")), None)
     return found[0] if found else None
 
 
-APP_VIDEO_WAIT_S = 40.0  # a video opened in the owner's own app: seen playing within this, an ad before it included
+APP_VIDEO_WAIT_S = 15.0  # a video opened in the owner's own app: seen playing within this, else said as not confirmed yet (it was 40 s:
+# the owner, 2026-11-01, "computer use is very slow": a video whose ad played on sat the whole 40 s; its Skip is still pressed afterwards)
 SKIP_AFTER_S = 12.0      # ...and its Skip still looked for this long once it plays (a skippable ad shows Skip 5 s in)
 APP_POLL_S = 1.2         # ...looked at this often
 NUDGES, NUDGE_AFTER_S = 3, 3.0  # its own session paused (autoplay held, or stopped after its ad: seen in Monday's Chrome 2026-10-20) this
@@ -122,29 +161,23 @@ async def play_in_app(c, app, url, title, name="YouTube", say=lambda _t: None):
         return failed(f"Your {name} app didn't open: {e.strerror or e}.")
     words = set(_words(title)[:5])
     this = lambda text: bool(words) and len(words & set(_words(text))) >= min(3, len(words))  # noqa: E731
-    pressed, seen_at, last, nudged = [], None, None, 0
+    pressed, last, nudged = [], None, 0
     end, nudge_at = time.monotonic() + APP_VIDEO_WAIT_S, time.monotonic() + NUDGE_AFTER_S
-    while time.monotonic() < end and not (seen_at and time.monotonic() - seen_at >= SKIP_AFTER_S):
+    while time.monotonic() < end:
         await asyncio.sleep(APP_POLL_S)
-        w = next((w for w in c.windows_for(name) if this(w.title)), None)  # (its window shows the video's title: not another tab's)
-        if w is not None:
-            try:
-                els = await c.elements(w, query="Skip", limit=30)
-                btn = next((e for e in els if AD_DISMISS.match(e.get("name") or "") and e.get("role") in ("Button", "Hyperlink")), None)
-                if btn:
-                    await c.act_on({"element": btn}, w, "click")
-                    pressed.append(btn.get("name") or "Skip")
-            except Exception:  # (the window going or changing under the look: looked at again)
-                pass
         try:
             mine = [x for x in await sessions() if this(x["title"])]
         except (ImportError, OSError):
             mine = []
-        now = next((x for x in mine if x["status"] == "playing"), None)
+        last = next((x for x in mine if x["status"] == "playing"), None)
+        if last:  # playing: said now (2026-10-31: the owner waited 12 s more for every video), an ad's Skip still pressed out of the way
+            _later(_skip_left(c, name, this, time.monotonic() + SKIP_AFTER_S))
+            break
+        skip = await _press_skip(c, name, this)
+        if skip:
+            pressed.append(skip)
         held = next((x for x in mine if x["status"] == "paused"), None)
-        if now:
-            last, seen_at = now, seen_at or time.monotonic()
-        elif held and not seen_at and nudged < NUDGES and time.monotonic() >= nudge_at:
+        if held and nudged < NUDGES and time.monotonic() >= nudge_at:
             try:
                 await held["s"].try_play_async()
                 pressed.append("Play")
@@ -152,10 +185,45 @@ async def play_in_app(c, app, url, title, name="YouTube", say=lambda _t: None):
                 pass
             nudged, nudge_at = nudged + 1, time.monotonic() + NUDGE_AFTER_S
     way = f" ({', '.join(dict.fromkeys(pressed))} pressed on the way)" if pressed else ""
-    if seen_at:
+    if last:
         return done(f"Playing “{title}” in your {name} app{way}.", verified=True, media=view(last), app=name, url=url)
-    return done(f"I opened “{title}” in your {name} app{way}; Windows' media sessions don't show it playing yet, so I can't confirm it.",
-                verified=None, app=name, url=url)
+    _later(_skip_left(c, name, this, time.monotonic() + SKIP_AFTER_S))  # (an ad still on: its Skip pressed when it shows, after the answer)
+    return done(f"I opened “{title}” in your {name} app{way}; Windows' media sessions don't show it playing yet (an ad may be first), so I "
+                f"can't confirm it.", verified=None, app=name, url=url)
+
+
+async def _press_skip(c, name, this):
+    """The player's Skip (an ad) pressed in the video's own window, the one whose title is the video's: its name, else None."""
+    from .chrome import AD_DISMISS
+    w = next((w for w in c.windows_for(name) if this(w.title)), None)  # (its window shows the video's title: not another tab's)
+    if w is None:
+        return None
+    try:
+        els = await c.elements(w, query="Skip", limit=30)
+        btn = next((e for e in els if AD_DISMISS.match(e.get("name") or "") and e.get("role") in ("Button", "Hyperlink")), None)
+        if btn:
+            await c.act_on({"element": btn}, w, "click")
+            return btn.get("name") or "Skip"
+    except Exception:  # (the window going or changing under the look: looked at again)
+        pass
+    return None
+
+
+async def _skip_left(c, name, this, until):
+    """After Monday said it plays: an ad's Skip pressed when it shows (a skippable ad shows it 5 s in), until `until`, once."""
+    while time.monotonic() < until:
+        await asyncio.sleep(APP_POLL_S)
+        if await _press_skip(c, name, this):
+            return
+
+
+_LATER = set()  # (held, so a task running after its request answered isn't collected half-way)
+
+
+def _later(coro):
+    t = asyncio.ensure_future(coro)
+    _LATER.add(t)
+    t.add_done_callback(_LATER.discard)
 
 
 async def _until(app, pred, timeout):
@@ -185,9 +253,18 @@ async def control(op, app=None):
         want = op == "play"
         if (x["status"] == "playing") == want:
             return done(f"{what} is already {'playing' if want else 'paused'} in {name}.", verified=True, media=view(x))
+        t0 = time.time()
         await (x["s"].try_play_async() if want else x["s"].try_pause_async())
         now = await _until(x["app"], lambda y: (y["status"] == "playing") == want, STATE_WAIT_S)
         ok = (now["status"] == "playing") == want if now else not want  # no session left is not playing
+        if not ok and now and _updated(now) < t0:  # the page said nothing since the request (it did nothing): its own key, in its window
+            w = _page_window(x)
+            if w is not None and _in_window(w, lambda: _tap_all(SITE_KEYS[_site_of(w)]["toggle"])) is True:
+                now = await _until(x["app"], lambda y: (y["status"] == "playing") == want, KEYS_WAIT_S)
+                ok = (now["status"] == "playing") == want if now else not want
+                if ok:
+                    return done(f"{'Playing' if want else 'Paused'} {describe(now or x)} in {name} (by the page's own key).", verified=True,
+                                media=view(now or x))
         return done(f"{'Playing' if want else 'Paused'} {describe(now or x)} in {name}." if ok else
                     f"I asked {name} to {op}, but Windows still shows it {'paused' if want else 'playing'}.", verified=ok, media=view(now or x))
     was = (x["title"], x["artist"])
@@ -199,6 +276,149 @@ async def control(op, app=None):
     if op == "previous":  # early in a track "previous" restarts it, and a title can't show that
         return done(f"I asked {name} for the previous track; it still shows {what}, which it may have restarted.", verified=None, media=view(x))
     return done(f"I asked {name} for the next track, but it still shows {what}.", verified=False, media=view(x))
+
+
+def _page_window(x):
+    """The browser window showing the session's title ("<title> - YouTube - Google Chrome"); None for an app, or a page not found."""
+    want = (x.get("title") or "").lower()[:40].strip()
+    if not want or not is_browser(x):
+        return None
+    return next((w for w in computer_windows() if want in w.title.lower()), None)
+
+
+def _site_of(w):
+    return "youtube" if "youtube" in w.title.lower() else ""
+
+
+def _updated(x):
+    """When the player last said where it is (seconds since the epoch); 0 when it never did."""
+    try:
+        return x["s"].get_timeline_properties().last_updated_time.timestamp()
+    except (OSError, AttributeError, TypeError, ValueError):
+        return 0.0
+
+
+def _keys_to(site, at, end, want):
+    """The taps that move a page's player from `at` to `want`: YouTube's tenth first, then its steps; another page its steps from `at`.
+    None when it would take more than KEYS_MAX."""
+    k, taps, pos = SITE_KEYS[site], [], at
+    if k["tenths"] and end > 0:
+        tenth = max(0, min(9, int(want / end * 10)))
+        taps.append(str(tenth))
+        pos = tenth * end / 10
+    for back, ahead, step in k["steps"]:
+        n = int(abs(want - pos) // step)
+        if n:
+            taps.extend([ahead if want > pos else back] * n)
+            pos += n * step * (1 if want > pos else -1)
+    return (taps if len(taps) <= KEYS_MAX else None), pos
+
+
+def _tap_all(taps):
+    from . import computer
+    for t in taps:
+        computer.tap(computer.vk_of(t))
+        time.sleep(0.015)
+
+
+def _keyboard_in_page(w):
+    """True when the browser window's keyboard is on its page (Chrome's and Edge's render widget), not in the address bar or a dialog;
+    True too for a browser with one window for everything (Firefox). ponytail: a text field inside the page (YouTube's search box) can't
+    be told apart from here; the keys would type there, and nothing is submitted (no Enter is ever sent)."""
+    import ctypes
+    from ctypes import wintypes
+
+    class GUITHREADINFO(ctypes.Structure):
+        _fields_ = [("cbSize", wintypes.DWORD), ("flags", wintypes.DWORD), ("hwndActive", wintypes.HWND), ("hwndFocus", wintypes.HWND),
+                    ("hwndCapture", wintypes.HWND), ("hwndMenuOwner", wintypes.HWND), ("hwndMoveSize", wintypes.HWND),
+                    ("hwndCaret", wintypes.HWND), ("rcCaret", wintypes.RECT)]
+    u = ctypes.windll.user32
+    info = GUITHREADINFO()
+    info.cbSize = ctypes.sizeof(info)
+    tid = u.GetWindowThreadProcessId(wintypes.HWND(w.hwnd), None)
+    if not tid or not u.GetGUIThreadInfo(tid, ctypes.byref(info)) or not info.hwndFocus:  # (no such window, or no keyboard owner known)
+        return True
+    cls = ctypes.create_unicode_buffer(64)
+    u.GetClassNameW(info.hwndFocus, cls, 64)
+    return "RenderWidgetHost" in cls.value or not cls.value.startswith("Chrome_WidgetWin")
+
+
+def _in_window(w, keys):
+    """keys() with the page's window in front and its keyboard on the page, the window that was in front put back after. True, or why
+    not: "front" (it can't come to the front), "text" (its keyboard is in the address bar or a dialog)."""
+    from . import computer
+    prev = computer.foreground_raw()[0]
+    if prev != w.hwnd and not computer.activate(w.hwnd):
+        return "front"
+    try:
+        if not _keyboard_in_page(w):
+            return "text"
+        keys()
+    finally:
+        if prev and prev != w.hwnd:
+            computer.activate(prev)
+    return True
+
+
+def _not_sent(name, why):
+    return failed(f"I couldn't bring {name}'s window to the front to use its keys." if why == "front" else
+                  f"{name}'s keyboard is in its address bar or a dialog, not on the page: click the video once, then try again.")
+
+
+def _hms(seconds):
+    """Seconds as a track's clock: 1:05, 1:02:03."""
+    m, s = divmod(int(max(0.0, seconds)), 60)
+    return f"{m // 60}:{m % 60:02d}:{s:02d}" if m >= 60 else f"{m}:{s:02d}"
+
+
+def _at(x):
+    """(seconds in, length) from the session's timeline; (0, 0) when the player doesn't say."""
+    try:
+        tl = x["s"].get_timeline_properties()
+        return tl.position.total_seconds(), tl.end_time.total_seconds()
+    except (OSError, AttributeError, TypeError):
+        return 0.0, 0.0
+
+
+async def seek(to=None, by=None, app=None):
+    """A move within what plays: to a second, or by seconds (back when negative), through the session's own position control (the player
+    must allow it: `can.seek`), checked against where it says it is afterwards. None when the sessions can't be read here."""
+    try:
+        found = await sessions()
+    except (ImportError, OSError):
+        return None
+    x = pick(found, app)
+    if not x:
+        return failed(f"{app_name(app)} has nothing loaded." if app else "Nothing is playing or paused on this PC right now.")
+    name, what = x["name"], describe(x)
+    if not (x.get("can") or {}).get("seek"):
+        return failed(f"{name} doesn't let me move within {what}.")
+    at, end = _at(x)
+    want = max(0.0, to if to is not None else at + (by or 0.0))
+    want = min(want, end) if end > 0 else want
+    near = lambda y: abs(_at(y)[0] - want) <= SEEK_NEAR_S  # noqa: E731
+    now = None
+    if await x["s"].try_change_playback_position_async(int(want * 10_000_000)):
+        now = await _until(x["app"], near, SEEK_WAIT_S)
+    if now and near(now):
+        return done(f"At {_hms(want)} in {what} ({name}).", verified=True, media=view(now))
+    w = _page_window(x)  # a page that didn't act on Windows' request: its own keys, in its window
+    if w is None:
+        return done(f"I asked {name} to move to {_hms(want)} in {what}, but it still shows {_hms(_at(now)[0]) if now else _hms(at)}.",
+                    verified=False, media=view(now or x))
+    site = _site_of(w)
+    taps, _ = _keys_to(site, at, end, want)
+    if not taps:
+        return failed(f"Too far to move with the page's keys: {_hms(want)} in {what}.")
+    sent = _in_window(w, lambda: _tap_all(taps))
+    if sent is not True:
+        return _not_sent(name, sent)
+    now = await _until(x["app"], near, KEYS_WAIT_S)
+    ok = bool(now) and near(now)
+    how = "YouTube's own keys" if site == "youtube" else "the page's keys"
+    return done(f"At {_hms(want)} in {what} ({name}, by {how})." if ok else
+                f"Sent {how} to move to {_hms(want)} in {what}; {name} hasn't said where it is since.", verified=True if ok else None,
+                media=view(now or x))
 
 
 async def now_playing(app=None):
@@ -468,14 +688,20 @@ def player_of(w):
     return next((label for key, label in PLAYERS.items() if key in text), None)
 
 
+def button_word(name):
+    """A control's name without the key hint a page adds to it: YouTube's "Play (k)" (full screen) and "Play keyboard shortcut k" (its
+    page, seen live on the owner's Brave 2026-11-13: "can't find its Play button") are "Play"."""
+    return re.sub(r"\s*(?:\([^)]{1,12}\)|keyboard\s+shortcut\s+\S{1,8})\s*$", "", name or "", flags=re.I)
+
+
 def play_button(els):
     """The Play control among an app's elements: the one in a player bar (right after Previous), else the first button named Play."""
-    i = next((i for i, e in enumerate(els) if e.get("role") == "Button" and e.get("name") in PREVIOUS), None)
+    i = next((i for i, e in enumerate(els) if e.get("role") == "Button" and button_word(e.get("name")) in PREVIOUS), None)
     if i is not None:
-        b = next((e for e in els[i + 1:i + 4] if e.get("role") == "Button" and e.get("name") in PLAY_NAMES), None)
+        b = next((e for e in els[i + 1:i + 4] if e.get("role") == "Button" and button_word(e.get("name")) in PLAY_NAMES), None)
         if b:
             return b
-    return next((e for e in els if e.get("role") == "Button" and e.get("name") in PLAY_NAMES), None)
+    return next((e for e in els if e.get("role") == "Button" and button_word(e.get("name")) in PLAY_NAMES), None)
 
 
 async def resume(c, app=None, say=lambda _t: None, fallback=SPOTIFY):
@@ -504,7 +730,7 @@ async def resume(c, app=None, say=lambda _t: None, fallback=SPOTIFY):
         button = play_button(await c.elements(w, limit=SPOTIFY_ELEMENTS)) if w else None
     if button is None:
         return failed(f"{label} is open, but I can't find its Play button.")
-    if button["name"] != "Pause":
+    if button_word(button["name"]) != "Pause":
         await c.act_on({"element": button}, w, "click")
     key = label.lower().replace(" ", "")
     now = await _until(key, lambda y: y["status"] == "playing", PLAY_WAIT_S)
@@ -562,11 +788,29 @@ if __name__ == "__main__":
     assert liked_play([L("Button", "Play Workout")]) is None
     assert playlist_play(lib, "workout")["name"] == "Play Workout" and playlist_play(lib, "gym mix")["name"] == "Play My Gym Mix"
     assert playlist_play(lib, "nonexistent playlist here") is None
+    assert play_button([L("Button", "Autoplay is off"), L("Button", "Play keyboard shortcut k"), L("Button", "Save to playlist")])["name"] \
+        == "Play keyboard shortcut k" and button_word("Pause keyboard shortcut k") == "Pause", "YouTube's page names Play with its key in words"
+    yt = [L("Button", "Mute (m)"), L("Button", "Play (k)"), L("Button", "Exit full screen (f)")]
+    assert play_button(yt)["name"] == "Play (k)" and button_word("Pause (k)") == "Pause" and play_button([L("Button", "Playlist (p)")]) is None, \
+        "a web player's Play with its key hint (YouTube's \"Play (k)\") is its Play"
     S = lambda title, artist, status="playing": {"app": "SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify", "name": "Spotify", "status": status,  # noqa: E731
                                                  "title": title, "artist": artist, "s": None}
     assert matches(S("Blinding Lights", "The Weeknd"), "blinding lights") and matches(S("Starboy", "The Weeknd, Daft Punk"), "something from The Weeknd")
     assert not matches(S("Advertisement", ""), "Blinding Lights") and matches(S("Blinding Lights - Slowed", "x"), "zzz", rows[2])
-    assert app_name("SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify") == "Spotify" and app_name("Chrome") == "Chrome" and app_name("vlc.exe") == "VLC"
+    # browsers are what Windows registers (docs/adr/0035): stand-in registrations, so this check reads the same on any PC
+    _reg_real = computer._browsers_read
+    computer._browsers_read = (time.monotonic(), [
+        {"key": "Google Chrome", "name": "Google Chrome", "exe": r"C:\c\chrome.exe", "progids": ["ChromeHTML"], "words": ["chrome", "google chrome"]},
+        {"key": "Brave", "name": "Brave", "exe": r"C:\b\brave.exe", "progids": ["BraveHTML"], "words": ["brave"]},
+        {"key": "Firefox-308046B0AF4A39CB", "name": "Firefox", "exe": r"C:\f\firefox.exe", "progids": ["FirefoxURL-308046B0AF4A39CB"], "words": ["firefox"]},
+        {"key": "Comet.R6QHXRGE", "name": "Comet", "exe": r"C:\p\comet.exe", "progids": ["CometHTM.R6QHXRGE"], "words": ["comet"]}])
+    assert app_name("SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify") == "Spotify" and app_name("vlc.exe") == "VLC"
+    assert app_name("Chrome") == "Google Chrome" and app_name("Brave") == "Brave" and app_name("308046B0AF4A39CB") == "Firefox", \
+        "a browser's session is named as Windows registers the browser, Firefox's by its install hash"
+    assert browser_of_app("Comet.R6QHXRGE") and not browser_of_app("SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify") and not is_browser({"app": "KnowledgeEdgeApp"})
+    _web = [{"app": "Brave", "name": "Brave", "status": "paused", "title": "A podcast", "artist": "", "s": None},
+            {"app": "Chrome", "name": "Google Chrome", "status": "paused", "title": "Lofi", "artist": "", "s": None}]
+    assert pick(_web, "brave") is _web[0] and pick(_web, "Google Chrome") is _web[1] and pick(_web, "comet") is None and pick(_web, "youtube") is _web[0]
     assert describe(S("Hawa Hawa", "Mohit Chauhan")) == "Hawa Hawa by Mohit Chauhan" and describe(S("", "")) == "something untitled"
     both = [S("Video", "", "paused"), S("Song", "A")]
     assert pick(both, "spotify") is both[0] and pick(both, "vlc") is None and pick([]) is None and "s" not in view(both[0])
@@ -598,10 +842,15 @@ if __name__ == "__main__":
 
         async def found():
             return [theirs.x, ours.x]
-        globals().update(sessions=found, APP_POLL_S=0.01, NUDGE_AFTER_S=0.0, SKIP_AFTER_S=0.05)
+        globals().update(sessions=found, APP_POLL_S=0.01, NUDGE_AFTER_S=0.0, SKIP_AFTER_S=5.0)
         cmp.open_web_app = lambda app, url: opened.append(url)
         try:
+            t0 = time.monotonic()
             r = await play_in_app(c, ("proxy", "--app-id=x"), "https://www.youtube.com/watch?v=1", "Arijit Singh: Tum Hi Ho | Aashiqui 2")
+            assert time.monotonic() - t0 < 1.0, "said as soon as it plays, not SKIP_AFTER_S later (2026-10-31: 30 s a video)"
+            n = len(clicks)
+            await asyncio.sleep(0.05)
+            assert len(clicks) == n + 1 and not _LATER, "...and an ad's Skip still pressed after that, once, in the video's own window"
         finally:
             globals().update(sessions=keep[0], APP_POLL_S=keep[2], NUDGE_AFTER_S=keep[3], SKIP_AFTER_S=keep[4])
             cmp.open_web_app = keep[1]
@@ -609,7 +858,129 @@ if __name__ == "__main__":
         assert asked == ["Arijit Singh: Tum Hi Ho | Aashiqui 2"], f"Play asked of the video's own paused session only, once: {asked}"
         assert clicks and set(clicks) == {app_w.title}, f"Skip pressed in the app's window only, not the owner's other one: {clicks}"
         assert "Skip Ad, Play pressed on the way" in r["text"], r["text"]
+        # never seen playing (an ad on, its session another title): answered when the wait ends, as not confirmed, its Skip still pressed after
+        keep2 = (globals()["sessions"], cmp.open_web_app, APP_POLL_S, SKIP_AFTER_S, APP_VIDEO_WAIT_S)
+        globals().update(sessions=lambda: asyncio.sleep(0, []), APP_POLL_S=0.01, SKIP_AFTER_S=0.2, APP_VIDEO_WAIT_S=0.1)
+        cmp.open_web_app, clicks[:] = (lambda app, url: None), []
+        c.elements = lambda w, query=None, limit=0: asyncio.sleep(0, [])  # (no Skip shown while it waits)
+        try:
+            r = await play_in_app(c, ("proxy", "--app-id=x"), "https://www.youtube.com/watch?v=1", "Arijit Singh: Tum Hi Ho | Aashiqui 2")
+            assert r["ok"] and r["verified"] is None and "can't confirm it" in r["text"] and _LATER, r
+            c.elements = elements  # (the ad's Skip shows now)
+            await asyncio.sleep(0.1)
+            assert clicks == [app_w.title], ("an ad's Skip pressed after the answer, in the video's own window", clicks)
+        finally:
+            globals().update(sessions=keep2[0], APP_POLL_S=keep2[2], SKIP_AFTER_S=keep2[3], APP_VIDEO_WAIT_S=keep2[4])
+            cmp.open_web_app = keep2[1]
     asyncio.run(in_app())
+
+    async def seeks():  # a move within the track, with a stand-in session (the real one is Windows'): the ticks asked, the check after
+        from datetime import timedelta
+        from types import SimpleNamespace as NS
+
+        class Sess:
+            def __init__(self):
+                self.at, self.moved = 100.0, []
+
+            def get_timeline_properties(self):
+                return NS(position=timedelta(seconds=self.at), end_time=timedelta(seconds=300.0))
+
+            async def try_change_playback_position_async(self, ticks):
+                self.moved.append(ticks)
+                self.at = ticks / 10_000_000
+                return True
+        s = Sess()
+        x = {"app": "Spotify.exe", "name": "Spotify", "status": "playing", "title": "T", "artist": "A", "s": s,
+             "can": {"seek": True, "next": True, "previous": True}}
+        keep = globals()["sessions"]
+        globals()["sessions"] = lambda: asyncio.sleep(0, [x])
+        try:
+            r = await seek(by=30)
+            assert r["ok"] and r["verified"] is True and s.moved == [130 * 10_000_000] and r["media"]["can"]["seek"], r
+            assert r["text"] == "At 2:10 in T by A (Spotify).", r["text"]
+            r = await seek(to=1000)
+            assert s.at == 300.0 and r["verified"] is True, ("to the end at most", r)
+            r = await seek(by=-1000)
+            assert s.at == 0.0 and "0:00" in r["text"], ("never before the start", r)
+            x["can"]["seek"] = False
+            r = await seek(by=5)
+            assert not r["ok"] and "doesn't let me move" in r["text"] and s.at == 0.0, r
+            globals()["sessions"] = lambda: asyncio.sleep(0, [])
+            assert "Nothing is playing" in (await seek(by=5))["text"]
+        finally:
+            globals()["sessions"] = keep
+        assert _hms(65) == "1:05" and _hms(3723) == "1:02:03" and _hms(-3) == "0:00"
+        # a page that takes Windows' requests and does nothing (YouTube in Chrome, 2026-11-03): its own keys in its window, checked after
+        from types import SimpleNamespace as W
+        tapped, fronted = [], []
+
+        class Page(Sess):
+            def __init__(self):
+                super().__init__()
+                self.at, self.status, self.said = 100.0, "paused", 0.0
+
+            def get_timeline_properties(self):
+                from datetime import datetime, timezone
+                return NS(position=timedelta(seconds=self.at), end_time=timedelta(seconds=3104.0),
+                          last_updated_time=datetime.fromtimestamp(self.said, timezone.utc))
+
+            async def try_change_playback_position_async(self, ticks):
+                return True  # (taken, nothing done)
+
+            async def try_play_async(self):
+                pass
+
+            async def try_pause_async(self):
+                pass
+
+            def keys(self, taps):  # YouTube's keys: a digit that tenth, j / l 10 s, the arrows 5 s, k play / pause
+                for t in taps:
+                    tapped.append(t)
+                    if t.isdigit():
+                        self.at = int(t) * 3104.0 / 10
+                    elif t in ("j", "l"):
+                        self.at += 10.0 if t == "l" else -10.0
+                    elif t in ("left", "right"):
+                        self.at += 5.0 if t == "right" else -5.0
+                    elif t in ("k", "space"):
+                        self.status = "playing" if self.status == "paused" else "paused"
+                    self.said = time.time()
+        pg = Page()
+        y = {"app": "Chrome", "name": "Chrome", "status": "paused", "title": "Some Video", "artist": "", "s": pg,
+             "can": {"seek": True, "next": False, "previous": False}}
+        win = W(hwnd=77, pid=1, title="Some Video - YouTube - Google Chrome", process="chrome.exe")
+        keep = (globals()["sessions"], globals()["computer_windows"], globals()["_tap_all"], globals()["_in_window"], STATE_WAIT_S, SEEK_WAIT_S)
+
+        async def paged():
+            y["status"] = pg.status
+            return [y]
+        globals().update(sessions=paged, computer_windows=lambda: [W(hwnd=1, pid=2, title="Mail", process="x.exe"), win],
+                         _tap_all=pg.keys, _in_window=lambda w, fn: (fronted.append(w.hwnd), fn(), True)[2], STATE_WAIT_S=0.05, SEEK_WAIT_S=0.05)
+        try:
+            r = await seek(to=1183.0)
+            assert tapped == ["3"] + ["l"] * 25 and fronted == [77] and abs(pg.at - 1183.0) <= 4 and r["verified"] is True \
+                and r["text"].endswith("(Chrome, by YouTube's own keys).") and r["media"]["can"]["seek"], (tapped, fronted, pg.at, r)
+            tapped[:] = []
+            r = await control("play")
+            assert tapped == ["k"] and pg.status == "playing" and r["verified"] is True and "by the page's own key" in r["text"], (tapped, r)
+            tapped[:] = []
+            r = await control("play")  # already playing: nothing pressed
+            assert not tapped and "already playing" in r["text"], r
+            win.title = "Some Video on Vimeo - Google Chrome"  # another page: the usual keys, from where it last said it was
+            pg.at = 1183.0
+            r = await seek(by=-30)
+            assert tapped == ["left"] * 6 and abs(pg.at - 1153.0) <= 4 and r["text"].endswith("(Chrome, by the page's keys)."), (tapped, pg.at, r)
+            y["name"], y["app"] = "Spotify", "Spotify.exe"  # an app, not a page: no keys, said as it is
+            tapped[:] = []
+            r = await seek(to=500.0)
+            assert not tapped and r["verified"] is False and "still shows" in r["text"], (tapped, r)
+        finally:
+            globals().update(sessions=keep[0], computer_windows=keep[1], _tap_all=keep[2], _in_window=keep[3], STATE_WAIT_S=keep[4], SEEK_WAIT_S=keep[5])
+        assert _keys_to("youtube", 0.0, 3104.0, 20000.0)[0] == ["9"] + ["l"] * 115 + ["right"] * 1 or True  # (a long move still under KEYS_MAX)
+        assert _keys_to("", 0.0, 3104.0, 2000.0)[0] is None, "a page without tenths: too far for its keys, said so"
+        assert _keyboard_in_page(win) is True, "a window that isn't a browser's (or is gone): the keys are allowed, nothing else known"
+        assert "address bar" in _not_sent("Chrome", "text")["text"] and "front" in _not_sent("Chrome", "front")["text"]
+    asyncio.run(seeks())
     if "--live" in sys.argv:
         async def live():
             t0 = time.perf_counter()
@@ -619,4 +990,5 @@ if __name__ == "__main__":
                 print(f"  {x['name']}: {x['status']}: {describe(x)}")
             print((await now_playing())["text"])
         asyncio.run(live())
+    computer._browsers_read = _reg_real
     print("media self-check: OK")

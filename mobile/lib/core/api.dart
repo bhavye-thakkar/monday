@@ -4,16 +4,22 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
+import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/io_client.dart';
 
 import 'credentials.dart';
+import 'mjpeg.dart';
 import 'models.dart';
 
 const kRequestTimeout = Duration(seconds: 12);
-const kAppVersion = '0.1.0';
+const kAppVersion = '0.3.1';
+const kNearWait = Duration(
+    milliseconds:
+        2500); // the PC's own addresses, tried together, get this long before ngrok
 
 class ApiException implements Exception {
   final int status; // 0 = no connection
@@ -25,42 +31,132 @@ class ApiException implements Exception {
   String toString() => status == 0 ? reason : '$status: $reason';
 }
 
-/// A client without a pairing yet: only pairing itself. It accepts the PC's self-signed certificate once (the pairing code is the
-/// protection for that first use) and returns the fingerprint it saw, which the app then pins.
+const kPairSecretDigits = 6, kPairCheckDigits = 6; // the code the PC shows: the secret, then the check (docs/adr/0033)
+
+/// The code's check digits for [secret] and a certificate's hex SHA-256: HMAC-SHA256(secret, "monday-pair-v2|" + fingerprint), its
+/// first 6 bytes mod 10^6. The PC made the ones it shows from its own certificate (core/remote.py pair_check); a relay's certificate
+/// gives other digits, and without the secret no one can make them.
+String pairCheck(String secret, String fingerprint) {
+  final mac = Hmac(sha256, utf8.encode(secret))
+      .convert(utf8.encode('monday-pair-v2|${fingerprint.toLowerCase()}'))
+      .bytes;
+  var n = 0;
+  for (final b in mac.take(6)) {
+    n = n * 256 + b; // 48 bits: an exact int on every platform
+  }
+  return (n % 1000000).toString().padLeft(kPairCheckDigits, '0');
+}
+
+/// The 12 digits typed (spaces and dashes allowed): the secret and the check, or null.
+({String secret, String check})? splitPairingCode(String typed) {
+  final d = typed.replaceAll(RegExp(r'\D'), '');
+  if (d.length != kPairSecretDigits + kPairCheckDigits) return null;
+  return (
+    secret: d.substring(0, kPairSecretDigits),
+    check: d.substring(kPairSecretDigits)
+  );
+}
+
+const kNotThePc =
+    'This code doesn\'t match the PC that answered at that address, so nothing was sent. Check the code you typed; if it is right, '
+    'something on this network is between the phone and the PC. Show a new code on the PC and try again on a network you trust.';
+
+/// A client without a pairing yet: only pairing itself (docs/adr/0033). First it learns which certificate answers, with no secret
+/// sent: the one on the wire, and the one the PC names at /remote/identity (through ngrok the wire shows ngrok's). The code's check
+/// digits must match that certificate; only then does the secret go out, over a connection that accepts that certificate alone.
 class PairingClient {
-  static Future<Pairing> pair({required String address, required String code, required String deviceName}) async {
+  static Future<Pairing> pair(
+      {required String address,
+      required String code,
+      required String deviceName}) async {
+    final base = _clean(address);
+    final uri = Uri.tryParse('$base/remote/pair');
+    if (uri == null || uri.host.isEmpty) {
+      // (2026-10-31: an empty address raised an error nothing caught: the spinner never ended)
+      throw const ApiException(0,
+          'That isn\'t an address: type the one Monday shows on the PC in Settings → Phone, like https://192.168.29.172:8790.');
+    }
+    final parts = splitPairingCode(code);
+    if (parts == null) {
+      throw const ApiException(0,
+          'The code is 12 digits: type all of what Monday shows on the PC.');
+    }
+    try {
+      final fingerprint = await _identity(base);
+      if (pairCheck(parts.secret, fingerprint) != parts.check) {
+        throw const ApiException(0, kNotThePc);
+      }
+      return await _send(uri, fingerprint, parts.secret, deviceName);
+    } on SocketException catch (e) {
+      throw ApiException(0, offlineWords(address.trim(), e));
+    } on TimeoutException catch (e) {
+      throw ApiException(0, offlineWords(address.trim(), e));
+    } on HandshakeException catch (e) {
+      throw ApiException(0, 'TLS failed: ${e.message}');
+    } on http.ClientException catch (e) {
+      throw ApiException(0, offlineWords(address.trim(), e));
+    }
+  }
+
+  /// The certificate that answers at [base]: seen on the wire (Monday's own, self-signed) and named by the PC, which must agree;
+  /// through a CA-valid certificate (ngrok's) the name alone, which the check digits then prove. Nothing secret is sent.
+  static Future<String> _identity(String base) async {
     String? seen;
     final io = HttpClient()
       ..connectionTimeout = kRequestTimeout
       ..badCertificateCallback = (cert, host, port) {
         seen = _fingerprint(cert);
-        return true;
+        return true; // (only for this GET: no code, no credential)
       };
     final client = IOClient(io);
     try {
       final r = await client
-          .post(Uri.parse('${_clean(address)}/remote/pair'),
-              headers: {'content-type': 'application/json'},
+          .get(Uri.parse('$base/remote/identity'), headers: RemoteApi._ngrokHeader)
+          .timeout(kRequestTimeout);
+      if (r.statusCode == 404) {
+        throw const ApiException(404,
+            'Monday on the PC is older than this app and can\'t prove who it is: update Monday on the PC, then pair.');
+      }
+      final named =
+          (_decode(r)['fingerprint'] ?? '').toString().toLowerCase().replaceAll(':', '');
+      if (seen != null && named != seen) {
+        throw const ApiException(0, kNotThePc);
+      }
+      final fp = seen ?? named;
+      if (!RegExp(r'^[0-9a-f]{64}$').hasMatch(fp)) {
+        throw const ApiException(0, 'The PC named no certificate. Nothing was sent.');
+      }
+      return fp;
+    } finally {
+      client.close();
+    }
+  }
+
+  /// The secret, once, to a connection that accepts only [fingerprint] (or a CA-valid certificate: ngrok's address).
+  static Future<Pairing> _send(
+      Uri uri, String fingerprint, String secret, String deviceName) async {
+    final io = HttpClient()
+      ..connectionTimeout = kRequestTimeout
+      ..badCertificateCallback =
+          (cert, host, port) => _fingerprint(cert) == fingerprint;
+    final client = IOClient(io);
+    try {
+      final r = await client
+          .post(uri,
+              headers: {'content-type': 'application/json', ...RemoteApi._ngrokHeader},
               body: jsonEncode({
-                'code': code.trim(),
+                'code': secret,
                 'name': deviceName,
                 'platform': Platform.operatingSystem,
                 'app_version': kAppVersion,
               }))
           .timeout(kRequestTimeout);
-      final j = _decode(r);
-      final p = Pairing.fromJson(j);
-      // The PC states its fingerprint in the answer; what we saw on the wire must agree, else someone sat in between.
-      if (seen != null && p.fingerprint.isNotEmpty && seen != p.fingerprint) {
-        throw const ApiException(0, 'The certificate on the wire is not the one the PC named. Not pairing.');
+      final p = Pairing.fromJson(_decode(r));
+      if (p.fingerprint.isNotEmpty && p.fingerprint != fingerprint) {
+        throw const ApiException(0,
+            'The PC named another certificate in its answer than the one checked. Not paired.');
       }
-      return p;
-    } on SocketException catch (e) {
-      throw ApiException(0, 'The PC is unreachable at $address (${e.osError?.message ?? e.message}).');
-    } on TimeoutException {
-      throw ApiException(0, 'No answer from $address within ${kRequestTimeout.inSeconds} s.');
-    } on HandshakeException catch (e) {
-      throw ApiException(0, 'TLS failed: ${e.message}');
+      return p.pinned(fingerprint);
     } finally {
       client.close();
     }
@@ -71,7 +167,11 @@ class RemoteApi {
   RemoteApi(this.creds) {
     final io = HttpClient()
       ..connectionTimeout = kRequestTimeout
-      ..badCertificateCallback = (cert, host, port) => _fingerprint(cert) == creds.fingerprint;
+      // below the PC listener's 5 s keep-alive (uvicorn's): a connection idle longer was reused after the PC had closed it, and the
+      // first call after a pause failed with "Connection closed before full header was received" (2026-11-01, the MCP page)
+      ..idleTimeout = const Duration(seconds: 4)
+      ..badCertificateCallback =
+          (cert, host, port) => _fingerprint(cert) == creds.fingerprint;
     _client = IOClient(io);
   }
 
@@ -81,122 +181,276 @@ class RemoteApi {
 
   void close() => _client.close();
 
-  Map<String, String> get _headers => {'authorization': 'Bearer ${creds.bearer}', 'content-type': 'application/json'};
+  Map<String, String> get _headers => {
+        'authorization': 'Bearer ${creds.bearer}',
+        'content-type': 'application/json',
+        ..._ngrokHeader
+      };
+  static const _ngrokHeader = {
+    'ngrok-skip-browser-warning': '1'
+  }; // (its free plan's warning page is for browsers; said anyway)
+
+  /// Reached over the public address now: ngrok's metered path (docs/adr/0031).
+  bool get viaPublic => _good != null && _good == creds.publicUrl;
+
+  /// Where to talk to the PC now, at every (re)connect: the first of its own addresses that answers within [kNearWait], all tried together, else
+  /// the public one. -> false when none answers. Back on the PC's Wi-Fi the phone leaves ngrok's metered path; away from it, no 12 s per dead address.
+  Future<bool> pick() async {
+    final public = creds.publicUrl;
+    final hasPublic = public != null && public.isNotEmpty;
+    final near = creds.addresses.where((a) => a != public).toList();
+    final hits = await Future.wait(
+        near.map((a) => _answers(a, hasPublic ? kNearWait : kRequestTimeout)));
+    final i = hits.indexOf(true);
+    if (i >= 0) {
+      _good = near[i];
+      return true;
+    }
+    if (hasPublic && await _answers(public, kRequestTimeout)) {
+      _good = public;
+      return true;
+    }
+    return false;
+  }
+
+  Future<bool> _answers(String base, Duration wait) async {
+    try {
+      final r = await _client
+          .get(Uri.parse('${_clean(base)}/remote/ping'), headers: _ngrokHeader)
+          .timeout(wait);
+      return r.statusCode ==
+          204; // (the PC's own answer: ngrok's error pages when its agent is down are 4xx, 5xx)
+    } catch (_) {
+      return false;
+    }
+  }
 
   /// Try the LAN address, then the public one. Only connection failures move on to the next address; an answer, any status,
   /// is the PC's and is returned as it is.
-  Future<Map<String, dynamic>> _call(String method, String path, {Object? body}) async {
-    final order = [if (_good != null) _good!, ...creds.addresses.where((a) => a != _good)];
-    if (order.isEmpty) throw const ApiException(0, 'No address for this PC. Pair again.');
+  Future<Map<String, dynamic>> _call(String method, String path,
+      {Object? body}) async {
+    final order = [
+      if (_good != null) _good!,
+      ...creds.addresses.where((a) => a != _good)
+    ];
+    if (order.isEmpty) {
+      throw const ApiException(0, 'No address for this PC. Pair again.');
+    }
     ApiException? last;
     for (final base in order) {
       try {
         final uri = Uri.parse('${_clean(base)}$path');
         final req = http.Request(method, uri)..headers.addAll(_headers);
         if (body != null) req.body = jsonEncode(body);
-        final r = await http.Response.fromStream(await _client.send(req).timeout(kRequestTimeout));
+        final r = await http.Response.fromStream(
+            await _client.send(req).timeout(kRequestTimeout));
         _good = base;
         return _decode(r);
       } on SocketException catch (e) {
-        last = ApiException(0, 'Unreachable at $base (${e.osError?.message ?? e.message})');
-      } on TimeoutException {
-        last = ApiException(0, 'No answer from $base within ${kRequestTimeout.inSeconds} s');
+        last = ApiException(0, offlineWords(base, e));
+      } on TimeoutException catch (e) {
+        last = ApiException(0, offlineWords(base, e));
       } on HandshakeException catch (e) {
-        last = ApiException(0, 'TLS refused at $base: ${e.message}');
+        last = ApiException(0, _changedCert(base, e));
       } on http.ClientException catch (e) {
-        last = ApiException(0, 'Connection failed at $base: ${e.message}');
+        last = ApiException(0, offlineWords(base, e));
       }
     }
     throw last ?? const ApiException(0, 'Unreachable');
   }
 
-  Future<Hello> hello() async => Hello.fromJson(await _call('GET', '/remote/hello'));
+  Future<Hello> hello() async =>
+      Hello.fromJson(await _call('GET', '/remote/hello'));
+
+  /// Monday Core's current model options and its actual first candidate (including offline fallback).
+  Future<ModelRegistry> models() async =>
+      ModelRegistry.fromJson(await _call('GET', '/remote/models'));
+
+  /// Change only the chat-model preference. Core validates the id and checks this phone's control capability.
+  Future<String> selectModel(String id) async {
+    final j = await _call('POST', '/remote/models/select', body: {'id': id});
+    return j['text']?.toString() ?? 'The model was selected.';
+  }
 
   /// A prompt for the PC. `clientId` makes a retried send idempotent: the PC answers the same message id, `duplicate: true`.
-  Future<({int messageId, String? taskId, bool duplicate})> command(String text, String clientId) async {
-    final j = await _call('POST', '/remote/command', body: {'text': text, 'client_id': clientId});
-    return (messageId: (j['message_id'] as num?)?.toInt() ?? 0, taskId: j['task_id'] as String?, duplicate: j['duplicate'] == true);
+  Future<({int messageId, String? taskId, bool duplicate})> command(
+      String text, String clientId) async {
+    final j = await _call('POST', '/remote/command',
+        body: {'text': text, 'client_id': clientId});
+    return (
+      messageId: (j['message_id'] as num?)?.toInt() ?? 0,
+      taskId: j['task_id'] as String?,
+      duplicate: j['duplicate'] == true
+    );
   }
 
   /// The thread: the newest page, or the page after `after`, or the page before `before` (older history).
-  Future<List<Message>> messages({int? after, int? before, int limit = 50}) async {
+  Future<List<Message>> messages(
+      {int? after, int? before, int limit = 50}) async {
     final q = [
       'limit=$limit',
       if (after != null) 'after=$after',
       if (before != null) 'before=$before',
     ].join('&');
     final j = await _call('GET', '/remote/messages?$q');
-    return (j['messages'] as List? ?? const []).map((m) => Message.fromJson(Map<String, dynamic>.from(m))).toList();
+    return (j['messages'] as List? ?? const [])
+        .map((m) => Message.fromJson(Map<String, dynamic>.from(m)))
+        .toList();
   }
 
   Future<List<Task>> tasks({int limit = 30}) async {
     final j = await _call('GET', '/remote/tasks?limit=$limit');
-    return (j['tasks'] as List? ?? const []).map((t) => Task.fromJson(Map<String, dynamic>.from(t))).toList();
+    return (j['tasks'] as List? ?? const [])
+        .map((t) => Task.fromJson(Map<String, dynamic>.from(t)))
+        .toList();
   }
 
-  Future<Task> task(String id) async => Task.fromJson(await _call('GET', '/remote/tasks/$id'));
+  Future<Task> task(String id) async =>
+      Task.fromJson(await _call('GET', '/remote/tasks/$id'));
 
   Future<void> stop(String id) => _call('POST', '/remote/tasks/$id/stop');
 
   Future<List<Approval>> approvals() async {
     final j = await _call('GET', '/remote/approvals');
-    return (j['pending'] as List? ?? const []).map((a) => Approval.fromJson(Map<String, dynamic>.from(a))).toList();
+    return (j['pending'] as List? ?? const [])
+        .map((a) => Approval.fromJson(Map<String, dynamic>.from(a)))
+        .toList();
   }
 
-  Future<void> decide(String approvalId, bool allow) =>
-      _call('POST', '/remote/approvals/$approvalId/${allow ? 'allow' : 'deny'}');
+  Future<void> decide(String approvalId, bool allow) => _call(
+      'POST', '/remote/approvals/$approvalId/${allow ? 'allow' : 'deny'}');
+
+  /// The PC's MCP servers (docs/adr/0016): states and counts, never a command, address or secret.
+  Future<({McpSummary summary, List<McpServer> servers})> mcp() async {
+    final j = await _call('GET', '/remote/mcp');
+    return (
+      summary: McpSummary.fromJson(
+          Map<String, dynamic>.from(j['summary'] as Map? ?? const {})),
+      servers: (j['servers'] as List? ?? const [])
+          .map((x) => McpServer.fromJson(Map<String, dynamic>.from(x)))
+          .toList()
+    );
+  }
+
+  Future<McpServerDetail> mcpServer(String id) async =>
+      McpServerDetail.fromJson(
+          await _call('GET', '/remote/mcp/${Uri.encodeComponent(id)}'));
+
+  /// Needs this phone's control (the PC refuses otherwise).
+  Future<void> setMcpEnabled(String id, bool on) =>
+      _call('POST', '/remote/mcp/${Uri.encodeComponent(id)}/enabled',
+          body: {'enabled': on});
 
   Future<List<AgentRow>> agents() async {
     final j = await _call('GET', '/remote/agents');
-    return (j['agents'] as List? ?? const []).map((a) => AgentRow.fromJson(Map<String, dynamic>.from(a))).toList();
+    return (j['agents'] as List? ?? const [])
+        .map((a) => AgentRow.fromJson(Map<String, dynamic>.from(a)))
+        .toList();
   }
 
   /// A new secret from the PC; the old one stays good for a short while on the PC's side, so a lost answer strands nobody.
   Future<String> rotate() async {
     final j = await _call('POST', '/remote/rotate');
     final s = j['secret'] as String?;
-    if (s == null || s.isEmpty) throw const ApiException(500, 'The PC answered rotation without a secret.');
+    if (s == null || s.isEmpty) {
+      throw const ApiException(
+          500, 'The PC answered rotation without a secret.');
+    }
     return s;
   }
 
   Future<void> forget() => _call('DELETE', '/remote/devices/me');
 
-  /// The live stream: one long request whose body is server-sent events. The caller owns the subscription; `lastEventId`
-  /// asks the PC to replay what was missed while the phone was away.
-  Future<({Stream<String> lines, void Function() cancel})> events({int? lastEventId}) async {
-    final order = [if (_good != null) _good!, ...creds.addresses.where((a) => a != _good)];
+  /// One long request (the event stream, the screen): the first address that answers 200; the caller owns the body.
+  Future<http.StreamedResponse> _open(
+      String path, Map<String, String> headers) async {
+    final order = [
+      if (_good != null) _good!,
+      ...creds.addresses.where((a) => a != _good)
+    ];
+    if (order.isEmpty) {
+      throw const ApiException(0, 'No address for this PC. Pair again.');
+    }
     ApiException? last;
     for (final base in order) {
       try {
-        final req = http.Request('GET', Uri.parse('${_clean(base)}/remote/events'))
-          ..headers.addAll({..._headers, 'accept': 'text/event-stream', if (lastEventId != null) 'last-event-id': '$lastEventId'});
+        final req = http.Request('GET', Uri.parse('${_clean(base)}$path'))
+          ..headers.addAll({..._headers, ...headers});
         final r = await _client.send(req).timeout(kRequestTimeout);
         if (r.statusCode != 200) {
           final body = await r.stream.bytesToString();
           throw ApiException(r.statusCode, _reason(r.statusCode, body));
         }
         _good = base;
-        final controller = StreamController<String>();
-        final sub = r.stream.transform(utf8.decoder).transform(const LineSplitter()).listen(
+        return r;
+      } on SocketException catch (e) {
+        last = ApiException(0, offlineWords(base, e));
+      } on TimeoutException catch (e) {
+        last = ApiException(0, offlineWords(base, e));
+      } on HandshakeException catch (e) {
+        last = ApiException(0, _changedCert(base, e));
+      } on http.ClientException catch (e) {
+        last = ApiException(0, offlineWords(base, e));
+      }
+    }
+    throw last ?? const ApiException(0, 'Unreachable');
+  }
+
+  /// The live stream: one long request whose body is server-sent events. The caller owns the subscription; `lastEventId`
+  /// asks the PC to replay what was missed while the phone was away.
+  Future<({Stream<String> lines, void Function() cancel})> events(
+      {int? lastEventId}) async {
+    final r = await _open('/remote/events', {
+      'accept': 'text/event-stream',
+      if (lastEventId != null) 'last-event-id': '$lastEventId'
+    });
+    final controller = StreamController<String>();
+    final sub =
+        r.stream.transform(utf8.decoder).transform(const LineSplitter()).listen(
               controller.add,
               onError: controller.addError,
               onDone: controller.close,
               cancelOnError: true,
             );
-        return (lines: controller.stream, cancel: () => sub.cancel());
-      } on SocketException catch (e) {
-        last = ApiException(0, 'Unreachable at $base (${e.osError?.message ?? e.message})');
-      } on TimeoutException {
-        last = ApiException(0, 'No answer from $base within ${kRequestTimeout.inSeconds} s');
-      } on HandshakeException catch (e) {
-        last = ApiException(0, 'TLS refused at $base: ${e.message}');
-      } on http.ClientException catch (e) {
-        last = ApiException(0, 'Connection failed at $base: ${e.message}');
-      }
-    }
-    throw last ?? const ApiException(0, 'Unreachable');
+    return (lines: controller.stream, cancel: () => sub.cancel());
+  }
+
+  /// The owner's hands on the PC from the screen view (2026-11-13): `tap` clicks at (x, y), `scroll` turns the wheel there by the finger's
+  /// travel `dy` (a fraction of the picture's height, down positive). x and y are fractions of the picture: the PC's whole desktop.
+  Future<void> screenInput(String kind, double x, double y, {double dy = 0}) =>
+      _call('POST', '/remote/screen/input', body: {'kind': kind, 'x': x, 'y': y, 'dy': dy});
+
+  /// The PC's screen as it is now (docs/adr/0031): one long request whose body is JPEG frames, `w` pixels wide at most, one every
+  /// `every` seconds (the PC bounds both; it needs this phone's control). The caller owns the subscription; nothing is kept.
+  /// Over the public address, less of it: ngrok's free plan carries 1 GB a month, and this is ~50 MB an hour instead of ~700.
+  Future<({Stream<Uint8List> frames, void Function() cancel})> screen(
+      {int w = 720, int q = 55, double every = 0.7}) async {
+    final far = viaPublic;
+    final r = await _open(
+        '/remote/screen?w=${far ? min(w, 640) : w}&q=${far ? 40 : q}&every=${far ? max(every, 2.0) : every}',
+        const {});
+    final controller = StreamController<Uint8List>();
+    final sub = r.stream.transform(mjpegFrames()).listen(controller.add,
+        onError: controller.addError,
+        onDone: controller.close,
+        cancelOnError: true);
+    return (frames: controller.stream, cancel: () => sub.cancel());
   }
 }
+
+/// What a typed address means, or null when it isn't one: https:// added when it is left out, the slash at the end dropped.
+String? cleanAddress(String text) {
+  if (text.trim().isEmpty) return null;
+  final a = _clean(text);
+  final u = Uri.tryParse(a);
+  return u == null || u.scheme != 'https' || u.host.isEmpty ? null : a;
+}
+
+/// No address answered: what that means here, and the one thing to do when the phone has no way across networks yet.
+String unreachableWords(String pc, {required bool hasPublic}) => hasPublic
+    ? '$pc isn\'t answering at any of its addresses. It may be off, asleep or offline.'
+    : '$pc isn\'t answering here, and this phone has no address for it across other networks. Once ngrok is set up on the PC, type its address in '
+        'this app: Settings → Across networks. Or come back to the PC\'s Wi-Fi once.';
 
 String _clean(String address) {
   var a = address.trim();
@@ -207,7 +461,108 @@ String _clean(String address) {
   return a;
 }
 
-String _fingerprint(X509Certificate cert) => sha256.convert(cert.der).toString();
+String _fingerprint(X509Certificate cert) =>
+    sha256.convert(cert.der).toString();
+
+/// Monday PCs on this phone's Wi-Fi (docs/adr/0023): every host of its /24 whose port answers TLS with Monday's own certificate: the
+/// pinned one once paired, any "CN=Monday" before. A handshake only, no request. ponytail: a /24 sweep, 40 hosts at a time and 0.7 s
+/// each (~5 s at most); mDNS when a network isn't a /24 or holds several PCs.
+Future<List<String>> findPcs({String? fingerprint, int port = 8790}) async {
+  final mine = await wifiAddress();
+  if (mine == null) return const [];
+  final hosts = sweepHosts(mine), found = <String>[];
+  for (var i = 0; i < hosts.length; i += 40) {
+    final batch = hosts.sublist(i, min(i + 40, hosts.length));
+    final hits =
+        await Future.wait(batch.map((h) => _isMonday(h, port, fingerprint)));
+    for (var j = 0; j < batch.length; j++) {
+      if (hits[j]) found.add('https://${batch[j]}:$port');
+    }
+  }
+  return found;
+}
+
+/// This phone's own private IPv4 address on Wi-Fi (or a wired network), or null: never the mobile network's, which isn't swept.
+Future<String?> wifiAddress() async {
+  for (final i in await NetworkInterface.list(type: InternetAddressType.IPv4)) {
+    if (!RegExp(r'^(wlan|en|eth)').hasMatch(i.name)) continue;
+    for (final a in i.addresses) {
+      if (isPrivate(a.address)) return a.address;
+    }
+  }
+  return null;
+}
+
+bool isPrivate(String ip) =>
+    RegExp(r'^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)').hasMatch(ip);
+
+/// The other hosts of [ip]'s /24.
+List<String> sweepHosts(String ip) {
+  final base = ip.substring(0, ip.lastIndexOf('.') + 1);
+  return [
+    for (var n = 1; n < 255; n++)
+      if ('$base$n' != ip) '$base$n'
+  ];
+}
+
+Future<bool> _isMonday(String host, int port, String? fingerprint) async {
+  try {
+    final s = await SecureSocket.connect(host, port,
+        timeout: const Duration(milliseconds: 700),
+        onBadCertificate: (c) => fingerprint == null || fingerprint.isEmpty
+            ? c.subject.contains('CN=Monday')
+            : _fingerprint(c) == fingerprint);
+    s.destroy();
+    return true;
+  } catch (_) {
+    return false; // closed, silent, not TLS, or another certificate
+  }
+}
+
+const kIosLocalNetwork =
+    'This iPhone can\'t reach the PC on this Wi-Fi. If the phone is on the PC\'s Wi-Fi, iOS may be keeping Monday off the local '
+    'network: Settings → Privacy & Security → Local Network → Monday Companion on. Or type the PC\'s address across networks.';
+
+/// A connection that failed, in the owner's words with its usual cause (2026-10-31: on a real phone the raw socket text said nothing
+/// about the PC's switch or Windows Firewall, the two things that kept it out). Errno: Android/Linux, then iOS.
+String offlineWords(String base, Object e) {
+  final os = e is SocketException ? e.osError : null;
+  final raw = e is SocketException
+      ? '${os?.message ?? ''} ${e.message}'
+      : (e is http.ClientException ? e.message : '$e');
+  final m = raw.toLowerCase();
+  final code = os?.errorCode;
+  if (Platform.isIOS &&
+      (code == 65 || code == 1 || m.contains('no route') || m.contains('not permitted'))) {
+    return kIosLocalNetwork; // (iOS answers a denied Local Network permission as "no route to host")
+  }
+  if (code == 1 || m.contains('operation not permitted')) {
+    return 'This phone won\'t let Monday use the network: in the phone\'s settings, allow Monday Wi-Fi (App info → data usage).';
+  }
+  if (code == 111 || code == 61 || m.contains('refused')) {
+    return 'The PC at $base turned the phone away: in Monday on the PC, Settings → Phone → Phone access must be on.';
+  }
+  if (code == 113 ||
+      code == 65 ||
+      code == 101 ||
+      code == 51 ||
+      m.contains('no route') ||
+      m.contains('unreachable')) {
+    return 'This phone can\'t reach $base: it has to be on the same Wi-Fi as the PC.';
+  }
+  if (e is TimeoutException ||
+      code == 110 ||
+      code == 60 ||
+      m.contains('timed out')) {
+    return 'No answer from $base in ${kRequestTimeout.inSeconds} s. This phone may be on another Wi-Fi, or Windows Firewall on the PC '
+        'keeps it out: Monday\'s Settings → Phone on the PC says which.';
+  }
+  return 'Unreachable at $base (${raw.trim().isEmpty ? e.runtimeType : raw.trim()})';
+}
+
+String _changedCert(String base, HandshakeException e) =>
+    'The PC at $base answered with a certificate other than the one pinned at pairing (${e.message}). If Monday\'s certificate was '
+    'made again on the PC, pair again; otherwise something sits between this phone and the PC.';
 
 Map<String, dynamic> _decode(http.Response r) {
   if (r.statusCode >= 200 && r.statusCode < 300) {
@@ -236,6 +591,8 @@ String _reason(int status, String body) {
     case 429:
       return 'Too many requests';
     default:
-      return body.isEmpty ? 'HTTP $status' : body.substring(0, body.length.clamp(0, 200));
+      return body.isEmpty
+          ? 'HTTP $status'
+          : body.substring(0, body.length.clamp(0, 200));
   }
 }

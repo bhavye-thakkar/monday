@@ -136,11 +136,95 @@ MIGRATIONS = [
     ALTER TABLE devices ADD COLUMN previous_hash TEXT;
     ALTER TABLE devices ADD COLUMN previous_until REAL;
     """,
+    # 13 (2026-11-02, docs/adr/0026, the shared context engine, core/context.py): what a conversation is building, as a specification its
+    # follow-ups extend: objective, requirements / constraints / decisions (each with the message it came from and its state), the
+    # deliverable's latest version and every earlier one (message ids: the texts stay in `messages`), the tasks run for it, its project.
+    # Rows beside the messages they point at, never a second store of the texts
+    """
+    CREATE TABLE specs (
+        id INTEGER PRIMARY KEY, created_at REAL NOT NULL, updated_at REAL NOT NULL, status TEXT NOT NULL, kind TEXT NOT NULL,
+        chat_since INTEGER NOT NULL, project_id INTEGER, title TEXT NOT NULL, objective TEXT NOT NULL,
+        requirements TEXT NOT NULL, constraints TEXT NOT NULL, decisions TEXT NOT NULL,
+        artifact_id INTEGER, versions TEXT NOT NULL, task_ids TEXT NOT NULL, summary TEXT, source INTEGER);
+    CREATE INDEX specs_live ON specs(status, updated_at);
+    """,
+    # 14 (2026-11-03, core/notes.py, the owner's "Notch: Complete Notes Experience"): the owner's notes, written in the notch's editor and
+    # by Monday ("create a note about…"). body: Markdown as the editor writes it; text: its words alone (search, snippets, a model);
+    # tags: JSON; pinned; archived_at; deleted_at (a soft delete the notch can undo); source: desktop / monday / phone.
+    """
+    CREATE TABLE notes (
+        id TEXT PRIMARY KEY, title TEXT NOT NULL DEFAULT '', body TEXT NOT NULL DEFAULT '', text TEXT NOT NULL DEFAULT '',
+        tags TEXT NOT NULL DEFAULT '[]', folder TEXT, pinned INTEGER NOT NULL DEFAULT 0, archived_at REAL, deleted_at REAL,
+        created_at REAL NOT NULL, updated_at REAL NOT NULL, source TEXT);
+    CREATE INDEX notes_live ON notes(deleted_at, archived_at, pinned, updated_at);
+    """,
+    # 15 (2026-11-03, docs/adr/0029, the owner: "before doing any task, it thinks, makes a perfect to-do"): an agent's own to-do (dsh's
+    # todo_write, an ACP plan update) kept on its task as JSON rows {index, total, label, status}, shown as Monday's own plans are
+    """
+    ALTER TABLE tasks ADD COLUMN plan TEXT;
+    """,
+    # (2026-11-07, docs/adr/0032) MOM's own record (core/meeting.py): one row per meeting, every finalized line as it comes (seq is unique per
+    # meeting: a re-read after a crash can't double one), its voices, what was noted from it with the lines that say so. No audio here.
+    """
+    CREATE TABLE meetings (
+        id TEXT PRIMARY KEY, title TEXT NOT NULL, status TEXT NOT NULL, sources TEXT NOT NULL DEFAULT '[]', devices TEXT, note_id TEXT, model TEXT,
+        started_at REAL NOT NULL, ended_at REAL, seconds REAL NOT NULL DEFAULT 0, extracted_to INTEGER NOT NULL DEFAULT 0, notes_by TEXT,
+        mom TEXT, mom_by TEXT, note_hash TEXT, error TEXT, updated_at REAL NOT NULL);
+    CREATE TABLE meeting_speakers (
+        id INTEGER PRIMARY KEY, meeting_id TEXT NOT NULL, label TEXT NOT NULL, name TEXT, basis TEXT NOT NULL, source TEXT, turns INTEGER NOT NULL DEFAULT 1, centroid TEXT);
+    CREATE TABLE meeting_segments (
+        id INTEGER PRIMARY KEY, meeting_id TEXT NOT NULL, seq INTEGER NOT NULL, t0 REAL NOT NULL, t1 REAL NOT NULL, at REAL NOT NULL, source TEXT NOT NULL,
+        speaker_id INTEGER, text TEXT NOT NULL, lang TEXT, confidence REAL, status TEXT NOT NULL DEFAULT 'final', edited INTEGER NOT NULL DEFAULT 0,
+        UNIQUE(meeting_id, seq));
+    CREATE TABLE meeting_items (
+        id INTEGER PRIMARY KEY, meeting_id TEXT NOT NULL, kind TEXT NOT NULL, text TEXT NOT NULL, owner TEXT, due TEXT, segments TEXT NOT NULL DEFAULT '[]',
+        unsure INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'open', done_at REAL, todo_id INTEGER, edited INTEGER NOT NULL DEFAULT 0, by_model INTEGER NOT NULL DEFAULT 0,
+        created_at REAL NOT NULL, updated_at REAL NOT NULL);
+    CREATE INDEX meetings_when ON meetings(started_at);
+    CREATE INDEX meeting_segments_when ON meeting_segments(meeting_id, t0);
+    CREATE INDEX meeting_items_of ON meeting_items(meeting_id, kind);
+    """,
+    # feedback (core/feedback.py, 2026-11-12, the owner's brief Part 8): evidence of how the work went, for learning; scoped per project
+    """
+    CREATE TABLE feedback (
+        id INTEGER PRIMARY KEY, ts REAL NOT NULL, kind TEXT NOT NULL, task_id TEXT, message_id INTEGER, project_id INTEGER, agent TEXT,
+        model TEXT, scope TEXT NOT NULL DEFAULT 'global', detail TEXT);
+    CREATE INDEX feedback_kind ON feedback(kind, ts);
+    CREATE INDEX feedback_scope ON feedback(scope, kind, id);
+    """,
+    # (2026-11-15, docs/adr/0036) a recording the owner gives Monday is a meeting like a recorded one (core/uploads.py): where it came from
+    # (origin: live / upload), the file it was read from (media: its path and what it holds, never the file), where its reading stands
+    # (stage, read_to: the second the file is read and stored up to, so a stop or a crash goes on from there), when it was held if the
+    # file says (held_at), and what a model wrote for the document (head: JSON, so every output is drawn from the record, not parsed back
+    # out of a document). A line can be a stretch with no words (status failed / unclear, `why` says which). What a picture shows
+    # (meeting_visuals: a slide's or a shared screen's words, read on this PC) is kept apart from what was said, and an item says which
+    # it rests on (basis: spoken / shown / both).
+    """
+    ALTER TABLE meetings ADD COLUMN origin TEXT NOT NULL DEFAULT 'live';
+    ALTER TABLE meetings ADD COLUMN media TEXT;
+    ALTER TABLE meetings ADD COLUMN stage TEXT;
+    ALTER TABLE meetings ADD COLUMN read_to REAL NOT NULL DEFAULT 0;
+    ALTER TABLE meetings ADD COLUMN held_at REAL;
+    ALTER TABLE meetings ADD COLUMN head TEXT;
+    ALTER TABLE meetings ADD COLUMN mom_edited INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE meeting_segments ADD COLUMN why TEXT;
+    ALTER TABLE meeting_items ADD COLUMN visuals TEXT NOT NULL DEFAULT '[]';
+    ALTER TABLE meeting_items ADD COLUMN basis TEXT NOT NULL DEFAULT 'spoken';
+    ALTER TABLE meeting_items ADD COLUMN priority TEXT;
+    CREATE TABLE meeting_visuals (
+        id INTEGER PRIMARY KEY, meeting_id TEXT NOT NULL, t0 REAL NOT NULL, t1 REAL NOT NULL, kind TEXT NOT NULL, text TEXT NOT NULL DEFAULT '',
+        caption TEXT, by TEXT, image TEXT, words INTEGER NOT NULL DEFAULT 0, noted INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'kept');
+    CREATE INDEX meeting_visuals_of ON meeting_visuals(meeting_id, t0);
+    """,
 ]
 
 JSON_COLS = {"meta", "data", "files_changed", "usage", "graphify", "route", "detail", "answers", "steps", "commands", "marks", "jev",
-             "workflow", "result", "tests", "after", "capabilities"}
-ACTIVE = ("QUEUED", "STARTING", "RUNNING", "WAITING", "WAITING_FOR_PERMISSION", "WAITING_FOR_USER")
+             "workflow", "result", "tests", "after", "capabilities", "requirements", "constraints", "decisions", "versions", "task_ids", "tags",
+             "plan", "sources", "devices", "segments", "centroid", "media", "head", "visuals"}
+ACTIVE = ("QUEUED", "STARTING", "RUNNING", "WAITING", "WAITING_FOR_PERMISSION", "WAITING_FOR_USER",
+          "VERIFYING")  # VERIFYING (2026-11-12): the agent says it finished; Monday is checking the screen / the tests before "done"
+ENDED = ("COMPLETED", "FAILED", "CANCELLED", "INTERRUPTED")  # INTERRUPTED (2026-10-31): Core stopped while it ran (interrupt_orphans)
+INTERRUPTED_WHY = "Monday Core stopped while this task was under way."
 LATENCY_KEEP = 500
 REFLEX_KEEP = 5000  # reflex_calls rows kept (the newest)
 
@@ -222,13 +306,19 @@ class DB:
             args = list(statuses)
         return self.all(sql + " ORDER BY t.created_at DESC LIMIT ?", *args, limit)
 
-    def fail_orphans(self):
-        """Tasks cannot survive a Core restart (their worker processes died with it)."""
+    def interrupt_orphans(self):
+        """A task can't outlive Core (its worker processes die with it). One that was active is INTERRUPTED, not FAILED (2026-10-31,
+        docs/adr/0021, after DeepSeek Harness' interrupted turns): its step under way is marked "interrupted" (it may or may not have
+        happened) with `asked` when it was still waiting for the owner (their yes, or their browser back), so it never acted;
+        executor.recovery reads that. A permission still waiting expires. -> the ids."""
         now = time.time()
-        orphans = self.all(f"SELECT id FROM tasks WHERE status IN ({','.join('?' * len(ACTIVE))})", *ACTIVE)
+        waiting = {r["task_id"] for r in self.all("SELECT task_id FROM permissions WHERE status='PENDING'")}
+        orphans = self.all(f"SELECT id, steps FROM tasks WHERE status IN ({','.join('?' * len(ACTIVE))})", *ACTIVE)
         for t in orphans:
-            self.update("tasks", "id", t["id"], status="FAILED", finished_at=now,
-                        error="Monday Core restarted while this task was active.")
+            steps = [{**s, "status": "interrupted", "verified": None, "asked": t["id"] in waiting or s["status"] == "waiting"}
+                     if s and s.get("status") in ("running", "waiting") else s for s in t.get("steps") or []]
+            self.update("tasks", "id", t["id"], status="INTERRUPTED", finished_at=now, error=INTERRUPTED_WHY,
+                        **({"steps": steps} if steps else {}))
         self.c.execute("UPDATE permissions SET status='EXPIRED', decided_at=? WHERE status='PENDING'", (now,))
         return [t["id"] for t in orphans]
 

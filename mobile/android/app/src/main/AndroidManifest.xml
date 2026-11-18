@@ -1,6 +1,9 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- The PC is reached over the network. Flutter's template grants this to debug and profile builds only, so the release build
+         on the owner's phone failed every connection with "Operation not permitted" (2026-10-31). -->
+    <uses-permission android:name="android.permission.INTERNET"/>
     <application
-        android:label="monday_companion"
+        android:label="Monday"
         android:name="${applicationName}"
         android:icon="@mipmap/ic_launcher">
         <activity

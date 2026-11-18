@@ -20,14 +20,15 @@ import threading
 import time
 from datetime import datetime
 
+from . import clips as C
 from . import island as I
 from . import qtkit as K
 from . import qtlooks as L
 from .notch import OPEN_W, PAD, STATES
 from .qtkit import TEXT, TEXT_2, TEXT_3, Button, Elided, IconButton, font, label, mix, reduced_motion
-from PySide6.QtCore import QLocale, QObject, QPointF, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QLocale, QObject, QPoint, QPointF, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFontMetricsF, QImage, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap
-from PySide6.QtWidgets import (QAbstractButton, QApplication, QBoxLayout, QFrame, QGridLayout, QHBoxLayout, QLabel, QPlainTextEdit,
+from PySide6.QtWidgets import (QAbstractButton, QApplication, QBoxLayout, QFrame, QGridLayout, QHBoxLayout, QLabel, QMenu, QPlainTextEdit,
                                QScrollArea, QSizePolicy, QVBoxLayout, QWidget)
 
 TILE_BG, TILE_R = "#121617", 14           # a tile (the recording's, sampled) and its corners (the notch's cards')
@@ -48,9 +49,10 @@ LIFT_SCALE, LIFT_EDGE, LIFT_LIGHT = 1.06, 0.22, 0.05  # a tile being dragged: th
 FACE_EVERY_MS = 1000                      # in edit mode, the tiles' faces drawn again this often (the clock goes on under them)
 FRAME_MS = 33                             # edit mode's frames while something moves
 MEDIA_EVERY_MS = 1500                     # Windows' media sessions read this often while a music tile shows
+ASKED_KEEP_S = 12                         # a move asked for shows on the bar this long at most while the player hasn't said where it is since
 NOTE_SAVE_MS = 400                        # the note kept this long after its last key
 PILLS_ON_AI = 2                           # the AI tile's pills (Big): the dock's first ones; past them, "N more"
-NOTE_H, CLIP_ROW_H = 168, 30              # the Note view's card; a copy's row in the Clipboard view
+NOTE_H, CLIP_ROW_H = 168, 44              # the Note view's card (its old one-note view); a copy's row in the Clipboard view (two lines)
 NOTE_MINI, NOTE_PX = 20, 11.5             # the Note tile with words on it: its little tile, and the words' size (as many lines as it holds)
 MEDIA_GLYPH = "music"
 
@@ -61,15 +63,20 @@ def phase(key):
 
 
 _PAL = None
+# What each widget's tile shows (2026-10-30, the owner: "AI-generated-looking icons"; until then Monday's pal stood on every tile): Monday's
+# own pal on its own AI tile; another app's own icon on its widget (GitHub: GitHub Desktop's, the plan: Codex's, through K.app_mark), else
+# a Lucide outline of what the widget is
+TILE_GLYPHS = {"music": "music", "focus": "timer", "tray": "inbox", "clipboard": "clipboard", "note": "note", "settings": "gear",
+               "clock": "clock", "agents": "bot", "plan": "stats", "github": "github", "minutes": "mic"}
+TILE_APPS = {"github": "github", "plan": "codex"}  # widgets that are another app's: its own icon when it is on this PC
 
 
 def app_tile(p, r, key, dim=1.0):
-    """A widget's tile (the menu's rows, the Tray, Clipboard, Note and Settings cards): its colour, lighter at the top, with Monday's pal on
-    it (the recording's mascot tiles)."""
+    """A widget's tile (the menu's rows, the Tray, Clipboard, Note and Settings cards): its colour, lighter at the top, with what it is on it
+    (TILE_GLYPHS, TILE_APPS; the AI tile: Monday's own pal). An app's own icon sits on a dark tile, as Windows' taskbar shows it."""
     global _PAL
-    if _PAL is None:
-        _PAL = K.pal("#F6F7F9")
-    col = QColor(I.WIDGETS[key][1])
+    mark = K.program_icon(K.app_program(TILE_APPS[key])) if key in TILE_APPS else None
+    col = QColor("#1F2124") if mark is not None else QColor(I.WIDGETS[key][1])
     g = QLinearGradient(r.topLeft(), r.bottomLeft())
     g.setColorAt(0, mix(col, "#ffffff", 0.16))
     g.setColorAt(1, col)
@@ -78,7 +85,16 @@ def app_tile(p, r, key, dim=1.0):
     p.setPen(Qt.PenStyle.NoPen)
     p.setBrush(g)
     p.drawRoundedRect(r, r.width() * 0.26, r.width() * 0.26)
-    _PAL.draw(p, r.adjusted(r.width() * 0.1, r.height() * 0.13, -r.width() * 0.1, -r.height() * 0.02), 1.0, "idle")
+    if mark is not None:
+        s = r.width() * 0.62
+        mark.paint(p, int(r.center().x() - s / 2), int(r.center().y() - s / 2), int(s), int(s))
+    elif key in TILE_GLYPHS:
+        K.paint_icon(p, TILE_GLYPHS[key], r.adjusted(r.width() * 0.24, r.height() * 0.24, -r.width() * 0.24, -r.height() * 0.24),
+                     "#FFFFFF" if col.lightness() < 170 else "#17181B")  # (Lucide's own weight at every size, as every other icon)
+    else:  # the AI tile: Monday itself
+        if _PAL is None:
+            _PAL = K.pal("#F6F7F9")
+        _PAL.draw(p, r.adjusted(r.width() * 0.1, r.height() * 0.13, -r.width() * 0.1, -r.height() * 0.02), 1.0, "idle")
     p.restore()
 
 
@@ -561,8 +577,8 @@ class ClipTile(IconTile):
         c = self.n.clips
         if not c:
             return self.show_words("Clipboard", "Nothing copied yet", "Everything you copy shows here until the PC shuts down.")
-        more = "\n".join(I.clip_line(x["text"], 60) for x in c[1:4])
-        return self.show_words("Clipboard", I.clip_line(c[0]["text"], 60), more)
+        more = "\n".join(I.clip_line(x, 60) for x in c[1:4])
+        return self.show_words("Clipboard", I.clip_line(c[0], 60), more)
 
     def tap(self):
         self.n.show_view("clip")
@@ -833,9 +849,10 @@ class MusicTile(Tile):
         self.name_twice(title)
         self.line.set(said or (line if m.ok is not None else "Reading what plays…"))
         self.cover.set(m.cover if m.now else None)
-        for b in self.btns:
+        can = (m.now or {}).get("can") or {}  # what the player allows (Windows' session says it; a reading without it: as before)
+        for b, op in zip(self.btns, ("previous", "toggle", "next")):
             b.setVisible(playing is not None)
-            b.setEnabled(not m.busy)
+            b.setEnabled(not m.busy and can.get(op, True))
         if self.disc is not None:
             self.disc.set(bool(playing))
         if len(self.btns) == 3 and self.disc is None:
@@ -872,7 +889,8 @@ class MusicTile(Tile):
 class AiTile(Tile):
     """Monday and the owner's agents (the recording's AI widget): one of the owner's live sessions (its name and folder, its last steps,
     a dot for each session, its mascot), else Monday's own state, else Monday's last finished task with how it ended ("✓ Done"). Big: the
-    dock's first pills under it. A tap: that session's view, else Monday's chat. The ↗ opens the session's own chat or Monday's window."""
+    dock's first pills under it. A tap: the whole view of what that AI is doing (Notch.ai_tap: its words, to-do and thinking; a task of Monday's
+    the same), else Monday's chat. The ↗ opens the session's own chat or Monday's window."""
 
     def build(self):
         from .qtnotch import Dots, PetView
@@ -904,7 +922,7 @@ class AiTile(Tile):
             mid.setSpacing(8)
             self.line = Lines("", 12, 600)  # (the last task or Monday's words: two lines when they need them, the review)
             mid.addWidget(self.line, 1)
-            self.outcome = label("", 12, 700, K.GREEN_TEXT)
+            self.outcome = K.IconLabel(None, "", 12, 700, K.GREEN_TEXT)  # ("Done" with a check, "Failed" with an x)
             mid.addWidget(self.outcome, 0, Qt.AlignmentFlag.AlignVCenter)
             col.addLayout(mid)
             self.sub = Elided("", 11, 400, TEXT_2)
@@ -941,7 +959,7 @@ class AiTile(Tile):
         col.addStretch(1)
         self.lay.addLayout(col, 1)
         if self.size == "wide":
-            self.outcome = label("", 11.5, 700, K.GREEN_TEXT)
+            self.outcome = K.IconLabel(None, "", 11.5, 700, K.GREEN_TEXT)  # ("Done" with a check, "Failed" with an x)
             self.lay.addWidget(self.outcome, 0, Qt.AlignmentFlag.AlignVCenter)
 
     def fill(self):
@@ -981,8 +999,7 @@ class AiTile(Tile):
                 self.sub.setVisible(bool(f.get("sub")))
         if self.outcome is not None:
             words, dot = f.get("outcome") or ("", "off")
-            self.outcome.setText(words)
-            self.outcome.setStyleSheet(f"color: {K.Dot.COLORS.get(dot, TEXT_2) if dot != 'off' else TEXT_2}; background: transparent;")
+            self.outcome.set({"ok": "check", "bad": "x"}.get(dot), words.lstrip("✓✗ "), K.Dot.COLORS.get(dot, TEXT_2) if dot != "off" else TEXT_2)
             self.outcome.setVisible(bool(words))
         if self.dots is not None:
             keys, at = f.get("dots") or ([], 0)
@@ -1095,7 +1112,7 @@ class PlanTile(Tile):
             for _ in range(2):
                 r = QHBoxLayout()
                 r.setSpacing(8)
-                name, bar, pct, when = label("", 11.5, 400, TEXT_2), Progress(PLAN_GREEN), label("", 12, 700), label("", 11, 400, TEXT_2)
+                name, bar, pct, when = label("", 11.5, 400, TEXT_2), Progress(PLAN_GREEN), label("", 12, 700), K.IconLabel(None, "", 11, 400, TEXT_2)
                 name.setFixedWidth(62)
                 bar.setFixedWidth(84)
                 for w_ in (name, bar, pct, when):
@@ -1135,7 +1152,7 @@ class PlanTile(Tile):
                 bar.fill = PLAN_FILL.get(r[0], PLAN_GREEN)
                 bar.set(r[1] / 100)
                 pct.setText(f"{r[1]}%")
-                when.setText(f"↻ {r[2]}" if r[2] else "")
+                when.set("refresh" if r[2] else None, r[2] or "")  # (when the window resets, with Lucide's refresh outline)
         self.claude.set(claude)
         self.setAccessibleName(f"Plan: {self.title.accessibleName()}, {self.sub.accessibleName()}. " +
                                "; ".join(f"{r[0]} {r[1]}%" + (f", resets {r[2]}" if r[2] else "") for r in (p or {}).get("rows", [])) + f". {claude}")
@@ -1235,7 +1252,7 @@ class GithubTile(Tile):
         head.addWidget(self.dot)
         self.title = label("GitHub", 14, 700)
         head.addWidget(self.title)
-        self.stars = label("", 12, 400, TEXT_2)
+        self.stars = K.IconLabel(None, "", 12, 400, TEXT_2)  # (the count with Lucide's star before it)
         head.addWidget(self.stars)
         self.week = Squares(7, 1, 10, 3)
         self.week.setToolTip("Your last 7 days on GitHub: open the year")
@@ -1354,7 +1371,7 @@ class GithubTile(Tile):
         self.week.set((g or {}).get("days") or [])
         self.heat.set((g or {}).get("days") or [])
         overall = ok and g.get("stars_all") is not None  # (the stars across all the owner's repositories, 2026-10-26; else the one's)
-        self.stars.setText(f"★ {_count(g['stars_all'])}" if overall else f"★ {_count(g.get('stars'))}" if ok and g.get("stars") is not None else "")
+        self.stars.set("star", _count(g["stars_all"]) if overall else _count(g.get("stars")) if ok and g.get("stars") is not None else "")
         self.stars.setToolTip(f"Stars across your {g.get('repo_count')} repositories" if overall else "")
         if self.mode == "activity":
             self.title.setText("Activity")
@@ -1407,8 +1424,261 @@ def _count(n):
     return f"{n / 1000:.1f}k".replace(".0k", "k") if n >= 1000 else str(n)
 
 
+class MinutesTile(Tile):
+    """The minutes of a meeting (core/minutes.py, docs/adr/0030): whether Monday is taking them, for how long and how many lines so far;
+    Wide and Big carry the Start / Stop button; a tap opens the page with the lines. Only what GET /api/minutes says."""
+
+    def build(self):
+        self.lay.addWidget(AppIcon("minutes", 34 if self.size == "small" else 42), 0, Qt.AlignmentFlag.AlignVCenter)
+        col = QVBoxLayout()
+        col.setSpacing(2)
+        self.title = Elided("", 12.5 if self.size != "big" else 14, 700)
+        self.line = Elided("", 11, 400, TEXT_2)
+        col.addWidget(self.title)
+        col.addWidget(self.line)
+        self.lay.addLayout(col, 1)
+        self.btn = None
+        if self.size != "small":
+            self.btn = K.Button("Start", "light", height=26, name="Start recording MOM")
+            self.btn.clicked.connect(lambda: self.n.minutes_toggle())
+            self.lay.addWidget(self.btn, 0, Qt.AlignmentFlag.AlignVCenter)
+
+    def fill(self):
+        title, line, on = I.minutes_words(self.n.minutes)
+        self.title.set(title)
+        self.name_twice(title)
+        self.line.set(line)
+        if self.btn is not None:
+            self.btn.setText("Stop" if on else "Start")
+            self.btn.setAccessibleName("Stop recording MOM" if on else "Start recording MOM")
+            self.btn.updateGeometry()
+        self.setAccessibleName(f"MOM: {title}. {line}")
+
+    def tick(self):
+        if self.n.minutes.get("on"):
+            self.fill()
+
+    def tap(self):
+        self.n.open("minutes")
+
+
+class MinutesView(QWidget):
+    """MOM in the notch (docs/adr/0032): idle, what it will record from and Start; recording, the light, the clock, each source's own state, the last lines with the words still being said
+    under them, who has spoken, and the decisions, action items and points so far, with Pause and Stop; afterwards, that it is being written, then the way to it. The whole transcript
+    is the window's (Open). Only what GET /api/minutes says: a speaker is what the engine and the owner named, a line it doubts says so."""
+    ROW_H = 20
+    NOTE_ROWS = 2
+    MIN_W = 620    # (the island's narrowest page)
+
+    def __init__(self, notch):
+        super().__init__()
+        self.n, self.shown_max, self.err = notch, 3, ""  # err: why the last press failed, until the next one
+        v = QVBoxLayout(self)
+        v.setContentsMargins(16, 12, 16, 12)
+        v.setSpacing(6)
+        head = QHBoxLayout()
+        head.setSpacing(8)
+        self.dot = K.Dot("off", 8)
+        self.state = Elided("", 13.5, 700)
+        self.clock = label("", 12, 500, TEXT_2)
+        self.chips = {k: K.Chip(w, "dark", dot="#6b6f75", small=True) for k, w in (("mic", "Mic"), ("system", "System"))}
+        self.pick = K.Segmented([("both", "Both"), ("mic", "Mic"), ("system", "System")], "both", "What Start MOM records: the microphone, the system audio, or both")
+        self.pick.changed.connect(self._picked)
+        self.pause_btn = K.Button("Pause", "secondary", height=28, name="Pause MOM")
+        self.pause_btn.clicked.connect(lambda: self.n.minutes_pause())
+        self.btn = K.Button("Start MOM", "light", height=28, name="Start recording MOM")
+        self.btn.clicked.connect(lambda: self.n.minutes_toggle())
+        self.note_btn = K.Button("Note", "secondary", height=28, name="Open the MOM's note")
+        self.note_btn.clicked.connect(self._open_note)
+        self.past_btn = K.Button("Past MOMs", "secondary", height=28, name="Past MOMs")
+        self.past_btn.clicked.connect(lambda: self.n.minutes_open())
+        self.up_btn = K.Button("Upload", "secondary", height=28, name="Upload a meeting recording for Monday to read")  # (docs/adr/0036: a recording the owner already has)
+        self.up_btn.clicked.connect(lambda: self.n.minutes_upload())
+        self.open_btn = K.Button("Open", "secondary", height=28, name="Open the whole MOM in Monday's window")
+        self.open_btn.clicked.connect(lambda: self.n.minutes_open())
+        head.addWidget(self.dot, 0, Qt.AlignmentFlag.AlignVCenter)
+        head.addWidget(self.state, 1)
+        head.addWidget(self.clock)
+        for c in self.chips.values():
+            head.addWidget(c, 0, Qt.AlignmentFlag.AlignVCenter)
+        head.addWidget(self.pick, 0, Qt.AlignmentFlag.AlignVCenter)
+        for b in (self.open_btn, self.note_btn, self.past_btn, self.up_btn, self.pause_btn, self.btn):
+            head.addWidget(b)
+        v.addLayout(head)
+        self.meta = Elided("", 11, 400, TEXT_3)
+        self.meta.setFixedHeight(16)
+        v.addWidget(self.meta)
+        self.rows_box = QVBoxLayout()
+        self.rows_box.setSpacing(2)
+        v.addLayout(self.rows_box)
+        self.rows = []
+        self.partial = Elided("", 11.5, 400, TEXT_2)
+        self.partial.setFixedHeight(self.ROW_H)
+        v.addWidget(self.partial)
+        notes = QHBoxLayout()
+        notes.setSpacing(14)
+        self.note_cols = {}
+        for key, word in (("decision", "Decisions"), ("action", "Action items"), ("point", "Points")):
+            col = QVBoxLayout()
+            col.setSpacing(1)
+            h = label(word, 11, 700, TEXT_3)
+            col.addWidget(h)
+            lines = []
+            for _ in range(self.NOTE_ROWS):
+                r = Elided("", 11, 400, TEXT)
+                r.setFixedHeight(16)
+                col.addWidget(r)
+                lines.append(r)
+            col.addStretch(1)
+            notes.addLayout(col, 1)
+            self.note_cols[key] = (h, lines, word)
+        self.notes_box = notes
+        v.addLayout(notes)
+        wait = QHBoxLayout()
+        wait.setSpacing(8)
+        self.wait_line = Elided("", 11.5, 400, TEXT_2)
+        self.wait_resume = K.Button("Resume", "secondary", height=26, name="Record more of the interrupted MOM", size=12)
+        self.wait_resume.clicked.connect(lambda: self.n.minutes_waiting("resume"))
+        self.wait_finish = K.Button("Finish", "secondary", height=26, name="Write up the interrupted MOM from what it holds", size=12)
+        self.wait_finish.clicked.connect(lambda: self.n.minutes_waiting("finish"))
+        wait.addWidget(self.wait_line, 1)
+        wait.addWidget(self.wait_resume)
+        wait.addWidget(self.wait_finish)
+        v.addLayout(wait)
+        self.empty = label("", 11.5, 400, TEXT_3, wrap=True)
+        v.addWidget(self.empty)
+        v.addStretch(1)
+
+    def load(self):
+        self.n._minutes_load()
+        self.fill()
+
+    def busy(self, words):
+        """A press on its way: the engine's start, say."""
+        self.err = ""
+        self.btn.setText(words)
+        self.btn.setEnabled(False)
+
+    def _open_note(self):
+        nid = (self.n.minutes or {}).get("note")
+        if nid:
+            self.n.navigate("note", {"id": nid})
+
+    def _picked(self, value):
+        self.n.bridge.post("/api/settings", {"minutes_sources": value}, lambda _d, _e: None)
+
+    def _line(self, x):
+        from .minutes import UNSURE, clock
+        unsure = " (unclear)" if (x.get("confidence") if x.get("confidence") is not None else 1.0) < UNSURE else ""
+        return f"{clock(x.get('t0') or 0)}  {x.get('speaker') or 'Speaker ?'}{unsure}:  {x.get('text') or ''}"
+
+    def fill(self):
+        from .minutes import clock
+        st = self.n.minutes or {}
+        title, _line, on = I.minutes_words(st)
+        writing = st.get("state") in ("stopping", "processing")
+        saved = not on and not writing and st.get("status") in ("complete", "incomplete")
+        paused = bool(st.get("paused"))
+        self.dot.set("wait" if paused or writing else "bad" if on else "off")
+        self.dot.setVisible(on or writing)
+        self.state.set(title if on or writing else ("MOM saved" if st.get("status") == "complete" else "MOM isn't finished" if st.get("status") == "incomplete" else "MOM"))
+        self.clock.setText(f"{clock(st.get('seconds') or 0)} · {st.get('lines') or 0} lines" if (on or writing or saved) else "")
+        self.clock.setVisible(bool(self.clock.text()))
+        self.btn.setEnabled(not writing)
+        self.btn.setText("Stop MOM" if on else "Start MOM")
+        self.btn.setVisible(not writing)
+        self.btn.setAccessibleName("Stop recording MOM" if on else "Start recording MOM")
+        self.pause_btn.setVisible(on)
+        self.pause_btn.setText("Resume" if paused else "Pause")
+        self.pause_btn.setAccessibleName("Resume MOM" if paused else "Pause MOM")
+        self.pick.setVisible(not on and not writing and not saved)  # (just saved: its way in comes first; the choice stands, and is back once it is read)
+        self.pick.set_value(st.get("record_from") or self.pick.value)
+        self.past_btn.setVisible(not on and not writing and not saved)
+        self.up_btn.setVisible(not on and not writing and not saved)
+        self.note_btn.setVisible(bool(st.get("note")) and saved)
+        self.open_btn.setVisible(on or saved)
+        srcs = st.get("sources") or {}
+        for k, chip in self.chips.items():
+            s = srcs.get(k)
+            chip.setVisible(on and bool(s))
+            if s:
+                chip.dot_color = {"on": K.GREEN_TEXT, "lost": K.AMBER, "silent": K.AMBER}.get(s.get("state"), "#6b6f75")
+                chip.setToolTip(f"{s.get('label') or k}: {s.get('words') or s.get('state')}")
+                chip.setAccessibleName(f"{s.get('label') or k}: {s.get('state')}")
+                chip.update()
+        who = [w.get("name") for w in st.get("who") or [] if w.get("name")]
+        meta = []
+        if on or writing or saved:
+            if st.get("title"):
+                meta.append(st["title"])
+            if who:
+                meta.append(", ".join(who[:5]) + (f" +{len(who) - 5}" if len(who) > 5 else ""))
+            if st.get("behind_s"):
+                meta.append(f"{round(st['behind_s'])} s still to read")
+            if st.get("notes_state"):
+                meta.append(st["notes_state"])
+        self.meta.set(" · ".join(meta))
+        self.meta.setVisible(bool(meta))
+        shown = (list(st.get("shown") or [])[-self.shown_max:]) if on or writing else []
+        while len(self.rows) < len(shown):
+            r = Elided("", 11.5, 400, TEXT)
+            r.setFixedHeight(self.ROW_H)
+            self.rows_box.addWidget(r)
+            self.rows.append(r)
+        for i, r in enumerate(self.rows):
+            if i < len(shown):
+                r.set(self._line(shown[i]))
+                r.setVisible(True)
+            else:
+                r.setVisible(False)
+        words = [(p or {}).get("text") for p in (st.get("partial") or {}).values() if (p or {}).get("text")]
+        self.partial.set(f"…  {words[-1]}" if words and on and not paused else "")
+        self.partial.setVisible(bool(self.partial.text()))
+        notes = st.get("notes") or {}
+        any_notes = False
+        for key, (h, lines, word) in self.note_cols.items():
+            got = notes.get(key) or {}
+            rows = list(got.get("shown") or [])[-self.NOTE_ROWS:]
+            h.setText(f"{word} {got.get('count')}" if got.get("count") else word)
+            for i, r in enumerate(lines):
+                x = rows[i] if i < len(rows) else None
+                r.set(((f"{x['owner']}: " if x.get("owner") else "") + x["text"] + (f" ({x['due']})" if x.get("due") else "")) if x else "")
+                r.setVisible(bool(x))
+            any_notes = any_notes or bool(rows)
+            h.setVisible(on or writing)
+        wait = (st.get("waiting") or [None])[0] if not on and not writing else None
+        self.waiting = wait
+        self.wait_line.set(f"“{wait['title']}” {'was interrupted' if wait['status'] == 'interrupted' else 'is not finished'}: {wait.get('error') or ''}" if wait else "")
+        for w in (self.wait_line, self.wait_resume, self.wait_finish):
+            w.setVisible(bool(wait))
+        self.has_notes = (on or writing)
+        if self.err:
+            self.empty.setText(self.err)
+        elif st.get("error"):
+            self.empty.setText(str(st["error"]))
+        elif on and not paused and not shown:
+            self.empty.setText("Listening. The first line shows here once it is read. Nothing is said out loud while this records.")
+        elif paused:
+            self.empty.setText("Paused: nothing is being heard.")
+        elif writing:
+            self.empty.setText("Reading what is left, then writing the MOM from the transcript. You can carry on with anything else.")
+        elif not on and not saved and not wait:
+            self.empty.setText("Start MOM when the meeting begins. It listens in the background and transcribes as it goes; decisions and action items collect here, and the MOM is written "
+                               "when you stop. Choose both for an online meeting: the other people are in the system audio.")
+        else:
+            self.empty.setText("")
+        self.empty.setVisible(bool(self.empty.text()))
+        self.setAccessibleName(f"MOM: {self.state.text()}. {self.clock.text()}")
+
+    def height_for(self):
+        """As tall as what shows now needs at this page's width (the words that wrap included)."""
+        self.fill()
+        lay = self.layout()
+        return (lay.totalHeightForWidth(max(self.width(), self.MIN_W)) if lay.hasHeightForWidth() else lay.totalSizeHint().height()) + 2
+
+
 TILES = {"ai": AiTile, "music": MusicTile, "focus": FocusTile, "tray": TrayTile, "clipboard": ClipTile, "note": NoteTile,
-         "settings": SettingsTile, "clock": ClockTile, "agents": AgentsTile, "plan": PlanTile, "github": GithubTile}
+         "settings": SettingsTile, "clock": ClockTile, "agents": AgentsTile, "plan": PlanTile, "github": GithubTile, "minutes": MinutesTile}
 
 
 def make_tile(grid, key, size):
@@ -2002,89 +2272,52 @@ class WidgetMenu(QWidget):
         return 26 + 8 + presets + max(rows * 28 + (rows - 1) * 5, 24 + 10 + (14 if self.why.isVisible() else 0) + self.holder.height()) + 4
 
 
-# -- Note and Clipboard --------------------------------------------------------------------------------------------------------------------
-class NoteBox(QPlainTextEdit):
-    clicked = Signal()
-    escape = Signal()
-
-    def mousePressEvent(self, e):
-        self.clicked.emit()
-        super().mousePressEvent(e)
-
-    def keyPressEvent(self, e):
-        if e.key() == Qt.Key.Key_Escape:
-            return self.escape.emit()
-        super().keyPressEvent(e)
+# -- Clipboard (the notes' view is core/qtnotes.py since 2026-11-03) --------------------------------------------------------------------------------------------------------------------
+CLIP_KIND_ICON = {"text": "text", "link": "link", "html": "file_text", "image": "image", "files": "file"}
+CLIP_FILE_ICON = {"video": "film", "image": "image", "audio": "music", "document": "file_text", "folder": "folder", "file": "file"}
+CLIP_THUMB = 36                # a row's picture (a copied picture's thumbnail, a video's frame from the shell) or its kind's icon
+CLIP_ACTIONS = (("paste", "Paste it into the app in front"), ("pin", "Pin it (kept across restarts)"), ("trash", "Delete this copy"))
+CLIP_ACT_W = 22                # each of a row's buttons, shown while the mouse is on the row (a pinned one shows its pin always)
 
 
-class NoteView(QWidget):
-    """The Note widget opened: one note, kept in data/desktop.json as it is written (NOTE_SAVE_MS after the last key); Done back to Home."""
-
-    def __init__(self, notch):
-        super().__init__()
-        self.n = notch
-        v = QVBoxLayout(self)
-        v.setContentsMargins(0, 2, 0, 0)
-        v.setSpacing(8)
-        head = QHBoxLayout()
-        head.setSpacing(8)
-        head.addWidget(AppIcon("note", 22))
-        head.addWidget(label("Note", 14, 750))
-        self.kept = label("", 10.5, 400, TEXT_3)
-        head.addWidget(self.kept, 0, Qt.AlignmentFlag.AlignVCenter)
-        head.addStretch(1)
-        done = Lime("Done", "Done: back to Home", height=24, width=62)
-        done.clicked.connect(lambda: self.n.show_view("home"))
-        head.addWidget(done)
-        v.addLayout(head)
-        self.box = NoteBox()
-        self.box.setPlaceholderText("Write it down…")
-        self.box.setAccessibleName("Your note")
-        self.box.setStyleSheet(f"QPlainTextEdit {{ background: {TILE_BG}; border: 1px solid #22272A; border-radius: 12px; padding: 8px 10px; "
-                               f"color: {TEXT}; selection-background-color: #3B4A2A; }}")
-        self.box.setFont(font(12.5))
-        self.box.clicked.connect(lambda: self.n.take_keys(self.box))
-        self.box.escape.connect(lambda: self.n.show_view("home"))
-        self.box.textChanged.connect(self._typed)
-        v.addWidget(self.box, 1)
-        self._save = QTimer(self)
-        self._save.setSingleShot(True)
-        self._save.setInterval(NOTE_SAVE_MS)
-        self._save.timeout.connect(self.keep)
-
-    def load(self):
-        text = self.n.island.get("note") or ""
-        if self.box.toPlainText() != text:
-            self.box.blockSignals(True)
-            self.box.setPlainText(text)
-            self.box.blockSignals(False)
-        self.kept.setText("Kept on this PC" if text else "")
-
-    def _typed(self):
-        self.kept.setText("…")
-        self.n.note_typed(self.box.toPlainText())  # (its tile shows it as it is written; kept NOTE_SAVE_MS after the last key)
-        self._save.start()
-
-    def keep(self):
-        self._save.stop()
-        self.n.keep_note(self.box.toPlainText())
-        self.kept.setText("Kept on this PC")
+def clip_lines(e):
+    """A copy's two lines: what it is, then its kind, size and where."""
+    k = e.get("kind", "text")
+    if k == "image":
+        return f"Picture · {e.get('w')} × {e.get('h')}", f"PNG · {C.size_words(e.get('size'))}"
+    if k == "files":
+        fs = e.get("files") or []
+        if len(fs) == 1:
+            f = fs[0]
+            where = str(f.get("path") or "").replace("/", "\\").rsplit("\\", 1)[0]
+            return f["name"], f"{f['kind'].capitalize()} · {C.size_words(f.get('size'))} · {where}"
+        return f"{len(fs)} files", ", ".join(f["name"] for f in fs[:4]) + ("…" if len(fs) > 4 else "")
+    if k == "link":
+        return I.clip_line(e, 200), "Link"
+    n = len([ln for ln in str(e.get("text") or "").splitlines() if ln.strip()])
+    kind = "Formatted text" if k == "html" else "Text"
+    return I.clip_line(e, 200), f"{kind} · {n} line{'s' if n != 1 else ''}" if n > 1 else kind
 
 
 class ClipRow(K._Keyed, QAbstractButton):
-    """One copy: its first line and how long ago; a click copies it back."""
+    """One copy: its picture or its kind's outline, its words, what it is and when; a click pastes it into the app in front (copied back
+    only when no app is, 2026-11-04); Paste, Pin and Delete at the
+    right while the mouse is on it; a right click: the menu (Copy, Paste, Preview, Open, Pin, Delete)."""
+    act = Signal(str, object)   # ("paste" | "pin" | "trash" | "preview" | "open" | "copy", the entry)
 
-    def __init__(self, item):
+    def __init__(self, item, thumb=None):
         super().__init__()
-        self.item = item
-        line = I.clip_line(item["text"], 200)
-        self.setText(line)
-        self.setAccessibleName(f"Copy again: {line}")
-        self.setToolTip(item["text"][:400])
+        self.item, self.thumb = item, thumb
+        self.line1, self.line2 = clip_lines(item)
+        self.setText(self.line1)
+        self.setAccessibleName(f"Paste into the app in front: {self.line1}")
+        self.setToolTip((item.get("text") or self.line1)[:400])
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setFixedHeight(CLIP_ROW_H)
+        self.setMouseTracking(True)
         self._hover = K.Hover(self)
+        self._over = None
 
     def enterEvent(self, e):
         self._hover.go(True)
@@ -2092,7 +2325,38 @@ class ClipRow(K._Keyed, QAbstractButton):
 
     def leaveEvent(self, e):
         self._hover.go(False)
+        self._over = None
         super().leaveEvent(e)
+
+    def _zones(self):
+        r = QRectF(self.rect())
+        x = r.right() - 8 - CLIP_ACT_W
+        out = {}
+        for key, _name in reversed(CLIP_ACTIONS):
+            out[key] = QRectF(x, r.center().y() - CLIP_ACT_W / 2, CLIP_ACT_W, CLIP_ACT_W)
+            x -= CLIP_ACT_W + 2
+        return out
+
+    def zone_at(self, pos):
+        return next((k for k, z in self._zones().items() if z.contains(pos)), None)
+
+    def mouseMoveEvent(self, e):
+        z = self.zone_at(e.position())
+        if z != self._over:
+            self._over = z
+            self.setToolTip(dict(CLIP_ACTIONS).get(z) or (self.item.get("text") or self.line1)[:400])
+            self.update()
+        super().mouseMoveEvent(e)
+
+    def mouseReleaseEvent(self, e):
+        z = self.zone_at(e.position()) if e.button() == Qt.MouseButton.LeftButton and self.rect().contains(e.position().toPoint()) else None
+        if z:
+            self.act.emit(z, self.item)
+            return e.accept()
+        super().mouseReleaseEvent(e)
+
+    def contextMenuEvent(self, e):
+        self.act.emit("menu", (self.item, e.globalPos()))
 
     def paintEvent(self, _e):
         p = QPainter(self)
@@ -2101,28 +2365,118 @@ class ClipRow(K._Keyed, QAbstractButton):
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(mix(ROW, ROW_HOVER, self._hover.value))
         p.drawRoundedRect(r, 9, 9)
-        when = I.ago(self.item["at"])
+        # the picture or the kind's outline
+        box = QRectF(r.left() + 6, r.center().y() - CLIP_THUMB / 2, CLIP_THUMB, CLIP_THUMB)
+        if self.thumb is not None and not self.thumb.isNull():
+            path = QPainterPath()
+            path.addRoundedRect(box, 6, 6)
+            p.save()
+            p.setClipPath(path)
+            p.fillRect(box, QColor("#0B0C0E"))
+            pm = self.thumb.scaled(int(CLIP_THUMB), int(CLIP_THUMB), Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+            p.drawPixmap(int(box.center().x() - pm.width() / 2), int(box.center().y() - pm.height() / 2), pm)
+            p.restore()
+        else:
+            k = self.item.get("kind", "text")
+            icon = CLIP_FILE_ICON.get((self.item.get("files") or [{}])[0].get("kind"), "file") if k == "files" else CLIP_KIND_ICON.get(k, "text")
+            p.setBrush(QColor("#1C2022"))
+            p.drawRoundedRect(box, 6, 6)
+            K.paint_icon(p, icon, box.adjusted(9, 9, -9, -9), TEXT_2)
+        # the buttons (while the mouse is on the row; the pin always when pinned) and the time
+        zones = self._zones()
+        pinned = bool(self.item.get("pinned"))
+        show = self._hover.value
+        right = r.right() - 8
+        if show > 0 or pinned:
+            for key, _name in CLIP_ACTIONS:
+                z = zones[key]
+                lit = (key == "pin" and pinned)
+                alpha = 1.0 if lit else show
+                if alpha <= 0:
+                    continue
+                p.setOpacity(alpha)
+                if self._over == key:
+                    p.setPen(Qt.PenStyle.NoPen)
+                    p.setBrush(QColor("#26292d"))
+                    p.drawRoundedRect(z, 6, 6)
+                K.paint_icon(p, "pin" if key == "pin" else key, z.adjusted(4, 4, -4, -4), K.AMBER if lit else TEXT if self._over == key else K.ICON)
+                p.setOpacity(1.0)
+            right = min(z.left() for z in zones.values()) - 6 if show > 0 else zones["pin"].left() - 6
+        when = I.ago(self.item.get("at") or 0)
         p.setFont(font(10.5))
-        ww = p.fontMetrics().horizontalAdvance(when) + 10
+        ww = p.fontMetrics().horizontalAdvance(when) + 4
         p.setPen(QColor(TEXT_3))
-        p.drawText(QRectF(r.right() - ww - 30, r.top(), ww, r.height()), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight, when)
-        K.paint_icon(p, "copy", QRectF(r.right() - 22, r.center().y() - 7, 14, 14), K.ICON if not self._hover.value else TEXT, 2.0)
-        p.setFont(font(12))
+        p.drawText(QRectF(right - ww, r.top() + 5, ww, 16), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, when)
+        left = box.right() + 10
+        room = right - ww - 6 - left
+        p.setFont(font(12.5, 600))
         p.setPen(QColor(TEXT))
-        room = r.width() - ww - 52
-        p.drawText(QRectF(r.left() + 10, r.top(), room, r.height()), Qt.AlignmentFlag.AlignVCenter,
-                   p.fontMetrics().elidedText(self.text(), Qt.TextElideMode.ElideRight, int(room)))
+        p.drawText(QRectF(left, r.top() + 5, room, 17), Qt.AlignmentFlag.AlignVCenter, p.fontMetrics().elidedText(self.line1, Qt.TextElideMode.ElideRight, int(room)))
+        p.setFont(font(10.5))
+        p.setPen(QColor(TEXT_2))
+        room2 = right - left
+        p.drawText(QRectF(left, r.top() + 23, room2, 15), Qt.AlignmentFlag.AlignVCenter, p.fontMetrics().elidedText(self.line2, Qt.TextElideMode.ElideRight, int(room2)))
         self._ring(p, r, 9)
         p.end()
 
 
+class ClipPreview(QWidget):
+    """A copy opened large: the picture as it is (scaled to the screen), or the words whole; Esc or a click closes it."""
+
+    def __init__(self, item, pixmap=None, parent=None):
+        super().__init__(parent, Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.Tool)
+        from PySide6.QtWidgets import QTextBrowser
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        self.setAccessibleName("Preview of the copy; Esc closes it")
+        self.setStyleSheet(f"background: {TILE_BG}; border: 1px solid #2A2D31; border-radius: 12px;")
+        v = QVBoxLayout(self)
+        v.setContentsMargins(12, 12, 12, 12)
+        screen = QApplication.primaryScreen().availableGeometry() if QApplication.primaryScreen() else None
+        maxw, maxh = (int(screen.width() * 0.6), int(screen.height() * 0.6)) if screen else (800, 600)
+        if pixmap is not None and not pixmap.isNull():
+            lb = QLabel()
+            lb.setAccessibleName("The picture")
+            pm = pixmap if pixmap.width() <= maxw and pixmap.height() <= maxh else pixmap.scaled(maxw, maxh, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+            lb.setPixmap(pm)
+            v.addWidget(lb)
+        else:
+            tb = QTextBrowser()
+            tb.setAccessibleName("The words")
+            tb.setOpenExternalLinks(True)
+            tb.setStyleSheet(f"background: transparent; border: none; color: {TEXT};")
+            tb.setFont(font(12.5))
+            if item.get("kind") == "html" and item.get("html"):
+                tb.setHtml(item["html"])
+            else:
+                tb.setPlainText(item.get("text") or "")
+            tb.setMinimumSize(min(maxw, 560), min(maxh, 320))
+            v.addWidget(tb)
+        foot = label(f"{clip_lines(item)[1]} · Esc closes", 10.5, 400, TEXT_3)
+        v.addWidget(foot)
+        if screen:
+            self.adjustSize()
+            self.move(screen.center().x() - self.width() // 2, screen.center().y() - self.height() // 2)
+
+    def keyPressEvent(self, e):
+        if e.key() == Qt.Key.Key_Escape:
+            self.close()
+        super().keyPressEvent(e)
+
+    def mousePressEvent(self, e):
+        self.close()
+
+
 class ClipView(QWidget):
-    """The Clipboard widget opened: every copy since the PC started (kept until it shuts down; never one a password manager marks private),
-    newest first; a click copies one back; Forget them clears the list."""
+    """The Clipboard widget opened: every copy since the PC started (kept until it shuts down; pinned ones longer; never one a password manager
+    marks private, never a secret), newest first, each with its picture or its kind; a search and a kind filter; a click pastes one into the
+    app in front as Windows' own history does (copied back only when no app is), Paste does the same, Pin keeps it, Delete forgets it;
+    Forget them clears the list."""
+    KINDS = (("", "All"), ("text", "Text"), ("link", "Links"), ("image", "Pictures"), ("files", "Files"))
 
     def __init__(self, notch):
         super().__init__()
         self.n = notch
+        self.q, self.kind, self.thumbs, self.shown = "", "", {}, []
         v = QVBoxLayout(self)
         v.setContentsMargins(0, 2, 0, 0)
         v.setSpacing(8)
@@ -2132,8 +2486,13 @@ class ClipView(QWidget):
         head.addWidget(label("Clipboard", 14, 750))
         self.said = label("", 10.5, 400, TEXT_3)
         head.addWidget(self.said, 0, Qt.AlignmentFlag.AlignVCenter)
-        head.addStretch(1)
-        self.forget = Button("Forget them", "quiet", height=24, name="Forget the copies listed here", size=11)
+        self.search = K.field("Search copies", "Search your copies", width=150)
+        self.search.textChanged.connect(self._searched)
+        head.addWidget(self.search, 1)
+        self.filter_btn = Button("All", "quiet", icon_name="filter", height=24, name="Which copies show: all, text, links, pictures or files", size=11)
+        self.filter_btn.clicked.connect(self._filter_menu)
+        head.addWidget(self.filter_btn)
+        self.forget = Button("Forget them", "quiet", height=24, name="Forget the copies listed here (pinned ones stay)", size=11)
         self.forget.clicked.connect(self.n.clips_forget)
         head.addWidget(self.forget)
         done = Lime("Done", "Done: back to Home", height=24, width=62)
@@ -2152,10 +2511,37 @@ class ClipView(QWidget):
         self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.scroll.setAccessibleName("Your copies since the PC started")
         v.addWidget(self.scroll, 1)
-        self.empty = label("Nothing copied yet. Everything you copy shows here until the PC shuts down; a copy a password manager marks "
-                           "private never does.",
+        self.empty = label("Nothing copied yet. Everything you copy (words, pictures, files, videos) shows here until the PC shuts down; "
+                           "a pinned copy stays; a copy a password manager marks private, or one that looks like a key, never does.",
                            11.5, 400, TEXT_2, wrap=True)
         v.addWidget(self.empty)
+        self.preview = None
+
+    def _searched(self, t):
+        self.q = t.strip()
+        self.load()
+
+    def _filter_menu(self):
+        m = QMenu(self)
+        for key, name in self.KINDS:
+            m.addAction(name, lambda k=key: self._set_kind(k))
+        self.n.menu_open = True
+        m.exec(self.filter_btn.mapToGlobal(QPoint(0, self.filter_btn.height())))
+        self.n.menu_open = False
+
+    def _set_kind(self, k):
+        self.kind = k
+        self.filter_btn.setText(dict(self.KINDS).get(k, "All"))
+        self.load()
+
+    def thumb_of(self, e):
+        """A copy's thumbnail (its file under data/clips), cached by id; None without one."""
+        name = e.get("thumb")
+        if not name:
+            return None
+        if e["id"] not in self.thumbs:
+            self.thumbs[e["id"]] = QPixmap(str(self.n.clips_dir() / name))
+        return self.thumbs[e["id"]]
 
     def load(self):
         while self.list.count():
@@ -2163,19 +2549,63 @@ class ClipView(QWidget):
             if w:
                 w.hide()
                 w.deleteLater()
-        for it in self.n.clips:
-            row = ClipRow(it)
-            row.clicked.connect(lambda _=False, t=it["text"]: self.n.copy_back(t))
+        self.shown = I.clips_filter(self.n.clips, self.q, self.kind or None)
+        for it in self.shown:
+            row = ClipRow(it, self.thumb_of(it))
+            row.clicked.connect(lambda _=False, e=it: self.n.clip_click(e))
+            row.act.connect(self._act)
             self.list.addWidget(row)
         self.list.addStretch(1)
         has = bool(self.n.clips)
-        self.scroll.setVisible(has)
+        self.scroll.setVisible(bool(self.shown))
         self.empty.setVisible(not has)
+        self.empty.setText("No copy matches." if has and not self.shown else self.empty.text() if not has else self.empty.text())
+        if has and not self.shown:
+            self.empty.setVisible(True)
         self.forget.setVisible(has)
+        self.search.setVisible(has or bool(self.q))
+        self.filter_btn.setVisible(has or bool(self.kind))
+
+    def _act(self, what, arg):
+        if what == "menu":
+            item, at = arg
+            m = QMenu(self)
+            m.addAction("Copy again", lambda: self.n.copy_back(item))
+            m.addAction("Paste into the app in front", lambda: self.n.paste_back(item))
+            m.addAction("Preview", lambda: self.show_preview(item))
+            if item.get("kind") in ("image", "files", "link"):
+                m.addAction("Open", lambda: self.n.clip_open(item))
+            m.addAction("Unpin" if item.get("pinned") else "Pin", lambda: self.n.clip_pin(item, not item.get("pinned")))
+            m.addAction("Delete", lambda: self.n.clip_delete(item))
+            self.n.menu_open = True
+            m.exec(at)
+            self.n.menu_open = False
+            return
+        item = arg
+        if what == "paste":
+            self.n.paste_back(item)
+        elif what == "pin":
+            self.n.clip_pin(item, not item.get("pinned"))
+        elif what == "trash":
+            self.n.clip_delete(item)
+        elif what == "preview":
+            self.show_preview(item)
+        elif what == "open":
+            self.n.clip_open(item)
+
+    def show_preview(self, item):
+        pm = None
+        if item.get("kind") == "image" and item.get("image"):
+            pm = QPixmap(str(self.n.clips_dir() / item["image"]))
+        elif item.get("thumb"):
+            pm = self.thumb_of(item)
+        self.preview = ClipPreview(item, pm)
+        self.preview.show()
 
     def height_for(self):
         """Its rows (five at most, the rest scroll), else the line saying there are none."""
-        return 26 + 8 + (min(len(self.n.clips), 5) * (CLIP_ROW_H + 5) + 2 if self.n.clips else 40) + 8
+        n = len(self.shown) if self.shown else 0
+        return 26 + 8 + (min(n, 5) * (CLIP_ROW_H + 5) + 2 if n else 40) + 8
 
 
 # -- Windows' media sessions, for the music tile -----------------------------------------------------------------------------------------------
@@ -2190,6 +2620,7 @@ class MediaWatch(QObject):
         super().__init__()
         self.ok, self.now, self.cover, self.busy = None, None, None, False
         self.pos = None             # (seconds in, length, when Windows said it, playing) or None when the player doesn't say
+        self.asked = None           # (seconds asked for, when): the bar's place until the player says where it is since (ASKED_KEEP_S)
         self.said, self.said_at = None, 0.0
         self._cover_for, self._reading = None, False
         self.got.connect(self._got)
@@ -2273,6 +2704,10 @@ class MediaWatch(QObject):
         if not self.now:
             self.cover, self._cover_for = None, None
         p = d.get("pos")
+        if p and self.asked and p[2] < self.asked[1] and time.time() - self.asked[1] < ASKED_KEEP_S:
+            p = (self.asked[0], p[1], self.asked[1])  # the player hasn't said where it is since the move was asked: the asked place
+        else:
+            self.asked = None
         self.pos = (p[0], p[1], p[2], (self.now or {}).get("status") == "playing") if p and self.now else None
         self.on_change()
 
@@ -2285,19 +2720,25 @@ class MediaWatch(QObject):
         return max(0.0, min(1.0, now / end)) if end > 0 else None
 
     def control(self, op):
-        """The owner's click: play, pause, toggle, next or previous, checked against Windows afterwards (media.control); what didn't
-        happen is said on the tile."""
+        """The owner's click: play, pause, toggle, next or previous (media.control), or a move within the track, {"to": seconds} or
+        {"by": seconds} (media.seek), checked against Windows afterwards; what didn't happen is said on the tile. The bar shows the asked
+        position at once; the reading right after says where the player really is."""
         if self.busy:
             return
         self.busy = True
+        if isinstance(op, dict) and self.pos:
+            at, end, _, playing = self.pos
+            want = max(0.0, min(end, op["to"] if "to" in op else at + op.get("by", 0.0)))
+            self.pos, self.asked = (want, end, time.time(), playing), (want, time.time())
         self.on_change()
 
         def go():
             try:
                 from . import media
-                r = asyncio.run(media.control(op))
+                r = asyncio.run(media.seek(**op) if isinstance(op, dict) else media.control(op))
             except Exception as e:
                 r = {"ok": False, "text": f"Couldn't reach Windows' media controls ({e!r})"[:160]}
+            print(f"{time.strftime('%H:%M:%S')} player: {op}: {(r or {}).get('text') or r}", flush=True)  # (desktop.log: what each control did)
             try:
                 self.done_control.emit(r)
             except RuntimeError:  # its tile went while Windows answered (a layout replaced it, or Monday quit)

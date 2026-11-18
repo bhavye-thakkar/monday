@@ -6,6 +6,8 @@ Discovery reports only what it can see:
 - auth "not_logged_in" / "blocked": the tool said no, or it hit a plan limit (Monday remembers until when)
 - auth "unknown":    Monday can't tell (editors and desktop apps sign in inside themselves), or the check itself failed
 - auth "offline":    the server it needs (Ollama) isn't answering
+- auth "broken":     it is installed but its own program won't start, in its own words (2026-10-31: Kilo had updated itself while open and
+                     npm left out its Windows program); its installer is offered again, as Reinstall
 Integration says how Monday can use it: "headless" (Monday runs coding tasks with it), "handoff" (an editor whose own
 command line takes a prompt for its agent: Monday hands the prompt over and sees only the files that change), "editor"
 (Monday opens projects in it), "app" (Monday can open it), "models" (chat). Nothing here bypasses a login, a plan or a quota.
@@ -24,6 +26,8 @@ import re
 import shutil
 import time
 from pathlib import Path
+
+import psutil
 
 from . import probes
 from .jev import read_env_file
@@ -46,8 +50,9 @@ _versions, _chat = {}, {}
 CONTEXTS = ("cli", "desktop_app", "api_key", "cloud", "local_runtime", "editor")
 AUTH_STATUSES = ("authenticated", "not_authenticated", "expired", "configuration_missing", "connection_unavailable", "unknown", "not_applicable")
 AUTH_STATUS = {"verified": "authenticated", "configured": "unknown", "not_logged_in": "not_authenticated", "blocked": "authenticated",
-               "offline": "connection_unavailable", "n/a": "configuration_missing"}  # auth "unknown": see auth_fields
-AUTH_ERROR = {"not_logged_in": "not_logged_in", "blocked": "usage_limit", "offline": "offline", "n/a": "not_installed"}  # last_error by auth
+               "offline": "connection_unavailable", "n/a": "configuration_missing", "broken": "configuration_missing"}  # "unknown": auth_fields
+AUTH_ERROR = {"not_logged_in": "not_logged_in", "blocked": "usage_limit", "offline": "offline", "n/a": "not_installed",
+              "broken": "broken_install"}  # last_error by auth
 CONTEXT_OF = {"app": "desktop_app", "editor": "editor", "handoff": "editor", "models": "local_runtime"}  # by integration; the rest are CLIs
 CAPABILITIES = {"headless": "coding tasks", "handoff": "a prompt to its own agent", "editor": "open", "app": "open", "models": "chat",
                 "acp": "tasks over ACP", "installed (no Monday adapter yet)": "open", "own window": "open"}  # by integration
@@ -59,7 +64,7 @@ _last_ok = {}  # key -> when its sign-in was last seen (auth verified or configu
 # Checked against the tools' own documentation and npm on 2026-10-13. No command is invented: a tool without a known one shows its site.
 SETUP = {
     "claude_code": {"install": 'powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://claude.ai/install.ps1 | iex"',
-                    "login": ["claude"], "login_how": "In Claude Code's window type /login and finish in your browser, then press Check again.",
+                    "login": ["claude"], "login_how": "In Claude Code's window type /login and finish in your browser, then press Look again.",
                     "site": "https://claude.com/claude-code"},
     "codex": {"install": "npm install -g @openai/codex", "login": ["codex", "login"], "login_how": "Sign in with your ChatGPT account in the browser Codex opens.",
               "site": "https://github.com/openai/codex"},
@@ -128,6 +133,25 @@ def npm_entry(name):
     node = (shim.parent / "node.exe") if (shim.parent / "node.exe").exists() else shutil.which("node")
     script = shim.parent / m.group(1) if m and not re.search(r"\.(?:exe|cmd|bat|ps1)$", m.group(1), re.I) else None
     return [str(node), str(script)] if node and script and script.exists() else None
+
+
+def npm_package(cmd):
+    """'npm install -g @kilocode/cli' -> '@kilocode/cli' (a version pin dropped); None for an installer that isn't npm's."""
+    m = re.match(r"npm\s+(?:install|i)\s+(?:-g|--global)\s+(\S+)", cmd or "")
+    return re.sub(r"(?<!^)@[^/@]*$", "", m.group(1)).lower() if m else None
+
+
+def holders(packages):
+    """{package: [(pid, name)]}: what an npm install of these would collide with, the package's own program running from its folder or
+    npm installing it already. npm can't replace a program while it runs on Windows: 2026-10-31 Kilo updated itself while it was open, an
+    Install pressed meanwhile ran beside that, and Kilo was left without its Windows program."""
+    wanted, found = {p for p in packages if p}, {}
+    for p in psutil.process_iter(["pid", "name", "cmdline"]) if wanted else ():
+        line = " ".join(p.info["cmdline"] or ()).replace("\\", "/").lower()
+        for pkg in wanted:
+            if f"/node_modules/{pkg}/" in line or ("npm" in line and re.search(rf"\s(?:install|i)\s.*\s{re.escape(pkg)}(?:@\S*)?(?:\s|$)", line)):
+                found.setdefault(pkg, []).append((p.info["pid"], p.info["name"]))
+    return found
 
 
 def editor_cli(cmd):
@@ -202,7 +226,9 @@ async def _version(argv):
     if key not in _versions:
         code, out, err = await probes.run(*argv, "--version", timeout=VERSION_TIMEOUT_S)
         m = re.search(r"\d+\.\d+(?:\.\d+)?", (out or "") + (err or ""))
-        _versions[key] = m.group(0) if code == 0 and m else None
+        if code != 0 or not m:
+            return None  # not kept: a repair or an update can make it answer (2026-10-31)
+        _versions[key] = m.group(0)
     return _versions[key]
 
 
@@ -253,7 +279,9 @@ def auth_fields(t, meta=None):
     now = time.time()
     if auth in ("verified", "configured"):
         _last_ok[t["key"]] = now
-    if status == "not_authenticated":
+    if auth == "broken":  # its setup offers the installer again (add): a reinstall puts the missing part back
+        fix = f"close it if it is open, then reinstall it: {s['install']}" if s.get("install") else s.get("install_how") or t.get("detail")
+    elif status == "not_authenticated":
         fix = s.get("login_how") or t.get("detail")
     elif status == "configuration_missing":
         fix = s.get("install_how") or (f"install it: {s['install']}" if s.get("install") else f"see {s['site']}" if s.get("site") else t.get("detail"))
@@ -269,7 +297,7 @@ def auth_fields(t, meta=None):
             "remediation": fix or None}
 
 
-def mark_required(rows, default="claude_code"):
+def mark_required(rows, default="deepseek_harness"):
     """`required` on each row: Ollama and Hermes always (Monday.readiness), the default coder only while no other coder can run
     (then its missing sign-in blocks coding tasks; otherwise it is optional, nothing to nag about); every other row False."""
     others = any(usable(t) for t in rows if t["key"] != default and (t["kind"] == "coding agent" or t.get("coding")))
@@ -292,14 +320,20 @@ async def _grok_auth(exe):
 async def _kilo_auth(entry):
     """Kilo's own answer (Kilo 7, 2026-10-15: `kilo auth list` names its sign-ins; Monday never reads the credentials file)."""
     code, out, err = await probes.run(*entry, "auth", "list", timeout=VERSION_TIMEOUT_S)
-    return kilo_signins(_ANSI.sub("", out + err))
+    return kilo_signins(_ANSI.sub("", out + err), code)
 
 
 _ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 
 
-def kilo_signins(text):
-    """`kilo auth list` -> (auth, detail): its sign-ins by name ("•  Kilo Gateway oauth"), or that there are none."""
+def kilo_signins(text, code=0):
+    """`kilo auth list` -> (auth, detail): its sign-ins by name ("•  Kilo Gateway oauth"), or that there are none. Only its list says so:
+    an answer without one is Kilo saying it can't start ("broken", in its words; 2026-10-31 that read as "no sign-in"), and no answer
+    in time (code None) is "unknown"."""
+    if "Credentials" not in text:
+        said = next((ln.strip(" │┌└") for ln in text.splitlines() if ln.strip(" │┌└")), "")[:200]
+        return ("unknown", f"`kilo auth list` gave no answer ({said or 'none'})") if code is None else \
+            ("broken", f"it won't start: {said or f'exit code {code}'}")
     names = [re.sub(r"\s+(?:oauth|api|wellknown)$", "", ln.strip()[1:].strip()) for ln in text.splitlines() if ln.strip().startswith(("•", "â€¢"))]
     names = [n for n in names if n]
     return ("configured", f"signed in: {', '.join(names)}") if names else ("not_logged_in", "no sign-in (run `kilo auth login`)")
@@ -325,7 +359,7 @@ async def discover(core):
     def add(key, name, kind, integration, installed_, exe=None, version=None, auth="unknown", detail="", meta=None, **extra):
         t = {"key": key, "name": name, "kind": kind, "integration": integration, "installed": bool(installed_),
              "exe": exe, "version": version, "auth": auth if installed_ else "n/a", "detail": detail or ("" if installed_ else "not installed"), **extra}
-        t = {**t, "status": status_of(t), "setup": setup_for(key, bool(installed_))}
+        t = {**t, "status": status_of(t), "setup": setup_for(key, bool(installed_) and auth != "broken")}  # (broken: offered again)
         out.append({**t, **auth_fields(t, meta)})  # (meta: the probe's memory of this check, core/probes.py Health.meta)
 
     claude, codex = await asyncio.gather(health.claude(), health.codex())
@@ -409,7 +443,15 @@ async def discover(core):
             (f" ({e['source']})" if e.get("source") else ""), custom=True, cli=e["cli"], coding=e.get("coding", True))
     if "openclaw" not in CUSTOM:
         add("openclaw", "OpenClaw", "agent", "not installed", False, None, None, "unknown", "not installed: once it is, Monday drives `openclaw acp`")
-    return mark_required(out, core.db.setting("default_coder", "claude_code") if getattr(core, "db", None) else "claude_code")
+    # while npm installs a tool (an update it started itself, or an Install) its command is gone for minutes: say so, and offer no Install
+    # beside it (2026-10-31: one pressed beside Kilo's own update left Kilo without its Windows program)
+    gone = {t["key"]: npm_package(t["setup"].get("install")) for t in out if not t["installed"]}
+    busy = await asyncio.to_thread(holders, gone.values()) if any(gone.values()) else {}
+    for t in out:
+        if busy.get(gone.get(t["key"])):
+            t.update(detail="npm is installing or updating it right now", remediation="let it finish, then press Look again",
+                     setup={**t["setup"], "install": None}, updating=True)
+    return mark_required(out, core.db.setting("default_coder", "deepseek_harness") if getattr(core, "db", None) else "deepseek_harness")
 
 
 def usable(t):
@@ -421,7 +463,7 @@ def handoff(t):
     return bool(t["installed"]) and t["integration"] == "handoff"
 
 
-def pick_coder(tools, wanted=None, default="claude_code", durations=None):
+def pick_coder(tools, wanted=None, default="deepseek_harness", durations=None):
     """(agent key or None, reason). The owner's explicit choice wins; then the default when it can run; then the agent
     that finished coding tasks fastest here; then a fixed preference. Only drivable agents with a usable login count.
     When none of those can run, an editor whose own agent takes a prompt (HANDOFF order) is the last resort."""
@@ -572,6 +614,32 @@ if __name__ == "__main__":  # python -m core.agents
     listed = "┌  Credentials ~\\.local\\share\\kilo\\auth.json\n│\n●  Kilo Gateway oauth\n│\n└  1 credentials\n".replace("●", "•")
     assert kilo_signins(listed) == ("configured", "signed in: Kilo Gateway"), kilo_signins(listed)
     assert kilo_signins("┌  Credentials\n│\n└  0 credentials\n")[0] == "not_logged_in"
+    # 2026-10-31: Kilo without its Windows program answers this instead of a list: broken in its words, never "not signed in"
+    said = ("It seems that your package manager failed to install the right version of the Kilo CLI for your platform.\n"
+            'You can try manually installing the "@kilocode/cli-windows-x64" package.\n')
+    assert kilo_signins(said, 1) == ("broken", "it won't start: It seems that your package manager failed to install the right version of "
+                                               "the Kilo CLI for your platform."), kilo_signins(said, 1)
+    assert kilo_signins("timed out after 15s", None) == ("unknown", "`kilo auth list` gave no answer (timed out after 15s)"), "slow isn't broken"
+    broke = {"key": "kilo", "installed": True, "integration": "headless", "auth": "broken", "kind": "coding agent", "detail": "it won't start: x",
+             "setup": setup_for("kilo", False)}
+    assert status_of(broke) == ERROR and not usable(broke)
+    bf = auth_fields(broke)
+    assert (bf["auth_status"], bf["last_error"], bf["remediation"]) == \
+        ("configuration_missing", "broken_install", "close it if it is open, then reinstall it: npm install -g @kilocode/cli"), bf
+    assert [npm_package(c) for c in ("npm install -g @kilocode/cli", "npm install --global @kilocode/cli@7.8.18", "npm install -g openclaw@latest",
+                                     SETUP["claude_code"]["install"])] == ["@kilocode/cli", "@kilocode/cli", "openclaw", None]
+    import subprocess
+    import sys
+    held = [subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)", *a]) for a in (  # npm installing one, another's program running
+        ("npm", "install", "-g", "@monday-check/tool@1.2.3"), (str(Path("C:/x/node_modules/@monday-check/run/bin/run.exe")),),
+        ("npm", "install", "-g", "@monday-check/toolbox"))]
+    try:
+        got = holders(["@monday-check/tool", "@monday-check/run", "@monday-check/none"])
+        assert [pid for pid, _ in got.get("@monday-check/tool", [])] == [held[0].pid] and [pid for pid, _ in got.get("@monday-check/run", [])] == \
+            [held[1].pid] and "@monday-check/none" not in got, ("a package by its whole name, never a longer one's", got)
+    finally:
+        for p in held:
+            p.kill()
     with tempfile.TemporaryDirectory() as d:  # npm's .cmd shims: the script handed to node, with or without an extension
         tail = 'endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\\node_modules\\{}" %*\r\n'
         head = '@ECHO off\r\nIF EXIST "%dp0%\\node.exe" (\r\n  SET "_prog=%dp0%\\node.exe"\r\n)\r\n'

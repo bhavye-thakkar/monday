@@ -421,7 +421,7 @@ class Health:
                     r = await c.get(f"{OLLAMA}/api/tags")
                     r.raise_for_status()  # a 500 while it finishes starting isn't "online with no models"
                     tags = r.json().get("models", [])
-                listed = [{"name": m["name"], "remote": bool(m.get("remote_host"))} for m in tags]
+                listed = [{"name": m["name"], "remote": bool(m.get("remote_host")), "size": m.get("size")} for m in tags]
                 # the owner's cloud models first and in their order (chat tries them so: gpt-oss first), listed by Ollama or not; then the rest
                 return {"status": "online", "url": OLLAMA, "models": [{"name": n, "remote": True} for n in OLLAMA_CLOUD]
                         + [m for m in listed if m["name"] not in OLLAMA_CLOUD]}
@@ -502,7 +502,7 @@ class Health:
             "computer_use": ({"status": "ready", "detail": f"Monday's agent can see and operate desktop apps (cua-driver at {cua_driver()}; "
                                                            "Monday blocks killing apps, the clipboard, recordings and installs)."}
                              if cua_driver() else {"status": "not_configured", "detail": "No MONDAY_CUA_DRIVER set: Monday's agent has no screen control."}),
-            "security": {"status": "not_configured", "detail": "Owner recognition is not implemented."},
+            "security": {"status": "not_configured", "detail": "Owner recognition is not implemented: only the open microphone's wake phrase checks the voice (Settings → Voice → Only my voice)."},
             "obsidian": obsidian_status(),
         }
 
@@ -689,7 +689,9 @@ NEEDED = (("fastapi", "fastapi", "Core's API"), ("uvicorn", "uvicorn", "Core's s
           ("httpx", "httpx", "every call Monday makes"), ("typesafe_sdk", "typesafe-sdk", "Jev"), ("psutil", "psutil", "the health checks"),
           ("requests", "requests", "reading the web"), ("yaml", "PyYAML", "settings files"), ("pypdf", "pypdf", "reading PDFs"),
           ("PIL", "pillow", "pictures and the icon"),
-          ("cryptography", "cryptography", "the phone companion's certificate and the update signatures"))
+          ("cryptography", "cryptography", "the phone companion's certificate and the update signatures"),
+          ("playwright", "playwright", "Monday's own Chrome: the web, read whole (2026-10-30)"),
+          ("mcp", "mcp", "MCP servers: the official SDK (core/mcphub.py, docs/adr/0016)"))
 NEEDED_WIN = (("win32api", "pywin32", "shortcuts and windows"), ("winrt", "winrt-runtime", "Windows' text reading and media keys"))
 NEEDED_PYLIB = (("PySide6", "PySide6", "the window and the notch"),)  # beside the app in pylib (E:/monday/pylib; the setup's pylib)
 NEEDED_DIRS = ("data", "data/logs", "data/tmp", "data/tmp/scratch")

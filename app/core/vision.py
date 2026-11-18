@@ -145,7 +145,7 @@ def say(named, people):
 
 class Eyes:
     jev = None  # Jev's second look at the owner's things (core/jev.py which_known), set by Monday
-    cloud = None  # async (rgb) -> (phrase, model) | (None, None): a model that can see, when OpenCV can't name it (Monday.name_held; the
+    cloud = None  # async (rgb) -> (phrase, model) | (None, why or None): a model that can see, when OpenCV can't name it (Monday.name_held; the
     # owner's Settings switch "vision_cloud", off by default: the picture leaves this computer)
 
     def __init__(self, data):
@@ -380,6 +380,9 @@ class Eyes:
             phrase, who = await self.cloud(rgb)
             if phrase:
                 text = f"It looks like {phrase}." + (" I can also see you." if people and "person" not in phrase.lower() else "")
+            elif who:  # (the model that names things couldn't answer: said, never a silent "nothing I can name")
+                text += f" The model that names things didn't answer: {who}."
+                who = f"none ({who})"
         print(time.strftime("%H:%M:%S"), f"vision: mean {float(rgb.mean()):.0f}, "  # (what a look saw, for a later "why": no picture kept)
               f"things {[(t.get('known') or t['label'], t['score']) for t in named][:MAX_SAID]}, people {len(people)}, "
               f"words read {len(read.split())}" + (f", asked {who}" if who else ""), flush=True)

@@ -32,7 +32,7 @@ class TaskCard extends StatelessWidget {
                 children: [
                   Container(width: 8, height: 8, decoration: BoxDecoration(color: c, shape: BoxShape.circle)),
                   const SizedBox(width: 8),
-                  Text(_word(task.status), style: TextStyle(color: c, fontWeight: FontWeight.w700, fontSize: 12.5, letterSpacing: 0.4)),
+                  Text(word(task.status), style: TextStyle(color: c, fontWeight: FontWeight.w700, fontSize: 12.5, letterSpacing: 0.4)),
                   const SizedBox(width: 8),
                   Expanded(child: Text(task.id, style: t.bodySmall, overflow: TextOverflow.ellipsis)),
                   if (task.agent.isNotEmpty) Text(task.agent, style: t.bodySmall),
@@ -52,7 +52,11 @@ class TaskCard extends StatelessWidget {
                 Text('${task.progressDone ?? 0} of ${task.progressTotal} steps', style: t.bodySmall),
               ] else if (task.live) ...[
                 const SizedBox(height: 8),
-                Text('Working…', style: t.bodySmall?.copyWith(color: Tokens.orange)),
+                Text(task.now.isNotEmpty ? task.now : 'Working…', style: t.bodySmall?.copyWith(color: Tokens.orange)),
+              ],
+              if (task.live && task.now.isNotEmpty && task.progressTotal != null && task.progressTotal! > 0) ...[
+                const SizedBox(height: 4),
+                Text(task.now, style: t.bodySmall?.copyWith(color: Tokens.orange)), // what Monday is doing now (docs/adr/0023)
               ],
               if (shown.isNotEmpty) ...[
                 const SizedBox(height: 10),
@@ -61,6 +65,12 @@ class TaskCard extends StatelessWidget {
               if (task.result != null && task.result!.isNotEmpty) ...[
                 const SizedBox(height: 10),
                 Text(task.result!, style: t.bodyMedium, maxLines: compact ? 4 : null, overflow: compact ? TextOverflow.ellipsis : null),
+              ],
+              if (task.files.isNotEmpty && !compact) ...[
+                const SizedBox(height: 10),
+                Text('FILES', style: t.labelSmall),
+                for (final f in task.files)
+                  Text(f, style: t.bodySmall, maxLines: 2, overflow: TextOverflow.ellipsis),
               ],
               if (task.error != null && task.error!.isNotEmpty) ...[
                 const SizedBox(height: 10),
@@ -96,10 +106,11 @@ class TaskCard extends StatelessWidget {
     }
   }
 
-  static String _word(String status) => switch (status) {
+  static String word(String status) => switch (status) {
         'queued' => 'QUEUED',
         'running' => 'RUNNING',
         'waiting' => 'WAITING',
+        'verifying' => 'CHECKING',
         'done' || 'completed' => 'DONE',
         'failed' => 'FAILED',
         'cancelled' => 'STOPPED',
@@ -117,6 +128,7 @@ class _StepLine extends StatelessWidget {
       'done' => (step.verified == 'false' ? '!' : '✓', step.verified == 'false' ? Tokens.amber : Tokens.greenText),
       'running' => ('●', Tokens.orange),
       'failed' => ('✕', Tokens.redText),
+      'stopped' => ('■', Tokens.textMuted), // stopped or interrupted under it (core/remote.py STEP_WORDS), not still to come
       _ => ('○', Tokens.textOff),
     };
     final words = [step.tool, step.action, step.target].where((w) => w.isNotEmpty).join(' › ');

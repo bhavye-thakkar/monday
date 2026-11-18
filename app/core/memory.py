@@ -25,6 +25,8 @@ VAULT = Path(os.environ["MONDAY_VAULT"]).resolve() if os.environ.get("MONDAY_VAU
 NOTES = {"decision": "Decisions.md", "preference": "Preferences.md", "long_term": "Memories.md", "project": "Memories.md", "research": "Memories.md"}
 SESSION_TTL_S = 6 * 3600  # a "session" memory is shown to the chat models this long and then forgotten; it never reaches the vault
 CONTEXT_CHARS = 1400      # the most memory put in front of a model
+AGENT_CHARS = 1800        # ...of an agent (Monday.memory_block, docs/adr/0029): the vault's lines, the project's history, its last tasks
+PROJECT_LINES = 5         # how many of a project's history lines, and of Monday's last tasks in it, an agent is shown
 TEMP_TASKS = 30          # recent tasks shown as temporary activity nodes
 TEMP_WINDOW_S = 24 * 3600
 FOCUS_HOPS = 2
@@ -104,6 +106,15 @@ def project_history(project, agent, task_id, title, files, known=()):
     with note.open("a", encoding="utf-8") as f:
         f.write(f"- {time.strftime('%Y-%m-%d %H:%M')} · [[{agent}]] {title.rstrip('.')} ({task_id}); changed {shown} #history\n")
     return note
+
+
+def project_lines(project, limit=PROJECT_LINES):
+    """The last `limit` lines of a project's history note (project_history), oldest first; [] without one."""
+    bad = set('\\/:*?"<>|')
+    note = VAULT / "Projects" / ("".join("_" if ch in bad else ch for ch in project) + ".md")
+    if not note.exists():
+        return []
+    return [l[2:].strip() for l in note.read_text(encoding="utf-8", errors="ignore").splitlines() if l.startswith("- ")][-limit:]
 
 
 def gist(text, limit=160):

@@ -52,6 +52,18 @@ PROVIDERS = {
                # research: its Google Search and page fetch run without asking (nothing else does: plan mode can't
                # approve a search headless, it waits forever). Measured 2026-09-30: google_web_search ran this way.
                "research": ["--approval-mode", "default", "--allowed-tools", "google_web_search,web_fetch"]},
+    # The owner's Kilo Code CLI and its Kilo Gateway sign-in (the owner, 2026-11-10: "use other AIs like Kilo" when Ollama's cloud fails): Kilo's free router, so an
+    # answer costs no credits; its "ask" agent only reads, here in the empty chat folder. The conversation goes in as a file it is given (-f).
+    "kilo": {"label": "Kilo", "style": "cli", "dialect": "kilo", "npm": "kilo", "models": ("kilo/kilo-auto/free",), "prefer": "kilo/kilo-auto/free",
+             "login": "run `kilo auth login` in a terminal once", "chat": ["--agent", "ask"], "install": "npm install -g @kilocode/cli"},
+    # The owner's Antigravity agent CLI (`agy`: Google's successor to the Gemini CLI for individuals, whose own CLI said "no longer supported", 2026-11-10) and its Google
+    # sign-in: print mode, plan mode, its sandbox; a tool that needs a permission is refused headless. The conversation goes in -p (cut to fit a command line).
+    "antigravity": {"label": "Antigravity", "style": "cli", "dialect": "agy", "exe": "agy", "prefer": "gemini-3.8-flash-low",
+                    "login": "run `agy` in a terminal once and sign in with Google", "chat": ["--mode", "plan", "--sandbox", "--disable-slash-commands"],
+                    "install": "install Google's Antigravity and its agent CLI (`agy`)"},
+    # The owner's Codex CLI and its ChatGPT sign-in (their plan; no API key): read-only, in the empty chat folder, nothing kept (--ephemeral). The conversation on stdin.
+    "codex": {"label": "Codex", "style": "cli", "dialect": "codex", "exe": "codex", "models": ("default",), "prefer": "default",
+              "login": "run `codex login` in a terminal once", "chat": ["--sandbox", "read-only"], "install": "install OpenAI's Codex CLI and sign in (`codex login`)"},
     "deepseek": {"label": "DeepSeek", "key": "DEEPSEEK_API_KEY", "base": "https://api.deepseek.com", "style": "openai",
                  "pick": r"^deepseek-"},
     # Mistral's own API (a free "Experiment" key from console.mistral.ai works), else its models through the owner's OpenRouter key:
@@ -69,7 +81,8 @@ ALIASES = {  # what the owner says -> (provider, model preference)
     "chatgpt": ("openai", None), "gpt": ("openai", None), "openai": ("openai", None),
     "grok": ("xai", None), "x": ("xai", None), "xai": ("xai", None), "x ai": ("xai", None),
     "gemini": ("gemini", None), "google": ("gemini", None), "gemini pro": ("gemini", "pro"), "gemini flash": ("gemini", "flash"),
-    "deepseek": ("deepseek", None), "openrouter": ("openrouter", None),
+    "deepseek": ("deepseek", None), "openrouter": ("openrouter", None), "kilo": ("kilo", None), "kilo code": ("kilo", None), "codex": ("codex", None),
+    "antigravity": ("antigravity", None), "agy": ("antigravity", None),
     "mistral": ("mistral", None), "mistral ai": ("mistral", None), "le chat": ("mistral", None),
 }
 _NOT_CHAT = re.compile(r"embed|audio|tts|whisper|image|dall-e|vision|realtime|search|transcribe|moderation|computer-use|"
@@ -80,6 +93,8 @@ _SMALL = re.compile(r"mini|nano|lite|small|tiny|lightning|preview|note|omni|code
 OPENROUTER_FREE = {}  # per OpenRouter key: whether it is free-tier (asked once)
 LAST_OK = {}  # provider -> when it last answered (stream), "ollama" -> when it was last seen online (registry): the registry's last_ok_at
 NOT_PROVEN = "key saved, not proven yet (Monday finds out on first use)"  # a key present is never "authenticated" (registry)
+_ANTHROPIC_JSON_SCHEMA = {"type": "object", "properties": {"json": {"type": "string"}},
+                          "required": ["json"], "additionalProperties": False}
 
 
 def parse(chat_model):
@@ -99,7 +114,11 @@ def cli_entry(provider):
     if "npm" in c:
         from .agents import npm_entry
         return npm_entry(c["npm"])
-    exe = shutil.which(c["exe"])
+    if provider == "codex":  # (installed in its own versioned folder, not always on PATH: probes.codex_exe finds it as the coding agent's does)
+        from .probes import codex_exe
+        exe = codex_exe()
+    else:
+        exe = shutil.which(c["exe"])
     return [exe] if exe else None
 
 
@@ -173,6 +192,16 @@ def _headers(provider, key):
     return {"Authorization": f"Bearer {key}"}
 
 
+def json_parameters(provider):
+    """Provider-specific valid-JSON request settings; callers still parse and validate the complete response."""
+    style = PROVIDERS[provider]["style"]
+    if style == "anthropic":
+        return {"output_config": {"format": {"type": "json_schema", "schema": _ANTHROPIC_JSON_SCHEMA}}}
+    if style == "openai":
+        return {"response_format": {"type": "json_object"}}
+    return {}
+
+
 async def pick_model(provider, prefer=None):
     """<PROVIDER>_MODEL if pinned, else the newest chat model from the provider's /models list."""
     c = PROVIDERS[provider]
@@ -202,13 +231,21 @@ def parse_grok_models(text):
     return names
 
 
+def parse_agy_models(text):
+    """`agy models` ("gemini-3.8-flash-low\tGemini 3.8 Flash (Low)" a line) -> its model names, a quick one first (chat)."""
+    names = [ln.split("\t", 1)[0].strip() for ln in text.splitlines() if "\t" in ln and ln.split("\t", 1)[0].strip()]
+    if not names:
+        raise RuntimeError(f"Antigravity's CLI listed no models ({text.strip()[:120]}).")
+    return sorted(names, key=lambda n: ("flash" not in n, "low" not in n))
+
+
 async def cli_models(provider):
     c = PROVIDERS[provider]
-    if c["dialect"] == "gemini":
+    if c.get("models"):  # (the aliases it accepts: Gemini's; Kilo's free router; Codex's plan default)
         return list(c["models"])
     from .probes import run as run_cmd
     code, out, err = await run_cmd(*cli_entry(provider), "models", timeout=30)
-    return parse_grok_models(f"{out or ''}{err or ''}")
+    return (parse_agy_models if c["dialect"] == "agy" else parse_grok_models)(f"{out or ''}{err or ''}")
 
 
 def registry(ollama=None):
@@ -237,7 +274,10 @@ def registry(ollama=None):
         ok, why = ready(p)
         cli = c["style"] == "cli"
         how = {"gemini": "your Gemini CLI and its Google sign-in (free tier)",
-               "grok": "your Grok CLI and its grok.com sign-in (each answer uses your Grok plan)"}.get(
+               "grok": "your Grok CLI and its grok.com sign-in (each answer uses your Grok plan)",
+               "kilo": "your Kilo CLI and its Kilo Gateway sign-in (its free models)",
+               "agy": "your Antigravity agent CLI and its Google sign-in",
+               "codex": "your Codex CLI and its ChatGPT sign-in (your ChatGPT plan)"}.get(
             c.get("dialect"), "key set in Monday\\.env; proven on first use")
         if p == "openrouter" and ok and OPENROUTER_FREE.get(key_for(p)):
             how = "key set in Monday\\.env; free tier, so only OpenRouter's free models answer it"
@@ -273,6 +313,9 @@ def cli_error(label, stderr, failure=None):
             return f"{label}'s daily free quota{what} is used up" + (f" ({lim.group(1)} requests a day)" if lim else "") + "; it resets tomorrow."
         return (f"{label} refused it: quota reached{what}" + (f" (limit {lim.group(1)})" if lim else "")
                 + (f"; retry in {float(wait.group(1)):.0f}s" if wait else "") + ".")
+    gone = re.search(r"[^.\n:]*no longer supported[^.\n]*\.?", text, re.I)  # (2026-11-10 Gemini's CLI: "This client is no longer supported for Gemini Code Assist
+    if gone:                                                                #  for individuals", said under "Error authenticating": not a sign-in a login fixes)
+        return f"{label}: {gone.group(0).strip()}"
     if re.search(r"set an auth method", text, re.I):  # signed in, but no way of signing in chosen (2026-10-15: oauth_creds.json, no settings.json)
         return f"{label}'s CLI has no sign-in method chosen: run `gemini` in a terminal once and choose “Login with Google”."
     if re.search(r"api[_\s]?key|not\s+(?:signed|logged)\s+in|login|authenticat|oauth|credential", text, re.I):
@@ -286,19 +329,74 @@ def cli_error(label, stderr, failure=None):
 REPLY_AS = "Reply to the owner's latest message as Monday."
 
 
-def cli_argv(provider, entry, model, research, prompt_file=None):
-    """The command line for one headless answer. Gemini reads the conversation on stdin; Grok from a prompt file."""
+AGY_PROMPT_MAX = 24_000  # characters of the conversation Antigravity is given on its command line (Windows takes 32,767): its head (the system text) and its end
+
+
+def fit_prompt(text, limit=AGY_PROMPT_MAX):
+    """A conversation cut to fit a command line: the start (the system text) and the end (the owner's latest words), the middle left out. ponytail: a cut, not a summary."""
+    return text if len(text) <= limit else text[:limit // 4] + "\n\n[…the middle of the conversation is left out…]\n\n" + text[-(limit * 3 // 4):]
+
+
+def cli_argv(provider, entry, model, research, prompt_file=None, prompt=None):
+    """The command line for one headless answer. Gemini reads the conversation on stdin; Grok and Kilo from a prompt file; Antigravity on its command line."""
     c = PROVIDERS[provider]
     mode = c["research"] if research and c.get("research") else c["chat"]
+    if c["dialect"] == "agy":
+        return [*entry, "-p", fit_prompt(prompt or REPLY_AS), "--output-format", "stream-json", *mode, "--model", model]
     if c["dialect"] == "grok":
         return [*entry, "--prompt-file", str(prompt_file), "--output-format", "streaming-json", "-m", model, *mode, "--cwd", str(CLI_DIR)]
+    if c["dialect"] == "kilo":  # (the message first: -f takes a list, and a message after it was read as a file, "File not found", 2026-11-10)
+        return [*entry, "run", REPLY_AS, "--format", "json", *mode, "-m", model, "--dir", str(CLI_DIR), "-f", str(prompt_file)]
+    if c["dialect"] == "codex":  # (the conversation on stdin: "-")
+        return [*entry, "exec", "--json", *mode, "--skip-git-repo-check", "--ephemeral", "-C", str(CLI_DIR), *(["-m", model] if model not in (None, "default") else []), "-"]
     return [*entry, "-o", "stream-json", *mode, "-m", model, "-p", REPLY_AS]
 
 
 def cli_event(dialect, ev, info=None):
     """One JSON line of a CLI's stream -> (a piece of the answer or None, a failure or None). Fills `info` (model,
     usage, cost). Formats captured from gemini 0.61 (2026-09-28) and grok 1.0.44 (2026-09-30)."""
-    t, info = ev.get("type"), info if info is not None else {}
+    t, info = ev.get("type") or ev.get("event"), info if info is not None else {}
+    if dialect == "agy":  # agy -p … --output-format stream-json (2026-11-10): "step_update" {step_type agent_response, text_delta}, then "result" {status, response, usage}
+        if t == "step_update":
+            s = ev.get("step_update") or {}
+            if s.get("step_type") == "agent_response" and s.get("text_delta"):
+                return s["text_delta"], None
+        elif t == "result":
+            r = ev.get("result") or {}
+            u = r.get("usage") or {}
+            info["usage"] = {k: u.get(k) for k in ("input_tokens", "output_tokens") if u.get(k) is not None}
+            if r.get("status") not in (None, "SUCCESS"):
+                e = r.get("error")
+                return None, str((e.get("message") if isinstance(e, dict) else e) or f"Antigravity stopped: {r.get('status')}")
+        elif t == "error":
+            e = ev.get("error")
+            return None, str((e.get("message") if isinstance(e, dict) else e) or ev.get("message") or "the CLI reported an error")
+        return None, None
+    if dialect == "codex":  # codex exec --json (2026-11-10): item.completed {agent_message text}, turn.completed {usage}, turn.failed / error
+        if t == "item.completed" and (ev.get("item") or {}).get("type") == "agent_message":
+            return (ev["item"].get("text") or None), None
+        if t == "turn.completed":
+            u = ev.get("usage") or {}
+            info["usage"] = {k: u.get(k) for k in ("input_tokens", "output_tokens") if u.get(k) is not None}
+        elif t in ("turn.failed", "error"):
+            e = ev.get("error")
+            return None, str((e.get("message") if isinstance(e, dict) else e) or ev.get("message") or "the CLI reported an error")
+        return None, None
+    if dialect == "kilo":  # kilo run --format json: "text" {part: {text}} once a part is whole, "step_finish" {part: {tokens, cost}}, "error" {error: {data: {message}}}
+        if t == "text":
+            return ((ev.get("part") or {}).get("text") or None), None
+        if t == "tool_use":
+            return "\n", None
+        if t == "step_finish":
+            p = ev.get("part") or {}
+            tok = p.get("tokens") or {}
+            info["usage"] = {k: tok.get(n) for k, n in (("input_tokens", "input"), ("output_tokens", "output")) if tok.get(n) is not None}
+            if p.get("cost") is not None:
+                info["usage"]["cost_usd"] = p["cost"]
+        elif t == "error":
+            e = ev.get("error") or {}
+            return None, str((e.get("data") or {}).get("message") or e.get("message") or e.get("name") or "the CLI reported an error")
+        return None, None
     if dialect == "grok":
         if t == "text":
             return ev.get("data") or None, None
@@ -343,12 +441,18 @@ async def _cli_stream(provider, model, messages, timeout, info, research=False):
             cfg.parent.mkdir(exist_ok=True)
             cfg.write_text(GEMINI_SETTINGS, encoding="utf-8")
     prompt, pf = transcript(messages), None
-    if c["dialect"] == "grok":  # its prompt comes from a file (a long conversation won't fit a command line)
+    if c["dialect"] in ("grok", "kilo"):  # its prompt comes from a file (a long conversation won't fit a command line)
         pf = CLI_DIR / f"prompt-{uuid.uuid4().hex}.txt"
         pf.write_text(f"{prompt}\n\n{REPLY_AS}", encoding="utf-8")
+    whole = f"{prompt}\n\n{REPLY_AS}"
+    stdin = None if pf or c["dialect"] == "agy" else whole if c["dialect"] == "codex" else prompt
     try:
-        async for piece in _cli_run(provider, cli_argv(provider, entry, model, research, pf), None if pf else prompt, timeout, info):
+        got = False
+        async for piece in _cli_run(provider, cli_argv(provider, entry, model, research, pf, whole if c["dialect"] == "agy" else None), stdin, timeout, info):
+            got = got or bool(piece.strip())
             yield piece
+        if not got and c["dialect"] in ("kilo", "codex", "agy"):  # (its stream said nothing Monday can read: the next AI answers, not an empty reply)
+            raise RuntimeError(f"{c['label']} gave no answer.")
     finally:
         if pf:
             pf.unlink(missing_ok=True)
@@ -398,10 +502,11 @@ async def _cli_run(provider, argv, stdin_text, timeout, info):
         raise RuntimeError(cli_error(c["label"], "".join(err)[-CLI_ERR_KEEP:], failure))
 
 
-async def stream(provider, model, messages, timeout=180, info=None, research=False):
+async def stream(provider, model, messages, timeout=180, info=None, research=False, json_mode=False):
     """Yield text pieces of one streamed reply. `messages` are Ollama-style dicts (system/user/assistant). `info`, when
     given, receives what the provider reports about the reply (a CLI: its model, token usage and cost). `research`: a
-    CLI with web search may use it (Gemini, Grok)."""
+    CLI with web search may use it (Gemini, Grok). `json_mode` requests the provider's JSON response format when it has one;
+    CLI output is still validated by the caller and is never treated as a tool call unless it parses as a complete object."""
     c, key = PROVIDERS[provider], key_for(provider)
     if c["style"] == "cli":
         async for piece in _cli_stream(provider, model, messages, timeout, info, research):
@@ -414,9 +519,13 @@ async def stream(provider, model, messages, timeout=180, info=None, research=Fal
         system = "\n\n".join(m["content"] for m in messages if m["role"] == "system")
         body = {"model": model, "max_tokens": 2048, "stream": True, "system": system,
                 "messages": [m for m in messages if m["role"] in ("user", "assistant")]}
+        if json_mode:
+            body.update(json_parameters(provider))
         url = f"{c['base']}/messages"
     else:
         body = {"model": model, "stream": True, "messages": messages}
+        if json_mode:
+            body.update(json_parameters(provider))
         url = f"{c['base']}/chat/completions"
     async with httpx.AsyncClient(timeout=httpx.Timeout(timeout, connect=10), verify=tls()) as h:
         async with h.stream("POST", url, json=body, headers={**_headers(provider, key), "Content-Type": "application/json"}) as r:
@@ -446,6 +555,9 @@ if __name__ == "__main__":  # python -m core.providers  -> offline self-check
     assert parse("anthropic/claude-sonnet-5") == ("anthropic", "claude-sonnet-5")
     assert parse("openrouter/x-ai/grok-4") == ("openrouter", "x-ai/grok-4")
     assert parse("gpt-oss:120b-cloud") is None and parse("auto") is None
+    assert PROVIDERS["anthropic"]["style"] == "anthropic" and PROVIDERS["deepseek"]["style"] == "openai"
+    assert json_parameters("anthropic")["output_config"]["format"]["schema"]["additionalProperties"] is False
+    assert json_parameters("deepseek") == {"response_format": {"type": "json_object"}}
     assert ALIASES["x"] == ("xai", None) and ALIASES["claude"][0] == "anthropic"
     assert not _NOT_CHAT.search("claude-sonnet-5") and _NOT_CHAT.search("text-embedding-3-large")
     # Gemini is the owner's CLI and its Google sign-in: no key, read-only, the conversation as one prompt
@@ -499,6 +611,35 @@ if __name__ == "__main__":  # python -m core.providers  -> offline self-check
     assert cli_argv("gemini", ["node", "g.js"], "flash", False)[-2:] == ["-p", REPLY_AS] and "plan" in cli_argv("gemini", ["n"], "flash", False)
     assert cli_event("gemini", {"type": "message", "role": "assistant", "content": "Paris."}) == ("Paris.", None)
     assert cli_error("Grok", "You are not authenticated.") == "Grok isn't signed in: run `grok login` in a terminal once."
+    # Kilo and Codex (the owner, 2026-11-10: the other AIs before any model on this PC), from their real output that day
+    k = cli_argv("kilo", ["node", "kilo"], "kilo/kilo-auto/free", False, "p.txt")
+    assert k[:4] == ["node", "kilo", "run", REPLY_AS] and k[-2:] == ["-f", "p.txt"] and "--agent" in k and k[k.index("--agent") + 1] == "ask", \
+        ("the message before -f: -f takes a list, and read the message as a file", k)
+    assert cli_event("kilo", {"type": "text", "part": {"type": "text", "text": "Hello."}}) == ("Hello.", None)
+    assert cli_event("kilo", {"type": "error", "error": {"name": "APIError", "data": {"message": "Your authentication token is invalid. Please sign in again.",
+                                                                                      "statusCode": 401}}}) == (None, "Your authentication token is invalid. Please sign in again.")
+    assert cli_error("Kilo", "", "Your authentication token is invalid. Please sign in again.") == "Kilo isn't signed in: run `kilo auth login` in a terminal once."
+    x = cli_argv("codex", ["codex.exe"], "default", False)
+    assert x[:3] == ["codex.exe", "exec", "--json"] and "read-only" in x and "--ephemeral" in x and x[-1] == "-" and "-m" not in x, x
+    assert "-m" in cli_argv("codex", ["codex.exe"], "gpt-5.5", False), "a model only when one is pinned"
+    info = {}
+    assert cli_event("codex", {"type": "item.completed", "item": {"id": "item_0", "type": "agent_message", "text": "hello from codex"}}, info) == ("hello from codex", None)
+    cli_event("codex", {"type": "turn.completed", "usage": {"input_tokens": 18338, "output_tokens": 8}}, info)
+    assert info["usage"] == {"input_tokens": 18338, "output_tokens": 8} and cli_event("codex", {"type": "turn.failed", "error": {"message": "usage limit"}})[1] == "usage limit"
+    assert cli_error("Gemini", "Error authenticating: IneligibleTierError: This client is no longer supported for Gemini Code Assist for individuals. To continue") == \
+        "Gemini: This client is no longer supported for Gemini Code Assist for individuals.", "a retired client isn't a sign-in a login fixes"
+    assert ALIASES["kilo"] == ("kilo", None) and ALIASES["codex"] == ("codex", None) and ALIASES["antigravity"] == ("antigravity", None)
+    # Antigravity's agent CLI (agy), from its real output that day
+    a = cli_argv("antigravity", ["agy.exe"], "gemini-3.8-flash-low", False, None, "Owner: hi\n\n" + REPLY_AS)
+    assert a[:2] == ["agy.exe", "-p"] and a[2].endswith(REPLY_AS) and "stream-json" in a and "plan" in a and "--sandbox" in a and a[-2:] == ["--model", "gemini-3.8-flash-low"], a
+    big = fit_prompt("S" * 30_000 + "THE END")
+    assert len(big) < AGY_PROMPT_MAX + 100 and big.startswith("S") and big.endswith("THE END"), "a long conversation fits a command line: its start and its end"
+    info = {}
+    assert cli_event("agy", {"event": "step_update", "step_update": {"step_type": "agent_response", "state": "ACTIVE", "text_delta": "hello from"}}, info) == ("hello from", None)
+    assert cli_event("agy", {"event": "result", "result": {"status": "SUCCESS", "response": "hello\n", "usage": {"input_tokens": 15169, "output_tokens": 4}}}, info) == (None, None)
+    assert info["usage"] == {"input_tokens": 15169, "output_tokens": 4} and cli_event("agy", {"event": "result", "result": {"status": "FAILED", "error": {"message": "quota"}}})[1] == "quota"
+    assert parse_agy_models("Fetching available models...\ngemini-3.8-flash-high\tGemini 3.8 Flash (High)\ngemini-3.8-flash-low\tGemini 3.8 Flash (Low)\n"
+                            "claude-sonnet-4-6\tClaude Sonnet 4.6 (Thinking)")[0] == "gemini-3.8-flash-low", "a quick model first"
     # Mistral: its own API, or through OpenRouter; a free-tier OpenRouter key only reaches ":free" models, and never another vendor's
     assert ALIASES["mistral"] == ("mistral", None) and PROVIDERS["mistral"]["via"][0] == "openrouter"
     listed = [{"id": "mistralai/mistral-large-4-0", "created": 3}, {"id": "nvidia/nemotron-3-ultra-550b-a55b:free", "created": 2},

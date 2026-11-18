@@ -23,11 +23,12 @@ from pathlib import Path
 from typing import Literal
 from urllib.parse import unquote, urlsplit
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response, StreamingResponse
 from pydantic import BaseModel
 
-from . import bots, chrome, google, memory, probes, providers, router, side, speech, tools
+from . import bots, chrome, google, memory, notes, probes, providers, router, side, speech, tools
+from .db import ACTIVE as TASK_ACTIVE
 from . import jev as jevmod  # app.py has an endpoint named jev
 from .monday import ROOT, TEST, VERSION, Monday
 
@@ -151,6 +152,15 @@ async def google_back(state, code, error):
     return said(f"Google is connected. {acct.get('email') or 'Your account'}: {', '.join(got) or 'nothing yet'}.", True)
 
 
+@app.get("/mcp/oauth")
+async def mcp_oauth_back(state: str | None = None, code: str | None = None, error: str | None = None, iss: str | None = None,
+                         error_description: str | None = None):
+    """Where a connector's sign-in page sends the owner back (its OAuth loopback redirect, docs/adr/0017): handed to the sign-in waiting
+    for this state; anything else is refused."""
+    ok, words = core.mcp.oauth_back(state, code, error, iss, error_description)
+    return PlainTextResponse(f"{words}\n\nYou can close this tab and go back to Monday.", 200 if ok else 400)
+
+
 @app.get("/api/hello")
 async def hello():
     """The handshake (the desktop app's, 2026-10-23): who answers, from which app folder, whether the code it runs has changed on disk
@@ -207,7 +217,7 @@ async def jev():
 
 class SettingsIn(BaseModel):
     assistant_name: str | None = None
-    default_coding_agent: Literal["claude_code", "codex", "gemini_cli", "kilo", "grok_build", "fastest"] | None = None
+    default_coding_agent: str | None = None   # a built-in coder, "fastest", or a coding engine from data/engines.json (DeepSeek Harness, 2026-11-03)
     default_computer_agent: Literal["computer", "hermes"] | None = None
     default_browser: str | None = None
     default_editor: str | None = None
@@ -216,6 +226,11 @@ class SettingsIn(BaseModel):
     # who reads what the mic hears (core/stt.py reader_for): Google's free recognizer, Whisper alone on this PC (from the next sentence),
     # or Windows' dictation (after a restart: a different ear)
     default_stt: Literal["google", "local", "windows"] | None = None
+    minutes_language: str | None = None  # the minutes' language pinned ("hi", "gu", …); "auto", the default: each turn's own (core/minutes.py)
+    minutes_languages: str | None = None  # the languages a turn is read as: "auto" (this PC's, the default), "any", or "en,hi,gu"
+    minutes_sources: Literal["mic", "system", "both"] | None = None  # what Start MOM records (core/minutes.py sources_of)
+    minutes_model: Literal["both", "local", "cloud"] | None = None  # who reads a meeting's words (Monday.meeting_think)
+    stt_language: str | None = None  # the language the owner speaks to Monday in, as Google's recognizer names it (en-IN, hi-IN, gu-IN…)
     jev_images: bool | None = None  # Jev may look at pictures of the screen (its image pack): checking work, finding icons
     restore_points: bool | None = None  # Dotpals' restore points (core/restore.py): a request's files at its start and end, to rewind
     approval_mode: Literal["ask", "always", "auto"] | None = None  # router.standing; only from Monday's own window
@@ -231,6 +246,13 @@ async def get_settings():
 # -- the chat model: the owner's choice (the composer's picker; "use Gemini" by voice goes through Monday.cmd_model) ------------------
 class ModelIn(BaseModel):
     id: str
+
+
+@app.get("/api/context")
+async def context_view():
+    """The shared context engine's state (core/context.py, docs/adr/0026): the spec the conversation is in the middle of, what a follow-up
+    may mean (the deliverables Monday wrote, by message id), the latest specs. Texts are the stored messages'; nothing is made up."""
+    return core.context_manager.view()
 
 
 @app.get("/api/models")
@@ -263,10 +285,19 @@ async def settings(body: SettingsIn, request: Request):
     changed = {}
     for field, key in (("default_coding_agent", "default_coder"), ("default_computer_agent", "default_computer_agent"),
                        ("default_browser", "default_browser"), ("default_editor", "default_editor"),
-                       ("default_terminal", "default_terminal"), ("routing", "routing"), ("default_stt", "default_stt")):
+                       ("default_terminal", "default_terminal"), ("routing", "routing"), ("default_stt", "default_stt"),
+                       ("minutes_language", "minutes_language"), ("minutes_languages", "minutes_languages"), ("minutes_sources", "minutes_sources"), ("minutes_model", "minutes_model"), ("stt_language", "stt_language")):
         v = getattr(body, field)
         if v is None:
             continue
+        if field == "default_coding_agent" and v not in ("fastest", *router.CODING_AGENTS):
+            raise HTTPException(400, f"{v} isn't a coding agent Monday can hand work to.")
+        if field == "stt_language" and not re.fullmatch(r"[a-z]{2,3}-[A-Z]{2}", v):
+            raise HTTPException(400, "The language you speak is a code like en-IN or hi-IN.")
+        if field == "minutes_language" and not (v == "auto" or re.fullmatch(r"[a-z]{2,3}", v)):
+            raise HTTPException(400, "The minutes' language is a code like hi, gu or en, or auto (each turn in its own).")
+        if field == "minutes_languages" and not (v in ("auto", "any") or re.fullmatch(r"[a-z]{2,3}(\s*,\s*[a-z]{2,3})*", v)):
+            raise HTTPException(400, "The languages expected are codes like en,hi,gu; auto (this PC's languages); or any.")
         if field in ("default_browser", "default_editor", "default_terminal"):
             app_ = await core.computer.apps.find(v)
             if not app_:
@@ -317,6 +348,39 @@ async def shutdown(body: ShutdownIn, request: Request):
 async def learned():
     """What Monday learned from its own outcomes (core/learn.py): app names as heard, recipes, the browser answer. No secrets in it."""
     return core.learn.summary()
+
+
+@app.get("/api/learning")
+async def learning(days: int = 30):
+    """The learning view (2026-11-12, the owner's brief Part 8): the evidence (core/feedback.py: outcomes per agent and how many were checked,
+    the error classes that repeat, the owner's corrections, false completions, questions asked), what was learned and promoted
+    (core/learn.py), and a fix of Monday's own code waiting for the owner's yes. Words masked; no transcripts, no secrets."""
+    from . import feedback
+    learned_ = core.learn.summary()
+    return {"feedback": feedback.summary(core.db, max(1, min(days, 365))), "learned": {"apps": len(learned_["apps"]), "recipes": len(learned_["recipes"]),
+            "words": len(learned_["words"]), "browser_default": (learned_["browser"] or {}).get("default")},
+            "waiting_for_owner": core.db.setting("repair_proposal")}
+
+
+class VerdictIn(BaseModel):
+    task_id: str
+    verdict: Literal["good", "bad"]
+    note: str = ""
+
+
+@app.post("/api/feedback")
+async def verdict(body: VerdictIn, request: Request):
+    """The owner's own good or bad on a task (its card's 👍 / 👎): evidence for learning, nothing more (it changes no setting or rule)."""
+    owner_only(request, "give feedback")
+    from . import feedback
+    t = core.db.task(body.task_id)
+    if not t:
+        raise HTTPException(404, "No such task.")
+    fid = feedback.record(core.db, "verdict", task_id=t["id"], project_id=t.get("project_id"), agent=t.get("agent"), verdict=body.verdict,
+                          words=body.note)
+    if body.verdict == "bad" and t["status"] == "COMPLETED":
+        feedback.record(core.db, "false_completion", task_id=t["id"], project_id=t.get("project_id"), agent=t.get("agent"), by="owner")
+    return {"ok": True, "id": fid}
 
 
 @app.get("/api/agents/watch")
@@ -410,14 +474,16 @@ async def agents_ask_answer(aid: str, body: AskAnswerIn, request: Request):
 
 @app.get("/api/agents/chat")
 async def agents_chat(key: str):
-    """A session the notch shows, as a chat: the owner's words and the agent's own, its last turns (core/watch.py chat_turns; read on
-    this ask only, never stored). The key must be one the watch is showing: matched, never opened as given."""
+    """A session the notch shows, as a chat: the owner's words, the agent's own and its thinking where its log keeps the words, its last
+    turns (core/watch.py chat_view; read on this ask only, never stored). The key must be one the watch is showing: matched, never opened
+    as given."""
     agent = next((s["agent"] for s in core.watched if s.get("key") == key), None)
     if not agent:
         raise HTTPException(404, "That isn't a session Monday is watching now.")
     from . import watch
-    turns = await asyncio.to_thread(watch.chat_turns, key, agent)
-    return {"agent": agent, "turns": turns + core.notes_waiting(key, [t["text"] for t in turns if t["who"] == "you"])}
+    got = await asyncio.to_thread(watch.chat_view, key, agent)
+    return {"agent": agent, "thinking": got["thinking"],
+            "turns": got["turns"] + core.notes_waiting(key, [t["text"] for t in got["turns"] if t["who"] == "you"])}
 
 
 class SayIn(BaseModel):
@@ -701,6 +767,578 @@ async def engine_save(body: EngineIn, request: Request):
         raise HTTPException(400, str(e))
 
 
+# -- MCP servers (core/mcphub.py, the builder core/mcpbuild.py; docs/adr/0016) -----------------------------------------------------------
+# Reading is this computer's; every change is the owner's (the window token). An agent reaches its granted tools only through its gateway
+# (core/mcpgate.py), with its task's token: /api/mcp/gateway/*.
+class McpConfigIn(BaseModel):
+    config: dict
+
+
+class McpEnabledIn(BaseModel):
+    enabled: bool
+
+
+class McpAccessIn(BaseModel):
+    agents: list[str] | None = None
+    grants: list[str] | None = None
+    local_only: bool | None = None
+    disabled_tools: list[str] | None = None
+    enabled_tools: list[str] | None = None
+    tool_categories: dict[str, str] | None = None
+
+
+class McpSecretIn(BaseModel):
+    name: str
+    value: str
+
+
+class McpCallIn(BaseModel):
+    tool: str
+    arguments: dict = {}
+
+
+class McpUriIn(BaseModel):
+    uri: str
+
+
+class McpPromptIn(BaseModel):
+    name: str
+    arguments: dict[str, str] = {}
+    send: bool = False   # its messages to Monday as the owner's request (marked as that server's prompt)
+
+
+class McpImportIn(BaseModel):
+    text: str | None = None
+    path: str | None = None
+    add: bool = False    # False: only what it would add (values hidden); True: added
+
+
+class McpTestIn(BaseModel):
+    config: dict
+    tool: str | None = None
+    arguments: dict | None = None
+
+
+class McpGatewayCallIn(BaseModel):
+    name: str
+    arguments: dict = {}
+
+
+class McpProjectIn(BaseModel):
+    name: str
+    template: str = "general"
+    description: str = ""
+
+
+class McpSpecIn(BaseModel):
+    spec: dict
+
+
+class McpToolIn(BaseModel):
+    tool: dict
+
+
+class McpPathIn(BaseModel):
+    path: str | None = None
+
+
+class McpCustomIn(BaseModel):
+    name: str = ""
+    url: str
+
+
+class McpConnectorIn(BaseModel):
+    source: str               # "github" (GitHub's MCP registry) or "official" (the MCP Registry)
+    name: str                 # the entry's name there: Core adds from its own copy, never from what the window sends
+    kind: str = "remote"      # its remote endpoint, or its npm / PyPI package
+    index: int = 0
+    values: dict[str, str] = {}
+    run_code: bool = False    # the owner confirmed that a package runs its publisher's code on this PC
+
+
+def _mcp_err(e):
+    from . import mcphub
+    if isinstance(e, KeyError):
+        return HTTPException(404, f"No MCP server or project {e.args[0] if e.args else ''}.")
+    if isinstance(e, (mcphub.Invalid, ValueError, FileNotFoundError, PermissionError)):
+        return HTTPException(400, str(e))
+    raise e
+
+
+def _gateway_holder(request: Request):
+    tok = (request.headers.get("authorization") or "").removeprefix("Bearer ").strip()
+    h = core.mcp.who_holds(tok)
+    if not h:
+        raise HTTPException(401, "This session has no gateway token Monday knows (or its task has ended).")
+    return h
+
+
+@app.get("/api/mcp/gateway/tools")
+async def mcp_gateway_tools(request: Request):
+    """The tools an agent's gateway lists: those the owner gave that agent, connected now."""
+    return {"tools": core.mcp.gateway_tools(_gateway_holder(request)["agent"])}
+
+
+@app.post("/api/mcp/gateway/call")
+async def mcp_gateway_call(body: McpGatewayCallIn, request: Request):
+    """One call from an agent's gateway: checked, ruled on (the owner's yes through its task when it asks), made, recorded."""
+    return await core.mcp_gateway_call(_gateway_holder(request), body.name, body.arguments)
+
+
+@app.get("/api/mcp/gateway/resources")
+async def mcp_gateway_resources(request: Request):
+    return core.mcp_gateway_resources(_gateway_holder(request))
+
+
+@app.get("/api/mcp/gateway/resource-templates")
+async def mcp_gateway_resource_templates(request: Request):
+    return core.mcp_gateway_resource_templates(_gateway_holder(request))
+
+
+@app.post("/api/mcp/gateway/read")
+async def mcp_gateway_read(body: McpUriIn, request: Request):
+    try:
+        return await core.mcp_gateway_read(_gateway_holder(request), body.uri)
+    except Exception as e:
+        raise _mcp_err(e)
+
+
+@app.get("/api/mcp/builder")
+async def mcp_builder():
+    """The builder: its workspace, templates and projects (each with its problems, and the server it is registered as)."""
+    from . import mcpbuild
+    ws = mcpbuild.workspace(core.setting("mcp_workspace"))
+    reg = {cfg.get("project"): sid for sid, cfg in core.mcp.servers_cfg.items() if cfg.get("project")}
+    return {"workspace": str(ws), "templates": [{"key": k, "label": t["label"], "description": t["description"]} for k, t in mcpbuild.TEMPLATES.items()],
+            "projects": [{**p, "registered": reg.get(p["path"])} for p in mcpbuild.projects(ws)], "new_tool": mcpbuild.NEW_TOOL,
+            "kinds": list(__import__("core.mcpserver", fromlist=["KINDS"]).KINDS)}
+
+
+@app.post("/api/mcp/builder")
+async def mcp_builder_create(body: McpProjectIn, request: Request):
+    owner_only(request, "make an MCP server project")
+    from . import mcpbuild
+    try:
+        path = await asyncio.to_thread(mcpbuild.create, mcpbuild.workspace(core.setting("mcp_workspace")), body.name, body.template, body.description)
+    except Exception as e:
+        raise _mcp_err(e)
+    core.receipt(None, "mcp.project.create", "success", {"project": str(path), "template": body.template})
+    return {"slug": path.name, "path": str(path), "problems": mcpbuild.check(path, VERSION)}
+
+
+def _project(slug):
+    from . import mcpbuild
+    try:
+        return mcpbuild.project(mcpbuild.workspace(core.setting("mcp_workspace")), slug)
+    except (ValueError, FileNotFoundError) as e:
+        raise HTTPException(404, str(e))
+
+
+@app.get("/api/mcp/builder/{slug}")
+async def mcp_builder_get(slug: str):
+    from . import mcpbuild
+    path = _project(slug)
+    reg = next((sid for sid, cfg in core.mcp.servers_cfg.items() if cfg.get("project") == str(path)), None)
+    return {"slug": slug, "path": str(path), "spec": mcpbuild.load(path), "problems": mcpbuild.check(path, VERSION), "registered": reg,
+            "runtime_current": mcpbuild._runtime_current(path), "files": sorted(x.relative_to(path).as_posix() for x in path.rglob("*") if x.is_file())[:200]}
+
+
+@app.put("/api/mcp/builder/{slug}")
+async def mcp_builder_save(slug: str, body: McpSpecIn, request: Request):
+    owner_only(request, "change an MCP server project")
+    from . import mcpbuild
+    path = _project(slug)
+    problems = await asyncio.to_thread(mcpbuild.save, path, body.spec)
+    core.receipt(None, "mcp.project.save", "success" if not problems else "partial", {"project": str(path), "problems": len(problems)})
+    return {"problems": problems}
+
+
+@app.post("/api/mcp/builder/{slug}/tool")
+async def mcp_builder_tool(slug: str, body: McpToolIn, request: Request):
+    owner_only(request, "change an MCP server project")
+    from . import mcpbuild
+    return {"problems": await asyncio.to_thread(mcpbuild.put_tool, _project(slug), body.tool)}
+
+
+@app.post("/api/mcp/builder/{slug}/runtime")
+async def mcp_builder_runtime(slug: str, request: Request):
+    owner_only(request, "change an MCP server project")
+    from . import mcpbuild
+    await asyncio.to_thread(mcpbuild.update_runtime, _project(slug))
+    return {"ok": True}
+
+
+@app.post("/api/mcp/builder/{slug}/test")
+async def mcp_builder_test(slug: str, request: Request, body: McpCallIn | None = None):
+    """The project run as a real MCP server (stdio, its own .env), discovered, and a tool called when one is named."""
+    owner_only(request, "run an MCP server project")
+    from . import mcpbuild
+    path = _project(slug)
+    problems = mcpbuild.check(path, VERSION)
+    if problems:
+        return {"ok": False, "problems": problems}
+    cfg = {**mcpbuild.server_config(path), "env": {}}  # (its own .env, as when any client runs it)
+    out = await core.mcp.test(cfg, tool=(body.tool if body and body.tool else None), arguments=(body.arguments if body else None))
+    core.receipt(None, "mcp.project.test", "success" if out.get("ok") else "failed", {"project": str(path), "ms": out.get("ms")})
+    return out
+
+
+@app.post("/api/mcp/builder/{slug}/register")
+async def mcp_builder_register(slug: str, request: Request):
+    """The project as one of Monday's MCP servers (stdio; its variables as references: secrets go in the vault), or its entry updated."""
+    owner_only(request, "add an MCP server")
+    from . import mcpbuild
+    path = _project(slug)
+    problems = mcpbuild.check(path, VERSION)  # (an incompatible plugin is never registered: docs/adr/0021)
+    if problems:
+        raise HTTPException(400, "Fix the project first: " + "; ".join(problems[:5]))
+    cfg = mcpbuild.server_config(path)
+    sid = next((s for s, c in core.mcp.servers_cfg.items() if c.get("project") == str(path)), None)
+    try:
+        if sid:
+            await core.mcp.edit(sid, cfg)
+        else:
+            sid = await core.mcp.add(cfg, "custom")
+    except Exception as e:
+        raise _mcp_err(e)
+    return {"id": sid}
+
+
+@app.post("/api/mcp/builder/{slug}/export")
+async def mcp_builder_export(slug: str, body: McpPathIn, request: Request):
+    owner_only(request, "export an MCP server project")
+    from . import mcpbuild
+    path = _project(slug)
+    dest = await asyncio.to_thread(mcpbuild.export, path, body.path or None)
+    core.receipt(None, "mcp.project.export", "success", {"project": str(path), "zip": str(dest)})
+    return {"path": str(dest)}
+
+
+@app.post("/api/mcp/builder/import")
+async def mcp_builder_import(body: McpPathIn, request: Request):
+    """A project from its zip: new, or an update of the project of the same slug (docs/adr/0021): checked before anything runs, an
+    update tried for real (Hub.test) before it replaces the old one, the old one kept, and put back if the hub can't take the new one."""
+    owner_only(request, "import an MCP server project")
+    from . import mcpbuild
+    if not body.path or not Path(body.path).is_file():
+        raise HTTPException(400, "Choose the project's .zip.")
+    ws = mcpbuild.workspace(core.setting("mcp_workspace"))
+    try:
+        st = await asyncio.to_thread(mcpbuild.stage, ws, body.path, VERSION)
+    except Exception as e:
+        raise _mcp_err(e)
+    what = {"project": str(ws / st["slug"]), "zip": body.path, "version": st["version"], "replaces": st["replaces"]}
+    if st["replaces"]:
+        tried = await core.mcp.test({**mcpbuild.server_config(st["staged"]), "env": {}})  # (its own .env, as when any client runs it)
+        if not tried.get("ok"):
+            await asyncio.to_thread(mcpbuild.discard, st["staged"])
+            core.receipt(None, "mcp.project.update", "failed", {**what, "error": tried.get("error")})
+            raise HTTPException(409, f"Version {st['version']} didn't start, so {st['replaces']} stays: {tried.get('error')}")
+    sid = next((s for s, c in core.mcp.servers_cfg.items() if c.get("project") == str(ws / st["slug"])), None)
+    if sid and core.mcp.conns.get(sid):
+        await core.mcp.conns[sid].stop("disabled")  # (its process holds the folder: Windows won't move it while it runs)
+    try:
+        path = await asyncio.to_thread(mcpbuild.place, st["staged"], ws)
+    except OSError as e:
+        await asyncio.to_thread(mcpbuild.discard, st["staged"])
+        if sid:
+            await core.mcp.restart(sid)
+        core.receipt(None, "mcp.project.update" if st["replaces"] else "mcp.project.import", "failed", {**what, "error": str(e)})
+        raise HTTPException(409, f"Couldn't put it in place, nothing changed: {e}")
+    if sid:
+        try:
+            await core.mcp.edit(sid, mcpbuild.server_config(path))
+        except Exception as e:  # the hub refused the new one: the old one back (DeepSeek Harness reinstalls the old version the same way)
+            if not st["replaces"]:
+                raise _mcp_err(e)
+            path = await asyncio.to_thread(mcpbuild.roll_back, ws, st["slug"])
+            await core.mcp.edit(sid, mcpbuild.server_config(path))
+            core.receipt(None, "mcp.project.update", "rolled_back", {**what, "error": str(e)})
+            raise HTTPException(409, f"The hub couldn't take version {st['version']}, so {st['replaces']} is back: {e}")
+    core.receipt(None, "mcp.project.update" if st["replaces"] else "mcp.project.import", "success", what)
+    return {"slug": path.name, "path": str(path), "problems": mcpbuild.check(path, VERSION), "version": st["version"], "updated_from": st["replaces"]}
+
+
+@app.get("/api/mcp")
+async def mcp_list():
+    """The owner's MCP servers with their real state (no secret's value, ever), the roles and categories access is given in."""
+    from . import mcphub
+    return {"servers": core.mcp.servers(), "summary": core.mcp.summary(), "roles": mcphub.ROLES, "vault": core.mcp.vault.available(),
+            "categories": {k: {"words": w, "level": lv} for k, (w, lv) in mcphub.CATEGORIES.items()}}
+
+
+@app.post("/api/mcp")
+async def mcp_add(body: McpConfigIn, request: Request):
+    owner_only(request, "add an MCP server")
+    try:
+        sid = await core.mcp.add(body.config)
+    except Exception as e:
+        raise _mcp_err(e)
+    return {"id": sid, "server": core.mcp.view(sid)}
+
+
+@app.post("/api/mcp/test")
+async def mcp_test(body: McpTestIn, request: Request):
+    """A config tried once (connected, discovered, a tool called when named) without adding it."""
+    owner_only(request, "test an MCP server")
+    return await core.mcp.test(body.config, tool=body.tool, arguments=body.arguments)
+
+
+@app.post("/api/mcp/import")
+async def mcp_import(body: McpImportIn, request: Request):
+    """Servers from a pasted config or a config file (Claude Desktop's, Claude Code's .mcp.json, Cursor's, VS Code's): first what would be
+    added (values hidden), then, with add, added (secret-looking values into the vault)."""
+    owner_only(request, "add MCP servers")
+    from . import mcphub
+    text = body.text
+    if body.path:
+        try:
+            text = Path(body.path).read_text("utf-8")
+        except OSError as e:
+            raise HTTPException(400, f"Couldn't read it: {e}")
+    try:
+        found = mcphub.parse_import(text or "")
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    if not body.add:
+        return {"servers": [{"name": n, "transport": mcphub.normal(c, "x")["transport"] if isinstance(c, dict) else None,
+                             "command": c.get("command"), "args": c.get("args"), "url": c.get("url"),
+                             "env": sorted((c.get("env") or {}).keys()), "headers": sorted((c.get("headers") or {}).keys())} for n, c in found]}
+    added, failed = [], []
+    for n, c in found:
+        try:
+            added.append(await core.mcp.add({**c, "name": c.get("name") or n}, "imported"))
+        except Exception as e:
+            failed.append({"name": n, "error": str(e)})
+    return {"added": added, "failed": failed}
+
+
+# -- Connectors (docs/adr/0017): Discover's directory, Add custom connector, sign-in ----------------------------------------------------
+def _entry_view(e, added):
+    """A directory entry as the window draws it (the registries' public data; whether it is added already)."""
+    hit = added.get(e["name"]) or next((added[r["url"].rstrip("/")] for r in e["remotes"] if r["url"].rstrip("/") in added), None)
+    return {**{k: e.get(k) for k in ("name", "source", "title", "description", "publisher", "check", "stars", "version", "website",
+                                     "repository", "published", "updated", "remotes", "packages")}, "icon": bool(e.get("icon")), "added": hit}
+
+
+async def _catalog_again(read=None):
+    await asyncio.shield(read or core.mcp.catalog.start())
+    core.emit("MCP_CATALOG", {"read_at": core.mcp.catalog.read_at, "error": core.mcp.catalog.error}, persist=False)
+
+
+@app.get("/api/mcp/catalog")
+async def mcp_catalog(q: str | None = None, section: str | None = None):
+    """Discover: its sections (a few cards each), one section whole (section=popular|updated|new), or what matches q (both lists, then
+    the official registry by name, live). A copy that is missing, part of a list or older than 12 h is read again on the side, the copy
+    there is shown meanwhile ("reading"), and MCP_CATALOG says when it's done (the first read took 107 s on 2026-10-31: never waited on)."""
+    from . import mcphub
+    cat, added = core.mcp.catalog, core.mcp.added()
+    if cat.stale() and not cat.reading():  # (the read starts now, so this answer already says "reading")
+        asyncio.get_running_loop().create_task(_catalog_again(cat.start()))
+    about = {"read_at": cat.read_at, "error": cat.error, "reading": cat.reading()}
+    if q:
+        hits, err = await cat.search(q)
+        return {**about, "entries": [_entry_view(e, added) for e in hits], "search_error": err}
+    secs = cat.sections()
+    if section:
+        s = next((s for s in secs if s[0] == section), None)
+        if s is None:
+            raise HTTPException(404, "No such section.")
+        return {**about, "key": s[0], "title": s[1], "note": s[2], "entries": [_entry_view(e, added) for e in s[3]]}
+    return {**about, "sections": [{"key": k, "title": t, "note": n, "count": len(es), "entries": [_entry_view(e, added) for e in
+                                                                                                 es[:mcphub.SECTION_SHOWN]]} for k, t, n, es in secs]}
+
+
+@app.post("/api/mcp/catalog/refresh")
+async def mcp_catalog_refresh(request: Request):
+    owner_only(request, "read the connector directories again")
+    await _catalog_again()
+    return {"read_at": core.mcp.catalog.read_at, "error": core.mcp.catalog.error}
+
+
+@app.post("/api/mcp/catalog/add")
+async def mcp_catalog_add(body: McpConnectorIn, request: Request):
+    """A connector from Discover: its remote endpoint (its sign-in started when the service wants one), or its package after the owner
+    confirmed running its publisher's code here."""
+    owner_only(request, "add a connector")
+    try:
+        sid = await core.mcp.add_connector(body.source, body.name, (body.kind, body.index), body.values, body.run_code)
+    except Exception as e:
+        raise _mcp_err(e)
+    return {"id": sid, "server": core.mcp.view(sid)}
+
+
+@app.post("/api/mcp/custom")
+async def mcp_custom(body: McpCustomIn, request: Request):
+    """Add custom connector: a name and the server's address, connected once for real first; added unless it can't be reached."""
+    owner_only(request, "add a connector")
+    try:
+        out = await core.mcp.custom(body.name, body.url)
+    except Exception as e:
+        raise _mcp_err(e)
+    return {**out, "server": core.mcp.view(out["added"]) if out["added"] else None}
+
+
+@app.get("/api/mcp/icon")
+async def mcp_icon(source: str | None = None, name: str | None = None, id: str | None = None):
+    """A connector's logo as {"media", "data" (base64)}: from the address in Core's own copy of its entry, never one a caller names.
+    JSON, not the image itself, so no browser ever opens a server's SVG at Core's address."""
+    import base64
+    url = ((core.mcp.servers_cfg.get(id) or {}).get("catalog") or {}).get("icon") if id else core.mcp.catalog.icon_url(source, name)
+    got = await core.mcp.catalog.icon(url) if url else None
+    if not got:
+        raise HTTPException(404, "No logo.")
+    return {"media": got[1], "data": base64.b64encode(got[0]).decode("ascii")}
+
+
+@app.get("/api/mcp/{sid}")
+async def mcp_get(sid: str):
+    try:
+        return core.mcp.view(sid, full=True)
+    except KeyError as e:
+        raise _mcp_err(e)
+
+
+@app.put("/api/mcp/{sid}")
+async def mcp_edit(sid: str, body: McpConfigIn, request: Request):
+    owner_only(request, "change an MCP server")
+    try:
+        return await core.mcp.edit(sid, body.config)
+    except Exception as e:
+        raise _mcp_err(e)
+
+
+@app.delete("/api/mcp/{sid}")
+async def mcp_remove(sid: str, request: Request):
+    owner_only(request, "remove an MCP server")
+    try:
+        await core.mcp.remove(sid)
+    except Exception as e:
+        raise _mcp_err(e)
+    return {"ok": True}
+
+
+@app.post("/api/mcp/{sid}/enabled")
+async def mcp_enabled(sid: str, body: McpEnabledIn, request: Request):
+    owner_only(request, "switch an MCP server on or off")
+    try:
+        await core.mcp.set_enabled(sid, body.enabled)
+    except Exception as e:
+        raise _mcp_err(e)
+    return core.mcp.view(sid)
+
+
+@app.post("/api/mcp/{sid}/access")
+async def mcp_access(sid: str, body: McpAccessIn, request: Request):
+    """Who may use the server, what it may do, which models may plan with it, which of its tools are off."""
+    owner_only(request, "change an MCP server's access")
+    try:
+        before = list(core.mcp.servers_cfg[sid].get("agents") or [])
+        out = core.mcp.set_access(sid, **body.model_dump())
+    except Exception as e:
+        raise _mcp_err(e)
+    if body.agents is not None and sorted(body.agents) != sorted(before):
+        from . import workers
+        workers.drop_spares()  # (a spare's session was opened with the gateway it had then: the next one opens with the new access)
+    return out
+
+
+@app.post("/api/mcp/{sid}/secret")
+async def mcp_secret(sid: str, body: McpSecretIn, request: Request):
+    """A secret the server's config refers to (${secret:NAME}), into the vault (Windows Credential Manager); never returned."""
+    owner_only(request, "set an MCP server's secret")
+    try:
+        await core.mcp.set_secret(sid, body.name, body.value)
+    except Exception as e:
+        raise _mcp_err(e)
+    return {"ok": True, "secrets": core.mcp.view(sid)["secrets"]}
+
+
+@app.post("/api/mcp/{sid}/signin")
+async def mcp_signin(sid: str, request: Request):
+    """The owner's Sign in: the connector's next attempt may open the service's sign-in page in their own browser."""
+    owner_only(request, "sign in to a connector")
+    try:
+        await core.mcp.signin(sid)
+    except Exception as e:
+        raise _mcp_err(e)
+    return core.mcp.view(sid)
+
+
+@app.post("/api/mcp/{sid}/oauth")
+async def mcp_oauth(sid: str, request: Request):
+    """The owner's Sign in instead: a connector that wanted a key moves to where its service signs in (mcphub.oauth_address) and signs in."""
+    owner_only(request, "sign in to a connector")
+    try:
+        await core.mcp.use_oauth(sid)
+    except Exception as e:
+        raise _mcp_err(e)
+    return core.mcp.view(sid)
+
+
+@app.post("/api/mcp/{sid}/signout")
+async def mcp_signout(sid: str, request: Request):
+    owner_only(request, "sign out of a connector")
+    try:
+        await core.mcp.signout(sid)
+    except Exception as e:
+        raise _mcp_err(e)
+    return core.mcp.view(sid)
+
+
+@app.post("/api/mcp/{sid}/refresh")
+async def mcp_refresh(sid: str, request: Request):
+    owner_only(request, "refresh an MCP server")
+    try:
+        await core.mcp.refresh(sid)
+    except Exception as e:
+        raise _mcp_err(e)
+    return {"ok": True}
+
+
+@app.post("/api/mcp/{sid}/restart")
+async def mcp_restart(sid: str, request: Request):
+    owner_only(request, "restart an MCP server")
+    try:
+        await core.mcp.restart(sid)
+    except Exception as e:
+        raise _mcp_err(e)
+    return {"ok": True}
+
+
+@app.post("/api/mcp/{sid}/call")
+async def mcp_call(sid: str, body: McpCallIn, request: Request):
+    """The owner's own call of a tool from its details (their click is their yes): arguments still checked against its schema."""
+    owner_only(request, "call an MCP tool")
+    return await core.mcp.call(sid, body.tool, body.arguments, "owner")
+
+
+@app.post("/api/mcp/{sid}/resource")
+async def mcp_resource(sid: str, body: McpUriIn, request: Request):
+    owner_only(request, "read an MCP resource")
+    try:
+        return {"contents": await core.mcp.read_resource(sid, body.uri, "owner")}
+    except Exception as e:
+        raise _mcp_err(e)
+
+
+@app.post("/api/mcp/{sid}/prompt")
+async def mcp_prompt(sid: str, body: McpPromptIn, request: Request):
+    """A server's prompt with the owner's arguments; with send, its words go to Monday as the owner's request, marked as that prompt's
+    (never as Monday's own instructions)."""
+    owner_only(request, "use an MCP prompt")
+    try:
+        got = await core.mcp.get_prompt(sid, body.name, body.arguments, "owner")
+    except Exception as e:
+        raise _mcp_err(e)
+    if body.send:
+        text = "\n\n".join(m["text"] for m in got["messages"] if m.get("text"))
+        name = core.mcp.servers_cfg[sid]["name"]
+        msg = await core.command(f"[{name}'s prompt “{body.name}”]\n{text}", source="desktop")
+        got["sent"] = (msg or {}).get("id") if isinstance(msg, dict) else True
+    return got
+
+
 class BotIn(BaseModel):
     name: str
     role: str = ""
@@ -939,13 +1577,14 @@ class VoiceSettingsIn(BaseModel):
     interaction_mode: str | None = None  # pure_agent (silent, one strip) / debug (the whole HUD, silent) / assistant (spoken replies)
     wake: bool | None = None  # the open microphone acts only on what starts with Monday's name ("Monday, …", "okay Monday"; on by default)
     wake_sure: float | None = None  # 0-1: how sure Jev must be that a sentence after the bare name was said to Monday (core/voice.py DEFAULT)
+    only_me: bool | None = None  # the wake phrase only in the owner's voice, once Monday has it (core/hear.py same_voice)
 
 
 @app.get("/api/voice")
 async def voice_state():
     """Settings, the browser's female voices (the HUD's list), and every speech provider with its real status."""
     heard, words = core.ear.summary()
-    return {"settings": core.voice_settings(), "voices": core.voice_catalog(), "providers": await core.speech_status(),
+    return {"settings": core.voice_settings(), "knows_my_voice": core.db.setting("my_voiceprint") is not None, "voices": core.voice_catalog(), "providers": await core.speech_status(),
             "stt": [{"id": core.ear.id, "label": core.ear.label, "status": heard, "detail": words}, *speech.STT],
             "prices_checked": speech.PRICES_CHECKED}
 
@@ -976,7 +1615,7 @@ async def tts(body: SpeakIn):
         raise HTTPException(400, "No voice chosen for that provider yet.")
     t0 = time.perf_counter()
     try:
-        audio, mime = await core.speech.synthesize(pid, voice_id, body.text, pick.get("language"))
+        audio, mime = await core.speech.synthesize(pid, voice_id, body.text, pick.get("language"), speed=s.get("speed"))
     except speech.SpeechError as e:
         raise HTTPException(502, str(e))
     return Response(audio, media_type=mime, headers={"Cache-Control": "no-store", "X-TTS-Ms": str(round((time.perf_counter() - t0) * 1000))})
@@ -986,6 +1625,25 @@ async def tts(body: SpeakIn):
 async def voices_reported(body: VoicesIn):
     """Monday's window reports the voices installed in Windows (core/native.py Speaker): the "this computer" voices."""
     return {"settings": core.voice_settings(), "voices": core.report_voices(body.voices, body.lang), "stored": True}
+
+
+# -- the owner's screen while they share it (2026-10-30, core/screenshare.py) ---------------------------------------------------------
+class ShareIn(BaseModel):
+    on: bool
+    target: dict | None = None  # {"kind": "screen" | "window" | "display", "n"}; the window: the one in front
+
+
+@app.get("/api/screen/share")
+async def screen_share_state():
+    return core.share.state()
+
+
+@app.post("/api/screen/share")
+async def screen_share(body: ShareIn, request: Request):
+    """The notch's Stop (and a start from the window): Monday's own window only. Said: "I'm sharing my screen" / "stop sharing"."""
+    owner_only(request, "start or stop watching your screen")
+    await core.share_cmd({"op": "start" if body.on else "stop", "target": body.target})
+    return core.share.state()
 
 
 @app.post("/api/voice/settings")
@@ -1053,8 +1711,12 @@ class CommandIn(BaseModel):
 
 @app.post("/api/command")
 async def command(body: CommandIn, request: Request):
-    if len(body.text) > 20000:
-        raise HTTPException(413, "Message too long.")
+    from .remote import TEXT_MAX  # (one limit for the window and the phone: 200,000 characters, said with what to do, 2026-11-12)
+    if len(body.text) > TEXT_MAX:
+        raise HTTPException(413, f"This message is {len(body.text):,} characters; Monday takes up to {TEXT_MAX:,} at once. Nothing was "
+                                 "sent: split it into parts, or put the long part in a file and attach it.")
+    from .monday import FROM_OWNER
+    FROM_OWNER.set(bool(window_token) and hmac.compare_digest(request.headers.get(WINDOW_HEADER) or "", window_token))  # (Monday's own window and notch: what may start a recording)
     try:
         return await core.command(body.text, source_of(request), body.client_id, body.attachments, body.timing, (body.utterance or "")[:64] or None)
     except ValueError as e:
@@ -1092,16 +1754,18 @@ async def prepass(body: PrepassIn):
 
 
 @app.get("/api/messages")
-async def messages(request: Request, before: int | None = None, limit: int = 50, after: int | None = None):
-    """The thread, newest page first (`before`), or one chat's messages from its start (`after`, with `before` its end). The preflight's
-    tests and Monday's replies to them aren't the owner's conversation: they're left out, except for the preflight reading its own."""
+async def messages(request: Request, before: int | None = None, limit: int = 50, after: int | None = None, current: bool = False):
+    """The thread, newest page first (`before`), or one chat's messages from its start (`after`, with `before` its end); `current`: only
+    the current chat's (the notch: that day's chat, Monday.day_chat). The preflight's tests and Monday's replies to them aren't the
+    owner's conversation: they're left out, except for the preflight reading its own."""
     limit = max(1, min(limit, 200))
     cut = "" if source_of(request) == TEST else f" AND source IS NOT '{TEST}'"  # TEST is a constant, never a request's words
     cut += " AND json_extract(meta, '$.chatroom') IS NULL"  # a room's conversation is its own (GET /api/rooms/{id}/messages)
     if after is not None:
         rows = core.db.all(f"SELECT * FROM messages WHERE id > ? AND id < ?{cut} ORDER BY id LIMIT ?", after, before or 2**62, limit)
         return {"messages": [core.enrich(m) for m in rows], "has_more": len(rows) == limit}
-    rows = core.db.all(f"SELECT * FROM messages WHERE id < ?{cut} ORDER BY id DESC LIMIT ?", before or 2**62, limit)
+    floor = core.today_since() if current else 0  # (the newest page as ever, never past the current chat's start or today's first)
+    rows = core.db.all(f"SELECT * FROM messages WHERE id < ? AND id > ?{cut} ORDER BY id DESC LIMIT ?", before or 2**62, floor, limit)
     return {"messages": [core.enrich(m) for m in rows[::-1]], "has_more": len(rows) == limit}
 
 
@@ -1135,7 +1799,13 @@ async def search(q: str, limit: int = 30):
 @app.get("/api/tasks")
 async def tasks(status: str | None = None, limit: int = 100):
     statuses = [s.strip().upper() for s in status.split(",")] if status else None
-    return {"tasks": core.db.tasks(statuses, max(1, min(limit, 500)))}
+    rows = core.db.tasks(statuses, max(1, min(limit, 500)))
+    for t in rows:
+        kept = bool((t.get("route") or {}).get("acp_session"))  # an engine's kept session (DeepSeek Harness): Pause while it runs, Resume after
+        if t["status"] == "INTERRUPTED" or (kept and t["status"] in ("COMPLETED", "CANCELLED") and t["agent"] in core.engines):
+            t["recovery"] = core.recovery_of(t)  # whether it can resume, and why (executor.recovery / Monday.recovery_of: code decides)
+        t["pausable"] = kept and t["status"] in TASK_ACTIVE
+    return {"tasks": rows}
 
 
 def _task_or_404(tid):
@@ -1159,6 +1829,15 @@ async def task_events(tid: str, after: int = 0):
     return {"events": core.db.task_events(tid, after)}
 
 
+@app.get("/api/tasks/{tid}/trace")
+async def task_trace(tid: str):
+    """What happened to one request, in order, with where it failed (Monday.trace, docs/adr/0021): built from the rows Monday keeps."""
+    t = core.trace(tid)
+    if not t:
+        raise HTTPException(404, "No such task.")
+    return t
+
+
 @app.get("/api/tasks/{tid}/changes")
 async def task_changes(tid: str):
     t = core.db.task(tid)
@@ -1176,6 +1855,543 @@ async def stop(tid: str, request: Request):
     if not await core.stop_task(tid, source_of(request)):
         raise HTTPException(409, "That task is not running.")
     return {"ok": True}
+
+
+@app.get("/api/minutes")
+async def minutes_status(request: Request):
+    """MOM's state (core/minutes.py): on or not, the clock, the last lines and notes. Monday's own window and notch only: a meeting's words aren't for an agent's call."""
+    owner_only(request, "read a MOM")
+    return core.minutes.status()
+
+
+class MinutesStartIn(BaseModel):
+    sources: Literal["mic", "system", "both"] | None = None  # None: the owner's setting minutes_sources
+    title: str | None = None
+    resume: str | None = None    # a meeting's id: record more of it
+
+
+class MeetingEditIn(BaseModel):
+    title: str | None = None
+    mom: str | None = None       # the document as the owner rewrote it: theirs from then on (no later change to an item rewrites it)
+    rewrite: bool | None = None  # ...until they ask for it to be written again from the record
+
+
+class UploadIn(BaseModel):
+    path: str                    # a file on this PC: read where it is, never copied or sent anywhere
+    title: str | None = None
+
+
+class RetryIn(BaseModel):
+    mode: Literal["resume", "gaps", "again"] = "resume"
+
+
+class MeetingSaveIn(BaseModel):
+    path: str                    # where the owner's Save dialog said
+    what: str = "mom"            # one of meeting.OUTPUTS
+    detail: Literal["concise", "detailed"] = "detailed"
+    format: Literal["md", "txt", "docx"] = "md"
+    transcript: bool = False     # the transcript under the document (the MOM's own Save as…)
+
+
+class MeetingFindIn(BaseModel):
+    q: str
+
+
+class MeetingCompareIn(BaseModel):
+    a: str | None = None         # two meetings' ids; or the words that name them ("today's with the previous one")
+    b: str | None = None
+    q: str | None = None
+
+
+class SpeakerIn(BaseModel):
+    name: str
+
+
+class SegmentIn(BaseModel):
+    speaker_id: int | None = None
+    speaker_name: str | None = None
+    text: str | None = None
+    status: Literal["final", "removed"] | None = None
+
+
+class ItemIn(BaseModel):
+    kind: str | None = None
+    text: str | None = None
+    owner: str | None = None
+    due: str | None = None
+    done: bool | None = None
+
+
+class ItemNoteIn(BaseModel):
+    items: list[int] = []
+    note: str | None = None      # a note's id; none: the meeting's own note
+
+
+class MeetingAskIn(BaseModel):
+    q: str
+    meeting: str | None = None   # the MOM open on the page; none: the one the question means
+    about: str | None = None     # the question asked before this one, for "show me where this was discussed"
+
+
+def _mom_owner(request: Request):
+    """A meeting's words are for Monday's own window and notch: an agent's curl doesn't read them, and doesn't start a recording."""
+    owner_only(request, "read or change a MOM")
+
+
+def _meeting_or_404(mid):
+    from . import meeting
+    m = meeting.get(core.db, mid)
+    if not m:
+        raise HTTPException(404, "No such MOM.")
+    return m
+
+
+def _meeting_changed(mid):
+    """The owner changed something in a meeting: the document follows, every open page is told (never persisted: a live event)."""
+    core.minutes.refresh_document(mid)
+    core.emit("MEETING_CHANGED", {"id": mid}, persist=False)
+
+
+@app.post("/api/minutes/start")
+async def minutes_start(body: MinutesStartIn | None = None, request: Request = None):
+    """Start MOM: only ever on the owner's press or words. This computer only, as every route here."""
+    owner_only(request, "start recording a meeting")
+    b = body or MinutesStartIn()
+    r = await core.minutes.start(source_of(request), sources=b.sources, title=b.title, resume=b.resume)
+    if not r.get("ok"):
+        raise HTTPException(409, r.get("why") or "MOM can't start right now.")
+    core.receipt(None, "minutes.start", "success", {"meeting": r.get("meeting"), "sources": r.get("sources")})
+    return r
+
+
+@app.post("/api/minutes/stop")
+async def minutes_stop(request: Request):
+    owner_only(request, "stop a MOM")
+    r = await core.minutes.stop(source_of(request))
+    if not r.get("ok"):
+        raise HTTPException(409, r.get("why") or "MOM isn't recording.")
+    core.receipt(None, "minutes.stop", "success", {"meeting": r.get("meeting"), "lines": r.get("lines")})
+    return r
+
+
+@app.post("/api/minutes/pause")
+async def minutes_pause(request: Request):
+    owner_only(request, "pause a MOM")
+    r = await core.minutes.pause()
+    if not r.get("ok"):
+        raise HTTPException(409, r.get("why"))
+    return core.minutes.status()
+
+
+@app.post("/api/minutes/resume")
+async def minutes_resume(request: Request):
+    owner_only(request, "resume a MOM")
+    r = await core.minutes.resume_()
+    if not r.get("ok"):
+        raise HTTPException(409, r.get("why"))
+    return core.minutes.status()
+
+
+@app.get("/api/minutes/devices")
+async def minutes_devices(request: Request):
+    owner_only(request, "read MOM's devices")
+    """The microphones and speakers Windows has now (core/audio.py), what is chosen, and what Start MOM records."""
+    from . import audio
+    return {**(await asyncio.to_thread(audio.devices)), "chosen": core.db.setting("minutes_devices", {}) or {}, "sources": core.db.setting("minutes_sources") or "both",
+            "model": core.db.setting("minutes_model") or "both", "language": core.db.setting("minutes_language") or "auto"}
+
+
+@app.post("/api/voice/forget")
+async def voice_forget(request: Request):
+    """The owner's voiceprint gone (setting my_voiceprint, kept when they named a voice "Me" in a MOM): the wake phrase is anyone's again."""
+    owner_only(request, "forget your voice")
+    had = core.db.setting("my_voiceprint") is not None
+    core.db.c.execute("DELETE FROM settings WHERE key='my_voiceprint'")
+    core.receipt(None, "voice.forget", "success", {"had": had})
+    return {"ok": True, "had": had}
+
+
+@app.get("/api/meetings", dependencies=[Depends(_mom_owner)])
+async def meetings_list(limit: int = 50):
+    from . import meeting
+    from .minutes import MEDIA_KINDS
+    rows = meeting.list_(core.db, min(max(limit, 1), 200))
+    for r in rows:  # (a recording being read: where it is, as the progress events say it)
+        if meeting.is_upload(r):
+            r["upload"] = core.uploads.view(r)
+    return {"meetings": rows, "kinds": list(MEDIA_KINDS)}
+
+
+# -- recordings the owner gives Monday (core/uploads.py, docs/adr/0036): "Upload meeting". Monday's own window only, as every MOM route: a file is read because the owner
+# chose it there. Read where it is: nothing is uploaded anywhere, nothing is recorded, no meeting is joined. (Before /api/meetings/{mid}: "upload" is not a meeting's id.)
+@app.post("/api/meetings/upload")
+async def meeting_upload(body: UploadIn, request: Request):
+    owner_only(request, "give Monday a recording to read")
+    r = await core.uploads.add(body.path, body.title)
+    if not r.get("ok"):
+        if r.get("again"):
+            return JSONResponse({"detail": r["why"], "meeting": r["meeting"]}, status_code=409)
+        raise HTTPException(400, r.get("why") or "That file can't be read as a recording.")
+    core.receipt(None, "meeting.upload", "success", {"meeting": r["meeting"], "file": r["media"].get("name"), "bytes": r["media"].get("size"), "seconds": r["media"].get("duration")})
+    return r
+
+
+@app.get("/api/meetings/uploads", dependencies=[Depends(_mom_owner)])
+async def meeting_uploads():
+    """The recordings waiting and the one being read, each with its step and how far that step is."""
+    return core.uploads.status()
+
+
+@app.post("/api/meetings/find", dependencies=[Depends(_mom_owner)])
+async def meetings_find(body: MeetingFindIn):
+    """ "Find the meeting where we discussed…": the meetings that speak of it, each with the moments that do. The record, looked up: no model."""
+    from . import meeting
+    hits = meeting.find(core.db, body.q)
+    return {"answer": meeting.found_words(hits, body.q),
+            "hits": [{"meeting": h["meeting"]["id"], "title": h["meeting"]["title"], "held_at": meeting.held(h["meeting"]), "started_at": h["meeting"]["started_at"],
+                      "moments": h["moments"]} for h in hits]}
+
+
+@app.get("/api/meetings/pending", dependencies=[Depends(_mom_owner)])
+async def meetings_pending():
+    """Every action item still open, across the meetings."""
+    from . import meeting
+    rows = core.db.all("SELECT i.*, m.title AS meeting FROM meeting_items i JOIN meetings m ON m.id=i.meeting_id WHERE i.kind='action' AND i.done_at IS NULL "
+                       "ORDER BY m.started_at DESC, i.id LIMIT 200")
+    return {"answer": meeting.pending_words(core.db), "items": rows}
+
+
+@app.post("/api/meetings/compare", dependencies=[Depends(_mom_owner)])
+async def meetings_compare(body: MeetingCompareIn):
+    """Two meetings side by side, from their records alone: by their ids, or by the words that name them."""
+    from . import meeting
+    if body.a and body.b:
+        pair = sorted([_meeting_or_404(body.a), _meeting_or_404(body.b)], key=lambda m: meeting.held(m) or m["started_at"])
+    else:
+        pair = meeting.pick_two(core.db, body.q or "", body.a or core.db.setting("meeting_last"))
+    if not pair or pair[0]["id"] == pair[1]["id"]:
+        raise HTTPException(400, "Two saved meetings are needed to compare.")
+    return {"earlier": pair[0]["id"], "later": pair[1]["id"], "text": meeting.compare(core.db, pair[0]["id"], pair[1]["id"])}
+
+
+@app.get("/api/meetings/{mid}", dependencies=[Depends(_mom_owner)])
+async def meeting_get(mid: str):
+    from . import meeting
+    m = _meeting_or_404(mid)
+    core.db.set_setting("meeting_last", mid)  # ("this meeting", in the owner's words afterwards, is the one they last opened)
+    folder = core.uploads.folder(mid)
+    shown = [{**v, "path": str(folder / v["image"]) if v.get("image") and (folder / v["image"]).exists() else None} for v in meeting.visuals(core.db, mid)]
+    media = m.get("media") or {}
+    return {**m, "speakers": meeting.public_speakers(core.db, mid), "items": meeting.items(core.db, mid), "visuals": shown, "gaps": meeting.gaps(core.db, mid),
+            "upload": core.uploads.view(m) if meeting.is_upload(m) else None, "media_there": bool(media.get("path") and os.path.isfile(media["path"])),
+            "when": meeting.when_words(m), "outputs": meeting.OUTPUTS,
+            "spool": len(list(core.minutes._spool(mid).glob("*.pcm"))) if core.minutes._spool(mid).exists() else 0}
+
+
+@app.get("/api/meetings/{mid}/segments", dependencies=[Depends(_mom_owner)])
+async def meeting_segments(mid: str, after: int = 0, limit: int = 2000, gaps: int = 0):
+    from . import meeting
+    _meeting_or_404(mid)
+    return {"segments": meeting.segments(core.db, mid, after, min(max(limit, 1), 20000), gaps=bool(gaps))}
+
+
+@app.patch("/api/meetings/{mid}", dependencies=[Depends(_mom_owner)])
+async def meeting_edit(mid: str, body: MeetingEditIn):
+    from . import meeting
+    _meeting_or_404(mid)
+    if body.title is not None:
+        t = " ".join(str(body.title or "").split())[:meeting.TITLE_MAX]
+        if not t:
+            raise HTTPException(400, "A MOM needs a title.")
+        meeting.touch(core.db, mid, title=t)
+    if body.mom is not None:  # the owner's own words for the document: kept as theirs
+        if not body.mom.strip():
+            raise HTTPException(400, "The document can't be empty; “Write it again” puts the record's own back.")
+        meeting.touch(core.db, mid, mom=body.mom.replace("\r\n", "\n"), mom_edited=1)
+    if body.rewrite:
+        meeting.touch(core.db, mid, mom_edited=0)
+    _meeting_changed(mid)
+    return meeting.get(core.db, mid)
+
+
+@app.delete("/api/meetings/{mid}", dependencies=[Depends(_mom_owner)])
+async def meeting_delete(mid: str):
+    """A meeting gone for good: its record, its note, and what Monday kept of a recording (the pictures it read). The recording itself is the owner's file: never touched."""
+    from . import meeting
+    m = _meeting_or_404(mid)
+    if meeting.is_upload(m) and m["status"] in ("queued", "processing"):
+        await core.uploads.cancel(mid)
+    try:
+        core.minutes.forget(mid)
+    except ValueError as e:
+        raise HTTPException(409, str(e))
+    core.receipt(None, "minutes.delete", "success", {"meeting": mid})
+    core.emit("MEETING_CHANGED", {"id": mid, "deleted": True}, persist=False)
+    return {"ok": True}
+
+
+@app.post("/api/meetings/{mid}/cancel", dependencies=[Depends(_mom_owner)])
+async def meeting_cancel(mid: str):
+    """Stop reading a recording. What was read stays, and its checkpoint."""
+    _meeting_or_404(mid)
+    r = await core.uploads.cancel(mid)
+    if not r.get("ok"):
+        raise HTTPException(409, r.get("why"))
+    core.receipt(None, "meeting.cancel", "success", {"meeting": mid})
+    return core.uploads.view(_meeting_or_404(mid))
+
+
+@app.post("/api/meetings/{mid}/retry", dependencies=[Depends(_mom_owner)])
+async def meeting_retry(mid: str, body: RetryIn | None = None):
+    """A recording taken up again: from where it stopped, only the parts that couldn't be read, or from the start."""
+    _meeting_or_404(mid)
+    r = await core.uploads.retry(mid, (body or RetryIn()).mode)
+    if not r.get("ok"):
+        raise HTTPException(409, r.get("why"))
+    return core.uploads.view(_meeting_or_404(mid))
+
+
+@app.post("/api/meetings/{mid}/finish", dependencies=[Depends(_mom_owner)])
+async def meeting_finish(mid: str):
+    """An interrupted or incomplete MOM: what its spool holds read, its notes caught up, its document written. Records nothing."""
+    from . import meeting
+    if meeting.is_upload(_meeting_or_404(mid)):  # (a recording has no spool: Retry goes on from its checkpoint)
+        r = await core.uploads.retry(mid)
+        if not r.get("ok"):
+            raise HTTPException(409, r.get("why"))
+        return {"ok": True, "meeting": mid, "processing": True}
+    r = await core.minutes.finish(mid)
+    if not r.get("ok"):
+        raise HTTPException(409, r.get("why"))
+    return r
+
+
+@app.patch("/api/meetings/{mid}/speakers/{sid}", dependencies=[Depends(_mom_owner)])
+async def meeting_speaker(mid: str, sid: int, body: SpeakerIn):
+    from . import meeting
+    _meeting_or_404(mid)
+    try:
+        r = meeting.rename_speaker(core.db, mid, sid, body.name)
+    except KeyError as e:
+        raise HTTPException(404, str(e))
+    _meeting_changed(mid)
+    return {k: r[k] for k in ("id", "label", "name", "basis", "source", "turns")}
+
+
+@app.patch("/api/meetings/{mid}/segments/{seg}", dependencies=[Depends(_mom_owner)])
+async def meeting_segment(mid: str, seg: int, body: SegmentIn):
+    from . import meeting
+    _meeting_or_404(mid)
+    try:
+        r = meeting.set_segment(core.db, mid, seg, body.model_dump(exclude_none=True))
+    except KeyError as e:
+        raise HTTPException(404, str(e))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    _meeting_changed(mid)
+    return r
+
+
+@app.post("/api/meetings/{mid}/items", dependencies=[Depends(_mom_owner)])
+async def meeting_item_add(mid: str, body: ItemIn):
+    from . import meeting
+    _meeting_or_404(mid)
+    try:
+        r = meeting.add_item(core.db, mid, body.kind or "action", body.text, body.owner, body.due)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    _meeting_changed(mid)
+    return r
+
+
+@app.patch("/api/meetings/{mid}/items/{iid}", dependencies=[Depends(_mom_owner)])
+async def meeting_item_edit(mid: str, iid: int, body: ItemIn):
+    from . import meeting
+    _meeting_or_404(mid)
+    try:
+        r = meeting.set_item(core.db, mid, iid, body.model_dump(exclude_unset=True))
+    except KeyError as e:
+        raise HTTPException(404, str(e))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    _meeting_changed(mid)
+    return r
+
+
+@app.delete("/api/meetings/{mid}/items/{iid}", dependencies=[Depends(_mom_owner)])
+async def meeting_item_delete(mid: str, iid: int):
+    from . import meeting
+    _meeting_or_404(mid)
+    try:
+        meeting.del_item(core.db, mid, iid)
+    except KeyError as e:
+        raise HTTPException(404, str(e))
+    _meeting_changed(mid)
+    return {"ok": True}
+
+
+@app.post("/api/meetings/{mid}/todos", dependencies=[Depends(_mom_owner)])
+async def meeting_todos(mid: str):
+    """Every pending action item of this meeting on the owner's Tasks page, once each."""
+    from . import meeting
+    _meeting_or_404(mid)
+    made = meeting.to_todos(core.db, mid)
+    core.receipt(None, "minutes.todos", "success", {"meeting": mid, "made": len(made)})
+    core.emit("SIDE_CHANGED", side.state(core.db), persist=False)
+    _meeting_changed(mid)
+    return {"made": made}
+
+
+@app.post("/api/meetings/{mid}/items/{iid}/todo", dependencies=[Depends(_mom_owner)])
+async def meeting_item_todo(mid: str, iid: int):
+    from . import meeting
+    _meeting_or_404(mid)
+    try:
+        r = meeting.to_todo(core.db, mid, iid)
+    except KeyError as e:
+        raise HTTPException(404, str(e))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    if r["new"]:
+        core.receipt(None, "minutes.todo", "success", {"meeting": mid, "item": iid, "todo": r["todo"]["id"]})
+        core.emit("SIDE_CHANGED", side.state(core.db), persist=False)
+    _meeting_changed(mid)
+    return r
+
+
+@app.post("/api/meetings/{mid}/note", dependencies=[Depends(_mom_owner)])
+async def meeting_items_to_note(mid: str, body: ItemNoteIn):
+    """Chosen items added to a note: the one named, else the meeting's own."""
+    from . import meeting
+    m = _meeting_or_404(mid)
+    nid = body.note or m.get("note_id")
+    if not nid or not notes.get(core.db, nid):
+        raise HTTPException(404, "That note isn't there any more.")
+    rows = [i for i in meeting.items(core.db, mid) if i["id"] in set(body.items)]
+    if not rows:
+        raise HTTPException(400, "Choose at least one item.")
+    n = None
+    for i in rows:
+        n = notes.append(core.db, nid, f"{i['text']}" + (f" ({i['owner']})" if i.get("owner") else "") + (f" (by {i['due']})" if i.get("due") else ""), source="monday")
+    core.emit("NOTE_CHANGED", {"id": nid, "op": "update", "updated_at": n["updated_at"], "by": "monday"})
+    return {"note": nid, "added": len(rows)}
+
+
+def _meeting_text(m, what=None, detail="detailed", transcript=False):
+    """One of a meeting's documents as Markdown (core/meeting.py output). The MOM itself is the stored one when the owner rewrote it, or when the whole one is asked for;
+    transcript: the lines under it."""
+    from . import meeting
+    mid, what = m["id"], what or "mom"
+    if what not in meeting.OUTPUTS:
+        raise HTTPException(400, f"A document is one of: {', '.join(meeting.OUTPUTS)}.")
+    if what == "mom" and detail != "concise" and m.get("mom"):
+        doc = m["mom"]
+    else:
+        doc = meeting.output(core.db, mid, what, detail)
+    if transcript and what != "transcript":
+        doc = doc.rstrip("\n") + "\n\n## Transcript\n\n" + meeting.transcript_md(meeting.segments(core.db, mid, gaps=True)) + "\n"
+    return doc
+
+
+def _meeting_name(m, what="mom"):
+    from . import meeting
+    name = re.sub(r"[^\w\- ]+", "", str(m["title"]))[:80].strip() or m["id"]
+    return name if what in (None, "mom") else f"{name} - {meeting.OUTPUTS[what].lower()}"
+
+
+@app.get("/api/meetings/{mid}/export", dependencies=[Depends(_mom_owner)])
+async def meeting_export(mid: str, what: str | None = None, detail: str = "detailed", transcript: int | None = None):
+    """A meeting's document as Markdown, for Copy and for the window's own PDF: the MOM with its transcript under it when nothing else is asked for (as Save as… always
+    gave), or any one of its documents (`what`: meeting.OUTPUTS), short or whole (`detail`)."""
+    m = _meeting_or_404(mid)
+    under = bool(transcript) if transcript is not None else what is None
+    return {"name": _meeting_name(m, what), "text": _meeting_text(m, what, "concise" if detail == "concise" else "detailed", under)}
+
+
+@app.post("/api/meetings/{mid}/save", dependencies=[Depends(_mom_owner)])
+async def meeting_save(mid: str, body: MeetingSaveIn):
+    """A meeting's document written where the owner's Save dialog said: Markdown, plain text, or a Word document (made here, without Word: core/office.py docx_bytes).
+    A PDF is the window's own (Qt prints the same Markdown)."""
+    from . import office
+    m = _meeting_or_404(mid)
+    text = _meeting_text(m, body.what, body.detail, body.transcript)
+    path = Path(body.path).expanduser()
+    if not path.is_absolute() or not path.parent.is_dir():
+        raise HTTPException(400, "That folder isn't there.")
+    blocks = office.outline(text)
+    data = office.docx_bytes(blocks, title=str(m["title"])) if body.format == "docx" else (office.plain_text(blocks) if body.format == "txt" else text).encode("utf-8")
+    try:
+        await asyncio.to_thread(path.write_bytes, data)
+    except OSError as e:
+        raise HTTPException(400, f"Windows wouldn't write that file: {e.strerror or e}.")
+    core.receipt(None, "minutes.export", "success", {"meeting": mid, "what": body.what, "format": body.format, "path": str(path), "bytes": len(data)})
+    return {"path": str(path), "bytes": len(data)}
+
+
+@app.post("/api/meetings/{mid}/keep", dependencies=[Depends(_mom_owner)])
+async def meeting_keep_note(mid: str):
+    """ "Save to Notes": the meeting's MOM (and its transcript) as a note of its own; the note it already has is written again, unless the owner changed it since."""
+    import hashlib
+    from . import meeting
+    m = _meeting_or_404(mid)
+    body = _meeting_text(m, "mom", "detailed", True)
+    n = notes.get(core.db, m["note_id"]) if m.get("note_id") and core.db.one("SELECT id FROM notes WHERE id=? AND deleted_at IS NULL", m["note_id"]) else None
+    if n and m.get("note_hash") and hashlib.sha1(str(n["body"]).encode("utf-8")).hexdigest() != m["note_hash"]:
+        raise HTTPException(409, "You changed that note since Monday wrote it, so it is left as it is. Delete it, or copy the MOM into it yourself.")
+    if n:
+        n, op = notes.update(core.db, n["id"], {"body": body}), "update"
+    else:
+        n, op = notes.create(core.db, title=str(m["title"]), body=body, tags=("minutes",), source="monday"), "create"
+    meeting.touch(core.db, mid, note_id=n["id"], note_hash=hashlib.sha1(body.encode("utf-8")).hexdigest())
+    core.emit("NOTE_CHANGED", {"id": n["id"], "op": op, "updated_at": n["updated_at"], "by": "monday"})
+    core.receipt(None, "minutes.note", "success", {"meeting": mid, "note": n["id"], "what": "mom"})
+    return {"note": n["id"], "new": op == "create", "title": n["title"]}
+
+
+@app.delete("/api/meetings/{mid}/visuals/{vid}", dependencies=[Depends(_mom_owner)])
+async def meeting_visual_delete(mid: str, vid: int):
+    """A picture's words taken out of the record (misread, or not the meeting's): what rested only on it says so no longer."""
+    _meeting_or_404(mid)
+    if not core.db.one("SELECT id FROM meeting_visuals WHERE id=? AND meeting_id=?", vid, mid):
+        raise HTTPException(404, "No such picture in this meeting.")
+    core.db.update("meeting_visuals", "id", vid, status="removed")
+    _meeting_changed(mid)
+    return {"ok": True}
+
+
+@app.post("/api/meetings/ask", dependencies=[Depends(_mom_owner)])
+async def meetings_ask(body: MeetingAskIn):
+    """A question about a meeting, answered from what is saved (core/meeting.py pick, direct_answer; Monday.meeting_answer): its answer, and the places its [mm:ss]
+    marks point at, each checked against the record, for the page to jump to."""
+    from . import meeting
+    m = meeting.get(core.db, body.meeting) if body.meeting else None
+    return await core.meeting_answer(body.q, m, body.about)
+
+
+@app.post("/api/tasks/{tid}/pause")
+async def pause(tid: str, request: Request):
+    """Pause (2026-11-03, DeepSeek Harness): its turn cancelled now and its process ended, the session kept; Resume goes on in it."""
+    owner_only(request, "pause a task")
+    _task_or_404(tid)
+    if not await core.stop_task(tid, source_of(request), pause=True):
+        raise HTTPException(409, "That task is not running.")
+    return {"ok": True}
+
+
+class ResumeIn(BaseModel):
+    words: str | None = None   # the owner's words into the kept session (an answer, a follow-up); none: just go on
+
+
+@app.post("/api/tasks/{tid}/resume")
+async def resume(tid: str, request: Request, body: ResumeIn | None = None):
+    """An interrupted plan's safe rest as a new task (Monday.resume_task, docs/adr/0021), or an engine's kept session going on (with the
+    owner's words when given, 2026-11-03); 409 with the reason when it can't resume."""
+    owner_only(request, "resume a task")
+    _task_or_404(tid)
+    try:
+        return {"task": await core.resume_task(tid, source_of(request), body.words if body else None)}
+    except ValueError as e:
+        raise HTTPException(409, str(e))
 
 
 # -- the recorder: record a workflow once, replay it through the executor, keep the evidence (core/recorder.py) -----------------
@@ -1290,6 +2506,70 @@ def _side(fn, *args):
 @app.get("/api/side")
 async def side_state():
     return side.state(core.db)
+
+
+# -- the owner's notes (core/notes.py, 2026-11-03): the notch's Notes, and the ones Monday makes or extends ----------------------------
+class NoteIn(BaseModel):
+    title: str | None = None
+    body: str | None = None
+    tags: list[str] | None = None
+    folder: str | None = None
+    pinned: bool | None = None
+    archived: bool | None = None
+
+
+def _note(op, fn, *args):
+    """One change to a note, then every notch and window told (NOTE_CHANGED, not persisted: a view reads GET /api/notes when it opens)."""
+    try:
+        row = fn(core.db, *args)
+    except KeyError as e:
+        raise HTTPException(404, e.args[0])
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    core.emit("NOTE_CHANGED", {"id": row["id"], "op": op, "updated_at": row["updated_at"], "by": "desktop"}, persist=False)
+    return row
+
+
+@app.get("/api/notes")
+async def notes_list(q: str | None = None, archived: int = 0, folder: str | None = None, tag: str | None = None, limit: int = notes.LIST_MAX):
+    """The notes without their bodies (pinned first, then the latest edited), the folders and tags in use. q: words in a title or a
+    note; archived=1: the archived ones instead."""
+    return {"notes": notes.list_(core.db, q, bool(archived), folder, tag, limit), **notes.meta(core.db)}
+
+
+@app.post("/api/notes")
+async def note_create(body: NoteIn):
+    return _note("create", notes.create, body.title or "", body.body or "", body.tags or [], body.folder, "desktop", bool(body.pinned))
+
+
+@app.get("/api/notes/{nid}")
+async def note_get(nid: str):
+    try:
+        return notes.get(core.db, nid)
+    except KeyError as e:
+        raise HTTPException(404, e.args[0])
+
+
+@app.patch("/api/notes/{nid}")
+async def note_update(nid: str, body: NoteIn):
+    """Only the fields sent change (the editor's autosave sends the title and the body; a pin, a folder, tags or archived come alone)."""
+    return _note("update", notes.update, nid, {k: getattr(body, k) for k in body.model_fields_set})
+
+
+@app.delete("/api/notes/{nid}")
+async def note_delete(nid: str):
+    """A soft delete: the notch's Undo (POST …/restore) puts it back."""
+    return _note("delete", notes.delete, nid)
+
+
+@app.post("/api/notes/{nid}/restore")
+async def note_restore(nid: str):
+    return _note("restore", notes.restore, nid)
+
+
+@app.post("/api/notes/{nid}/duplicate")
+async def note_duplicate(nid: str):
+    return _note("create", notes.duplicate, nid)
 
 
 @app.post("/api/side/{kind}/{ref}")
@@ -1769,8 +3049,9 @@ class RemoteCapabilityIn(BaseModel):
 
 @app.get("/api/remote")
 async def remote_state():
-    """Settings → Phone: on/off, the addresses, the tunnel's state in words, how many phones, the certificate's fingerprint."""
-    return core.remote.state()
+    """Settings → Phone: on/off, the addresses, the tunnel's state in words, how many phones, the certificate's fingerprint, and what
+    Windows Firewall would keep out of its port, in words or "" (remote.firewall, 2026-10-31)."""
+    return {**core.remote.state(), "firewall": await asyncio.to_thread(core.remote.firewall)}
 
 
 # -- updates (docs/adr/0010): the signed channel's state, a check now, and the owner's Update ---------------------------------------
@@ -1812,9 +3093,13 @@ async def update_channel(body: ChannelIn, request: Request):
 
 @app.post("/api/remote/pairing")
 async def remote_pairing(request: Request):
-    """A pairing code (8 digits, 120 s, once), shown in the window with its countdown: never an agent's call."""
+    """A pairing code (12 digits: the secret and its certificate check, docs/adr/0033; 120 s, once), shown in the window with its
+    countdown: never an agent's call. 409 while Phone access is off (there is no certificate to bind the code to)."""
     owner_only(request, "pair a phone")
-    return core.remote.start_pairing()
+    try:
+        return core.remote.start_pairing()
+    except ValueError as e:
+        raise HTTPException(409, str(e))
 
 
 @app.get("/api/remote/devices")
@@ -1928,6 +3213,9 @@ async def voice(body: VoiceIn, request: Request):
             EARS.pop(body.page[:64], None)
     core.emit("VOICE_STARTED" if body.state in ("listening", "speaking") else "VOICE_STOPPED",
               {"state": body.state, "source": source_of(request)}, persist=False)
+    speaking = getattr(core.ear, "speaking", None)
+    if speaking and not body.page:  # the ear is told: speech over Monday's own voice is the owner interrupting (core/hear.py barge). Only the speaker's own word counts:
+        speaking(body.state == "speaking")  # the microphone's heartbeat (it names its page, every few seconds) says "listening" while Monday talks
     return {"ok": True, "duplicate": duplicate}
 
 

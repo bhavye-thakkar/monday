@@ -24,15 +24,15 @@ from . import qtkit as K
 from . import usage as U
 from .notch import OPEN_W, PAD, STATES
 from .qtkit import TEXT, TEXT_2, TEXT_3, IconButton, font, mix
-from PySide6.QtCore import QPointF, QRectF, Qt, Signal
+from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFontMetricsF, QLinearGradient, QPainter, QPainterPath, QPen, QRadialGradient
-from PySide6.QtWidgets import QFrame, QGridLayout, QHBoxLayout, QLabel, QMenu, QScrollArea, QSizePolicy, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QAbstractButton, QDialog, QFrame, QGridLayout, QHBoxLayout, QLabel, QMenu, QScrollArea, QSizePolicy, QVBoxLayout, QWidget
 
 SHELL = "#000000"
 EDGE = "#2A2B30"              # the island's edge when the owner dragged it off the top (hanging, it has none: the recording's)
 EAR = 10                      # the recording's flared top corners where the island meets the screen's edge
 TINT = {"working": "#F2A24C", "asked": "#F2A24C", "waiting": "#F2C94C", "alert": "#F2C94C", "done": "#5FD38D", "verified": "#5FD38D",
-        "answer": "#5FD38D", "brief": "#5FD38D", "unverified": "#F2C94C", "failed": "#E5484D", "offline": "#7A7F87"}  # the eyes by state
+        "answer": "#5FD38D", "brief": "#5FD38D", "unverified": "#F2C94C", "failed": "#E5484D", "offline": "#7A7F87", "meeting": "#E5484D"}  # the eyes by state
 HEAT = {"ok": "#E6E8EA", "high": "#F2A24C", "full": "#E5484D"}   # a limit's bar and %: white, then the recording's orange, then red
 TRACK = "#2A2D31"
 CARD_BG, BADGE_BG = "#17191B", "#2A2C30"
@@ -41,9 +41,10 @@ GLOW_AI = {"working": "#C2603A", "asked": "#C2603A", "waiting": "#C8862E", "aler
            "answer": "#2C9A78", "failed": "#B5474B"}   # the AI tile's light by Monday's state (none while all is quiet)
 LOGO_COLOURS = {"claude_code": "#D97757", "codex": "#E6E8EA", "openrouter": "#6E7CF0", "ollama": "#E6E8EA", "jev": "#9E83F2"}
 VIEW_TITLES = {"home": ("", ""), "music": ("Music", "Player"), "focus": ("Focus", "Timer"), "chat": ("Monday", "Chat"), "drop": ("File", "Tray"), "settings": ("Island", "Settings"),
-               "agent": ("Agent", "View"), "note": ("Quick", "Note"), "clip": ("Clip", "board"), "wardrobe": ("Pet", "Wardrobe")}
+               "agent": ("Agent", "View"), "note": ("Your", "Notes"), "clip": ("Clip", "board"), "wardrobe": ("Pet", "Wardrobe"),
+               "minutes": ("Meeting", "MOM")}
 VIEW_TINTS = {"home": "#C4E59A", "music": "#5AA9FF", "focus": "#B48CF2", "chat": "#5FD38D", "drop": "#5AA9FF", "settings": "#9E83F2", "agent": "#F2A24C", "note": "#F2C94C",
-              "clip": "#3FC1A4", "wardrobe": "#E26FA6"}   # the second word of the header, as the recording colours "Claude Code"
+              "clip": "#3FC1A4", "wardrobe": "#E26FA6", "minutes": "#F27D7D"}   # the second word of the header, as the recording colours "Claude Code"
 HEAD_H = 22                  # the island's header over its views
 BUBBLE_GAP = 6               # between the pill and each bubble beside it
 CARD_W = (OPEN_W - 2 * PAD - 8) / 2
@@ -121,6 +122,9 @@ def bubbles_w(n, h):
 
 def elapsed(n, now=None):
     """How long Monday's newest running task has run ("0:42", "12:03", "1:02:09"), or "" when Core gave no start (never invented)."""
+    if getattr(n, "shown", None) and n.shown[0] == "meeting":  # MOM recording: its own clock, as the engine last said it
+        from .minutes import clock
+        return clock((n.state.meeting or {}).get("seconds") or 0)
     tasks = [t for t in (getattr(n.state, "tasks", None) or {}).values() if isinstance(t, dict)]
     at = None
     for t in reversed(tasks):
@@ -220,9 +224,8 @@ def paint_island(n, p, w, h):
                 p.drawPixmap(inner.toRect(), val)
             else:
                 p.fillRect(inner, QColor(I.WIDGETS["music"][1]))
-                p.setPen(QColor(TEXT))
-                p.setFont(font(13, 700))
-                p.drawText(inner, Qt.AlignmentFlag.AlignCenter, "♪")
+                s = inner.height() * 0.62
+                K.paint_icon(p, "music", QRectF(inner.center().x() - s / 2, inner.center().y() - s / 2, s, s), TEXT)
             p.restore()
 
 
@@ -348,34 +351,15 @@ def heat_colour(pct):
 
 
 def paint_logo(n, p, r, key):
-    """An AI's own logo (its program's icon, the owner's choice of 2026-10-26: "Keep app logos"), else its initial on its colour."""
-    pal = logo_of(n, key)
-    if pal is not None:
-        pal.draw(p, r, 1.0, "idle")
-        return
-    p.save()
-    p.setPen(Qt.PenStyle.NoPen)
-    p.setBrush(QColor(LOGO_COLOURS.get(key, "#9AA0A6")))
-    p.drawEllipse(r)
-    p.setPen(QColor("#111214"))
-    p.setFont(font(r.height() * 0.55, 700))
-    p.drawText(r, Qt.AlignmentFlag.AlignCenter, U.NAMES.get(key, key)[:1])
-    p.restore()
-
-
-_EXES = {}
+    """An AI's own mark (the owner's choice of 2026-10-26: "Keep app logos"): its program's icon when it is on this PC, Claude Code's own
+    mascot, else its Lucide outline on its colour (K.app_mark: the one registry every look draws from, 2026-10-30; an initial on a colour
+    until then)."""
+    logo_of(n, key).draw(p, r, 1.0, "idle")
 
 
 def logo_of(n, key):
-    """The program behind a provider (Claude Code, Codex, Ollama), found once; its icon through the notch's own logo reader."""
-    if key not in _EXES:
-        from . import probes
-        finder = {"claude_code": probes.claude_exe, "codex": probes.codex_exe, "ollama": probes.ollama_exe}.get(key)
-        try:
-            _EXES[key] = finder() if finder else None
-        except Exception:
-            _EXES[key] = None
-    return n._logo(_EXES[key]) if _EXES[key] and hasattr(n, "_logo") else None
+    """The mark of a provider of limits (usage.NAMES' keys) in every look: K.app_mark, in its colour here."""
+    return K.app_mark(key, color=LOGO_COLOURS.get(key, "#9AA0A6"))
 
 
 def paint_limits(n, p, w, h):
@@ -482,38 +466,46 @@ class UsageCard(QFrame):
             p.drawRoundedRect(r.adjusted(1, 1, -1, -1), 13, 13)
         w = self.width()
         paint_logo(self.n, p, QRectF(12, 11, 18, 18), c["key"])
+        # the top right first: how old the reading is (anything but "up to date" in its own words and colour); the name and the plan take
+        # the room left of it, cut with "…" when long (2026-10-30: long words ran under each other; the card's tip has them whole)
+        dot = U.STATUS[c["status"]][1]
+        right = U.age_words(c, now) if c["status"] in ("ok",) and c.get("at") else U.STATUS[c["status"]][0] + \
+            (f" · {U.age_words(c, now)}" if c["status"] == "stale" and c.get("at") else "")
+        fr = font(11, 500)
+        room = w - 12 - QFontMetricsF(fr).horizontalAdvance(right) - 10  # (the right edge of what the left may use)
         f = font(13.5, 700)
         p.setFont(f)
         p.setPen(QColor(TEXT))
-        nw = QFontMetricsF(f).horizontalAdvance(c["name"])
-        p.drawText(QRectF(38, 8, nw + 2, 24), Qt.AlignmentFlag.AlignVCenter, c["name"])
+        name = QFontMetricsF(f).elidedText(c["name"], Qt.TextElideMode.ElideRight, max(30.0, room - 38))
+        nw = QFontMetricsF(f).horizontalAdvance(name)
+        p.drawText(QRectF(38, 8, nw + 2, 24), Qt.AlignmentFlag.AlignVCenter, name)
         x = 38 + nw + 8
-        if c.get("plan"):
-            fb = font(10.5, 600)
-            bw = QFontMetricsF(fb).horizontalAdvance(c["plan"]) + 12
+        fb = font(10.5, 600)
+        if c.get("plan") and room - x > 30:
+            plan = QFontMetricsF(fb).elidedText(c["plan"], Qt.TextElideMode.ElideRight, room - x - 12)
+            bw = QFontMetricsF(fb).horizontalAdvance(plan) + 12
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(QColor(BADGE_BG))
             p.drawRoundedRect(QRectF(x, 12, bw, 16), 8, 8)
             p.setPen(QColor(TEXT_2))
             p.setFont(fb)
-            p.drawText(QRectF(x, 12, bw, 16), Qt.AlignmentFlag.AlignCenter, c["plan"])
-        # the top right: how old the reading is; anything but "up to date" in its own words and colour
-        dot = U.STATUS[c["status"]][1]
-        right = U.age_words(c, now) if c["status"] in ("ok",) and c.get("at") else U.STATUS[c["status"]][0] + \
-            (f" · {U.age_words(c, now)}" if c["status"] == "stale" and c.get("at") else "")
-        p.setFont(font(11, 500))
+            p.drawText(QRectF(x, 12, bw, 16), Qt.AlignmentFlag.AlignCenter, plan)
+        p.setFont(fr)
         p.setPen(QColor({"ok": TEXT_3, "wait": K.AMBER, "bad": K.RED, "off": TEXT_3}[dot]))
         p.drawText(QRectF(0, 8, w - 12, 24), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight, right)
         y = CARD_TOP
         for win in c["windows"]:
             pct = U.percent(win)
+            value = f"{pct}%" if pct is not None and not win.get("count") else U.value_words(win)
+            fv = font(12.5, 700)
+            vw = QFontMetricsF(fv).horizontalAdvance(value)  # (the value first: the window's name takes the room left of it)
             p.setFont(font(12, 500))
             p.setPen(QColor(TEXT_2))
-            p.drawText(QRectF(12, y, w - 24, 16), Qt.AlignmentFlag.AlignVCenter, win["name"])
-            p.setFont(font(12.5, 700))
+            p.drawText(QRectF(12, y, max(20.0, w - 24 - vw - 10), 16), Qt.AlignmentFlag.AlignVCenter,
+                       QFontMetricsF(p.font()).elidedText(win["name"], Qt.TextElideMode.ElideRight, max(20.0, w - 24 - vw - 10)))
+            p.setFont(fv)
             p.setPen(heat_colour(pct) if pct is not None else QColor(TEXT_2))
-            p.drawText(QRectF(12, y, w - 24, 16), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight,
-                       f"{pct}%" if pct is not None and not win.get("count") else U.value_words(win))
+            p.drawText(QRectF(12, y, w - 24, 16), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight, value)
             bar = QRectF(12, y + 19, w - 24, 4)
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(QColor(TRACK))
@@ -667,18 +659,19 @@ class LimitsView(QWidget):
 
 
 # -- the island's own tabs and pages (the fidelity pass, 2026-10-29: "the ui doesnt match ... make it exactly same") ---------------------
-ISLAND_TABS = (("home", "home", "Home"), ("ai", "bot", "AI"), ("music", "music", "Music"), ("chat", "chat", "Chat"),
-               ("focus", "timer", "Focus"), ("drop", "inbox", "Tray"), ("clip", "clipboard", "Clipboard"), ("note", "note", "Note"))
+ISLAND_TABS = (("home", "home", "Home"), ("ai", "sparkles", "AI"), ("music", "music", "Music"), ("chat", "chat", "Chat"),
+               ("focus", "timer", "Focus"), ("drop", "inbox", "Tray"), ("clip", "clipboard", "Clipboard"), ("note", "note", "Note"), ("minutes", "mic", "MOM"))
 TAB_TINTS = {"home": "#C4E59A", "ai": "#F2A24C", "music": "#5AA9FF", "chat": "#5FD38D", "focus": "#B48CF2", "drop": "#5AA9FF",
-             "clip": "#3FC1A4", "note": "#F2C94C"}
+             "clip": "#3FC1A4", "note": "#F2C94C", "minutes": "#F27D7D"}
 LIMITS_TABS = (("home", "stats", "AI limits"), ("music", "music", "Music"), ("chat", "chat", "Chat"), ("focus", "timer", "Focus"),
-               ("drop", "inbox", "Tray"), ("clip", "clipboard", "Clipboard"), ("note", "note", "Note"))  # the limits look's top row
+               ("drop", "inbox", "Tray"), ("clip", "clipboard", "Clipboard"), ("note", "note", "Note"), ("minutes", "mic", "MOM"))  # the limits look's top row
 CHIPS = (("explain", "Explain", "Explain this, briefly:"), ("spell", "Check spelling", "Check the spelling and grammar of this and give it back "
          "corrected:"), ("translate", "Translate", "Translate this into English:"), ("summarize", "Summarize", "Summarize this:"))  # the island's Chat
 TAB_OF_VIEW = {"home": "home", "agent": "ai", "music": "music", "chat": "chat", "focus": "focus", "drop": "drop", "clip": "clip",
-               "note": "note"}
+               "note": "note", "minutes": "minutes"}
 TABS_H = 30
 TAB_W, TAB_GAP = 34, 4
+NARROW_TAB_W, NARROW_TAB_GAP = 20, 2
 PAGE_H = 150      # the island's Music and Focus pages
 
 
@@ -696,15 +689,21 @@ class IslandTabs(QWidget):
         super().__init__()
         from . import qtisland as Q
         self.n, self._hover, self.tabs, self.compact = notch, None, tabs, compact
+        self._lit = {k: K.Hover(self, 150) for k, _i, _n in tabs}  # each tab's icon brightens over 150 ms under the mouse (2026-11-03)
+        self.buttons = {k: _TabTarget(self, k) for k, _i, _n in tabs}  # real focusable buttons over the painted tabs, for keyboard and UIA
         self.gear = None
         if compact:
             self.gear = IconButton("gear", "The notch's settings", size=26, parent=self)
             self.gear.clicked.connect(lambda: self.n.show_view("settings"))
         self.setFixedHeight(TABS_H)
         self.setMouseTracking(True)
-        self.setAccessibleName("The island's pages: Home, AI, Music, Chat, Focus, Tray, Clipboard, Note")
+        self.setAccessibleName("The island's pages: Home, AI, Music, Chat, Focus, Tray, Clipboard, Note, MOM")
         self.sound = IconButton("volume", "Sounds: on or off", size=26, parent=self)
         self.sound.clicked.connect(lambda: self.n.set_pref("sounds", not self.n.p["sounds"]))
+        # the classic look's ⌃ in these looks too (the owner, 2026-11-01: "the upward arrow should have in all the UIs in the notch"): it folds
+        # the whole notch to its line, as there (Notch.collapse_all)
+        self.fold = IconButton("collapse", "Fold the notch to its line", size=26, parent=self)
+        self.fold.clicked.connect(self.n.collapse_all)
         self.done = Q.Lime("Done", "Done arranging your widgets", height=24, width=62, parent=self)
         self.done.clicked.connect(lambda: self.n.grid.edit(False))
         self.done.hide()
@@ -712,35 +711,78 @@ class IslandTabs(QWidget):
     def current(self):
         return TAB_OF_VIEW.get(self.n.view)
 
+    def _words(self, key, name):
+        if key == "chat":
+            return "Hide Chat" if self.n.view == "chat" else "Show Chat"
+        return "MOM: the minutes of a meeting" if key == "minutes" else name
+
+    def sync_buttons(self):
+        rects = self.rects()
+        cur = self.current()
+        for key, _icon, name in self.tabs:
+            button = self.buttons[key]
+            button.setGeometry(rects[key].toRect())
+            words = self._words(key, name)
+            button.setAccessibleName(words)
+            button.setToolTip(words)
+            button.setChecked(key == cur)
+
+    def _tab_metrics(self):
+        """Keep the full row, including MOM, before the sound and fold controls on narrower displays."""
+        controls_left = self.width() - self.fold.width() - self.sound.width() - 6
+        if self.gear is not None:
+            controls_left -= self.gear.width() + 4
+        f = font(12.5, 650)
+        widths = {key: QFontMetricsF(f).horizontalAdvance(name) + 10 for key, _icon, name in self.tabs}
+        extra = widths.get("minutes", 0) + (widths.get(self.current(), 0) if not self.compact and self.current() != "minutes" else 0)
+        full_end = 4 + len(self.tabs) * TAB_W + max(0, len(self.tabs) - 1) * TAB_GAP + extra
+        narrow = full_end > controls_left
+        gap = NARROW_TAB_GAP if narrow else TAB_GAP
+        show_active = not narrow
+        if narrow:
+            extra = widths.get("minutes", 0)
+        available = controls_left - 4  # the row's 4 px left inset
+        gap_total = gap * max(0, len(self.tabs) - 1)
+        tab_w = min(TAB_W, (available - gap_total - extra) / max(1, len(self.tabs)))
+        return max(NARROW_TAB_W, tab_w) if narrow else TAB_W, gap, show_active
+
     def rects(self):
         """Each tab's place: an icon's width, and the one showing wide enough for its name too."""
         out, x, cur = {}, 4.0, self.current()
         f = font(12.5, 650)
+        tab_w, gap, show_active = self._tab_metrics()
         for key, _icon, name in self.tabs:
-            w = TAB_W + (QFontMetricsF(f).horizontalAdvance(name) + 10 if key == cur and not self.compact else 0)
+            label = key == "minutes" or (key == cur and not self.compact and show_active)
+            w = tab_w + (QFontMetricsF(f).horizontalAdvance(name) + 10 if label else 0)
             out[key] = QRectF(x, 2, w, self.height() - 4)
-            x += w + TAB_GAP
+            x += w + gap
         return out
 
     def resizeEvent(self, e):
         super().resizeEvent(e)
-        self.sound.move(self.width() - self.sound.width() - 2, (self.height() - self.sound.height()) // 2)
+        self.fold.move(self.width() - self.fold.width() - 2, (self.height() - self.fold.height()) // 2)
+        self.sound.move(self.fold.x() - self.sound.width() - 4, self.fold.y())
         if self.gear is not None:
             self.gear.move(self.sound.x() - self.gear.width() - 4, self.sound.y())
         self.done.move(self.sound.x() - self.done.width() - 8, (self.height() - self.done.height()) // 2)
+        self.sync_buttons()
 
     def paintEvent(self, _e):
         self.sound.icon_name = "volume" if self.n.p["sounds"] else "mute"
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         cur = self.current()
+        tab_w, _gap, show_active = self._tab_metrics()
         for key, icon_name, name in self.tabs:
             r = self.rects()[key]
             tint = TAB_TINTS.get(key, TEXT)
+            if key == "chat" and cur == "chat":
+                icon_name = "eye_off"
             if key == cur and self.compact:  # the limits look's row: the page showing on a round light (the recording's)
                 p.setPen(Qt.PenStyle.NoPen)
                 p.setBrush(K.alpha("#FFFFFF", 0.14))
-                p.drawEllipse(QPointF(r.left() + TAB_W / 2, r.center().y()), 13, 13)
+                radius = min(13, max(1, tab_w / 2 - 1))
+                p.drawEllipse(QPointF(r.left() + tab_w / 2, r.center().y()), radius, radius)
                 colour = TEXT
             elif key == cur:  # the page showing: a pill in its colour, its icon and its name
                 p.setPen(Qt.PenStyle.NoPen)
@@ -748,13 +790,17 @@ class IslandTabs(QWidget):
                 p.drawRoundedRect(r, r.height() / 2, r.height() / 2)
                 colour = tint
             else:
-                colour = TEXT if key == self._hover else TEXT_2
-            ic = K.icon(icon_name, colour, 16)
-            p.drawPixmap(int(r.left() + (TAB_W - 16) / 2), int(r.center().y() - 8), ic.pixmap(16, 16))
-            if key == cur and not self.compact:
-                p.setPen(QColor(tint))
+                colour = mix(TEXT_2, TEXT, self._lit[key].value)
+            px = K.ICON_PX  # (drawn as a vector at the tab's own place, never a pixmap: crisp at every scale, one stroke with the rest)
+            K.paint_icon(p, icon_name, QRectF(round(r.left() + (tab_w - px) / 2), round(r.center().y() - px / 2), px, px), colour)
+            if key == "minutes" and (getattr(self.n, "minutes", None) or {}).get("on"):  # MOM recording: a red light on its tab
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(QColor(K.Dot.COLORS["bad"]))
+                p.drawEllipse(QPointF(r.left() + tab_w / 2 + px / 2, r.center().y() - px / 2), 3, 3)
+            if key == "minutes" or key == cur and not self.compact and show_active:
+                p.setPen(QColor(colour))
                 p.setFont(font(12.5, 650))
-                p.drawText(QRectF(r.left() + TAB_W - 4, r.top(), r.width() - TAB_W, r.height()), Qt.AlignmentFlag.AlignVCenter, name)
+                p.drawText(QRectF(r.left() + tab_w - 4, r.top(), r.width() - tab_w, r.height()), Qt.AlignmentFlag.AlignVCenter, name)
         p.end()
 
     def key_at(self, pos):
@@ -762,15 +808,20 @@ class IslandTabs(QWidget):
 
     def mouseMoveEvent(self, e):
         k = self.key_at(e.position())
-        if k != self._hover:
-            self._hover = k
-            self.setCursor(Qt.CursorShape.PointingHandCursor if k else Qt.CursorShape.ArrowCursor)
-            self.setToolTip(dict((a, c) for a, _b, c in self.tabs).get(k, "") if k else "")
-            self.update()
+        self._hover_to(k)
+        self.setToolTip(self._words(k, dict((a, c) for a, _b, c in self.tabs).get(k, "")) if k else "")
+
+    def _hover_to(self, key):
+        if key == self._hover:
+            return
+        for old, on in ((self._hover, False), (key, True)):
+            if old in self._lit:
+                self._lit[old].go(on)
+        self._hover = key
+        self.update()
 
     def leaveEvent(self, e):
-        self._hover = None
-        self.update()
+        self._hover_to(None)
         super().leaveEvent(e)
 
     def mousePressEvent(self, e):
@@ -782,13 +833,51 @@ class IslandTabs(QWidget):
     def go(self, key):
         if key == "ai":
             return self.n.ai_tap()
+        if key == "chat":
+            return self.n.toggle_chat()
         self.n.show_view(key)
+
+
+class _TabTarget(QAbstractButton):
+    """A screen-reader and keyboard target over IslandTabs' painted button."""
+
+    def __init__(self, owner, key):
+        super().__init__(owner)
+        self.owner, self.key = owner, key
+        self.setCheckable(True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.clicked.connect(lambda _=False: owner.go(key))
+
+    def enterEvent(self, e):
+        self.owner._hover_to(self.key)
+        super().enterEvent(e)
+
+    def leaveEvent(self, e):
+        self.owner._hover_to(None)
+        super().leaveEvent(e)
+
+    def paintEvent(self, _e):
+        if not self.hasFocus():
+            return
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(QPen(QColor("#F2A24C"), 1.5))
+        p.drawRoundedRect(QRectF(self.rect()).adjusted(1.5, 1.5, -1.5, -1.5), 10, 10)
+        p.end()
+
+
+SEEK_S, WHEEL_SEEK_S = 10, 5  # the Music page's back / ahead buttons; one wheel notch over it (up: ahead, down: back)
+SEEK_SEND_MS = 250            # a burst of notches or taps goes to the player as one move, this long after the last
 
 
 class MusicView(QWidget):
     """The island's Music page (the recording's player): the cover, the track and its artist, its bars while it plays, where in the track
     it is (when the player says), back / play-pause / forward (Windows' own media session, each checked after: media.control), and the
-    player it plays in; the card tinted by the cover. Nothing playing, or no way to read it here: said as such."""
+    player it plays in; the card tinted by the cover. Nothing playing, or no way to read it here: said as such. Since 2026-11-03 the bar is
+    the owner's: a click or a drag moves within the track, the wheel over the page scrubs, back / ahead SEEK_S s beside play (media.seek);
+    each control is on only when the player tells Windows it allows it (`can`)."""
     H = PAGE_H
 
     def __init__(self, notch):
@@ -815,21 +904,31 @@ class MusicView(QWidget):
         v.addLayout(top)
         v.addSpacing(18)  # (where in the track it is, painted)
         row = QHBoxLayout()
-        row.setSpacing(18)
+        row.setSpacing(14)
         row.addStretch(1)
         self.back = IconButton("back", "Previous track", size=30)
         self.back.clicked.connect(lambda: self.n.media_control("previous"))
+        self.rew = IconButton("rewind", f"Back {SEEK_S} seconds", size=26)
+        self.rew.clicked.connect(lambda: self.seek_by(-SEEK_S))
         self.play = IconButton("play", "Play or pause", size=34)
         self.play.clicked.connect(lambda: self.n.media_control("toggle"))
+        self.ff = IconButton("fast_forward", f"Ahead {SEEK_S} seconds", size=26)
+        self.ff.clicked.connect(lambda: self.seek_by(SEEK_S))
         self.fwd = IconButton("forward", "Next track", size=30)
         self.fwd.clicked.connect(lambda: self.n.media_control("next"))
-        for b in (self.back, self.play, self.fwd):
+        for b in (self.back, self.rew, self.play, self.ff, self.fwd):
             row.addWidget(b)
         row.addStretch(1)
         v.addLayout(row)
         self.app = K.label("", 11.5, 600, TEXT_2)
         self.app.setParent(self)
         self.app.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.drag, self.hover, self._wheel = None, False, 0  # the part of the track dragged or scrolled to; the mouse on the bar; wheel left over
+        self.setMouseTracking(True)
+        self._send = QTimer(self)
+        self._send.setSingleShot(True)
+        self._send.setInterval(SEEK_SEND_MS)
+        self._send.timeout.connect(self._send_drag)
 
     def fill(self):
         m = self.n.media
@@ -838,8 +937,12 @@ class MusicView(QWidget):
         self.artist.set(line if m.ok is not None else "Reading what plays…")
         self.cover.set(m.cover if m.now else None)
         on = playing is not None and not m.busy
-        for b in (self.back, self.play, self.fwd):
-            b.setEnabled(on)
+        can = (m.now or {}).get("can") or {}  # what the player allows (Windows' session says it; a reading without it: as before)
+        self.play.setEnabled(on)
+        self.back.setEnabled(on and can.get("previous", True))
+        self.fwd.setEnabled(on and can.get("next", True))
+        for b in (self.rew, self.ff):
+            b.setEnabled(on and m.pos is not None and can.get("seek", True))
         self.play.icon_name = "pause" if playing else "play"
         self.play.update()
         self.app.setText((m.now or {}).get("name") or (m.now or {}).get("app") or "")
@@ -848,6 +951,94 @@ class MusicView(QWidget):
 
     def tick(self):
         self.update()
+
+    # where in the track: the bar is the owner's (a click or a drag on it, the wheel over the page, the ± SEEK_S buttons)
+    BAR_Y = 92
+
+    def bar_rect(self):
+        return QRectF(60, self.BAR_Y - 1.5, self.width() - 129, 3)
+
+    def seekable(self):
+        m = self.n.media
+        return bool(m.now and m.pos and (m.now.get("can") or {}).get("seek", True))
+
+    def _part_at(self, pos, loose=False):
+        """Where on the bar a point is, 0..1; None off it (a band 12 px above and below counts; loose: anywhere across, for a drag on)."""
+        if not self.seekable():
+            return None
+        b = self.bar_rect()
+        if not loose and not (b.top() - 12 <= pos.y() <= b.bottom() + 12 and b.left() - 8 <= pos.x() <= b.right() + 8):
+            return None
+        return max(0.0, min(1.0, (pos.x() - b.left()) / max(1.0, b.width())))
+
+    def seek_by(self, seconds):
+        """A button's or the wheel's step from where the bar shows; a burst of steps goes to the player as one move (_send)."""
+        if not self.seekable():
+            return
+        length = self.n.media.pos[1]
+        part = self.drag if self.drag is not None else self.n.media.part()
+        if length <= 0 or part is None:
+            return
+        self.drag = max(0.0, min(1.0, (part * length + seconds) / length))
+        self._send.start()
+        self.update()
+
+    def _send_drag(self):
+        """The asked position to the player, once its last control has come back (else asked again shortly)."""
+        if self.drag is None:
+            return
+        if not self.n.media.pos:
+            self.drag = None
+            return self.update()
+        if self.n.media.busy:
+            return self._send.start()
+        want, self.drag = self.drag * self.n.media.pos[1], None
+        self.n.media_control({"to": want})
+        self.update()
+
+    def mousePressEvent(self, e):
+        part = self._part_at(e.position()) if e.button() == Qt.MouseButton.LeftButton else None
+        if part is None:
+            return super().mousePressEvent(e)
+        self._send.stop()
+        self.drag = part
+        self.update()
+
+    def mouseMoveEvent(self, e):
+        if self.drag is not None and e.buttons() & Qt.MouseButton.LeftButton:
+            self.drag = self._part_at(e.position(), loose=True)
+            return self.update()
+        over = self._part_at(e.position()) is not None
+        if over != self.hover:
+            self.hover = over
+            self.setCursor(Qt.CursorShape.PointingHandCursor if over else Qt.CursorShape.ArrowCursor)
+            self.update()
+        super().mouseMoveEvent(e)
+
+    def mouseReleaseEvent(self, e):
+        if self.drag is not None and e.button() == Qt.MouseButton.LeftButton:
+            self._send.stop()
+            self._send_drag()
+        super().mouseReleaseEvent(e)
+
+    def leaveEvent(self, e):
+        if self.hover:
+            self.hover = False
+            self.setCursor(Qt.CursorShape.ArrowCursor)
+            self.update()
+        super().leaveEvent(e)
+
+    def wheelEvent(self, e):
+        """The wheel (or a touchpad) over the page scrubs: a notch is WHEEL_SEEK_S seconds, up ahead, down back (a touchpad's small
+        steps add up to notches). With nothing to move within, the wheel is the notch's as before."""
+        if not self.seekable():
+            return e.ignore()
+        self._wheel += e.angleDelta().y()
+        notches = int(self._wheel / 120)
+        if notches:
+            self._wheel -= notches * 120
+            self.seek_by(notches * WHEEL_SEEK_S)
+        e.accept()
 
     def resizeEvent(self, e):
         super().resizeEvent(e)
@@ -874,28 +1065,33 @@ class MusicView(QWidget):
                 bh = 6 + 12 * abs(math.sin(t * 2.7 + i * 1.1))
                 p.drawRoundedRect(QRectF(r.right() - 56 + i * 7, 32 - bh / 2, 4, bh), 1.6, 1.6)
         part = m.part() if m.now else None
-        y = 92
+        y = self.BAR_Y
         if part is not None and m.pos:  # where in the track it is: the time gone, the bar, the time left (only when the player says)
             length = m.pos[1]
+            if self.drag is not None:  # the owner moving it: the bar and the times follow the mouse or the wheel
+                part = self.drag
             p.setFont(font(11, 500))
             p.setPen(QColor(TEXT_2))
             p.drawText(QRectF(16, y - 8, 40, 16), Qt.AlignmentFlag.AlignVCenter, mmss(part * length))
             p.drawText(QRectF(r.right() - 60, y - 8, 44, 16), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight,
                        "-" + mmss(length - part * length))
-            bar = QRectF(60, y - 1.5, r.width() - 128, 3)
+            bar = self.bar_rect()
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(K.alpha("#FFFFFF", 0.18))
             p.drawRoundedRect(bar, 1.5, 1.5)
             p.setBrush(QColor(TEXT))
             p.drawRoundedRect(QRectF(bar.left(), bar.top(), max(3.0, bar.width() * part), bar.height()), 1.5, 1.5)
+            if (self.hover or self.drag is not None) and self.seekable():  # the knob while the mouse is on the bar or moving it
+                p.drawEllipse(QPointF(bar.left() + bar.width() * part, bar.center().y()), 5.0, 5.0)
         p.end()
 
 
 class FocusView(QWidget):
     """The island's Focus page (the recording's timer), the same Pomodoro timer as the Focus widget (island.focus_*, kept in
     data/desktop.json, a break after each): ready, Reset, the minutes picked in their field (the step before and after it faint), Start, and
-    5 / 15 / 25 / 50 min; running or paused, Stop, +5 min, Pause or Go on, the time left big and when it will be done."""
-    H = 126
+    5 / 15 / 25 / 50 min; running or paused, Stop, +5 min, Pause or Go on, the time left big and when it will be done. Under it focus mode's own
+    switch (2026-11-18): the apps it blocks, Choose apps."""
+    H = 168
 
     def __init__(self, notch):
         super().__init__()
@@ -906,7 +1102,7 @@ class FocusView(QWidget):
         v.setSpacing(10)
         row = QHBoxLayout()
         row.setSpacing(10)
-        self.reset = K.Button("↺  Reset", "secondary", height=34, name="Back to a pomodoro ready to start")
+        self.reset = K.Button("Reset", "secondary", icon_name="undo", height=34, name="Back to a pomodoro ready to start")
         self.reset.clicked.connect(self.n.focus_reset)
         self.stop = K.Button("Stop", "secondary", height=34, name="Stop this pomodoro")
         self.stop.clicked.connect(self.n.focus_reset)
@@ -932,6 +1128,18 @@ class FocusView(QWidget):
         self.when = K.label("", 12.5, 500, TEXT_2)
         low.addWidget(self.when)
         v.addLayout(low)
+        mode = QHBoxLayout()  # focus mode (island.block_state): its switch, what it blocks, Choose apps
+        mode.setSpacing(10)
+        self.block = K.Toggle("Focus mode: block the apps chosen")
+        self.block.toggled.connect(self.n.focus_block)
+        mode.addWidget(self.block)
+        mode.addWidget(K.label("Focus mode", 13, 650))
+        self.block_line = K.label("", 12.5, 500, TEXT_2)
+        mode.addWidget(self.block_line, 1)
+        self.choose = K.Button("Choose apps", "secondary", height=30, name="Choose the apps focus mode blocks")
+        self.choose.clicked.connect(lambda: self.n.focus_block_choose())
+        mode.addWidget(self.choose)
+        v.addLayout(mode)
         v.addStretch(1)
 
     def fill(self):
@@ -945,14 +1153,19 @@ class FocusView(QWidget):
         self.more.setVisible(live)
         self.big.setVisible(live)
         self.big.setText(mmss(st["left"]))
-        self.go.setText({"running": "❚❚  Pause", "paused": "▶  Go on"}.get(ph, "Skip the break" if brk else "▶  Start"))
+        self.go.setText({"running": "Pause", "paused": "Go on"}.get(ph, "Skip the break" if brk else "Start"))
+        self.go.icon_name = {"running": "pause", "paused": "play"}.get(ph, "forward" if brk else "play")  # (Lucide's, not typed signs)
         self.go.setAccessibleName(self.go.text())
+        self.go.updateGeometry()
         self.lengths.set_value(str(int((f or {}).get("length") or I.FOCUS_S)))
         self.field.minutes = int(st["total"] // 60) if not live else int(st["left"] // 60)
         self.field.update()
         end = time.time() + st["left"] if ph != "paused" else None
         from .qtisland import h24
         self.when.setText((("Break" if brk else "Done") + f" at {U.clock(end, h24())}") if end else "Paused")
+        b = I.block_state(self.n.island.get("block"))
+        self.block.set_quiet(b["on"])
+        self.block_line.setText(I.block_words(b))
         self.setAccessibleName(f"Focus: {mmss(st['left'])} {('a break' if brk else 'a pomodoro')}, {ph}. {self.when.text()}")
 
     def paintEvent(self, _e):
@@ -962,6 +1175,183 @@ class FocusView(QWidget):
         p.setBrush(QColor("#0E0F11"))
         p.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), 18, 18)
         p.end()
+
+
+class FocusShield(QWidget):
+    """Focus mode's gray over one window of a blocked app (island.blocking): put just over that window in Windows' own order of windows (under
+    whatever is over it), so the app shows grayed and a click lands here, not in it. A click says focus mode is on and offers to stop it; Back
+    to work minimizes the app. Nothing is closed or killed. ponytail: a gray, not a lock: keys still reach the app if it holds the keyboard."""
+
+    def __init__(self, notch):
+        super().__init__(None, Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowDoesNotAcceptFocus)
+        self.n, self.target, self.app = notch, 0, ""
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+        self.setAccessibleName("Focus mode is on")
+        self._top = False
+        out = QVBoxLayout(self)
+        out.setSizeConstraint(QVBoxLayout.SizeConstraint.SetNoConstraint)  # (as small as the window it covers)
+        out.addStretch(1)
+        card = self.card = QFrame()
+        card.setObjectName("focusCard")
+        card.setStyleSheet(f"#focusCard {{ background: {K.CARD}; border: 1px solid {K.EDGE}; border-radius: 16px; }}")
+        card.setFixedWidth(380)
+        v = QVBoxLayout(card)
+        v.setContentsMargins(22, 18, 22, 16)
+        v.setSpacing(8)
+        v.addWidget(K.label("Focus mode is on", 16, 700))
+        self.say = K.label("", 13, 400, TEXT_2, wrap=True)
+        v.addWidget(self.say)
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        row.addStretch(1)
+        back = K.Button("Back to work", "secondary", height=32, name="Minimize this app and go back to work")
+        back.clicked.connect(self.back_to_work)
+        self.stop = K.Button("Stop focus mode", "light", height=32, name="Stop focus mode: every app can be used again")
+        self.stop.clicked.connect(lambda: self.n.focus_block(False))
+        row.addWidget(back)
+        row.addWidget(self.stop)
+        v.addLayout(row)
+        mid = QHBoxLayout()
+        mid.addStretch(1)
+        mid.addWidget(card)
+        mid.addStretch(1)
+        out.addLayout(mid)
+        out.addStretch(1)
+
+    def cover(self, hwnd, name):
+        """Over this window, just above it (whatever is over it stays over this too), its size as seen on screen (DWM's bounds, its shadow out)."""
+        import ctypes
+        from ctypes import wintypes
+        u, d = _win32()
+        if self.app != name or self.target != hwnd:
+            self.say.setText(f"{name} is blocked while you focus.")
+        self.target, self.app = hwnd, name
+        r = wintypes.RECT()
+        if d.DwmGetWindowAttribute(hwnd, 9, ctypes.byref(r), ctypes.sizeof(r)) != 0:  # DWMWA_EXTENDED_FRAME_BOUNDS
+            u.GetWindowRect(hwnd, ctypes.byref(r))
+        me = int(self.winId())  # (its window made, not shown yet)
+        first = not self.isVisible()
+        if first:
+            self.setWindowOpacity(0.0)  # (placed before it is seen: never a flash where Qt would first put it)
+            self.show()
+        top = bool(u.GetWindowLongW(hwnd, -20) & 0x8)  # WS_EX_TOPMOST: a picture-in-picture, a player kept on top
+        above = u.GetWindow(hwnd, 3) or 0  # GW_HWNDPREV: the window just over it
+        flags = 0x0010 | 0x0040  # SWP_NOACTIVATE | SWP_SHOWWINDOW
+        if self._top and not top:  # (it covered a window kept on top before: back among the others first)
+            u.SetWindowPos(me, -2, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010)  # HWND_NOTOPMOST, SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE
+        if top:
+            above = -1  # HWND_TOPMOST: over a window kept on top, on top too
+        elif above == me:
+            flags |= 0x0004  # SWP_NOZORDER: already just over it
+        elif above and u.GetWindowLongW(above, -20) & 0x8:  # (a window kept on top is over it: under that one is the top of the rest)
+            above = 0  # HWND_TOP
+        self._top = top
+        u.SetWindowPos(me, above, r.left, r.top, r.right - r.left, r.bottom - r.top, flags)
+        dpr = self.devicePixelRatioF() or 1.0
+        self.card.setVisible((r.right - r.left) / dpr >= 420 and (r.bottom - r.top) / dpr >= 170)  # (a small window: the gray alone)
+        if first:
+            self.setWindowOpacity(1.0)
+
+    def back_to_work(self):
+        u, _ = _win32()
+        u.ShowWindowAsync(self.target, 6)  # SW_MINIMIZE (async: a hung app can't hang the notch)
+        self.hide()
+
+    def mousePressEvent(self, e):  # a click on the gray: what focus mode means, and how to stop it
+        self.say.setText(f"You can't use {self.app} while focus mode is on. Stop focus mode to use it, or go back to work.")
+        self.stop.setFocus()
+        e.accept()
+
+    def paintEvent(self, _e):
+        p = QPainter(self)
+        p.fillRect(self.rect(), QColor(24, 26, 29, 214))  # (grayed: the app is still there under it, dimmed)
+        p.end()
+
+
+_W32 = []
+
+
+def _win32():
+    """user32 and dwmapi with their handle arguments typed (a 64-bit window handle passed as a plain int overflows)."""
+    if not _W32:
+        import ctypes
+        from ctypes import wintypes
+        u, d = ctypes.WinDLL("user32"), ctypes.WinDLL("dwmapi")
+        u.GetWindow.argtypes, u.GetWindow.restype = [wintypes.HWND, wintypes.UINT], wintypes.HWND
+        u.GetWindowLongW.argtypes, u.GetWindowLongW.restype = [wintypes.HWND, ctypes.c_int], ctypes.c_long
+        u.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+        u.IsIconic.argtypes = [wintypes.HWND]
+        u.ShowWindowAsync.argtypes = [wintypes.HWND, ctypes.c_int]
+        u.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.UINT]
+        d.DwmGetWindowAttribute.argtypes = [wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD]
+        _W32.extend((u, d))
+    return _W32[0], _W32[1]
+
+
+class AppPicker(QDialog):
+    """Focus mode's apps: the ones open now and the ones chosen before, each with its switch, and Add a program… for one that isn't open."""
+
+    def __init__(self, chosen, open_now):
+        super().__init__(None, Qt.WindowType.Dialog | Qt.WindowType.WindowStaysOnTopHint)
+        self.setWindowTitle("Apps focus mode blocks")
+        self.setAccessibleName("Apps focus mode blocks")
+        self.setMinimumWidth(420)
+        self.setStyleSheet(f"QDialog {{ background: {K.CARD}; }}")
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(22, 20, 22, 18)
+        lay.setSpacing(10)
+        lay.addWidget(K.label("Apps focus mode blocks", 15, 700))
+        lay.addWidget(K.label("While focus mode is on, these are grayed over and can't be used until you stop it.", 13, 400, TEXT_2, wrap=True))
+        holder = QWidget()
+        self.rows = QVBoxLayout(holder)
+        self.rows.setContentsMargins(0, 0, 0, 0)
+        self.rows.setSpacing(4)
+        self.rows.addStretch(1)
+        box = QScrollArea()
+        box.setWidget(holder)
+        box.setWidgetResizable(True)
+        box.setFrameShape(QFrame.Shape.NoFrame)
+        box.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        box.setMinimumHeight(220)
+        box.setAccessibleName("The apps: switch on the ones to block")
+        lay.addWidget(box, 1)
+        self.switches = {}
+        keys = {a["key"] for a in chosen}
+        for a in sorted({**{x["key"]: x for x in open_now}, **{x["key"]: x for x in chosen}}.values(), key=lambda x: x["name"].lower()):
+            self._row(a, a["key"] in keys)
+        row = QHBoxLayout()
+        add = K.Button("Add a program…", "secondary", height=32, name="Choose a program that isn't open")
+        add.clicked.connect(self._add)
+        row.addWidget(add)
+        row.addStretch(1)
+        no, yes = K.Button("Cancel", "secondary", height=32), K.Button("Done", "light", height=32)
+        no.clicked.connect(self.reject)
+        yes.clicked.connect(self.accept)
+        row.addWidget(no)
+        row.addWidget(yes)
+        lay.addLayout(row)
+
+    def _row(self, a, on):
+        if a["key"] in self.switches:
+            self.switches[a["key"]][1].setChecked(True)
+            return
+        r = QHBoxLayout()
+        r.addWidget(K.label(a["name"], 13.5, 500), 1)
+        t = K.Toggle(f"Block {a['name']}", on)
+        r.addWidget(t)
+        self.rows.insertLayout(self.rows.count() - 1, r)
+        self.switches[a["key"]] = (a, t)
+
+    def _add(self):
+        from PySide6.QtWidgets import QFileDialog
+        path, _ = QFileDialog.getOpenFileName(self, "A program focus mode blocks", "C:/Program Files", "Programs (*.exe)")
+        a = I.app_of(path.replace("\\", "/").rsplit("/", 1)[-1]) if path else None
+        if a:
+            self._row(a, True)
+
+    def apps(self):
+        return [a for a, t in self.switches.values() if t.isChecked()]
 
 
 class _Minutes(QWidget):

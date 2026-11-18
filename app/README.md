@@ -448,6 +448,39 @@ How it behaves:
 - **Not in the window yet:** the old voice panel's *Take my time* and filming switches (say "listen longer" or "we're filming"), and
   the JEV panel (today's reflex calls are in `GET /api/jev`).
 
+### MOM and Upload meeting
+
+The MOM page keeps your meetings two ways (docs/adr/0032, 0036). Monday never joins a meeting and no bot attends one.
+
+- **Start MOM** records a meeting as it happens (the microphone, what the speakers play, or both) and writes its MOM when you stop it.
+- **Upload meeting** reads a recording you already have, video or sound: MP4, MOV, MKV, WebM, AVI, M4A, MP3, WAV and whatever else
+  FFmpeg opens. Press Upload meeting and choose the file, or drop it anywhere on the page. Monday reads it where it is, on this PC:
+  nothing is recorded, and the file is never copied, changed or deleted.
+- While a recording is read, the page shows its step (reading, looking at what is shown, taking the notes, writing the MOM) and how
+  far that step is. **Cancel** stops it and keeps what was read; **Retry** goes on from there. If Monday closes meanwhile, it goes on
+  by itself at the next start. One recording is read at a time, and it waits while a MOM is being recorded.
+- Every meeting opens the same way:
+  - **Overview:** its summary, date, length, speakers, the file it came from, and what is missing.
+  - **Transcript:** every line with its time and speaker. Search it, correct a line, say who said it. A click on a line's time plays
+    the recording from there, and the line being played is lit.
+  - **Decisions**, **Action items** (tick them, change the owner or the deadline, make them tasks), **Notes**.
+  - **Slides:** the words the recording showed, read on this PC. Shown is kept apart from said.
+  - **Speakers:** voices are "Speaker 1", "Speaker 2"; a name only ever comes from you.
+  - **Final MOM:** nine documents (the MOM, a summary, an executive summary, the transcript, decisions, action items,
+    responsibilities, deadlines, open questions), Detailed or Concise. Edit it by hand, Copy it, Save it as Word, PDF, Markdown or
+    text, or Save to Notes.
+- A part of a recording that couldn't be read is listed with its times and never guessed. **Read those parts again** tries only those.
+- Ask about a meeting in the box under it: "What did Rahul agree to do?", "Show me where the budget was discussed", "Summarize the
+  second half". The answer comes from that meeting's record, with times you can click.
+- In words: "upload a meeting recording", "create tasks from this meeting", "add the decisions to my project notes", "find the meeting
+  where we discussed the mobile app", "compare today's meeting with the previous one", "show me all pending action items from my
+  meetings".
+- A recording's date is only what its file says; when the file doesn't say, the MOM says "Not identified".
+- **Notes written by** (on the page) chooses which models read a meeting's words. When none answers, the decisions, action items and
+  deadlines still come from the transcript's plainest sentences, and the summary says it wasn't written.
+- Playing the recording inside the page needs Qt's media module (PySide6-Addons). Without it the page says so, and the recording
+  opens in your own player.
+
 ### Voice
 
 - **Your own voice is the voice (since 2026-10-13).** Monday speaks with one voice: yours, cloned on this computer from a recording of

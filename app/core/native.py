@@ -36,7 +36,10 @@ EAR_REOPEN_S = 0.4           # a sentence's session ended: the next one opens th
 EAR_BACK_S = 15              # the ear turned itself off on a lasting error: the status poll tries it again no sooner than this (Ear.back)
 VOICE_BEAT_S = 5             # "listening" is said to Core this often (core/app.py EAR_FRESH_S is 12)
 FRAME_MAX = 4_000_000        # one browser frame larger than this is a broken stream, not a picture
-SPEAK_MAX = 200              # characters spoken per reply; the rest stays on screen
+SPEAK_MAX = 200              # characters spoken of a reply that isn't an answer; the rest stays on screen
+ANSWER_MAX = 900             # ...of the answer to something asked out loud, said a sentence at a time (a new request drops the rest); longer, the rest stays on screen
+PIECE_MAX, PIECE_FIRST = 220, 120  # characters a voice is given at once; the first piece short, so the first word comes soon
+READY_MAX = 2                # pieces made ahead of what is playing
 ECHO_SHARE = 0.6             # a sentence heard while Monday talks is its own voice coming back when this share of its words were just said
 LASTING = ("service-not-allowed", "audio-capture", "not-allowed", "language-not-supported", "unavailable")  # the ear can't open until the owner changes something
 EARLY_TICK_S = 0.25          # the words so far go to Core's early execution this often while they change or hold still
@@ -107,33 +110,76 @@ def mic_line(st, ptt=None):
     return words
 
 
+NARRATION = re.compile(r"^(?:i\s+am\s+now\b|i'?m\s+now\b|i\s+am\s+(?:checking|deciding|executing|looking|opening|going\s+to)\b|i'?m\s+(?:checking|deciding|executing|looking|opening|going\s+to)\b|"
+                       r"i'?ll\s+(?:proceed|now|go\s+ahead|start|check|look|take\s+a\s+look|open|try)\b|let\s+me\b|now\s+i\b|checking\b|executing\b|working\s+on\b|one\s+moment\b|just\s+a\s+moment\b|on\s+it\b)", re.I)
+
+
 def speakable(text, limit=SPEAK_MAX):
-    """What is said of a reply: no code blocks or markdown marks, whole sentences up to `limit` characters."""
-    clean = re.sub(r"\s+", " ", re.sub(r"[`*_#>•]", "", re.sub(r"```[\s\S]*?(?:```|$)", " ", str(text or "")))).strip()
-    if len(clean) <= limit:
-        return clean
+    """What is said of a reply: its sentences, without code, tables, addresses, paths, task numbers or markdown marks, and without saying what Monday is about to do (the owner: "it should
+    perform the task without unnecessary narration"), whole sentences up to `limit` characters, and a word that the rest is on screen. Nothing left: nothing is said."""
+    t = re.sub(r"```[\s\S]*?(?:```|$)", " ", str(text or ""))
+    t = re.sub(r"^\s*\|.*\|\s*$", " ", t, flags=re.M)  # a table's rows
+    t = re.sub(r"\bhttps?://\S+|\b[A-Za-z]:\\\S+|\bTASK-\d{4}-\d+:?|\bMOM-\d{4}-\d+:?", " ", t)
+    clean = re.sub(r"\s+", " ", re.sub(r"[`*_#>•]", "", t)).strip()
+    clean = re.sub(r"^Done\. I finished:.*$", "Done.", clean)
+    sentences = [s.strip() for s in re.split(r"(?<=[.!?।])\s+", clean) if s.strip()]  # (split at a stop followed by a space: "3.5" and "12.50" stay whole)
+    kept = [s for s in sentences if not NARRATION.match(s)]
     out = ""
-    for s in re.findall(r"[^.!?]+[.!?]+(?:\s|$)", clean) or [clean]:
-        if len(out + s) > limit:
-            break
-        out += s
-    return (out or clean[:limit]).strip()
+    for s in kept:
+        if len(out) + len(s) + 1 > limit and out:
+            return out + " The rest is on screen."
+        out = f"{out} {s}".strip()
+    return out if len(out) <= limit else out[:limit].rsplit(" ", 1)[0] + "… The rest is on screen."
 
 
-def to_say(m, asked, mode):
-    """A reply Monday should say out loud, or None. Only replies to what was sent from this window (asked: user message id ->
-    {"spoken", "said"}), once each. Assistant mode: every such reply, briefly. The silent modes (pure agent, debug): only the answer to a
-    question asked out loud (meta.answer), never an action seen to work (meta.quiet)."""
+def speech_pieces(text, first=PIECE_FIRST, most=PIECE_MAX):
+    """What is said, as pieces a voice is given one at a time: whole sentences, a long one split at a comma or a space, a very short one joined to the next; the first piece short so
+    the first word comes soon. Nothing is lost or repeated, no word cut."""
+    t = re.sub(r"\s+", " ", str(text or "")).strip()
+    if not t:
+        return []
+    parts = []
+    for s in re.split(r"(?<=[.!?।])\s+", t):  # (a stop followed by a space ends a sentence: "3.5" stays whole)
+        s = s.strip()
+        while len(s) > most:
+            cut = max(s.rfind(", ", 0, most), s.rfind("; ", 0, most))
+            cut = cut + 1 if cut > most // 3 else s.rfind(" ", 0, most)
+            cut = cut if cut > 0 else most
+            parts.append(s[:cut].strip())
+            s = s[cut:].strip()
+        if s:
+            parts.append(s)
+    out = []
+    for s in parts:
+        if out and (len(out[-1]) < 25 or len(s) < 25) and len(out[-1]) + len(s) + 1 <= (first if len(out) == 1 else most):
+            out[-1] += " " + s
+        else:
+            out.append(s)
+    return out
+
+
+def to_say(m, asked, mode, meeting=False):
+    """A reply Monday should say out loud, or None. Only replies to what was sent from this window (asked: user message id -> {"spoken", "said", "held"}), once each. Voice in, voice out
+    (2026-11-07, the owner: "it talks too much"; 14 days of their log: 469 of 724 spoken sentences answered "Which one do you mean?" out loud, room talk let in): something typed is
+    answered on screen in every mode. Assistant mode: a reply to something said, briefly. The silent modes (pure agent, debug): only the answer to a question asked out loud
+    (meta.answer). Never: an action seen to work (meta.quiet); a clarifying question to the open microphone (it stays on screen: that sentence was as likely the room's). While a MOM records
+    (`meeting`) only what was asked by push-to-talk (`held`): the owner asked for it, and nothing else may speak over a meeting."""
     meta = m.get("meta") or {}
     cmd = asked.get(meta.get("reply_to"))
-    if m.get("role") != "monday" or not cmd or cmd.get("said") == m.get("id"):
+    if m.get("role") != "monday" or not cmd or cmd.get("said") == m.get("id") or not cmd.get("spoken"):
+        return None
+    if meeting and not cmd.get("held"):
         return None
     kind, assistant = m.get("kind"), mode == "assistant"
     if kind == "permission":
         text = f"I need your permission: {m.get('text')}" if assistant else None
     elif kind not in ("text", "error", "completion") or (meta.get("quiet") and kind != "error"):
         text = None
-    elif assistant or (meta.get("answer") and cmd.get("spoken")):
+    elif meta.get("question") == "clarify" and not cmd.get("held"):
+        text = None
+    elif meta.get("answer"):
+        text = meta.get("speak") or speakable(m.get("text"), ANSWER_MAX)
+    elif assistant:
         text = meta.get("speak") or speakable(m.get("text"))
     else:
         text = None
@@ -247,9 +293,34 @@ def task_rows(tasks, state, group=ALL_GROUPS, archived=False):
             items.append(t)
     rows = [{"kind": "task", "id": t.get("id"), "title": t.get("title") or "", "group": g,
              "status": str(t.get("status") or "N/A").lower().replace("_", " "), "started": _day(t.get("created_at")),
-             "pinned": bool(m.get("pinned_at")), "at": t.get("created_at") or 0} for t, m, g in _organized(items, state, "task", group, archived)]
+             "pinned": bool(m.get("pinned_at")), "at": t.get("created_at") or 0,
+             "resumable": bool((t.get("recovery") or {}).get("resumable")),  # Core's word on an interrupted task (executor.recovery)
+             "pausable": bool(t.get("pausable"))}  # a running engine task whose session can be kept (DeepSeek Harness, 2026-11-03)
+            for t, m, g in _organized(items, state, "task", group, archived)]
     rows.sort(key=lambda r: (not r["pinned"], -r["at"]))
     return rows
+
+
+TRACE_MARK = {"ok": "✓", "running": "●", "waiting": "…", "failed": "✗", "unverified": "!", "interrupted": "‖", "cancelled": "–", "stopped": "–"}
+
+
+def trace_lines(tr):
+    """GET /api/tasks/{id}/trace -> (title, summary, lines) for the Tasks page's Trace… (docs/adr/0021): only what Core recorded, in order,
+    each row's time since the request, its mark, kind and words; N/A where Core has nothing."""
+    t, s = (tr or {}).get("task") or {}, (tr or {}).get("summary") or {}
+    where, n = s.get("failed_at"), s.get("steps") or 0
+    summary = " · ".join(x for x in (
+        (str(t["status"]).replace("_", " ").capitalize() if t.get("status") else "N/A") + (" (still running)" if s.get("live") else ""),
+        f"{s['duration_ms'] / 1000:.1f} s" if s.get("duration_ms") is not None else "N/A", f"{n} step{'' if n == 1 else 's'}",
+        f"asked you {s['asked']}×" if s.get("asked") else "", f"went wrong at: {where['what']}" if where else "") if x)
+    lines = [f"+{r.get('t_ms', 0) / 1000:7.2f}s  {TRACE_MARK.get(r.get('status'), '·')} {r.get('kind', ''):<10} {r.get('what', '')}"
+             + (f" ({r['ms']} ms)" if r.get("ms") is not None else "") + "".join(f"\n{'':22}{x}" for x in str(r.get("detail") or "").splitlines())
+             for r in (tr or {}).get("timeline") or []]
+    if (tr or {}).get("cut"):
+        lines.append("… the log goes on: this is its first part.")
+    if ((tr or {}).get("recovery") or {}).get("why"):
+        lines.append(f"Recovery: {tr['recovery']['why']}")
+    return f"{t.get('id') or 'Task'} · {t.get('title') or ''}".strip(" ·"), summary, lines or ["Nothing was recorded for this task."]
 
 
 def group_choices(state):
@@ -368,9 +439,10 @@ def speaker(m):
 
 
 def bot_pets():
-    """The faces a bot can have: every pet but the owner's own pal (core/bots.py PET_KINDS, in the notch's order)."""
-    from .notch import PETS
-    return [k for k in PETS if k != "pal"]
+    """The faces a bot can have: every drawn pet but the owner's own pal (core/bots.py PET_KINDS, in the notch's order); the pixel pets
+    (core/pets.py) are the owner's own, not a bot's."""
+    from .notch import PETS, PIXEL
+    return [k for k in PETS if k != "pal" and k not in PIXEL]
 
 
 def roster_match(b, q):
@@ -411,22 +483,40 @@ EXTRA_KEYS = ("TYPESAFE_API_KEY", "GOOGLE_TTS_API_KEY", "CLOUDFLARE_ACCOUNT_ID",
 # name: jev.ENV_KEYS)
 TOOL_STATUS = {"available": "ready", "not_authenticated": "not signed in", "detected_unsupported": "found; Monday can't drive it yet",
                "unavailable": "not ready"}
+# a row's dot: green ready, amber waiting on the owner or on time (a sign-in, a usage limit, a server, an update), red broken, grey the
+# rest: not installed, or found but not Monday's to drive (2026-10-31: amber had meant both "sign in" and "can't drive it")
+TOOL_DOTS = {"available": "ok", "not_authenticated": "wait", "unavailable": "wait", "error": "bad"}
 
 
 def tool_rows(data):
     """GET /api/ai-tools -> [(key, name, kind, status in words, detail)]: every AI tool Monday found, as Core measured it."""
     return [(t.get("key"), t.get("name") or t.get("key") or "", t.get("kind") or "",
-             "not installed" if t.get("installed") is False else TOOL_STATUS.get(t.get("status"), str(t.get("status") or "N/A").replace("_", " ")),
+             "being installed" if t.get("updating") else "not installed" if t.get("installed") is False else
+             TOOL_STATUS.get(t.get("status"), str(t.get("status") or "N/A").replace("_", " ")),
              t.get("detail") or "") for t in (data or {}).get("tools") or []]
 
 
+def tool_dot(t):
+    t = t or {}
+    return "wait" if t.get("updating") else "off" if t.get("installed") is False else TOOL_DOTS.get(t.get("status"), "off")
+
+
+def tool_line(kind, status, t):
+    """A row's first line: what it is and its state. Its sign-in only when that adds something (expired): the status, the detail and
+    the remediation say the rest (2026-10-31: the registry's raw "cli: unknown" beside "ready" read as a fault)."""
+    return " · ".join(w for w in (kind, status, "sign-in expired" if (t or {}).get("auth_status") == "expired" else "") if w)
+
+
 def tool_buttons(t):
-    """What a tool can offer here: {install, login, open, site, how} (Core's own setup facts, agents.SETUP)."""
+    """What a tool can offer here: {install, reinstall, login, open, site, remove, how} (Core's own setup facts, agents.SETUP). One whose
+    own program won't start (auth "broken", 2026-10-31) offers its installer again, as Reinstall, and nothing that would run it."""
     s, installed = (t or {}).get("setup") or {}, bool((t or {}).get("installed"))
-    return {"install": bool(s.get("install")) and not installed, "login": bool(s.get("login")) and installed,
-            "open": installed and (t or {}).get("kind") in OPENABLE, "site": s.get("site") or None,
+    broken = (t or {}).get("auth") == "broken"
+    install = bool(s.get("install")) and (not installed or broken)
+    return {"install": install, "reinstall": install and installed, "login": bool(s.get("login")) and installed and not broken,
+            "open": installed and not broken and (t or {}).get("kind") in OPENABLE, "site": s.get("site") or None,
             "remove": bool((t or {}).get("custom")),  # an engine the owner added (data/engines.json); the program itself stays
-            "how": (s.get("login_how") if installed else s.get("install_how")) or ""}
+            "how": (s.get("install_how") if install or not installed else s.get("login_how")) or ""}
 
 
 def key_choices(data):
@@ -854,35 +944,74 @@ def play_elsewhere(path, control):
     return "No audio player on this computer (afplay, paplay or aplay)."
 
 
-def play(path, control):
-    """Play a WAV file to its end; control() says "stop", "pause" or None while it plays. An error in words, or None.
-    WAV only: Windows' MPEG device failed to load on this PC (MCI 266), the WAV one is always there; every voice gives WAV."""
-    if sys.platform != "win32":
-        return play_elsewhere(path, control)
-    alias = f"monday{uuid.uuid4().hex[:10]}"
-    err, _ = mci(f'open "{path}" type waveaudio alias {alias}')
-    if err:
-        return f"Windows couldn't open the audio (MCI error {err})."
-    try:
-        mci(f"play {alias}")
-        started, t0, paused = False, time.monotonic(), False
-        while True:
-            err, mode = mci(f"status {alias} mode")
-            if err:
-                return f"Windows stopped playing the audio (MCI error {err})."
-            started = started or mode == "playing"
-            if mode not in ("playing", "paused", "seeking") and (started or time.monotonic() - t0 > 2):
-                return None
-            want = control()
-            if want == "stop":
-                mci(f"stop {alias}")
-                return None
-            if (want == "pause") != paused:
-                paused = want == "pause"
-                mci(f"{'pause' if paused else 'resume'} {alias}")
-            time.sleep(0.05)
-    finally:
-        mci(f"close {alias}")
+class WavePlayer:
+    """Windows' waveOut, fed pieces as they are made (2026-11-07; a temporary file and MCI per reply before): one plays straight after the other with no gap, and stop() is waveOutReset:
+    silent at once, whatever was queued. Nothing is written to disk. Its calls are safe from any thread."""
+
+    def __init__(self):
+        self.h, self.fmt, self.queued, self.lock = None, None, [], threading.RLock()
+        self.winmm = ctypes.WinDLL("winmm")
+        self.winmm.waveOutOpen.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint]
+        for fn in ("waveOutPrepareHeader", "waveOutUnprepareHeader", "waveOutWrite"):
+            getattr(self.winmm, fn).argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint]
+        for fn in ("waveOutReset", "waveOutClose", "waveOutPause", "waveOutRestart"):
+            getattr(self.winmm, fn).argtypes = [ctypes.c_void_p]
+
+    def write(self, pcm, rate, channels=1, width=2):
+        """Queue a piece -> None, or why it can't play."""
+        from .wake import _WaveFormat, _WaveHdr
+        with self.lock:
+            fmt = (rate, channels, width)
+            if self.h is None or self.fmt != fmt:
+                self.drain_close()
+                h = ctypes.c_void_p()
+                wf = _WaveFormat(1, channels, rate, rate * channels * width, channels * width, width * 8, 0)
+                rc = self.winmm.waveOutOpen(ctypes.byref(h), 0xFFFFFFFF, ctypes.byref(wf), None, None, 0)
+                if rc:
+                    return f"Windows couldn't open the speakers (waveOut error {rc})."
+                self.h, self.fmt = h, fmt
+            buf = ctypes.create_string_buffer(pcm, len(pcm))
+            hdr = _WaveHdr(ctypes.cast(buf, ctypes.c_void_p), len(pcm), 0, None, 0, 0, None, None)
+            size = ctypes.sizeof(_WaveHdr)
+            rc = self.winmm.waveOutPrepareHeader(self.h, ctypes.byref(hdr), size) or self.winmm.waveOutWrite(self.h, ctypes.byref(hdr), size)
+            if rc:
+                return f"Windows couldn't play the audio (waveOut error {rc})."
+            self.queued.append((hdr, buf))
+            return None
+
+    def pending(self):
+        """Pieces not finished playing; finished ones are let go here."""
+        from .wake import WHDR_DONE, _WaveHdr
+        with self.lock:
+            left = []
+            for hdr, buf in self.queued:
+                if hdr.dwFlags & WHDR_DONE:
+                    self.winmm.waveOutUnprepareHeader(self.h, ctypes.byref(hdr), ctypes.sizeof(_WaveHdr))
+                else:
+                    left.append((hdr, buf))
+            self.queued = left
+            return len(left)
+
+    def stop(self):
+        """Silent now, everything queued dropped."""
+        with self.lock:
+            if self.h is not None:
+                self.winmm.waveOutReset(self.h)
+                self.winmm.waveOutRestart(self.h)  # (a reset device that was paused stays paused)
+                self.pending()
+
+    def pause(self, on):
+        with self.lock:
+            if self.h is not None:
+                (self.winmm.waveOutPause if on else self.winmm.waveOutRestart)(self.h)
+
+    def drain_close(self):
+        with self.lock:
+            if self.h is not None:
+                self.winmm.waveOutReset(self.h)
+                self.pending()
+                self.winmm.waveOutClose(self.h)
+                self.h, self.fmt, self.queued = None, None, []
 
 
 def wav_seconds(path):
@@ -955,73 +1084,162 @@ def windows_voices():
 
 
 class Speaker:
-    """Monday out loud: the voice Monday Core holds (settings.voice), one piece at a time. A server voice (the owner's own, Gemini,
-    Google Cloud) is POST /api/tts's audio; tts_provider "browser" ("this computer's voices") is a Windows voice (System.Speech).
-    A voice that fails is said on screen and nothing speaks in its place (the owner, 2026-10-13: one voice, theirs).
-    ponytail: a reply is said once it is complete, not sentence by sentence as it streams; stream it when time to first audio matters.
-    Pitch isn't applied to Windows voices (SAPI has none outside SSML)."""
+    """Monday out loud: the voice Monday Core holds (settings.voice), a sentence at a time (2026-11-07, docs/adr/0032): one thread asks the voice for the next piece, at most READY_MAX ahead of
+    what plays; another feeds WavePlayer, so pieces join with no gap and the first word comes when the first sentence is ready, not the whole reply. A stop is one number moving
+    (`gen`): what plays goes silent at once, what is queued or being made is dropped when it arrives; nothing stale is ever played, and only one thing ever speaks. A server voice
+    is POST /api/tts's audio; tts_provider "browser" ("this computer's voices") is a Windows voice (System.Speech). A voice that fails is said on screen and nothing speaks in its
+    place (the owner, 2026-10-13: one voice). Pitch isn't applied to Windows voices (SAPI has none outside SSML)."""
 
     def __init__(self, core, on_error, on_state):
         self.core, self.on_error, self.on_state = core, on_error, on_state
-        self.settings, self.jobs, self.want = {}, queue.Queue(), None
-        self.text, self.until = "", 0.0  # what is being said, and until when the microphone may still hear it
-        threading.Thread(target=self._run, daemon=True).start()
+        self.settings, self.jobs, self.ready, self.want = {}, queue.Queue(), queue.Queue(), None
+        self.gen, self.making, self.active, self.marks = 0, False, False, None
+        self.text, self.until, self.stopped_at = "", 0.0, 0.0  # what is being said; until when the microphone may still hear it; when the last stop came
+        self.player = WavePlayer() if sys.platform == "win32" else None
+        threading.Thread(target=self._make, daemon=True, name="speaker-make").start()
+        threading.Thread(target=self._play, daemon=True, name="speaker-play").start()
 
     def enabled(self):
         return self.settings.get("enabled") is not False and bool(self.settings.get("tts_provider"))
 
     def say(self, text, reply_to=None, preview=None, cue=None):
-        """preview: {"provider", "voice_id"}, a voice tried in Settings before it is chosen (no other voice stands in for it). cue(seconds):
-        called on this thread as the piece starts to play, with its length (None when it can't be read): a look's marks, drawn as their
-        part is said."""
-        self.jobs.put((text, reply_to, preview, cue))
+        """preview: {"provider", "voice_id"}, a voice tried in Settings before it is chosen (no other voice stands in for it). cue(seconds): called as it starts to play, with its
+        length: a look's marks, drawn as their part is said (so a cued text goes as one piece)."""
+        pieces = [text] if cue or preview else speech_pieces(text)
+        gen = self.gen
+        self.text = f"{self.text} {text}".strip()[-2000:] if self.active or self.making else text
+        for i, p in enumerate(pieces):
+            self.jobs.put((gen, p, reply_to, preview, cue, i == len(pieces) - 1))
 
     def control(self, op):
-        """VOICE_CONTROL from Core ("stop talking", "pause", "resume") and Esc."""
+        """VOICE_CONTROL from Core ("stop talking", "pause", "resume", the owner talking over it), Esc, and a new request: at once."""
         if op == "stop_speaking":
-            while not self.jobs.empty():
-                self.jobs.get_nowait()
-            self.want = "stop"
-        elif op in ("pause", "resume"):
+            self.gen += 1
+            self.want, self.stopped_at = "stop", time.monotonic()
+            for q in (self.jobs, self.ready):
+                while not q.empty():
+                    try:
+                        q.get_nowait()
+                    except queue.Empty:
+                        break
+            if self.player is not None:
+                self.player.stop()
+        elif op in ("pause", "resume") and (self.active or op == "resume"):
             self.want = "pause" if op == "pause" else None
+            if self.player is not None:
+                self.player.pause(op == "pause")
 
     def talking(self):
         return time.monotonic() < self.until
 
-    def _run(self):
+    def _make(self):
+        """The voice's thread: each piece in turn, none ahead of READY_MAX, none for a request that has moved on."""
         while True:
-            text, reply_to, preview, cue = self.jobs.get()
+            gen, text, reply_to, preview, cue, last = self.jobs.get()
+            if gen != self.gen:
+                continue
+            self.making = True
+            t0 = time.time() * 1000
             try:
-                self._one(text, reply_to, preview, cue)
+                pcm, fmt, err = self._audio_pcm(text, preview)
+            except Exception as e:  # the speaker outlives any one piece
+                pcm, fmt, err = None, None, str(e)
+            self.making = False
+            if gen != self.gen:
+                continue
+            if err:
+                self.on_error(err)
+                self.gen += 1  # (the rest of this reply won't sound right without it)
+                continue
+            while self.ready.qsize() >= READY_MAX and gen == self.gen:
+                time.sleep(0.01)
+            if gen == self.gen:
+                self.ready.put((gen, pcm, fmt, reply_to, cue, last, t0))
+
+    def _play(self):
+        """The player's thread: pieces into WavePlayer, "speaking" from the first to the end of the last."""
+        while True:
+            try:
+                item = self.ready.get(timeout=0.02 if self.active else None)
+            except queue.Empty:
+                item = None
+            try:
+                if item is not None and item[0] == self.gen:
+                    self._start_piece(item)
+                if self.active and not (self.ready.qsize() or self.jobs.qsize() or self.making or self._sounding()):
+                    self._finished()
             except Exception as e:  # the speaker thread outlives any one piece
-                self.until = 0.0
+                self._finished()
                 self.on_error(str(e))
 
-    def _one(self, text, reply_to, preview=None, cue=None):
-        self.want, marks = None, {"tts_start": time.time() * 1000}
+    def _sounding(self):
+        return self.player.pending() > 0 if self.player is not None else False
+
+    def _start_piece(self, item):
+        gen, pcm, (rate, channels, width), reply_to, cue, last, t0 = item
+        if not self.active:
+            self.active, self.until, self.want = True, float("inf"), None
+            if self.player is not None:
+                self.player.pause(False)  # ("pause" said with nothing playing left the device paused: a new answer would never sound)
+            self.marks = {"reply_to": reply_to, "tts_start": t0, "tts_first_audio": time.time() * 1000}
+            self.on_state("speaking")
+        if cue:
+            cue(len(pcm) / float(rate * channels * width))
+        if self.player is None:
+            return self._play_elsewhere(pcm, rate, channels, width)
+        with self.player.lock:  # (a stop moves `gen` first, then takes this lock: a piece either isn't written, or is silenced by that stop)
+            if gen != self.gen:
+                return
+            err = self.player.write(pcm, rate, channels, width)
+        if err:
+            return self.on_error(err)
+        while self.player.pending() >= READY_MAX and gen == self.gen:  # one more may queue behind what plays: no gap between pieces
+            time.sleep(0.01)
+
+    def _finished(self):
+        self.active, self.until = False, time.monotonic() + 1.5  # the room's echo outlasts the audio a little
+        self.on_state("idle")
+        marks, self.marks = self.marks, None
+        if marks and marks.get("reply_to"):
+            reply_to = marks.pop("reply_to")
+            self.core.call("POST", "/api/latency", {"message_id": reply_to, "marks": {**marks, "tts_end": time.time() * 1000}})
+
+    def _play_elsewhere(self, pcm, rate, channels, width):
+        """macOS / Linux: the OS's own player, a file per piece."""
+        import wave
+        fd, path = tempfile.mkstemp(suffix=".wav", prefix="monday-say-")
+        os.close(fd)
+        with wave.open(path, "wb") as w:
+            w.setnchannels(channels), w.setsampwidth(width), w.setframerate(rate), w.writeframes(pcm)
+        try:
+            err = play_elsewhere(path, lambda: self.want)
+            if err:
+                self.on_error(err)
+        finally:
+            drop_file(path)
+
+    def _audio_pcm(self, text, preview=None):
+        """The piece as samples: (pcm, (rate, channels, width), None) or (None, None, why not)."""
+        import io
+        import wave
         path, err = self._audio(text, preview)
         if err:
-            self.on_error(err)
-            return
-        self.text, self.until = text, float("inf")
-        self.on_state("speaking")
-        if cue:
-            cue(wav_seconds(path))
-        marks["tts_first_audio"] = time.time() * 1000
+            return None, None, err
         try:
-            err = play(path, lambda: self.want)
+            if isinstance(path, bytes):
+                w = wave.open(io.BytesIO(path), "rb")
+            else:
+                w = wave.open(path, "rb")
+            with w:
+                return w.readframes(w.getnframes()), (w.getframerate(), w.getnchannels(), w.getsampwidth()), None
+        except (OSError, EOFError, wave.Error) as e:
+            return None, None, f"the voice's audio couldn't be read ({e})."
         finally:
-            self.until = time.monotonic() + 1.5  # the room's echo outlasts the audio a little
-            drop_file(path)
-            self.on_state("idle")
-        marks["tts_end"] = time.time() * 1000
-        if err:
-            self.on_error(err)
-        if reply_to:
-            self.core.call("POST", "/api/latency", {"message_id": reply_to, "marks": marks})
+            if not isinstance(path, bytes):
+                drop_file(path)
 
     def _audio(self, text, preview=None):
-        """The piece as an audio file: (path, None) or (None, why not)."""
+        """The piece as an audio file's path, or its bytes: (audio, None) or (None, why not)."""
         s = self.settings
         if ((preview or {}).get("provider") or s.get("tts_provider")) == "browser" and sys.platform != "win32":
             return os_voice(text, float(s.get("speed") or 1))
@@ -1056,10 +1274,7 @@ class Speaker:
             return None, why if isinstance(why, str) else f"HTTP {r.status_code}"
         if "wav" not in r.headers.get("content-type", "") and r.content[:4] != b"RIFF":
             return None, f"the voice sent {r.headers.get('content-type') or 'audio'} and this window plays WAV only."
-        fd, path = tempfile.mkstemp(suffix=".wav", prefix="monday-say-")
-        with os.fdopen(fd, "wb") as f:
-            f.write(r.content)
-        return path, None
+        return r.content, None
 
 
 if __name__ == "__main__":
@@ -1077,6 +1292,18 @@ if __name__ == "__main__":
         stream = [b"--frame\r\nContent-Type: image/jpeg\r\n\r\n" + jpg1[:4], jpg1[4:] + b"\r\n--frame\r\n\r\n" + jpg2]
         assert list(mjpeg_frames(stream)) == [jpg1, jpg2], "frames split across chunks are put together"
         assert list(mjpeg_frames([b"x" * 50], limit=10)) == []
+        _tr = {"task": {"id": "T7", "title": "Open Notepad", "status": "INTERRUPTED"}, "summary": {"duration_ms": 2500, "steps": 2, "asked": 1,
+               "failed_at": {"what": "Step 2/2: Type hi"}}, "recovery": {"why": "Step 2 may or may not have happened."},
+               "timeline": [{"t_ms": 0, "status": "ok", "kind": "request", "what": "Request from desktop", "detail": "open notepad"},
+                            {"t_ms": 1200, "status": "interrupted", "kind": "step", "what": "Step 2/2: Type hi", "ms": None}]}
+        _title, _sum, _lines = trace_lines(_tr)
+        assert _title == "T7 · Open Notepad" and _sum == "Interrupted · 2.5 s · 2 steps · asked you 1× · went wrong at: Step 2/2: Type hi", _sum
+        assert trace_lines({"timeline": [{"t_ms": 0, "status": "failed", "kind": "step", "what": "x", "detail": "one\ntwo"}]})[2] == \
+            ["+   0.00s  ✗ step       x\n                      one\n                      two"], "every line of a detail is indented"
+        assert _lines[0].startswith("+   0.00s  ✓ request") and "open notepad" in _lines[0] and "‖ step" in _lines[1] and \
+            _lines[-1] == "Recovery: Step 2 may or may not have happened.", _lines
+        assert trace_lines({})[2] == ["Nothing was recorded for this task."] and trace_lines({})[1].startswith("N/A · N/A"), "nothing made up"
+        assert task_rows([{"id": "T7", "status": "INTERRUPTED", "recovery": {"resumable": True}}], {})[0]["resumable"] is True
         assert perm_question({"title": "Hermes wants to run a command."}) == "Allow Hermes to run a command?"
         assert perm_question({"title": "Delete the folder?"}) == "Delete the folder?"
         assert mic_line({"stage": "speech"}).startswith("Mic: speech detected") and mic_line(None).endswith("isn't answering)")
@@ -1084,14 +1311,40 @@ if __name__ == "__main__":
         from .stt import STAGES
         assert set(STAGE_WORDS) == set(STAGES), "every stage core/stt.py can report has words here"
         assert picture_point(200, 100, 100, 100, 100, 50) == (0.5, 0.5) and picture_point(200, 100, 100, 100, 10, 50) is None, "the letterbox"
-        assert speakable("**Done.** ```code``` ok") == "Done. ok" and speakable("One. Two. Three.", 10) == "One. Two."
-        asked = {5: {"spoken": True, "said": None}, 6: {"spoken": False, "said": None}}
+        assert speakable("**Done.** ```code``` ok") == "Done. ok" and speakable("One. Two. Three.", 10) == "One. Two. The rest is on screen."
+        assert speakable("I am now checking the application. I'm deciding what to do. It's open.") == "It's open.", "what it is about to do isn't said"
+        assert speakable("Let me look. One moment.") == "" and speakable("Done. I finished: Open WhatsApp and send hii.") == "Done."
+        assert speakable("See https://x.io/a and TASK-2026-0531: it passed. C:\\a\\b.py too.") == "See and it passed. too.", speakable("See https://x.io/a and TASK-2026-0531: it passed. C:\\a\\b.py too.")
+        assert speakable("| a | b |\n|---|---|\n| 1 | 2 |\nTwo rows.") == "Two rows.", "a table stays on screen"
+        assert speakable("Version 3.5 is out. The total is 12.50 today.") == "Version 3.5 is out. The total is 12.50 today.", "a decimal point isn't the end of a sentence"
+        assert speech_pieces("Version 3.5 is out today. It costs 12.50 now.") and "3.5" in " ".join(speech_pieces("Version 3.5 is out today. It costs 12.50 now.")), "pieces keep a number whole"
+        ps = speech_pieces("Hi. This is a sentence that goes on for a while, with a comma in it. Short. " + "word " * 80)
+        assert all(len(p) <= PIECE_MAX for p in ps) and " ".join(ps).split() == ("Hi. This is a sentence that goes on for a while, with a comma in it. Short. " + "word " * 80).split(), ps
+        assert speech_pieces("") == [] and speech_pieces("Done.") == ["Done."] and len(ps[0]) <= PIECE_FIRST + 60, ps[0]
+        assert speech_pieces("आज की बैठक हुई। कल फिर मिलेंगे।") == ["आज की बैठक हुई। कल फिर मिलेंगे।"] or len(speech_pieces("आज की बैठक हुई। कल फिर मिलेंगे।")) == 2, "a Hindi full stop ends a sentence"
+        asked = {5: {"spoken": True, "said": None}, 6: {"spoken": False, "said": None}, 7: {"spoken": True, "held": True, "said": None}}
         ans = {"id": 9, "role": "monday", "kind": "text", "text": "It's 3 pm.", "meta": {"reply_to": 5, "answer": True}}
         assert to_say(ans, asked, "pure_agent") == "It's 3 pm." and to_say(ans, asked, "pure_agent") is None, "said once"
         typed = {"id": 10, "role": "monday", "kind": "text", "text": "It's 3 pm.", "meta": {"reply_to": 6, "answer": True}}
-        assert to_say(typed, asked, "pure_agent") is None and to_say(typed, asked, "assistant") == "It's 3 pm.", "silent: only spoken questions"
+        assert to_say(typed, asked, "pure_agent") is None and to_say(typed, asked, "assistant") is None, "typed is answered on screen, in every mode: voice in, voice out"
+        clar = {"id": 20, "role": "monday", "kind": "text", "text": "Which one?", "meta": {"reply_to": 5, "question": "clarify", "speak": "Which one do you mean?"}}
+        assert to_say(clar, asked, "assistant") is None, "the open microphone's clarifying question stays on screen: that sentence was as likely the room's"
+        assert to_say({**clar, "meta": {**clar["meta"], "reply_to": 7}}, asked, "assistant") == "Which one do you mean?", "push-to-talk was said to Monday: it may ask out loud"
+        spoken_reply = {"id": 21, "role": "monday", "kind": "text", "text": "It's done.", "meta": {"reply_to": 5}}
+        assert to_say(spoken_reply, asked, "assistant") == "It's done." and to_say({**spoken_reply, "id": 22}, asked, "pure_agent") is None, "assistant says replies; pure agent stays quiet"
+        asked[5]["said"] = None
+        assert to_say({**ans, "id": 23}, asked, "assistant", meeting=True) is None, "a MOM recording: silent"
+        assert to_say({**ans, "id": 24, "meta": {"reply_to": 7, "answer": True}}, asked, "pure_agent", meeting=True) == "It's 3 pm.", "...but for what was asked by push-to-talk"
+        asked[5]["said"] = None
         quiet = {"id": 11, "role": "monday", "kind": "completion", "text": "Opened.", "meta": {"reply_to": 5, "quiet": True, "speak": "x"}}
         assert to_say(quiet, asked, "assistant") is None, "an action seen to work isn't narrated"
+        if sys.platform == "win32":  # the player: gapless, and a stop is silent at once (a silent buffer, so nothing is heard)
+            pl = WavePlayer()
+            assert pl.write(b"\x00\x00" * 24000, 24000) is None and pl.write(b"\x00\x00" * 24000, 24000) is None and pl.pending() == 2
+            t = time.monotonic()
+            pl.stop()
+            assert pl.pending() == 0 and time.monotonic() - t < 0.2, "a stop is at once"
+            pl.drain_close()
         assert to_say({**ans, "id": 12, "meta": {"reply_to": 99, "answer": True}}, asked, "assistant") is None, "another window's command"
         assert to_say({"id": 13, "role": "monday", "kind": "permission", "text": "Run it?", "meta": {"reply_to": 5}}, asked, "assistant") \
             == "I need your permission: Run it?"
@@ -1244,6 +1497,16 @@ if __name__ == "__main__":
             (True, True, False, "Type /login there."), "an installed agent: sign in and open, nothing to install"
         assert (tb["droid"]["install"], tb["droid"]["login"], tb["droid"]["open"]) == (True, False, False), "not installed: only Install"
         assert tb["kiro"]["open"] and not tb["kiro"]["login"] and not any(tb["chatgpt"][k] for k in ("install", "login", "open", "site"))
+        # 2026-10-31: installed but won't start -> Reinstall, nothing that runs it; npm installing it now -> said, nothing offered
+        broke = {"key": "kilo", "kind": "coding agent", "status": "error", "installed": True, "auth": "broken",
+                 "setup": {"install": "npm install -g @kilocode/cli", "login": None, "site": "https://kilocode.ai"}}
+        bb = tool_buttons(broke)
+        assert (bb["install"], bb["reinstall"], bb["login"], bb["open"], tool_dot(broke)) == (True, True, False, False, "bad"), bb
+        busy = {"key": "kilo", "kind": "coding agent", "status": "unavailable", "installed": False, "updating": True, "setup": {"install": None}}
+        assert tool_rows({"tools": [busy]})[0][3] == "being installed" and tool_dot(busy) == "wait" and not tool_buttons(busy)["install"]
+        assert [tool_dot(t) for t in SAMPLE["/api/ai-tools"]["tools"]] == ["wait", "off", "ok", "off"], "found but not Monday's: grey, not amber"
+        assert tool_line("coding agent", "ready", {"auth_status": "unknown", "context": "cli"}) == "coding agent · ready", "no raw registry words"
+        assert tool_line("coding agent", "ready", {"auth_status": "expired"}) == "coding agent · ready · sign-in expired"
         assert key_choices(SAMPLE["/api/ai-tools"]) == [("ANTHROPIC_API_KEY", "ANTHROPIC_API_KEY"), ("TYPESAFE_API_KEY", "TYPESAFE_API_KEY (set)"),
                                                         ("GOOGLE_TTS_API_KEY", "GOOGLE_TTS_API_KEY"), ("CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_ACCOUNT_ID"),
                                                         ("CLOUDFLARE_API_TOKEN", "CLOUDFLARE_API_TOKEN"), ("FISH_AUDIO_API_KEY", "FISH_AUDIO_API_KEY")]

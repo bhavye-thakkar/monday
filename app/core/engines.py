@@ -5,7 +5,8 @@ stdio, what Hermes and OpenClaw's `openclaw acp` speak) becomes a worker Monday 
 
 The shape is MausBot's, so an entry written for it works here. Per entry: `driver` customAcp (or acp); `config.cli` the command line;
 optional `config.coding` (false: it is given no code work and needs no project), `config.mcp` (true: it gets Monday's desktop-control MCP
-server, as Hermes does). Discovery (core/agents.py) says whether the command is really here; the worker (core/workers.py AcpEngine) drives
+server, as Hermes does), `config.cwd` (the folder it always works in, whatever the task's) and `config.env` (plain variables for it, never
+a key). Discovery (core/agents.py) says whether the command is really here; the worker (core/workers.py AcpEngine) drives
 it exactly as Hermes; "ask OpenClaw to …", "OpenClaw, …" and "… with OpenClaw" address it by its name (address()). Nothing here signs in
 for an engine or bypasses its approvals: ACP's session/request_permission reaches the owner as it does for Hermes.
 Self-check: python -m core.engines
@@ -20,6 +21,10 @@ from . import agents, router
 
 FILE = "engines.json"
 DRIVERS = ("customacp", "acp")
+# config.cwd / config.env (2026-10-31, DeepSeek Harness: its Windows sandbox rewrites its workspace's ACLs for good, so it works in a folder
+# of its own, never a project or Monday's scratch; its home and switches are variables): plain settings only, never a key
+ENV_NAME = re.compile(r"^[A-Z_][A-Z0-9_]*$")
+SECRET_NAME = re.compile(r"KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL", re.I)
 BUILTIN = {"openclaw": ("OpenClaw", "openclaw acp")}  # engines whose ACP command Monday knows: listed when installed, no entry needed
 
 
@@ -62,18 +67,26 @@ def load(data_dir, builtin=True):
         if not cli:
             errors.append(f"{key}: config.cli is missing")
             continue
+        env = cfg.get("env") if isinstance(cfg.get("env"), dict) else {}
+        bad = [n for n in env if not ENV_NAME.match(str(n)) or SECRET_NAME.search(str(n))]
+        if bad:  # (a key belongs in Monday's .env or the vault, never in this plain file)
+            errors.append(f"{key}: config.env can't hold {', '.join(map(str, bad))} (names A-Z0-9_, and no secrets here)")
+            continue
         out[k] = {"key": k, "name": str(ent.get("displayName") or key).strip()[:40], "cli": cli, "argv": argv_of(cli),
-                  "coding": cfg.get("coding", True) is not False, "mcp": bool(cfg.get("mcp")), "source": p.name}
+                  "coding": cfg.get("coding", True) is not False, "mcp": bool(cfg.get("mcp")), "source": p.name,
+                  "think": bool(cfg.get("think")),  # a planning turn of its own before the work (workers.AcpEngine, docs/adr/0029)
+                  "cwd": str(cfg["cwd"]) if cfg.get("cwd") else None, "env": {str(n): str(v) for n, v in env.items()}}
     if builtin:
         for k, (name, cli) in BUILTIN.items():
             if k not in out:
                 argv = argv_of(cli)
                 if argv:
-                    out[k] = {"key": k, "name": name, "cli": cli, "argv": argv, "coding": True, "mcp": False, "source": "built in"}
+                    out[k] = {"key": k, "name": name, "cli": cli, "argv": argv, "coding": True, "mcp": False, "source": "built in",
+                              "cwd": None, "env": {}, "think": False}
     return out, errors
 
 
-def save(data_dir, key, name, cli, coding=True, mcp=False):
+def save(data_dir, key, name, cli, coding=True, mcp=False, cwd=None, env=None):
     """Add or replace one entry in data/engines.json (MausBot's shape; other entries untouched). -> the key."""
     k = re.sub(r"[^a-z0-9_]+", "_", str(key or name).lower()).strip("_")
     if not k or k in router.AGENT_NAMES and k not in (load(data_dir)[0]):
@@ -87,8 +100,17 @@ def save(data_dir, key, name, cli, coding=True, mcp=False):
             raw = json.loads(p.read_text(encoding="utf-8")) or {}
         except ValueError:
             raw = {}
+    # a re-save that doesn't name them (the window's Add engine has no folder or variables) keeps the engine's own: dropping them sent
+    # DeepSeek Harness back to Monday's scratch folder (its sandbox rewrites a folder's ACLs) and out of read-only (2026-11-01 audit)
+    old = (raw.get(k) or {}).get("config") or {}
+    cwd = old.get("cwd") if cwd is None else cwd
+    env = old.get("env") if env is None else env
+    if any(not ENV_NAME.match(str(n)) or SECRET_NAME.search(str(n)) for n in (env or {})):
+        raise ValueError("An engine's variables are plain settings (names A-Z0-9_): a key goes in Monday's .env, never here.")
+    keep = {n: v for n, v in old.items() if n not in ("cli", "coding", "mcp", "cwd", "env")}  # (think, and anything else written by hand: a re-save that doesn't name it keeps it)
     raw[k] = {"driver": "customAcp", "displayName": str(name or key).strip()[:40] or k,
-              "config": {"cli": str(cli).strip(), **({"coding": False} if not coding else {}), **({"mcp": True} if mcp else {})}}
+              "config": {**keep, "cli": str(cli).strip(), **({"coding": False} if not coding else {}), **({"mcp": True} if mcp else {}),
+                         **({"cwd": str(cwd)} if cwd else {}), **({"env": dict(env)} if env else {})}}
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(json.dumps(raw, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     return k
@@ -148,6 +170,30 @@ if __name__ == "__main__":  # python -m core.engines
         save(d, "my_bot", "My Bot", "python -c pass", coding=True, mcp=True)
         eng, _ = load(d, builtin=False)
         assert eng["my_bot"]["mcp"] and eng["my_bot"]["coding"] and json.loads(path_for(d).read_text())["my_bot"]["driver"] == "customAcp"
+        assert eng["my_bot"]["cwd"] is None and eng["my_bot"]["env"] == {}, "no folder or variables of its own unless it says"
+        save(d, "own", "Own Place", "python -c pass", coding=False, cwd=d, env={"DSH_HOME": d, "DSH_PERMISSION_MODE": "read-only"})
+        eng, _ = load(d, builtin=False)
+        assert eng["own"]["cwd"] == d and eng["own"]["env"] == {"DSH_HOME": d, "DSH_PERMISSION_MODE": "read-only"} and not eng["own"]["coding"]
+        save(d, "own", "Own Place", "python -c pass", coding=False)  # the window's re-save: no folder or variables in it
+        eng, _ = load(d, builtin=False)
+        assert eng["own"]["cwd"] == d and eng["own"]["env"]["DSH_PERMISSION_MODE"] == "read-only", "a re-save keeps its folder and variables"
+        raw = json.loads(path_for(d).read_text())
+        raw["own"]["config"]["think"] = True
+        path_for(d).write_text(json.dumps(raw), encoding="utf-8")
+        save(d, "own", "Own Place", "python -c pass", coding=False)
+        assert load(d, builtin=False)[0]["own"]["think"], "a re-save keeps its planning turn (think)"
+        try:
+            save(d, "leaky", "Leaky", "python -c pass", env={"DEEPSEEK_API_KEY": "sk-x"})
+            raise AssertionError("a key never goes into engines.json")
+        except ValueError:
+            pass
+        raw = json.loads(path_for(d).read_text())
+        raw["hand"] = {"driver": "customAcp", "config": {"cli": "python -c pass", "env": {"MY_TOKEN": "x"}}}
+        path_for(d).write_text(json.dumps(raw), encoding="utf-8")
+        eng, errs = load(d, builtin=False)
+        assert "hand" not in eng and any("MY_TOKEN" in e for e in errs), "one written by hand with a secret is refused, said"
+        remove(d, "hand")
+        remove(d, "own")
         remove(d, "my_bot")
         assert "my_bot" not in load(d, builtin=False)[0]
         try:

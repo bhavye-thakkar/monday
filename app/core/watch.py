@@ -211,10 +211,12 @@ def _edited(s, path, minus, plus):
 
 def _plan_set(s, items, done_states=("completed", "done")):
     s["plan"] = [[str(it.get("content") or it.get("step") or ""), str(it.get("status") or "pending")] for it in items or [] if isinstance(it, dict)]
+    s["plan_at"] = s["last"]
 
 
 def _plan_advance(s):
     """The desktop app's update_plan {"advance": true}: the step in progress is done, the next pending one starts."""
+    s["plan_at"] = s["last"]
     for it in s["plan"]:
         if it[1] == "in_progress":
             it[1] = "completed"
@@ -227,6 +229,7 @@ def _plan_advance(s):
 
 def _plan_mark(s, done, start):
     """The desktop app's update_plan {"done": [2, 3], "start": 4}: those steps (1-based) done, that one started."""
+    s["plan_at"] = s["last"]
     for n in [*(done or []), start]:
         if isinstance(n, int) and 0 < n <= len(s["plan"]):
             s["plan"][n - 1][1] = "in_progress" if n == start else "completed"
@@ -589,6 +592,8 @@ def kilo(records, s=None):
                 _edited(s, path, minus, plus)
             elif name == "readFile":
                 _step(s, "READ", Path(path or "?").name, ts, path=path)
+            elif name == "updateTodoList":
+                _plan_set(s, t.get("todos"))
             elif name in KILO_SEARCHES:
                 _step(s, "SEARCH", t.get("regex") or t.get("query") or path or "", ts)
         elif ask and kind == "command" and text.strip():
@@ -784,6 +789,15 @@ def plan_line(s):
     done = sum(st in ("completed", "done") for _, st in s["plan"])
     now = next((c for c, st in s["plan"] if st == "in_progress"), None) or next((c for c, st in s["plan"] if st == "pending"), None)
     return f"{min(done + 1, len(s['plan']))}/{len(s['plan'])} · {now}" if now else f"{done}/{len(s['plan'])} done"
+
+
+def plan_rows(s):
+    """The to-do the notch's agent view lists, as the agent last wrote it: [{"label", "status"}] with its own words for a status
+    (chat.plan_lines reads them and Run.plan's). [] when the list is older than the request on now: an earlier request's list isn't what it
+    is doing, and the view says N/A until it writes or moves one."""
+    if s.get("started") and (s.get("plan_at") or 0) < s["started"]:
+        return []
+    return [{"label": c, "status": st} for c, st in s["plan"] if c]
 
 
 def summary(path, cache, agent="Claude Code"):
@@ -1132,8 +1146,66 @@ def scan(cache=None, now=None):
     return sorted(out, key=lambda x: -x["mtime"])
 
 
-CHAT_TURNS = 8  # a session's chat in the notch: its last turns
-NOTE_MARK = "A message from the user, typed in Monday's notch:"  # the owner's words Monday's hooks hand a session (Monday.take_notes)
+CHAT_TURNS = 16  # a session's chat in the notch: its last turns (its thinking is a turn between them since 2026-11-04, its steps since 2026-11-19)
+STEP_VERB = {"run": "Ran", "edit": "Edited", "read": "Read", "search": "Searched for", "web": "Looked up", "agent": "Asked a helper:", "tool": "Used"}
+
+
+def tool_step(name, i):
+    """One of Claude Code's tool calls as a step of its chat -> (kind, what), or None for one that isn't work to show (its to-do, a skill)."""
+    i = i if isinstance(i, dict) else {}
+    if name in ("Bash", "PowerShell"):
+        cmd = str(i.get("command") or "")
+        return "run", i.get("description") or (cmd.splitlines()[0] if cmd else "a command")
+    if name in ("Edit", "MultiEdit", "Write", "NotebookEdit"):
+        return "edit", Path(str(i.get("file_path") or i.get("notebook_path") or "")).name or "a file"
+    if name == "Read":
+        return "read", Path(str(i.get("file_path") or "")).name or "a file"
+    if name in ("Grep", "Glob"):
+        return "search", i.get("pattern") or ""
+    if name in ("WebFetch", "WebSearch"):
+        return "web", i.get("url") or i.get("query") or ""
+    if name in ("Agent", "Task"):
+        return "agent", i.get("description") or i.get("subagent_type") or "a helper"
+    if name in ("TodoWrite", "Skill", "ToolSearch") or name.endswith("update_plan"):
+        return None
+    return "tool", name.split("__")[-1].replace("_", " ")
+
+
+def codex_step(code):
+    """One of Codex's calls (a patch, a shell command) as a step -> (kind, what)."""
+    if isinstance(code, dict) and isinstance(code.get("command"), list):  # (local_shell_call's action)
+        return "run", " ".join(map(str, code["command"]))[:160]
+    if isinstance(code, str) and code.lstrip().startswith("{"):  # (a function call's JSON arguments: {"cmd": …} or {"command": ["bash", "-lc", …]})
+        try:
+            code = json.loads(code)
+        except ValueError:
+            pass
+    if isinstance(code, dict) and (code.get("cmd") or code.get("command")):
+        c = code.get("cmd") or code.get("command")
+        c = c[-1] if isinstance(c, list) and c else c
+        return "run", str(c).strip().splitlines()[0][:160] if str(c).strip() else "a command"
+    code = code if isinstance(code, str) else json.dumps(code)
+    if "*** Begin Patch" in code:
+        return "edit", ", ".join(Path(f).name for f in _PATCH_FILE.findall(code)) or "a patch"
+    m = _CMD.search(code)
+    cmd = (m.group(2).encode().decode("unicode_escape", "ignore") if m else code).strip()
+    return "run", cmd.splitlines()[0] if cmd else "a command"
+
+
+def steps_head(items):
+    """A run of steps in one line, as the Claude app heads them: "Ran 3 commands, edited app.py, read 2 files"."""
+    n = lambda k: sum(1 for x, _ in items if x == k)  # noqa: E731
+    files = list(dict.fromkeys(w for k, w in items if k == "edit"))
+    parts = [f"ran {n('run')} command{'s' if n('run') != 1 else ''}" if n("run") else "",
+             f"edited {', '.join(files[:2])}{f' and {len(files) - 2} more' if len(files) > 2 else ''}" if files else "",
+             (f"read {next(w for k, w in items if k == 'read')}" if n("read") == 1 else f"read {n('read')} files") if n("read") else "",
+             f"searched {n('search')} time{'s' if n('search') != 1 else ''}" if n("search") else "",
+             f"looked up {n('web')} page{'s' if n('web') != 1 else ''}" if n("web") else "",
+             f"asked {n('agent')} helper{'s' if n('agent') != 1 else ''}" if n("agent") else "",
+             f"used {n('tool')} tool{'s' if n('tool') != 1 else ''}" if n("tool") else ""]
+    head = ", ".join(x for x in parts if x)
+    return head[:1].upper() + head[1:]
+NOTE_MARK ="A message from the user, typed in Monday's notch:"  # the owner's words Monday's hooks hand a session (Monday.take_notes)
 NOTE_MARKS = (NOTE_MARK, "A message from the user, typed in Monday's notch while you worked:")  # (and as it read until 2026-10-22)
 
 
@@ -1153,9 +1225,18 @@ def _note_in(r):
 
 
 def chat_turns(path, agent, n=CHAT_TURNS):
-    """A watched session's chat for the notch (the owner, 2026-10-17: "if the Claude is working, show the Claude chat there"): its last
-    n turns, oldest first, [{"who": "you" | agent, "text"}]: the owner's words and the agent's own, from its log's tail (not its tools)."""
-    out = []
+    """chat_view's turns alone: the words, without its steps."""
+    return chat_view(path, agent, n, steps=False)["turns"]
+
+
+def chat_view(path, agent, n=CHAT_TURNS, steps=True):
+    """A watched session's chat for the notch (the owner, 2026-10-17: "if the Claude is working, show the Claude chat there"): {"turns": its
+    last n turns, oldest first, [{"who": "you" | agent | "thinking", "text"}]: the owner's words, the agent's own and, in their place, its
+    thinking where its log keeps the words (the owner, 2026-11-03: "what are they thinking?"), from its log's tail (not its tools);
+    "thinking": "shown"; "hidden" (the log has thinking with no words to read: Codex's encrypted reasoning, a signed block with none); None
+    (no thinking in the log: it is off, or this agent's log doesn't carry it, as Gemini CLI's here)}. A log gets a whole block at a time,
+    so these words come as its log gets them, never word by word."""
+    out, seen = [], set()
 
     def add(who, text):
         text = (text or "").strip()
@@ -1164,6 +1245,17 @@ def chat_turns(path, agent, n=CHAT_TURNS):
                 out[-1]["text"] += "\n" + text
             else:
                 out.append({"who": who, "text": text})
+
+    def thought(text):
+        seen.add("shown" if str(text or "").strip() else "hidden")
+        add("thinking", text)
+
+    def step(got):  # a tool call: one run of steps between its words, opened and closed in the notch
+        if not got or not steps:
+            return
+        if not (out and out[-1]["who"] == "steps"):
+            out.append({"who": "steps", "items": []})
+        out[-1]["items"].append((got[0], " ".join(str(got[1] or "").split())[:160]))
     for r in read_new(path, None)[0]:
         if isinstance(r, list) and agent == "Kilo Code":  # its task: the first words and "user_feedback" are the owner's
             for i, m in enumerate(x for x in r if isinstance(x, dict) and x.get("type") == "say"):
@@ -1172,12 +1264,16 @@ def chat_turns(path, agent, n=CHAT_TURNS):
                     add("you", m.get("text"))
                 elif kind in ("text", "completion_result"):
                     add(agent, m.get("text"))
+                elif kind == "reasoning":
+                    thought(m.get("text"))
             continue
         if isinstance(r, dict) and agent == "Kiro":  # one request: the owner's prompt, then its words
             add("you", str(((r.get("input") or {}).get("data") or {}).get("userPrompt") or "") if isinstance((r.get("input") or {}).get("data"), dict) else "")
             for a in r.get("actions") or []:
                 if isinstance(a, dict) and a.get("actionType") == "say" and isinstance(a.get("output"), dict):
                     add(agent, a["output"].get("message"))
+                elif isinstance(a, dict) and a.get("actionType") == "reasoning" and isinstance(a.get("output"), dict):
+                    thought(a["output"].get("message"))
             continue
         if not isinstance(r, dict):
             continue
@@ -1188,12 +1284,26 @@ def chat_turns(path, agent, n=CHAT_TURNS):
         elif agent == "Claude Code" and r.get("type") == "user" and not (r.get("isMeta") or r.get("isCompactSummary")):
             add("you", _owner_text(msg.get("content")))
         elif agent == "Claude Code" and r.get("type") == "assistant" and isinstance(msg.get("content"), list):
-            add(agent, " ".join(b.get("text") or "" for b in msg["content"] if isinstance(b, dict) and b.get("type") == "text"))
+            for b in (x for x in msg["content"] if isinstance(x, dict)):
+                if b.get("type") in ("thinking", "redacted_thinking"):
+                    thought(b.get("thinking"))
+                elif b.get("type") == "text":
+                    add(agent, b.get("text"))
+                elif b.get("type") == "tool_use":
+                    step(tool_step(b.get("name") or "", b.get("input")))
+        elif agent == "Codex" and p.get("type") == "reasoning":  # (its summary's words; the rest of it is encrypted_content)
+            thought("\n".join(str(x.get("text") or "") for x in p.get("summary") or [] if isinstance(x, dict)))
+        elif agent == "Codex" and p.get("type") in ("custom_tool_call", "function_call", "local_shell_call") and p.get("name") != "update_plan":
+            step(codex_step(p.get("input") or p.get("arguments") or p.get("action") or ""))
         elif agent == "Codex" and p.get("type") == "message" and p.get("role") in ("user", "assistant"):
             kind = "input_text" if p["role"] == "user" else "output_text"
             text = [{"type": "text", "text": c.get("text") or ""} for c in p.get("content") or [] if c.get("type") == kind]
             add("you", _owner_text(text)) if p["role"] == "user" else add(agent, " ".join(b["text"] for b in text))
-    return out[-n:]
+    for t in out:  # (a run of steps: its head, then a line a step)
+        if t["who"] == "steps":
+            items = t.pop("items")
+            t["text"] = steps_head(items) + "\n" + "\n".join(f"{STEP_VERB[k]} {w}".strip() for k, w in items)
+    return {"turns": out[-n:], "thinking": "shown" if "shown" in seen else "hidden" if seen else None}
 
 
 def story(path, agent, now=None):
@@ -1662,6 +1772,52 @@ if __name__ == "__main__":
                                                    {"who": "you", "text": "are you there?"}], \
             ("the owner's words from the notch show where Claude Code read them (its hooks' records: the wake hook's too), never from its "
              "own words or a tool's output", chat_turns(_log, "Claude Code"))
+        # its thinking, where its log keeps the words (the notch's AI view, 2026-11-04): in its place, or said to have none
+        _th = Path(_d) / "t.jsonl"
+
+        def _lines(*recs):
+            _th.write_text("\n".join(json.dumps(r) for r in recs) + "\n", encoding="utf-8")
+            return _th
+        _say = lambda *blocks: {"type": "assistant", "message": {"content": list(blocks)}}  # noqa: E731
+        assert chat_view(_lines({"type": "user", "message": {"content": "Fix it"}}, _say({"type": "thinking", "thinking": "The floor drops a cent.", "signature": "x"}),
+                                _say({"type": "tool_use", "id": "t", "name": "Read", "input": {}}),
+                                _say({"type": "thinking", "thinking": "So round up."}, {"type": "text", "text": "Fixed."})), "Claude Code") == {
+            "thinking": "shown", "turns": [{"who": "you", "text": "Fix it"}, {"who": "thinking", "text": "The floor drops a cent."},
+                                           {"who": "steps", "text": "Read a file\nRead a file"}, {"who": "thinking", "text": "So round up."},
+                                           {"who": "Claude Code", "text": "Fixed."}]}, "Claude Code's thinking and its steps between its words (the Claude app's, 2026-11-19)"
+        assert chat_view(_lines(_say({"type": "tool_use", "id": "a", "name": "Bash", "input": {"command": "npm test", "description": "Run the tests"}},
+                                     {"type": "tool_use", "id": "b", "name": "Edit", "input": {"file_path": "E:/x/app.py"}},
+                                     {"type": "tool_use", "id": "c", "name": "Bash", "input": {"command": "git status"}},
+                                     {"type": "tool_use", "id": "d", "name": "TodoWrite", "input": {}})), "Claude Code")["turns"] == [
+            {"who": "steps", "text": "Ran 2 commands, edited app.py\nRan Run the tests\nEdited app.py\nRan git status"}], "a run of steps: its head, a line each; its to-do isn't one"
+        _call = lambda code: {"type": "response_item", "payload": {"type": "function_call", "name": "shell", "arguments": code}}  # noqa: E731
+        assert chat_view(_lines(_call('{"cmd": "rg -n wake core"}'), _call("*** Begin Patch\n*** Update File: core/hear.py\n+x\n*** End Patch")), "Codex")["turns"] == [
+            {"who": "steps", "text": "Ran 1 command, edited hear.py\nRan rg -n wake core\nEdited hear.py"}], "Codex's commands and patches too"
+        assert chat_view(_lines(_say({"type": "thinking", "thinking": "", "signature": "x"}), _say({"type": "text", "text": "Done."})), "Claude Code") == {
+            "thinking": "hidden", "turns": [{"who": "Claude Code", "text": "Done."}]}, "a signed block with no words: thinking, but none to read"
+        assert chat_view(_lines(_say({"type": "text", "text": "Done."})), "Claude Code")["thinking"] is None, "none in its log"
+        _reason = lambda *text: {"type": "response_item", "payload": {"type": "reasoning", "encrypted_content": "x", "summary": [  # noqa: E731
+            {"type": "summary_text", "text": t} for t in text]}}
+        assert chat_view(_lines(_reason("**Planning**"), _reason()), "Codex") == {"thinking": "shown", "turns": [{"who": "thinking", "text": "**Planning**"}]}, \
+            "Codex's reasoning: its summary's words"
+        assert chat_view(_lines(_reason()), "Codex") == {"thinking": "hidden", "turns": []}, "Codex's encrypted reasoning: no words to read, never made up"
+        _th2 = Path(_d) / "ui_messages.json"
+        _th2.write_text(json.dumps([{"ts": 1000, "type": "say", "say": "text", "text": "Fix it"}, {"ts": 2000, "type": "say", "say": "reasoning", "text": "Look first."},
+                                    {"ts": 3000, "type": "ask", "ask": "tool", "text": json.dumps({"tool": "updateTodoList", "todos": [{"id": "1", "content": "Look", "status": "in_progress"}]})}]), encoding="utf-8")
+        assert chat_view(_th2, "Kilo Code") == {"thinking": "shown", "turns": [{"who": "you", "text": "Fix it"}, {"who": "thinking", "text": "Look first."}]}, "Kilo Code's reasoning"
+        assert plan_rows(kilo(read_new(_th2)[0])) == [{"label": "Look", "status": "in_progress"}], "Kilo Code's to-do (updateTodoList)"
+        _th3 = Path(_d) / "kiro-run"
+        _th3.write_text(json.dumps({"input": {"data": {"userPrompt": "Fix it"}}, "actions": [{"actionType": "reasoning", "output": {"message": "Look first."}},
+                                                                                             {"actionType": "say", "output": {"message": "Fixed."}}]}), encoding="utf-8")
+        assert chat_view(_th3, "Kiro") == {"thinking": "shown", "turns": [{"who": "you", "text": "Fix it"}, {"who": "thinking", "text": "Look first."}, {"who": "Kiro", "text": "Fixed."}]}, "Kiro's reasoning"
+    _todo = {"type": "assistant", "timestamp": "2026-11-04T10:00:05Z", "message": {"content": [
+        {"type": "tool_use", "id": "t1", "name": "TodoWrite", "input": {"todos": [{"content": "Fix", "status": "in_progress"}, {"content": "Test", "status": "pending"}]}}]}}
+    _pl = claude([{"type": "user", "timestamp": "2026-11-04T10:00:00Z", "message": {"content": "Fix it"}}, _todo])
+    assert plan_rows(_pl) == [{"label": "Fix", "status": "in_progress"}, {"label": "Test", "status": "pending"}], plan_rows(_pl)
+    claude([{"type": "user", "timestamp": "2026-11-04T10:09:00Z", "message": {"content": "Now the docs"}}], _pl)
+    assert plan_rows(_pl) == [], "an earlier request's to-do isn't what it is doing now"
+    claude([{"type": "assistant", "timestamp": "2026-11-04T10:09:05Z", "message": {"content": [{"type": "tool_use", "id": "t2", "name": "mcp__ccd_turn__update_plan", "input": {"advance": True}}]}}], _pl)
+    assert plan_rows(_pl) == [{"label": "Fix", "status": "completed"}, {"label": "Test", "status": "in_progress"}], "…until it moves it on"
     found = ide_windows([(1, 10, "monday - Kiro", "Kiro.exe"), (2, 11, "Windows Terminal", "WindowsTerminal.exe"), (3, 12, "shop - Kiro", "kiro.exe"),
                          (4, 13, "Claude", "claude.exe"), (5, 14, "Hermes", "python.exe")], exe_of=lambda pid: f"C:\\x\\{pid}.exe")
     assert [(a["name"], a["folder"], a["exe"]) for a in found] == [("Kiro", "monday", "C:\\x\\10.exe"), ("Kiro", "shop", "C:\\x\\12.exe"),

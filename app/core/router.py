@@ -9,8 +9,8 @@ permit() rules on every step and command, and Jev can add an approval gate, neve
 import difflib
 import re
 
-from . import files, power
-from .jev import ACTION_SURE, ASK_P, REDO_P  # v9's gates, named where the questions are (core/jev.py); the policy applies them
+from . import files, power, voice as voices
+from .jev import ACTION_SURE, ASK_P, PLAN_FITS_P, REDO_P  # v9's gates (v14: PLAN_FITS_P), named where the questions are (core/jev.py); the policy applies them
 from .memory import classify as memory_rules
 
 AGENT_NAMES = {"claude_code": "Claude Code", "codex": "Codex", "gemini_cli": "Gemini CLI", "kilo": "Kilo Code",
@@ -94,6 +94,19 @@ _POLITE = r"(?:(?:please|pls|can\s+you|could\s+you|would\s+you|will\s+you|go\s+a
 _ADDRESS = re.compile(rf"^{_POLITE}(?:ask|tell|have|get|use|start|let)\s+"
                       rf"{_AGENT_WORD}\s+(?:to\s+|on\s+|for\s+|and\s+|then\s+)?|^{_AGENT_WORD}\s*[,:]\s*", re.I)
 _VIA_AGENT = re.compile(rf"\s(?:with|using|via|through)\s+(?:the\s+)?{_AGENT_WORD}\s*[.!?]*$", re.I)
+
+
+def plain_words(text, names=()):
+    """The request without its address ("ask DeepSeek Harness to …", "Codex, …"): the words an agent's kept session is given with a
+    follow-up (docs/adr/0029; live 2026-11-03: "ask DeepSeek Harness to add…" went into the session as it was and came back as a question).
+    `names`: the engines' display names, beside the agents _ADDRESS knows."""
+    t = (text or "").strip()
+    out = _ADDRESS.sub("", t, 1).strip()
+    if out == t and names:
+        alt = "|".join(re.escape(n) for n in sorted((n for n in names if n), key=len, reverse=True))
+        rx = re.compile(rf"^{_POLITE}(?:ask|tell|have|get|use|start|let)\s+(?:{alt})\s+(?:to\s+|on\s+|for\s+|and\s+|then\s+)?|^(?:{alt})\s*[,:]\s*", re.I)
+        out = rx.sub("", t, 1).strip()
+    return out or t
 # Plain requests to operate the computer. Verbs that also fit code work (delete, move, rename, restart…) are
 # left to Jev, because a soft verb match can't be moved to a different worker later.
 _COMPUTER = re.compile(
@@ -102,6 +115,7 @@ _COMPUTER = re.compile(
     r"send|message|text|whatsapp|e-?mail|search\s+(?:for|google|the\s+web|online|[\w.]+\s+for)|google|look\s+up|download|"
     r"turn\s+(?:on|off|up|down)|set\s+(?:an?\s+|the\s+)?(?:alarm|timer|volume|brightness)|lock\s+(?:the\s+|my\s+)?(?:pc|computer|laptop|screen)|"
     r"create\s+(?:a\s+|an\s+)?(?:new\s+)?(?:file|folder))\b", re.I)
+_NO_COMPUTER = re.compile(r"\b(?:do\s+not|don't|dont|not|never|no|without)\b[\s\S]{0,180}?\b(?:computer(?:[-\s]+control|\s+use)?|desktop(?:[-\s]+control)?|screen)\b", re.I)
 _CODING = re.compile(
     r"\b(fix|refactor|implement|debug|write\s+(?:a\s+)?tests?|add\s+(?:a\s+)?(?:feature|test|function|component|endpoint)|"
     r"lint|code\s+review|review\s+the\s+code|make\s+the\s+tests\s+pass)\b", re.I)
@@ -247,9 +261,23 @@ _UI = [
     ("pet_hide", re.compile(r"^(?:hide|close|put\s+away|dismiss)\s+(?:your|the|my|monday'?s)\s+(?:pet|mascot|buddy|companion|pal|notch)$", re.I)),
 ]
 _ROUTING = re.compile(r"^(?:use|switch\s+to)\s+(?P<mode>jev|(?:the\s+)?rules?(?:\s+only)?)\s+(?:for\s+)?routing$|^(?P<onoff>enable|disable|turn\s+on|turn\s+off)\s+jev$", re.I)
-_BROWSERS = r"(?P<b>chrome|google\s+chrome|edge|microsoft\s+edge|firefox|brave|opera)"
+def _browser_words():
+    """The browsers Windows registers on this PC (computer.browsers, docs/adr/0035) as words for reading a sentence, longest first, read
+    when Core starts; with the common names, so "open firefox" still reads as a browser (and is said not installed) where it isn't. Which
+    browsers exist, which is the default and which windows are theirs is never decided from this list (computer.browsers, live)."""
+    try:
+        from .computer import browsers
+        words = {w for b in browsers() for w in b["words"]}
+    except Exception:  # (no Windows registry here: the common names read)
+        words = set()
+    words |= {"chrome", "google chrome", "edge", "microsoft edge", "firefox", "mozilla firefox", "brave", "opera"}
+    return "|".join(re.escape(w).replace("\\ ", "\\s+") for w in sorted(words, key=len, reverse=True))
+
+
+_BROWSER_WORDS = _browser_words()
+_BROWSERS = rf"(?P<b>{_BROWSER_WORDS})"
 _DEFAULT_BROWSER = re.compile(rf"^(?:use|make|set)\s+{_BROWSERS}\s+(?:as\s+)?(?:my\s+|the\s+)?(?:default\s+)?browser(?:\s+for\s+monday)?$|"
-                              r"^use\s+(?P<b2>chrome|edge|firefox|brave|opera)\s+for\s+(?:browsing|the\s+web|web\s+tasks|websites)$", re.I)
+                              rf"^use\s+(?P<b2>{_BROWSER_WORDS})\s+for\s+(?:browsing|the\s+web|web\s+tasks|websites)$", re.I)
 _DEFAULT_TERMINAL = re.compile(r"^(?:use|make|set)\s+(?P<t>windows\s+terminal|powershell|cmd|command\s+prompt)\s+(?:as\s+)?(?:my\s+|the\s+)?(?:default\s+)?terminal$", re.I)
 _CONFIRM_LAUNCH = re.compile(r"^(?:(?P<off>don['’]?t|do\s+not|never)\s+ask|(?P<on>always\s+ask|ask))(?:\s+me)?(?:\s+first)?\s+before\s+(?:you\s+)?"
                              r"(?:start(?:ing)?|launch(?:ing)?)\s+(?:an?\s+|the\s+)?(?:coding\s+)?agents?$", re.I)
@@ -297,9 +325,13 @@ _BARE_CMD = re.compile(r"^(?:run\s+)?(?P<cmd>(?:npm|pnpm|yarn|npx|pip|pip3|pytho
 # Monday's own Chrome (core/chrome.py): its tabs, going back, reading the page, its console
 _NEW_TAB = re.compile(r"^(?:open|create)\s+(?:a\s+)?new\s+tab(?:\s+(?:with|to|for|at|on)\s+(?P<url>.+))?$|^new\s+tab$", re.I)
 _CLOSE_TAB = re.compile(r"^close\s+(?:this\s+|the\s+|current\s+|that\s+)?tab(?:\s+(?:number\s+)?(?P<n>\d{1,2}))?$", re.I)
-_SWITCH_TAB = re.compile(r"^(?:switch|go|change)\s+(?:back\s+)?to\s+(?:the\s+)?(?:tab\s+(?:number\s+)?(?P<n>\d{1,2})|"
-                         r"(?P<o>first|second|third|fourth|fifth|last)\s+tab)$", re.I)
-_ORDINAL_TAB = {"first": 1, "second": 2, "third": 3, "fourth": 4, "fifth": 5, "last": -1}
+# A tab by position, next/previous or its title, in the browser in use or the app named ("go to first tab in brave", "switch to the
+# YouTube tab", "go to the second tab in notepad"): the tabs are what Windows' UI Automation lists (computer.select_tab, docs/adr/0035)
+_ORDINAL_TAB = {"first": 1, "second": 2, "third": 3, "fourth": 4, "fifth": 5, "sixth": 6, "seventh": 7, "eighth": 8, "ninth": 9, "last": -1}
+_SWITCH_TAB = re.compile(r"^(?:switch|go|change|move|jump|flip)\s+(?:back\s+)?to\s+(?:the\s+)?(?:tab\s+(?:number\s+)?(?P<n>\d{1,2})|"
+                         r"(?P<o>" + "|".join(_ORDINAL_TAB) + r")\s+tab|(?P<rel>next|previous)\s+tab|"
+                         r"tab\s+(?:with|called|named|titled|that\s+has)\s+(?:the\s+)?(?P<t1>.+?)|(?P<t2>[^\s].{0,60}?)\s+tab)"
+                         r"(?:\s+(?:in|on|of)\s+(?:my\s+|the\s+)?(?P<app>[\w .'+-]{2,40}?)(?:\s+(?:browser|window|app))?)?$", re.I)
 _BACK = re.compile(r"^(?:go\s+)?back(?:\s+(?:a|one)\s+page)?$|^(?:go\s+(?:back\s+)?to\s+)?the\s+previous\s+page$", re.I)
 _CONSOLE = re.compile(r"^(?:check|inspect|read|show(?:\s+me)?|open)\s+(?:the\s+)?(?:browser\s+|page(?:'s)?\s+|chrome\s+)?(?:console|dev\s*tools)(?:\s+errors)?$|"
                       r"^(?:what|any)\s+errors?\s+(?:are\s+)?(?:there\s+)?(?:on|in)\s+(?:this|the)\s+(?:web\s*)?page$|"
@@ -315,9 +347,12 @@ _SCREENSHOT = re.compile(r"^(?:take|grab|capture|get|make)\s+(?:a\s+|me\s+a\s+)?
 _READ_SCREEN = re.compile(r"^(?:read|describe|summari[sz]e|explain)\s+(?:me\s+)?(?:what(?:'s|\s+is)\s+on\s+)?(?:my|the|this)\s+screen(?:\s+(?:to|for)\s+me)?$|"
                           r"^what(?:'s|\s+is)\s+on\s+(?:my|the)\s+screen$|^what\s+(?:do|can)\s+you\s+see(?:\s+on\s+(?:my|the)\s+screen)?$|"
                           # the owner's own (2026-10-29): "tell me whats on my screen and explain it to me", "explain me whats in my scren rn"
-                          r"^(?:(?:can\s+you\s+)?(?:tell|show)\s+me\s+|(?:read|describe|summari[sz]e|explain)\s+(?:to\s+)?(?:me\s+)?)?what(?:'?s|\s+is)\s+"
-                          r"(?:on|in)\s+(?:my|the|this)\s+s+cr(?:e{1,2})?n(?:\s+(?:rn|right\s+now|now))?(?:,?\s+(?:and\s+)?(?:explain|describe)\s+"
-                          r"(?:it|that|this)(?:\s+to\s+me)?)?$|"
+                          # ...and (2026-11-02): "analyze what im doing in my screen rn and give me the summarie for it" (it fell to the chat when
+                          # Jev timed out, and the chat answered as if it had looked)
+                          r"^(?:(?:can\s+you\s+)?(?:tell|show)\s+me\s+|(?:read|describe|summari[sz]e|explain|analy[sz]e)\s+(?:to\s+)?(?:me\s+)?)?"
+                          r"what(?:'?s|\s+is|\s+(?:i'?m|i\s+am)\s+doing)\s+"
+                          r"(?:on|in)\s+(?:my|the|this)\s+s+cr(?:e{1,2})?n(?:\s+(?:rn|right\s+now|now))?(?:,?\s+(?:and\s+)?(?:(?:explain|describe|summari[sz]e)\s+"
+                          r"(?:it|that|this)(?:\s+to\s+me)?|(?:give|tell)\s+me\s+(?:a|the|its)\s+summar\w*(?:\s+(?:for|of)\s+(?:it|that|this))?))?$|"
                           r"^read\s+(?:me\s+)?(?:this|that|the)\s+(?P<what>error|message|page|window|dialog|text|popup)(?:\s+(?:to|for)\s+me)?$|"
                           r"^what\s+does\s+(?:this|that|the)\s+(?:error|message|dialog|screen|window|popup)\s+say$", re.I)
 _WHATS_OPEN = re.compile(r"^what(?:'s|\s+is|\s+are)\s+(?:open|running)(?:\s+(?:on\s+(?:my|the)\s+(?:screen|computer|pc|desktop)|right\s+now))?$|"
@@ -330,14 +365,24 @@ _VOLUME = re.compile(rf"^(?:turn\s+(?:the\s+)?volume\s+(?P<d1>up|down){_BIT}|tur
                      rf"(?P<mute>mute|unmute)(?:\s+(?:the\s+)?(?:sound|audio|volume|computer|pc|speakers))?|(?:make\s+it{_BIT}\s+)?(?P<d5>louder|quieter|softer){_BIT})$", re.I)
 # Media: the transport controls on whatever is playing (core/media.py checks each against Windows' media sessions), and a named
 # song in Spotify. A pronoun ("pause it") is filled from the previous command when Jev reads a follow-up (with_context).
-_MEDIA_APPS = r"spotify|youtube(?:\s+music)?|chrome|edge|firefox|vlc|media\s+player"
+_MEDIA_APPS = rf"spotify|youtube(?:\s+music)?|vlc|media\s+player|{_BROWSER_WORDS}"  # browsers: what Windows registers (docs/adr/0035)
 _MEDIA_WHAT = r"(?:the\s+|this\s+|that\s+|my\s+)?(?:music|song|track|video|playback|media|audio|podcast|episode)"
+# ...what was already going ("the podcast that I was watching", "where I left off"): a session to go on with, never a new search (2026-11-13)
+_WAS = (r"(?:\s+(?:that\s+|which\s+)?(?:i|we)\s+(?:was|were|am|are|had\s+been|have\s+been)\s+(?:watching|listening\s+to|playing|hearing|on)"
+        r"(?:\s+(?:earlier|before|just\s+now|today|yesterday|last\s+night))?|\s+(?:from\s+)?where\s+(?:i|we)\s+(?:left(?:\s+(?:it\s+off|it|off))?|stopped|paused))?")
 _MEDIA = re.compile(rf"^(?P<op>pause|stop|resume|unpause|continue|play)\s+(?:(?P<it>it|that|this)|(?P<app>{_MEDIA_APPS})|playing|"
-                    rf"(?:playing\s+)?{_MEDIA_WHAT}(?:\s+(?:on|in)\s+(?P<app2>{_MEDIA_APPS}))?)$", re.I)
+                    rf"(?:playing\s+)?(?P<what>{_MEDIA_WHAT})(?:\s+(?:on|in)\s+(?P<app2>{_MEDIA_APPS}))?{_WAS}(?:\s+(?:on|in)\s+(?P<app3>{_MEDIA_APPS}))?)$", re.I)
 _MEDIA_SKIP = re.compile(rf"^(?:(?:play|go\s+to|skip\s+to)\s+(?:the\s+)?)?(?P<dir>next|previous)(?:\s+(?P<app0>{_MEDIA_APPS}))?"
                          rf"(?:\s+(?:song|track|one|video|episode))?(?:\s+(?:on|in)\s+(?P<app>{_MEDIA_APPS}))?$|"
                          rf"^skip(?:\s+(?:it|this|that|(?:this|the|that)\s+(?:one|song|track|ad)|song|track))?(?:\s+(?:on|in)\s+(?P<app2>{_MEDIA_APPS}))?$|"
                          r"^go\s+back(?:\s+to)?\s+(?:a\s+|one\s+|the\s+)?(?:previous\s+)?(?:song|track|one)$", re.I)
+# A move within what plays: ahead or back by seconds or minutes, or to a time ("skip ahead 30 seconds", "rewind a minute", "scroll to
+# 2:30"), on the player's own position control (media.seek; the Music page's bar and wheel do the same by hand, 2026-11-03).
+_SEEK_VERB = r"(?:skip|jump|go|move|scroll|seek)\s+"
+_SEEK_N = r"(?:(?P<n>\d+(?:\.\d+)?)|(?P<a>a|an|one|half\s+a))\s*(?P<u>seconds?|secs?|minutes?|mins?)"
+_MEDIA_SEEK = re.compile(rf"^(?:(?P<back>rewind|{_SEEK_VERB}?back(?:wards?)?)|fast[\s-]*forward|{_SEEK_VERB}?(?:ahead|forwards?)|skip)(?:\s+by)?"
+                         rf"\s+{_SEEK_N}(?:\s+(?:in|on)\s+(?P<app>{_MEDIA_APPS}))?$|"
+                         rf"^{_SEEK_VERB}to\s+(?P<m>\d{{1,2}}):(?P<s>\d{{2}})(?:\s+(?:in|on)\s+(?P<app2>{_MEDIA_APPS}))?$", re.I)
 _NOW_PLAYING = re.compile(rf"^(?:what(?:'s|\s+is)\s+(?:playing|this\s+song|that\s+song|the\s+name\s+of\s+(?:this|that)\s+song)|"
                           rf"(?:what|which)\s+song\s+is\s+(?:this|that|it|playing))(?:\s+(?:right\s+)?now)?(?:\s+(?:on|in)\s+(?P<app>{_MEDIA_APPS}))?$", re.I)
 # Players and sites something can be played in, as said ("…on YouTube", "…in VLC"): words for reading the request, not a behaviour per app.
@@ -346,7 +391,7 @@ _NOW_PLAYING = re.compile(rf"^(?:what(?:'s|\s+is)\s+(?:playing|this\s+song|that\
 # worked by the general loop (executor._play_in) and checked in Windows' media session (2026-10-15: "open youtube and play the latest video
 # by naman jain" played a Spotify playlist, because every "play" was Spotify's).
 _PLAYERS = (r"spotify|youtube(?:\s+music)?|netflix|prime(?:\s+video)?|hotstar|jiocinema|vlc|apple\s+music|soundcloud|(?:windows\s+)?media\s+player|"
-            r"amazon\s+music|jiosaavn|gaana|wynk|twitch|chrome|edge|firefox|brave")
+            r"amazon\s+music|jiosaavn|gaana|wynk|twitch|" + _BROWSER_WORDS)
 _PLAY = re.compile(r"^(?:play|put\s+on|listen\s+to|start\s+playing|i\s+(?:want|wanna|would\s+like)\s+to\s+(?:hear|listen\s+to))\s+(?P<q>.+?)"
                    rf"(?:\s+(?:on|in|from|using|with)\s+(?P<app>{_PLAYERS}))?$", re.I)
 _VIDEO = re.compile(r"\b(?:videos?|vlogs?|trailers?|episodes?|movies?|films?|clips?|shorts|reels?|streams?|live\s+stream)\b", re.I)
@@ -402,6 +447,89 @@ _REC_RUN = re.compile(r"^(?:run|execute)\s+(?:the\s+|my\s+)?(?P<name>.+?)\s+(?:w
                       r"^(?:replay|play\s+back|rerun|re-run)\s+(?:the\s+|my\s+)?(?P<name2>.+?)(?:\s+(?:workflow|recording|test))?$", re.I)
 
 
+# The minutes of a meeting (core/minutes.py, docs/adr/0030; the owner, 2026-11-03: "a button like make MOM or start recording MOM"):
+# start and stop, in the words people use for it. A reflex: exact words, never Jev's wait, and "stop the meeting" is these, not a task's stop.
+_MOM = r"(?:mom|m\.o\.m\.?|minutes(?:\s+of\s+(?:the\s+|this\s+)?meeting)?|meeting\s+(?:minutes|notes|mom)|the\s+meeting\s+minutes)"
+_MINUTES_START = re.compile(rf"^{_POLITE}(?:(?:start|begin|take|make|record|write|note)\s+(?:the\s+|a\s+|my\s+|this\s+|down\s+the\s+)?{_MOM}"
+                            rf"(?:\s+(?:now|please|of\s+this\s+meeting|for\s+this\s+meeting|for\s+me))?|"
+                            rf"(?:start|begin)\s+(?:recording|listening\s+to|taking)\s+(?:the\s+|this\s+|a\s+)?(?:meeting|{_MOM}))\W*$", re.I)
+_MINUTES_STOP = re.compile(rf"^{_POLITE}(?:(?:stop|finish|end|save|close|wrap\s+up)\s+(?:recording\s+|taking\s+)?(?:the\s+|my\s+|this\s+)?(?:{_MOM}|meeting)"
+                           r"(?:\s+(?:now|please))?|(?:the\s+)?meeting(?:'s|\s+is)?\s+(?:over|done|finished|ended))\W*$", re.I)
+_MINUTES_PAUSE = re.compile(rf"^{_POLITE}(?:pause|hold)\s+(?:recording\s+|taking\s+)?(?:the\s+|my\s+|this\s+)?(?:{_MOM}|meeting)(?:\s+(?:now|please))?\W*$", re.I)
+_MINUTES_RESUME = re.compile(rf"^{_POLITE}(?:resume|unpause|restart)\s+(?:recording\s+|taking\s+)?(?:the\s+|my\s+|this\s+)?(?:{_MOM}|meeting)(?:\s+(?:now|please))?\W*$", re.I)
+MEETING_RECALL = re.compile(r"\bwhat\s+(?:did|have)\s+we\s+(?:decide|decided|agree|agreed|discuss|discussed)\b|\b(?:decisions?|deadlines?|action\s+items?|risks?|blockers?)\s+(?:from|of|in)\s+(?:(?:the|that|our|this|last|today's|yesterday's)\s+)+(?:mom|minutes|meeting)\b", re.I)
+# (2026-11-07, docs/adr/0032) one earlier meeting taken up again; its action items as to-dos; questions answered from the saved record, never a model's memory
+_MINUTES_CONTINUE = re.compile(rf"^{_POLITE}(?:continue|carry\s+on\s+with|pick\s+up|go\s+on\s+with)\s+(?:the\s+|my\s+|this\s+|that\s+)?(?:{_MOM}|meeting)(?:\s+(?:from|of)\s+(?P<when>.+?))?\W*$", re.I)
+_MINUTES_TODOS = re.compile(rf"^{_POLITE}(?:create|make|add|turn|convert)\s+(?:all\s+)?(?:the\s+)?(?:(?:tasks?|to-?dos?)\s+(?:from|for|out\s+of)\s+(?:all\s+)?(?:the\s+|my\s+)?(?:pending\s+|open\s+)?action\s+items?|"
+                            r"(?:pending\s+|open\s+)?action\s+items?\s+(?:in)?to\s+(?:tasks?|to-?dos?))(?P<rest>\s+.*?)?\W*$", re.I)
+_MINUTES_ASK = re.compile(rf"\b(?:assigned|given)\s+to\s+me\b|\bsupposed\s+to\s+(?:do|complete|finish|handle|deliver|send|write)\b|"
+                         rf"\b(?:my|pending|open)\s+action\s+items?\b|\baction\s+items?\s+(?:from|of|in)\b|\b(?:in|from|at|during)\s+(?:(?:the|that|our|this|last|today's|yesterday's)\s+)+(?:{_MOM}|meeting)\b|"
+                         rf"\b(?:decisions?|deadlines?|risks?|blockers?)\s+(?:from|of|in)\s+(?:(?:the|that|our|this|last|today's|yesterday's)\s+)+(?:{_MOM}|meeting)\b", re.I)
+
+
+# (2026-11-15, docs/adr/0036) a recording given to Monday is a meeting too: its own words here, and the questions that span meetings. All answered from the saved
+# records by core/meeting.py; none of them starts a recording (only _MINUTES_START does, and only on the owner's word).
+_A_MEETING = rf"(?:(?:the|this|that|my|our|a|today's|yesterday's|last|latest|previous)\s+)*(?:{_MOM}|meetings?|recordings?|calls?)"
+_MINUTES_UPLOAD = re.compile(rf"^{_POLITE}(?:(?:upload|import|transcribe)\s+(?:a\s+|an\s+|the\s+|this\s+|my\s+|that\s+)?(?:meeting|call)(?:\s+(?:recording|video|audio|file))?|"  # ("add a meeting" is the calendar's)
+                             r"(?:upload|import|add|process|transcribe)\s+(?:a\s+|an\s+|the\s+|this\s+|my\s+|that\s+)?(?:(?:meeting|call)\s+(?:recording|video|audio|file)|"
+                             r"(?:recording|video|audio)\s+of\s+(?:a\s+|the\s+|my\s+|our\s+)?(?:meeting|call)))(?:\s+(?:(?:at|from|in|called|named)\s+)?(?P<path>\S.*?))?\W*$", re.I)
+_MINUTES_TODOS_OF = re.compile(rf"^{_POLITE}(?:create|make|add)\s+(?:all\s+)?(?:the\s+|my\s+)?(?:tasks?|to-?dos?)\s+(?:from|out\s+of)\s+(?P<when>{_A_MEETING}.*?)\W*$", re.I)
+_MINUTES_NOTE = re.compile(rf"^{_POLITE}(?:add|put|save|copy|append|move)\s+(?:all\s+)?(?:the\s+|its\s+|this\s+meeting's\s+|that\s+meeting's\s+)?"
+                           r"(?P<what>decisions?|action\s+items?|summary|open\s+questions?|questions?|risks?|deadlines?|minutes|mom)"
+                           rf"(?:\s+(?:from|of)\s+(?P<when>{_A_MEETING}))?\s+(?:to|in|into|on)\s+(?:my\s+|the\s+|a\s+)?(?P<where>.+?)\W*$", re.I)
+_MINUTES_FIND = re.compile(rf"^{_POLITE}(?:find|search\s+for|look\s+for|which|what|show\s+me)\s+(?:me\s+)?(?:the\s+|a\s+|that\s+|my\s+|our\s+)?(?:{_MOM}|meeting|recording|call)s?\s+"
+                           r"(?:(?:was\s+it\s+)?(?:where|in\s+which|when|that)\s+(?:we\s+|they\s+|i\s+|someone\s+)?(?:discussed|talked\s+about|mentioned|decided|spoke\s+about|covered|said)|about)\s+(?P<q>.+?)\W*$", re.I)
+_MINUTES_COMPARE = re.compile(rf"^{_POLITE}compare\s+(?P<q>.*\b(?:{_MOM}|meetings?|recordings?|(?:the|this|these|that|those|today's|yesterday's|last|our|my|previous|latest|two|both)\s+(?:two\s+|last\s+|latest\s+)?calls?)\b.*?)\W*$", re.I)  # (not "Call of Duty")
+_PATHLIKE = re.compile(r"^(?:[A-Za-z]:[\\/]|[\\/~.]|\S*[\\/])|\.[A-Za-z][A-Za-z0-9]{1,4}$")  # a file's path, not "to Google Drive" or "sync 2026.11.10"
+_NOTE_ANY = ("summary", "question", "questions", "risk", "risks")  # (a web page has a summary too: these go to a meeting only when one is named)
+_MINUTES_PENDING = re.compile(r"\b(?:pending|open|outstanding|unfinished)\s+action\s+items?\b.*\b(?:(?:from|of|in|across)\s+(?:all\s+)?(?:my|our|the|every|all)\s+(?:meetings|moms|recordings)|across\s+meetings)\b|"
+                              r"\baction\s+items?\s+(?:from|of|across)\s+(?:all\s+)?(?:my|our|all|every)\s+(?:the\s+)?(?:meetings|moms|recordings)\b", re.I)
+
+
+def minutes_cmd(c):
+    """'take the minutes' / 'make MOM' / 'start recording the meeting' -> {"rule": "minutes:start", "op": "start"}; 'stop the minutes' /
+    'the meeting is over' -> {"rule": "minutes:stop", "op": "stop"}; 'pause / resume the MOM'; 'continue the MOM from yesterday' -> op "continue" with `when`;
+    'create tasks from all pending action items' / 'create tasks from this meeting' -> op "todos"; 'upload a meeting recording' -> op "upload" (with `path` when one is named);
+    'add the decisions to my project notes' -> op "note" (`what`, `where`, `when`); 'find the meeting where we discussed the mobile app' -> op "find";
+    'compare today's meeting with the previous one' -> op "compare"; 'all pending action items from my meetings' -> op "pending"; a question about a meeting
+    ('what did we decide about the website?') -> op "ask"; else None."""
+    if _MINUTES_START.match(c):
+        return {"rule": "minutes:start", "op": "start"}
+    if _MINUTES_STOP.match(c):
+        return {"rule": "minutes:stop", "op": "stop"}
+    if _MINUTES_PAUSE.match(c):
+        return {"rule": "minutes:pause", "op": "pause"}
+    if _MINUTES_RESUME.match(c):
+        return {"rule": "minutes:resume", "op": "resume"}
+    m = _MINUTES_CONTINUE.match(c)
+    if m:
+        return {"rule": "minutes:continue", "op": "continue", "when": (m["when"] or "").strip()}
+    m = _MINUTES_UPLOAD.match(c)
+    if m and not re.match(r"(?:to|onto|into)\b(?!\s+monday\b)", m["path"] or "", re.I):  # ("… to Google Drive": somewhere else to put it, not Monday's to read)
+        path = (m["path"] or "").strip().strip('"')
+        return {"rule": "minutes:upload", "op": "upload", "path": path if _PATHLIKE.search(path) else ""}  # (a name that isn't a file's: the picker)
+    m = _MINUTES_TODOS.match(c)
+    if m:
+        return {"rule": "minutes:todos", "op": "todos", "when": (m["rest"] or "").strip()}
+    m = _MINUTES_TODOS_OF.match(c)
+    if m:
+        return {"rule": "minutes:todos", "op": "todos", "when": m["when"].strip()}
+    m = _MINUTES_NOTE.match(c)
+    if m and re.search(r"\bnotes?\b", m["where"], re.I) and (m["when"] or m["what"].lower() not in _NOTE_ANY):  # ("add the decisions to my project notes"; "add the summary to the email" is somebody else's to do)
+        return {"rule": "minutes:note", "op": "note", "what": re.sub(r"\s+", " ", m["what"].lower()), "where": m["where"].strip(), "when": (m["when"] or "").strip()}
+    m = _MINUTES_FIND.match(c)
+    if m:
+        return {"rule": "minutes:find", "op": "find", "q": m["q"].strip()}
+    m = _MINUTES_COMPARE.match(c)
+    if m:
+        return {"rule": "minutes:compare", "op": "compare", "q": c.strip()}
+    if _MINUTES_PENDING.search(c):
+        return {"rule": "minutes:pending", "op": "pending"}
+    if _MINUTES_ASK.search(c):
+        return {"rule": "minutes:ask", "op": "ask", "q": c.strip()}
+    return None
+
+
 def record_cmd(c):
     """A recorder command -> its op (+ name), else None. Order: the specific "stop the test" before "stop recording"; "run X
     workflow" needs the suffix so it doesn't swallow "run the tests" (which is the terminal test runner)."""
@@ -424,6 +552,42 @@ def record_cmd(c):
         if name and name.lower() not in ("the tests", "tests", "test"):  # "run the tests" is the terminal runner, not a recording
             return {"rule": "record:run", "op": "run", "name": name}
     return None
+
+
+# Screen sharing (2026-10-30, core/screenshare.py; the owner: "I'm sharing my screen. Look."): the owner says they share their screen, a
+# window or a display, and that they stopped. A look at the screen without sharing ("what's on my screen") stays one look (_READ_SCREEN).
+_ORDINAL = {"first": 1, "1st": 1, "main": 1, "second": 2, "2nd": 2, "other": 2, "third": 3, "3rd": 3}
+_SHARE_START = re.compile(
+    r"^(?:i(?:'?m|\s+am)\s+(?:now\s+)?(?:going\s+to\s+)?|i(?:'ll|\s+will)\s+|let\s+me\s+|(?:can\s+you\s+|please\s+)?)"
+    r"(?:(?:shar(?:e|ing)|show(?:ing)?)\s+(?:you\s+)?|(?:start\s+)?(?:watch(?:ing)?|follow(?:ing)?|keep(?:ing)?\s+(?:an\s+)?eye\s+on)\s+)"
+    r"(?:(?P<window>this\s+window|my\s+window|the\s+window)|(?:my|the)\s+(?P<ord>first|1st|main|second|2nd|other|third|3rd)\s+(?:screen|display|monitor)|"
+    r"(?:my\s+|the\s+)?(?:screen|display|monitor)\s+(?P<n>\d)|(?:my|the|this)\s+screen)"
+    r"(?:\s+(?:with\s+you|now))?(?:\s+(?:while|as)\s+i\b.*)?(?:[,.!:;]?\s*(?:and\s+)?(?:look|watch|see|have\s+a\s+look)(?:\s+(?:at\s+)?(?:it|this))?)?[.!]?$", re.I)
+_SHARE_STOP = re.compile(r"^(?:(?:please\s+|you\s+can\s+)?(?:stop|end|quit)\s+(?:the\s+)?(?:screen\s+)?(?:shar(?:e|ing)|watching|looking\s+at)(?:\s+(?:my|the|this)\s+"
+                         r"(?:screen|window))?|i(?:'?m|\s+am)\s+(?:done|finished)\s+sharing(?:\s+(?:my|the)\s+screen)?|i\s+(?:have\s+)?stopped\s+sharing)[.!]?$", re.I)
+# Said while sharing: a question about what is on the screen now (Monday.share_answer answers it from the session)
+_SHARE_QUESTION = re.compile(r"\b(?:what(?:'s|\s+is|\s+are)?\s+(?:this|that|these|those|here|there|on\s+(?:my|the)\s+screen)|what\s+(?:has\s+)?changed|"
+                             r"what\s+(?:did|have)\s+i\s+(?:just\s+)?(?:draw|drawn|write|written|mark|marked|circle|circled|change|changed|add|added|"
+                             r"open|opened|highlight|highlighted|type|typed)|what\s+(?:do|can)\s+you\s+see|(?:can|do)\s+you\s+see|look\s+(?:at\s+)?(?:this|that|"
+                             r"here|now|it)|explain\s+(?:this|that|it|what\s+i)|is\s+(?:this|that|it)\s+(?:right|correct|wrong|ok|okay|good|fine)|"
+                             r"read\s+(?:this|that|it)|(?:this|that)\s+(?:one|part|chart|graph|diagram|drawing|error|line|box|button))\b", re.I)
+
+
+def share_cmd(c):
+    """Screen sharing begun or ended, in the owner's words -> {"rule", "op": "start" | "stop", "target"}, else None."""
+    if _SHARE_STOP.match(c):
+        return {"rule": "share:stop", "op": "stop"}
+    m = _SHARE_START.match(c)
+    if not m:
+        return None
+    n = int(m["n"]) if m["n"] else _ORDINAL.get((m["ord"] or "").lower())
+    target = {"kind": "window"} if m["window"] else {"kind": "display", "n": n} if n else {"kind": "screen"}
+    return {"rule": "share:start", "op": "start", "target": target}
+
+
+def share_question(text):
+    """Is this, said while the owner shares their screen, a question about what is on it?"""
+    return bool(_SHARE_QUESTION.search(text or ""))
 
 
 APP_SEARCH = ("spotify",)  # sites whose search the executor runs in the installed app itself (core/media.py), when it is installed
@@ -450,6 +614,15 @@ _POWER = (
                           rf"(?:{_PC}'?s?\s+)?power\s+status|when\s+(?:will|does)\s+{_PC}\s+(?:shut\s*down|restart|turn\s+off))$", re.I)),
 )
 _DELAY_WORDS = {"a": 1, "an": 1, "one": 1, "two": 2, "three": 3, "five": 5, "ten": 10, "fifteen": 15, "twenty": 20, "thirty": 30}
+# Unlocking the PC (2026-11-12: "Now lock the pc and open it again using this password …" went to Hermes, which typed the password into
+# WhatsApp and was stored COMPLETED). Windows' lock screen is a secure desktop no app can type into: said plainly, nothing run, the password
+# handed to no agent.
+_UNLOCK = re.compile(rf"\b(?:unlock|log\s*(?:in|on)(?:\s+(?:to|into))?|sign\s+in(?:\s+(?:to|into))?|sign\s+into)\s+(?:{_PC}|(?:the\s+|my\s+)?(?:screen|lock\s*screen))\b|"
+                     rf"\b(?:open|unlock)\s+(?:it|{_PC})\s+(?:again\s+)?(?:with|using|by\s+typing)\s+(?:this|the|my|that)\s+(?:password|pin|passcode)\b", re.I)
+_APPLY_FIX = re.compile(r"^(?:yes,?\s+)?(?:apply|put\s+in|keep|use)\s+(?:the|your|that|this)\s+(?:own\s+|self[- ]?repair\s+|code\s+)?fix(?:\s+now)?$", re.I)
+UNLOCK_WORDS = ("I can lock this PC, but I can't unlock it: Windows keeps the lock screen out of every app's reach, Monday's included, so a "
+                "password an app types lands in whatever window is in front instead. I did nothing, and I passed the password to no one. "
+                "Unlock it yourself; and better not to send passwords in chat, where they stay in the history.")
 
 
 def power_tail(t):
@@ -510,7 +683,7 @@ _SEARCH = [
     re.compile(rf"^(?:search|look)\s+(?:for\s+|up\s+)?(?P<q>.+?)\s+(?:on|in|at|using|with)\s+{_SITE}$", re.I),
     re.compile(rf"^(?:search|look\s+up)\s+{_SITE}\s+for\s+(?P<q>.+)$", re.I),
     re.compile(r"^(?P<site>google|youtube)\s+(?P<q>.+)$", re.I),
-    re.compile(r"^(?:search|look\s+up)\s+(?:for\s+|online\s+for\s+|the\s+web\s+for\s+|the\s+internet\s+for\s+)?(?P<q>.+)$", re.I),
+    re.compile(r"^(?:search|look\s+up)\s+(?:for\s+|online\s+for\s+|(?:the\s+)?(?:web|internet|net)\s+for\s+)?(?P<q>.+)$", re.I),
 ]
 # Photos to look at, not a chat (2026-10-15, the owner's "dashara Maidan photos": a chat model answered "I can't help with that"):
 # "photos of the Taj Mahal", "show me pictures of Kota", "Eiffel tower images". Never the owner's own pictures or an action on them
@@ -528,8 +701,8 @@ _FOCUS = re.compile(r"^(?:switch|change)\s+(?:back\s+)?to\s+(?:the\s+|my\s+)?(?P
 _OPEN = re.compile(r"^(?:open|launch|start|fire\s+up|bring\s+up|pull\s+up|load)\s+(?:up\s+)?(?P<x>.+?)(?:\s+(?:app|application|program|software))?"
                    r"(?:\s+(?:in|on)\s+(?:my\s+|the\s+|this\s+)?(?:laptop|computer|pc|desktop|system|machine))?$", re.I)
 _BRING_UP = re.compile(r"^(?:bring|pull)\s+(?!(?:the\s+|my\s+)?(?:volume|sound|brightness)\b)(?P<x>.+?)\s+(?:back\s+)?up$", re.I)  # "bring VS Code up" (the owner's brief §26)
-_OPEN_IN = re.compile(r"^(?P<x>.+?)\s+(?:in|with|using)\s+(?P<app>vs\s*code|visual\s+studio\s+code|code|cursor|kiro|antigravity|chrome|edge|firefox|brave|notepad|"
-                      r"file\s+explorer|explorer|windows\s+terminal|terminal)$", re.I)
+_OPEN_IN = re.compile(r"^(?P<x>.+?)\s+(?:in|with|using)\s+(?P<app>vs\s*code|visual\s+studio\s+code|code|cursor|kiro|antigravity|notepad|"
+                      rf"file\s+explorer|explorer|windows\s+terminal|terminal|{_BROWSER_WORDS})$", re.I)
 # Other forms of an action verb, as a recognizer or a quick typist hands them over: "open notepad and wrote helloe there"
 # (TASK-2026-0171) was read as a second app to open. A clause that starts with one is its own clause, read with the base verb.
 _VERB_FORMS = {"wrote": "write", "written": "write", "writes": "write", "writing": "write", "typed": "type", "types": "type",
@@ -541,7 +714,7 @@ _GERUNDS = {"opening": "open", "closing": "close", "quitting": "quit", "launchin
             "bringing": "bring", "switching": "switch", "playing": "play", "pausing": "pause", "searching": "search", "taking": "take",
             "running": "run", "checking": "check", "reading": "read", "showing": "show", "going": "go", "pressing": "press",
             "scrolling": "scroll", "clicking": "click", "muting": "mute", "saving": "save"}
-_CLAUSE_START = (r"(?:open|launch|start|bring|pull|run|execute|rerun|close|quit|exit|switch\s+to|focus|go\s+to|navigate\s+to|visit|search|look\s+up|google|youtube|play|pause|resume|skip|"
+_CLAUSE_START = (r"(?:open|launch|start|bring|pull|run|execute|rerun|close|quit|exit|switch\s+to|focus|go\s+to|navigate\s+to|visit|search|look\s+up|google|youtube|play|pause|resume|continue|skip|"
                  r"click|double[\s-]?click|right[\s-]?click|tap|type|write|enter|press|hit|scroll|take|grab|capture|read|tell\s+me|show\s+me|explain|summari[sz]e|"
                  r"check|find\s+out|figure\s+out|investigate|debug|look\s+into|diagnose|fix|see\s+why|minimi[sz]e|maximi[sz]e|turn|set|mute|unmute|lock|wait|"
                  r"shut|restart|reboot|power\s+(?:off|down)|hibernate|(?:sign|log)\s+(?:me\s+)?(?:out|off)|"
@@ -552,10 +725,13 @@ _SPLIT = re.compile(rf"\s*(?:,\s*(?:and\s+)?(?:then\s+)?|\s+and\s+then\s+|\s+the
 _LEAD = re.compile(rf"^(?:(?:and|then|also|please|pls|plz|kindly|now|next(?!\s+(?:song|track|one|video|episode|{_MEDIA_APPS})\b)|after\s+that|finally|ok(?:ay)?|so|"
                    rf"uh+|um+|uhm+|hmm+|er+|well|alright)[\s,]+)+", re.I)
 # What follows the command and isn't its target ("notepad pls", "open Notepad for me real quick", 2026-10-27)
-_TAIL = re.compile(r"(?:\s+(?:please|pls|plz|for\s+me|right\s+now|now|thanks|thank\s+you|thx|real\s+quick|quickly))+$", re.I)
-# What precedes it ("would you mind opening Notepad", "I want you to open Spotify"): "mind" only before a gerund (_GERUNDS), so "mind the gap" stays
+_TAIL = re.compile(r"(?:\s+(?:please|pls|plz|for\s+me|right\s+now|now|thanks|thank\s+you|thx|real\s+quick|quickly|too|also|as\s+well))+$", re.I)
+# What precedes it ("would you mind opening Notepad", "I want you to open Spotify"): "mind" only before a gerund (_GERUNDS), so "mind the gap" stays.
+# 2026-11-12, from the owner's phone: "Now we have to close edge and file manager" was read as chat, so Jev's one app (Edge) was all that
+# closed, and the task said done; "Close file manager too" looked for an app called "file manager too".
 _POLITE_LEAD = re.compile(r"^(?:(?:(?:would|do)\s+you\s+)?mind\s+(?=\w+ing\b)|(?:can|could|would|will)\s+you\s+(?:please\s+|kindly\s+)?|i\s+(?:want|need)\s+you\s+to\s+|"
-                          r"go\s+ahead\s+and\s+|i'?d\s+like\s+you\s+to\s+|let'?s\s+)", re.I)
+                          r"go\s+ahead\s+and\s+|i'?d\s+like\s+you\s+to\s+|let'?s\s+|(?:we|you)\s+(?:have|need|got)\s+to\s+|(?:we|you)\s+gotta\s+|"
+                          r"we\s+(?:should|must)\s+)", re.I)
 _NUM_WORDS = {"a": 1, "one": 1, "two": 2, "three": 3, "five": 5}
 _FOLDER = r"(?:the\s+|my\s+)?(?P<folder>desktop|documents|downloads|pictures|music|videos|home)(?:\s+folder)?"
 _FILE = r"[\w .()'-]+?\.[a-z0-9]{1,6}"  # a file named with its extension: "notes.txt", "Q3 report.docx"
@@ -660,7 +836,12 @@ def parse_step(c, projects=(), first=True):
         return step("browser", "close_tab", f"Close tab {m['n']}" if m["n"] else "Close this tab", tab=int(m["n"]) if m["n"] else None)
     m = _SWITCH_TAB.match(c)
     if m:
-        return step("browser", "switch_tab", f"Switch to tab {m['n'] or m['o'].lower()}", tab=int(m["n"]) if m["n"] else _ORDINAL_TAB[m["o"].lower()])
+        which = int(m["n"]) if m["n"] else _ORDINAL_TAB[m["o"].lower()] if m["o"] else (m["rel"] or "").lower() or (m["t1"] or m["t2"]).strip()
+        where = (m["app"] or "").strip()
+        b = re.fullmatch(_BROWSER_WORDS, where, re.I) if where else None  # a browser: theirs in use; else an app's own tabs (Notepad's)
+        said = f"tab {which}" if isinstance(which, int) and which > 0 else "the last tab" if which == -1 else f"the {which} tab"
+        return step("browser", "switch_tab", f"Switch to {said}" + (f" in {where}" if where else ""), tab=which,
+                    **({"browser": where} if b else {"app": where} if where else {}))
     if _BACK.match(c):
         return step("browser", "back", "Go back a page")
     if _CONSOLE.match(c):
@@ -700,8 +881,17 @@ def parse_step(c, projects=(), first=True):
     m = _MEDIA.match(c)
     if m:
         op = "play" if m["op"].lower() in ("play", "resume", "unpause", "continue") else "pause"
-        target = m["it"] or m["app"] or m["app2"]
-        return step("computer", "media", f"{'Resume' if op == 'play' else 'Pause'} {target or 'the music'}", op=op, target=target)
+        target = m["it"] or m["app"] or m["app2"] or m["app3"]
+        what = re.sub(r"^(?:the|this|that|my)\s+", "", (m["what"] or "the music").lower())
+        return step("computer", "media", f"{'Resume' if op == 'play' else 'Pause'} {target or 'the ' + what}", op=op, target=target)
+    m = _MEDIA_SEEK.match(c)
+    if m:
+        if m["m"] is not None:
+            return step("computer", "media", f"Go to {m['m']}:{m['s']} in the track", op="seek", to=int(m["m"]) * 60 + int(m["s"]), target=m["app2"])
+        n = float(m["n"]) if m["n"] else (0.5 if m["a"].lower().startswith("half") else 1.0)
+        by = n * (60 if m["u"].lower().startswith("m") else 1) * (-1 if m["back"] else 1)
+        by = int(by) if by == int(by) else by
+        return step("computer", "media", f"{'Back' if by < 0 else 'Ahead'} {abs(by):g} second{'s' if abs(by) != 1 else ''}", op="seek", by=by, target=m["app"])
     m = _MEDIA_SKIP.match(c)
     if m:
         op = "previous" if (m["dir"] or "").lower() == "previous" or c.lower().startswith("go back") else "next"
@@ -851,6 +1041,9 @@ def parse_step(c, projects=(), first=True):
     m = _NAVIGATE.match(c)
     if m:
         target = (m["x"] or m["y"]).strip()
+        # the address among the words, not the words before it (the owner, 2026-11-01: "go to this webiste researchengine.netlify.app"
+        # opened "https://this webiste researchengine.netlify.app", ERR_NAME_NOT_RESOLVED)
+        target = next((w.strip(".,!?") for w in target.split() if _WEB_ADDRESS.match(w.strip(".,!?"))), target)
         return step("browser", "open_url", f"Go to {target}", url=target)
     m = _CLOSE.match(c)
     if m and (_target_ok(m["x"]) or _PRONOUN.match(m["x"])):
@@ -966,11 +1159,18 @@ def _into(steps):
     """'open Notepad and write hello there': the typing goes into the app this plan opened (args.into), once that app is there,
     and depends on the step that opened it (`needs`, 1-based). A browser's page is typed into through the page, as before.
     'open YouTube and play X': the playing happens in the app this plan opened, whatever it is (args.app), never a default player."""
-    opened = None
+    opened = opened_any = None  # (opened_any: a browser too: "open brave and continue the podcast" goes on in Brave, 2026-11-13)
     for i, s in enumerate(steps):
         key, a = (s["tool"], s["action"]), s["args"]
         target = str(a.get("target") or "")
-        if key in (("computer", "open"), ("computer", "focus")) and not (a.get("browser") or a.get("app") or _WEB_ADDRESS.match(target)
+        if key in (("computer", "open"), ("computer", "focus")):
+            opened_any = (i, target) if target and not (_WEB_ADDRESS.match(target) or special_place(target)) else None
+        elif key == ("computer", "close"):
+            opened_any = None
+        if key == ("computer", "media") and a.get("op") == "play" and not a.get("target") and opened_any:
+            a["target"], s["needs"] = opened_any[1], opened_any[0] + 1
+            s["label"] = f"{s['label']} in {opened_any[1]}"
+        elif key in (("computer", "open"), ("computer", "focus")) and not (a.get("browser") or a.get("app") or _WEB_ADDRESS.match(target)
                                                                        or _BROWSER_NAME.match(target) or special_place(target)):
             opened = (i, target)
         elif key == ("computer", "type") and opened and not a.get("into") and (not a.get("field") or a["field"].lower() == opened[1].lower()):
@@ -1037,7 +1237,10 @@ def parse_plan(text, projects=()):
         quoted.append(m.group(0))
         return f"\x00{len(quoted) - 1}\x00"
     unmask = lambda s: re.sub(r"\x00(\d+)\x00", lambda m: quoted[int(m[1])], s)  # noqa: E731
-    clauses = [unmask(x) for c in _SPLIT.split(_QUOTED.sub(keep, text.strip())) if c and c.strip(" ,.") for x in _expand(c)]
+    raw = [c for c in _SPLIT.split(_QUOTED.sub(keep, text.strip())) if c and c.strip(" ,.")]
+    if len(raw) > 1 and _LEAD.fullmatch(raw[0].strip(" ,.!?") + " "):  # "Okay | then open brave and …": the filler "then" split off (2026-11-13)
+        raw = raw[1:]
+    clauses = [unmask(x) for c in raw for x in _expand(c)]
     steps = []
     for i, c in enumerate(clauses):
         s = parse_step(c, projects, first=(i == 0))
@@ -1142,7 +1345,55 @@ _G_NOTE_SAVE = re.compile(rf"^(?:save|keep|put|add|store)\s+(?P<what>{_THIS})\s+
 _G_NOTE_NEW = re.compile(r"^(?:create|make|write|take|start|jot\s+down)\s+(?:a\s+)?(?:new\s+|quick\s+)?(?:google\s+keep\s+|keep\s+)?note"
                          r"(?:\s+(?:about|on|for|of|called|titled|named)\s+(?P<topic>.+?))?(?:\s*(?::|saying|that\s+says)\s*(?P<text>.+))?$", re.I)
 _G_NOTE_FIND = re.compile(r"^(?:find|show|open|search|get|list|pull\s+up)\s+(?:me\s+)?(?:all\s+)?(?:my\s+|the\s+)?(?:recent\s+|latest\s+|last\s+)?"
-                          r"(?:google\s+keep\s+|keep\s+)?notes?(?:\s+(?:about|on|for|related\s+to|from|called|titled)\s+(?P<q>.+))?$", re.I)
+                          r"(?:google\s+keep\s+|keep\s+)?notes?(?:\s+(?:about|on|for|related\s+to|from|called|titled|"
+                          r"(?:in\s+)?which\s+i\s+(?:mentioned|wrote\s+about|talked\s+about|said)|where\s+i\s+(?:mentioned|wrote\s+about|talked\s+about|said))\s+(?P<q>.+))?$", re.I)
+# Monday's own notes (core/notes.py, 2026-11-03): the note sentences are the notch's notes unless Keep is named (_KEEP_NAMED), and these two
+# more: a note's lines into a checklist (and back), and writing on where it stops
+_KEEP_NAMED = re.compile(r"\b(?:google\s+keep|(?:in|to|into|from|on)\s+keep|keep\s+notes?)\b", re.I)  # (the verb "keep this as a note" is Monday's)
+_THIS_NOTE = rf"(?:{_THIS}|(?:this|that)\s+(?:point|idea|bit|part|line|paragraph|list|summary|answer)|(?:these|those)\s+(?:points|ideas|lines|items|bits))"
+_NOTE_ADD = re.compile(rf"^(?:add|append|put|write)\s+(?P<what>{_THIS_NOTE}|.+?)\s+(?:to|into|in|onto)\s+(?:my\s+|the\s+)?(?:existing\s+|last\s+)?"
+                       r"(?:(?P<qn>.+?)\s+)?notes?(?:\s+(?:about|on|called|titled)\s+(?P<q>.+))?$", re.I)
+_NOTE_CHECKLIST = re.compile(r"^(?:turn|make|convert|change)\s+(?:these|those|the|this|my|it|them)\s*(?:points|lines|items|notes?|list|note)?\s+(?:into|to)\s+"
+                             r"(?:a\s+)?(?:check\s*list|to-?do\s+list|task\s+list|checkboxes|tasks)$", re.I)
+_NOTE_UNCHECK = re.compile(r"^(?:turn|make|convert|change)\s+(?:the|this|my|that)\s+(?:check\s*list|note|list)\s+(?:back\s+)?(?:into|to)\s+"
+                           r"(?:plain\s+|ordinary\s+|normal\s+|regular\s+)?(?:text|lines|a\s+(?:plain\s+)?note|bullets?)$", re.I)
+_NOTE_CONTINUE = re.compile(r"^(?:continue|carry\s+on\s+(?:with\s+)?|keep\s+writing|go\s+on\s+with|extend|finish)\s+(?:writing\s+)?(?:the\s+|my\s+)?"
+                            r"(?:previous|last|latest|that|this|the)?\s*note(?:\s+(?:about|on|called|titled)\s+(?P<q>.+))?$", re.I)
+
+
+def note_steps(c):
+    """One `notes` step for an exact note request (Monday's own notes in the notch), else None. Keep named: google_steps' Keep branches."""
+    if _KEEP_NAMED.search(c):
+        return None
+    m = _G_NOTE_SAVE.match(c)
+    if m:
+        return [step("notes", "create", "Save it as a note", content="last_reply")]
+    m = _NOTE_ADD.match(c)
+    if m and not re.search(r"\bdoc(?:ument)?\b", c, re.I):
+        what, q = m["what"], (m["q"] or m["qn"] or "").strip(" .") or None
+        lit = None if re.fullmatch(_THIS_NOTE, what, re.I) else what
+        return [step("notes", "append", "Add it to " + (f"the note about {q}" if q else "the note"), query=q, text=lit,
+                     content=None if lit else "last_reply")]
+    m = _G_NOTE_NEW.match(c)
+    if m:
+        topic, text = (m["topic"] or "").strip(" .") or None, (m["text"] or "").strip() or None
+        talk = bool(topic and _DISCUSSED.search(topic))
+        return [step("notes", "create", "Make a note" + (f" about {topic}" if topic else ""), title=None if talk else topic, text=text,
+                     content=None if text else "conversation" if (talk or topic) else None, write="summarize" if talk else "about" if topic else None)]
+    m = _G_NOTE_FIND.match(c)
+    if m:
+        q = (m["q"] or "").strip(" .?") or None
+        return [step("notes", "find", "Find notes" + (f" about {q}" if q else ""), query=q)]
+    if _NOTE_CHECKLIST.match(c):
+        return [step("notes", "checklist", "Turn the note's lines into a checklist")]
+    if _NOTE_UNCHECK.match(c):
+        return [step("notes", "checklist", "Turn the checklist back into lines", off=True)]
+    m = _NOTE_CONTINUE.match(c)
+    if m:
+        q = (m["q"] or "").strip(" .") or None
+        return [step("notes", "continue", "Write on where the note stops", query=q)]
+    return None
+
 _G_NOTE_ADD = re.compile(rf"^(?:add|append|put|write)\s+(?P<what>{_THIS}|.+?)\s+(?:to|into|in|onto)\s+(?:my\s+|the\s+)?(?:existing\s+|last\s+)?"
                          r"(?:google\s+keep\s+|keep\s+)?note(?:\s+(?:about|on|called|titled)\s+(?P<q>.+))?$", re.I)
 _G_DOC_NEW = re.compile(r"^(?:create|make|write|start|draft|open)\s+(?:a\s+|an\s+)?(?:new\s+)?google\s+doc(?:ument)?(?P<rest>.*)$", re.I)
@@ -1175,9 +1426,10 @@ def _named(rest):
 # Monday's eyes (core/vision.py, the owner 2026-10-09): the camera's "what is this?" and "remember this is my mug". "What do you see"
 # stays the screen (read_screen), as before the camera came. A fact ("remember that it is raining", "remember this is how we deploy")
 # stays the vault's: only "this" (or "it as") names a thing shown.
-_LOOK = re.compile(r"^(?:(?:hey|ok|okay)\s+)?(?:(?:can|could)\s+you\s+(?:tell\s+me\s+)?|tell\s+me\s+|do\s+you\s+know\s+)?"
+_LOOK = re.compile(r"^(?:(?:hey|ok|okay)\s+)?(?:(?:can|could)\s+you\s+(?:tell\s+me\s+|see\s+)?|tell\s+me\s+|do\s+you\s+know\s+)?"
                    r"(?:what(?:'s|s|\s+is)\s+(?:this|that|it)(?:\s+(?:thing|one|object|item))?(?:\s+called)?|what\s+(?:thing|object|item)\s+is\s+(?:this|that)"
-                   r"|what\s+am\s+i\s+holding(?:\s+up)?|what(?:'s|s|\s+is)\s+in\s+my\s+hands?|what\s+do\s+i\s+have\s+in\s+my\s+hands?"
+                   r"|what\s+(?:am\s+i|i'?m|i\s+am)\s+holding(?:\s+up)?(?:\s+in\s+my\s+hands?)?|what\s+(?:object|thing)\s+am\s+i\s+holding"
+                   r"|what(?:'s|s|\s+is)\s+(?:this(?:\s+thing)?\s+)?in\s+my\s+hands?|what\s+do\s+i\s+have\s+in\s+my\s+hands?"
                    r"|what(?:'s|s|\s+is)\s+in\s+front\s+of\s+(?:you|the\s+camera|me|my\s+camera)|(?:have\s+a\s+|take\s+a\s+)?look\s+at\s+(?:this|that|me)"
                    r"|identify\s+(?:this|that|it)|what\s+(?:can|do)\s+you\s+see\s+(?:through|on|in|with|from)\s+(?:the|my|your)\s+(?:camera|webcam)"
                    r"|what\s+this\s+is|what\s+that\s+is"
@@ -1208,6 +1460,9 @@ def google_steps(t, calendar_action=None):
     """One `google` step for an exact Google request, else None. calendar_action: Jev's reading of a calendar request the rules
     couldn't parse (next_event / agenda / create / change / availability)."""
     c = _clause(t)
+    n = note_steps(c)  # Monday's own notes first (2026-11-03); Keep only when the request names it
+    if n:
+        return n
     m = _G_NOTE_SAVE.match(c)
     if m:
         return [step("google", "note_create", "Save it as a note in Google Keep", content="last_reply")]
@@ -1484,7 +1739,7 @@ def is_order(text):
 
 
 def _name_lead(name):
-    return re.compile(rf"^(?:(?:hey|hi|hello|ok|okay|yo)[\s,!.]+)?{re.escape(name)}\b(?!\s+(?:core|repo)\b)[\s,:!.]*", re.I)
+    return re.compile(rf"^(?:(?:hey|hi|hello|ok|okay|yo)[\s,!.]+)?{voices.wake_name_pattern(name)}\b(?!\s+(?:core|repo)\b)[\s,:!.]*", re.I)
 
 
 # What a research request is about, as a search engine wants it: without the asking ("research …", "look up …") and without the
@@ -1528,9 +1783,14 @@ def wake_rest(text, name="Monday"):
     it took "okay Monday" only; the owner on 2026-10-20: "when we say Monday or anything, then it'll start listening"; on 2026-10-21,
     after the room's "Monday", heard alone, let its next sentence in: "Need okay/hey Monday" (the bare name alone was None); on
     2026-10-22: "if im saying only monday hen too it cant": "" again, and the sentence it lets in is asked about (Monday._gesture_doubt)."""
-    n = re.escape(name)
+    n = voices.wake_name_pattern(name)
     m = re.match(rf"^\W*(?:({WAKE_LEAD})\W*{n}\b|{n}\b(?!s)(?!{WAKE_ROOM}))\W*", text or "", re.I)
     return (text or "")[m.end():].strip() if m else None
+
+
+def wake_led(text, name="Monday"):
+    """Whether the opening wake phrase explicitly led with okay/hey/etc. and a supported name."""
+    return bool(re.match(rf"^\W*{WAKE_LEAD}\W*{voices.wake_name_pattern(name)}\b", text or "", re.I))
 
 
 # Short forms and slips (the owner, 2026-10-29: "in the whole app it should also understand the spelling mistakes and shortform"): the
@@ -1674,7 +1934,7 @@ def mend(text):
     return _outside_quotes(t, lambda s: re.sub(r"[A-Za-z]+", fix, s))
 
 
-def route(text, projects, default_coder="claude_code", name="Monday", computer_agent="computer", words=None):
+def route(text, projects, default_coder="deepseek_harness", name="Monday", computer_agent="computer", words=None):
     """Return a routing decision dict. Never raises; unknown input goes to chat. The owner's short forms are read as words first (normal,
     with the words Monday learned: `words`, named in "learned" when used); words the rules didn't understand are read once more with
     their slips mended (mend), kept only when that makes an exact command ("mended": the words before)."""
@@ -1695,7 +1955,7 @@ def _route_mended(said, projects, default_coder, name, computer_agent):
     return d
 
 
-def route_words(text, projects, default_coder="claude_code", name="Monday", computer_agent="computer"):
+def route_words(text, projects, default_coder="deepseek_harness", name="Monday", computer_agent="computer"):
     """The rules on the words as they are (route() reads short forms and slips first). Never raises; unknown input goes to chat."""
     # "Hello Monday, open Chrome" addresses the assistant; the greeting and name are not part of the request (said again and again too:
     # "Monday, Monday hey Monday play …", 2026-10-20, kept it from being read as a command)
@@ -1724,6 +1984,9 @@ def route_words(text, projects, default_coder="claude_code", name="Monday", comp
     if m:
         op = "filming_on" if m["on"] else "filming_off"
         return {**d, "intent": "VOICE", "agent": None, "rule": f"voice:{op}", "op": op}
+    sh = share_cmd(_clause(t)) or share_cmd(t.strip())  # before _STOP too: "stop sharing" ends the screen's session, not a task
+    if sh:
+        return {**d, "intent": "SHARE", "agent": None, **sh}
     if _FORGET_ROOTS.match(_clause(t)):  # the folders the owner let Monday search for projects (core/locate.py): back to the defaults
         return {**d, "intent": "DEFAULT", "agent": None, "rule": "search-roots", "setting": "search_roots", "value": None}
     m = _SELF_REPAIR.match(_clause(t))  # before _STOP, like filming: "stop fixing yourself" is a setting
@@ -1735,12 +1998,19 @@ def route_words(text, projects, default_coder="claude_code", name="Monday", comp
     if m:
         op = "pause" if m["pause"] else "resume" if m["resume"] else "stop_speaking"
         return {**d, "intent": "VOICE", "agent": None, "rule": f"voice:{op}", "op": op}
+    mins = minutes_cmd(_clause(t))  # the minutes of a meeting (core/minutes.py): before the recorder ("stop recording the meeting") and _STOP
+    if mins:
+        return {**d, "intent": "MINUTES", "agent": None, **mins}
     rec = record_cmd(_clause(t))  # the workflow recorder: start / stop+save / run / list / result / stop the test (before _STOP: "stop recording")
     if rec:
         return {**d, "intent": "RECORD", "agent": None, **rec}
     g = goal_cmd(_clause(t))  # goals (core/goals.py), before _STOP: "stop my goal" ends the goal, not every task
     if g:
         return {**d, "intent": "GOAL", "agent": None, "rule": f"goal:{g['op']}", **g}
+    if _UNLOCK.search(t):  # before the power rules: "lock the pc and open it again using this password …" (2026-11-12) runs nothing
+        return {**d, "intent": "UNLOCK", "agent": None, "rule": "unlock"}
+    if _APPLY_FIX.match(_clause(t)):  # the owner's yes to Monday's own verified fix (Monday.apply_fix; never kept without it, 2026-11-12)
+        return {**d, "intent": "APPLY_FIX", "agent": None, "rule": "apply-fix"}
     pw = power_step(_base_verb(_clause(t)))  # before _STOP: "cancel the shutdown" is Windows' shutdown, not Monday's tasks
     if pw:
         return {**d, "intent": "TOOL", "agent": "computer", "rule": "fast-path", "steps": [pw], "tool": "power"}
@@ -1783,7 +2053,7 @@ def route_words(text, projects, default_coder="claude_code", name="Monday", comp
         return {**d, "intent": "REROUTE", "agent": _agent_key(m.group(1)), "rule": "reroute-last-request"}
     g = None if re.search(_AGENT_WORD, t, re.I) else google_steps(t)
     if g:
-        return {**d, "intent": "TOOL", "agent": "computer", "rule": f"google:{g[0]['action']}", "steps": g, "tool": "google"}
+        return {**d, "intent": "TOOL", "agent": "computer", "rule": f"{g[0]['tool']}:{g[0]['action']}", "steps": g, "tool": g[0]["tool"]}
     o = None if re.search(_AGENT_WORD, t, re.I) else office_steps(t)
     if o:
         return {**d, "intent": "TOOL", "agent": "computer", "rule": f"office:{o[0]['args']['kind']}", "steps": o, "tool": "office"}
@@ -1854,12 +2124,14 @@ CAMERA_CONFIDENCE = 0.6          # Jev's "vision" turns the camera on for words 
 DESTRUCTIVE_P = 0.5
 REMEMBER_P = 0.6                 # Jev's "worth remembering" score from which Monday writes the request to Obsidian
 FOLLOW_UP_P = 0.6                # Jev's "continues the previous command" score from which its context carries over
+WRITTEN_P = 0.6                  # Jev's model-class confidence from which a "coding" request it gives a chat model is a text to write (jev:written)
 _SUMMARY = ("status", "intent", "confidence", "complexity", "destructive", "project", "project_confidence",
             "tool", "tool_confidence", "remember", "needs_llm", "model_class", "verify", "follow_up", "power_action", "power_action_confidence",
             "action", "action_confidence", "redo", "ambiguous", "tone", "tone_confidence",  # v9 (2026-10-27): the first move, a correction, an unclear thing, the tone
             "file",  # v10 (2026-10-28): the answer as a document too (monday.wants_document reads it from the command's route)
+            "show", "show_confidence",  # v13 (2026-10-31): who sees it (executor.browser_for, docs/adr/0019)
             "latency_ms", "model", "error", "question_set",
-            "questions", "speech_kind", "browser_kind", "needs_vision", "live")  # v5: what this moment asked, and what came back
+            "questions", "speech_kind", "needs_vision", "live")  # v5: what this moment asked, and what came back (v11: no browser_kind)
 # Which of Jev's request types agree with each exact rule (by intent; a plan by the tool of any of its steps).
 AGREES = {
     "TOOL:computer": {"computer", "filesystem", "system_info", "browser"},
@@ -1870,9 +2142,12 @@ AGREES = {
     "TOOL:analysis": {"coding", "terminal"},
     "TOOL:filesystem": {"filesystem", "computer", "system_info"},
     "TOOL:google": {"calendar", "memory", "browser", "research", "computer", "filesystem", "conversation", "task_control", "unknown"},
+    "TOOL:notes": {"memory", "conversation", "filesystem", "computer", "research", "task_control", "project_knowledge", "coding", "unknown"},
     "TOOL:office": {"computer", "filesystem", "research", "browser", "conversation", "unknown"},
     "TOOL:vision": {"vision", "computer", "conversation", "memory", "security", "system_info", "unknown"},  # (before "vision", its nearest)
     "TOOL:power": {"computer", "system_info", "monday_settings", "task_control", "terminal", "unknown"},  # (no "power" intent: its tool says)
+    "TOOL:mcp": {"research", "browser", "computer", "conversation", "filesystem", "calendar", "memory", "coding", "terminal", "task_control",
+                 "unknown"},  # (the owner named an integration: whatever it reaches, docs/adr/0016)
     "TASK": {"coding", "computer", "browser", "research", "filesystem", "terminal", "task_control"},
     "REROUTE": {"coding", "computer", "browser", "research", "terminal", "task_control", "monday_settings"},
     "STATUS": {"task_control", "system_info"}, "CHANGES": {"task_control", "coding"}, "LOGS": {"task_control"},
@@ -1882,6 +2157,7 @@ AGREES = {
     "ROUTING": {"monday_settings"}, "UI": {"monday_settings", "project_knowledge", "memory"},
     "VOICE": {"voice", "monday_settings"}, "TIME": {"system_info", "conversation"}, "SYSTEM": {"system_info", "computer"},
     "RECORD": {"task_control", "computer", "monday_settings", "system_info", "conversation", "project_knowledge", "unknown"},
+    "MINUTES": {"task_control", "computer", "monday_settings", "system_info", "conversation", "memory", "project_knowledge", "unknown"},
     "JUDGE_DEMO": {"monday_settings", "conversation", "unknown", "system_info", "project_knowledge", "memory", "analytics"},
     "AI_TOOLS": {"monday_settings", "system_info", "coding", "conversation"}, "REMEMBER": {"memory", "conversation"},
     "CALENDAR": {"calendar"}, "PROJECT_ADD": {"monday_settings", "coding"},
@@ -1895,7 +2171,9 @@ def reflex(d):
     """Commands that must never wait for anything, Jev included: stop a task (or the dev server), stop, pause or
     resume Monday's speech, and filming mode on or off (a hard rule: filming can't depend on the model it gates).
     The owner's brief: "Monday, stop" is immediate and deterministic."""
-    return d["intent"] in ("STOP", "SLEEP", "WAKE") or (d["intent"] == "VOICE" and d.get("op") in ("stop_speaking", "pause", "resume", "filming_on", "filming_off",
+    # (the screen's sharing too, 2026-10-30: the owner's own start and stop of what Monday watches never wait for a model)
+    # (and UNLOCK, 2026-11-12: a refusal in code, never re-read by a model into a step that types a password)
+    return d["intent"] in ("STOP", "SLEEP", "WAKE", "SHARE", "MINUTES", "UNLOCK", "APPLY_FIX") or (d["intent"] == "VOICE" and d.get("op") in ("stop_speaking", "pause", "resume", "filming_on", "filming_off",
                                                                                  "mode_pure", "mode_debug", "mode_assistant"))
 
 
@@ -1910,11 +2188,20 @@ def exact(d):
     return d["intent"] != "CHAT" and not (d["intent"] == "TASK" and (d["rule"] in SOFT_RULES or d["rule"].startswith("mentioned-agent")))
 
 
+# Monday's own data, worked by its own code (core/notes.py): a plan on it is never set aside for a screen plan by Jev's `plan_fits` (2026-11-03,
+# live: "make a note: buy milk and eggs" read as a Word document at 0.36 fit and sent to Hermes, which opened Word and asked to pay for
+# the milk). Which note a request means is the context engine's question (notes.resolve), not a plan's fit.
+OWN_DATA_TOOLS = ("notes", "vision")  # (vision 2026-11-19: Jev judged "Look through the camera" unfit, 3 of 3 since 11-01, and Hermes has no camera)
+
+
 def explicit(d):
     """An order to a named agent, never redirected by Jev. Nor is a transport control: "pause it" with nothing said before it read as
     task_control at 94% (2026-10-05), which would have answered with words while the music played on."""
     steps = d.get("steps") or []  # (2026-10-05: an exact command WITHOUT steps crashed here whenever Jev disagreed with it)
-    return d["intent"] in ("TASK", "REROUTE", "GOAL") or bool(steps) and all(s["tool"] == "computer" and s["action"] == "media" for s in steps)
+    # ...nor the app a transport control goes on in: "open brave and continue the podcast that I was watching" (the owner's phone, 2026-11-13)
+    # was set aside at plan_fits 0.37 for Hermes, which sat on it; opening an app and Windows' media session are Monday's own, checked steps
+    media_plan = any(s["action"] == "media" for s in steps) and all(s["tool"] == "computer" and s["action"] in ("media", "open", "focus") for s in steps)
+    return d["intent"] in ("TASK", "REROUTE", "GOAL") or media_plan
 
 
 def agrees(d, intent):
@@ -1937,7 +2224,7 @@ def jev_summary(j):
 _ROUTE_KEYS = ("intent", "agent", "rule", "source", "confidence", "project", "project_source", "fallback", "tier", "instant",
                "needs_approval", "jev_risk", "overrode", "topic", "action", "tool", "steps", "remember", "op", "page",
                "focus", "subject", "setting", "value", "coder", "agent_reason", "kind", "jev", "reflex", "jev_agrees",
-               "needs_llm", "verify", "follows", "missing", "answered", "redo", "ambiguous")
+               "needs_llm", "verify", "follows", "missing", "answered", "redo", "ambiguous", "plan_fits")
 
 
 def route_summary(d):
@@ -1966,10 +2253,42 @@ def tier_for(complexity):
     return "fast" if complexity < 0.6 else "strong" if complexity >= 1.4 else "default"
 
 
-def policy(d, jev, projects, default_coder="claude_code", computer_agent="computer", apps=None):
+def several_targets(text):
+    """One verb over a list ("close edge and file manager", "open the notes app, the calculator"): Jev's `app` question has ONE answer,
+    so a one-step plan from it would drop the rest (2026-11-12, from the owner's phone: Edge closed, the file manager left, and "done")."""
+    c = _clause(text)
+    rest = c.split(None, 1)[1] if " " in c else ""
+    return bool(re.search(r"\s(?:and|&|plus)\s|,", rest, re.I))
+
+
+def policy(d, jev, projects, default_coder="deepseek_harness", computer_agent="computer", apps=None, mcp=None, mcp_servers=None):
     """Deterministic route + Jev decision -> the action Monday takes. Pure code, never raises. apps: the installed apps near the words, as
-    Monday.jev_context listed them for Jev's live `app` question (its pick "aN" indexes this list; the name is the index's, never Jev's)."""
+    Monday.jev_context listed them for Jev's live `app` question (its pick "aN" indexes this list; the name is the index's, never Jev's).
+    mcp: the integration tools near the words (Jev's live `mcp_tool`, "mN"); mcp_servers: {id: name} of the connected ones."""
     d = {**d, "jev": jev_summary(jev)}
+    named = mcp_named(d["request"], mcp_servers)
+    named_search = d["intent"] == "TOOL" and bool(d.get("steps")) and all(
+        (s.get("tool"), s.get("action")) in YIELDS for s in d["steps"])
+    if named and (not exact(d) or named_search):  # a named connector also stands in for an exact web search or answer
+        sid, goal = named
+        return mcp_route(d, goal, server=sid, label=f"Use {mcp_servers[sid]}", source="rules" if not jev or jev.get("status") not in ("ok", "cached") else "jev")
+    if _NO_COMPUTER.search(d["request"] or ""):
+        # An explicit user prohibition is a deterministic capability boundary. Keep safe MCP/agent work available, but do not let a
+        # conflicting Jev screen guess turn a chat or research request into a screen observation or action.
+        d = {**d, "computer_prohibited": True}
+        mp = mcp_pick(jev, mcp) if jev and mcp and jev.get("tool") == "mcp" else None
+        if mp and (jev.get("tool_confidence") or 0) >= MIN_ACTION_CONFIDENCE and not exact(d):
+            return mcp_route(d, d["request"], first=f"{mp['sid']}/{mp['name']}", label=f"Use {mp['server']} · {mp['name']}")
+        if d["intent"] == "TASK" and d.get("agent") not in COMPUTER_AGENTS:
+            return d  # the user explicitly selected a non-computer worker
+        if d["intent"] == "TOOL" and d.get("tool") == "mcp":
+            return d  # a connector request is not computer control
+        if (d["intent"] == "TASK" and d.get("agent") in COMPUTER_AGENTS) or \
+                (d["intent"] == "TOOL" and d.get("tool") in ("computer", "browser", "office", "power")) or \
+                (jev and (jev.get("intent") == "computer" or jev.get("tool") in ("computer", "browser"))):
+            return {**d, "source": "rules", "intent": "CHAT", "agent": "chat", "rule": "computer-prohibited",
+                    "tool": None, "steps": []}
+        return d
     if not jev or jev.get("status") not in ("ok", "cached"):  # no Jev: the rules route, and a chat's tier comes from its words
         return {**d, "fallback": (jev or {}).get("status") or "not_called",
                 **({"tier": d.get("tier") or rules_tier(d["request"])} if d["intent"] == "CHAT" else {})}
@@ -2007,9 +2326,36 @@ def policy(d, jev, projects, default_coder="claude_code", computer_agent="comput
         return {**d, "source": "jev", "confidence": jev.get("confidence"), "intent": "TOOL", "agent": "computer", "rule": "jev:office",
                 "tool": "office", "steps": [step("office", "create", "Make the document", request=d["request"])],
                 **({"overrode": d["rule"]} if exact(d) else {})}
+    wq = watch_query(d["request"]) if show_pick(jev) == "watch" and not exact(d) and d["intent"] not in ("STOP", "STOP_CONFIRM") \
+        and not d.get("target_agent") and not d["rule"].startswith("mentioned-agent") else None
+    where = watch_where(d["request"]) if wq else None
+    if wq and where and where[0] == "player":
+        wq = None  # "… on Netflix", "… on Spotify": not YouTube (docs/adr/0035)
+    if wq:
+        # Jev read something the owner will watch, however it was asked (2026-10-31: "open yt and continue the video from campux about types
+        # of perceptron" went to Monday's own loop, which toggled Pause and Play): Monday's own play step on their own YouTube, where
+        # Monday's Chrome finds the video out of sight and their app (or browser) plays it, signed in (executor._play_youtube, docs/adr/0019)
+        return {**d, "source": "jev", "confidence": jev.get("confidence"), "intent": "TOOL", "agent": "computer", "rule": "jev:watch",
+                "tool": "computer", "steps": [step("computer", "play", f"Play {wq}" + (f" in {where[1]}" if where else ""), query=wq, mode="track",
+                                                    kind="video", **({"browser": where[1]} if where else {}))],
+                **({"overrode": d["rule"]} if d["rule"] != "fallback" else {})}
+    mp = mcp_pick(jev, mcp) if d["intent"] not in ("STOP", "STOP_CONFIRM") else None
+    mcp_requested = bool(mcp) and jev.get("tool") == "mcp" and (jev.get("tool_confidence") or 0) >= MIN_ACTION_CONFIDENCE
+    mp_sure = (((jev.get("live") or {}).get("mcp_tool") or {}).get("confidence") or 0) >= MCP_ALONE  # (over an exact command: surer still)
+    if (mp or mcp_requested) and (not exact(d) or mp and yields(d, mp) and mp_sure):
+        # Jev read the request as one for a connector the owner added (docs/adr/0016), among all of theirs (0018): Monday's planner works
+        # it through with that tool first when Jev picked one confidently; otherwise the dynamic planner chooses from the offered tools.
+        # Each call is ruled on as it comes (router.permit), arguments checked against its schema. Over
+        # an exact command only where a connector can stand in for Monday's own step (a web search, the calendar: `yields`), so the
+        # owner never has to name it (2026-10-31: "search web for …" ran Bing while Jev picked their Firecrawl at 1.0).
+        return {**mcp_route(d, d["request"], first=f"{mp['sid']}/{mp['name']}" if mp else None,
+                            label=f"Use {mp['server']} · {mp['name']}" if mp else "Use your integrations",
+                            instead=[without_tool(s, (mp["server"], mp["sid"], mp["name"])) for s in d.get("steps") or []] if exact(d) else None),
+                "confidence": jev.get("confidence"), **({"overrode": d["rule"]} if exact(d) else {})}
     conf, intent = jev.get("confidence") or 0, jev.get("intent")
     pick, act = app_pick(jev, apps), jev.get("action") if (jev.get("action_confidence") or 0) >= ACTION_SURE else None
-    if pick and act in _HANDS and d["rule"] == "fallback" and intent == "computer" and conf >= MIN_INTENT_CONFIDENCE and one_clause(d["request"]):
+    if pick and act in _HANDS and d["rule"] == "fallback" and intent == "computer" and conf >= MIN_INTENT_CONFIDENCE and one_clause(d["request"]) \
+            and not several_targets(d["request"]):
         # The owner's own words for an app ("I need Spotify on my screen", "notepad pls", "opne notepad"; 2026-10-27: only "open X" was
         # understood, the rest went to Hermes with the sentence or to chat): the rules found no command, Jev read a computer request whose
         # first move opens (closes, switches to) an installed app it picked among those near the words, never a name of its own. The step
@@ -2025,6 +2371,12 @@ def policy(d, jev, projects, default_coder="claude_code", computer_agent="comput
         # the computer agent's (that app may need bringing forward first); words that also act ("…and click OK") stay the agent's, whole.
         return {**d, "source": "jev", "confidence": conf, "intent": "TOOL", "agent": "computer", "rule": "jev:show", "tool": "computer",
                 "steps": [step("computer", "read_screen", "Look at the screen", what="screen")]}
+    pf = plan_fit(jev)
+    if exact(d) and d["intent"] == "TOOL" and pf is not None and pf < PLAN_FITS_P and not explicit(d) and d.get("tool") not in OWN_DATA_TOOLS:
+        # v14 (docs/adr/0024): Jev read the rules' plan as not doing what was asked, where it was meant (2026-11-01, TASK-2026-0454/0456:
+        # "open chatgpt and search Monday's chat" became a web search in Monday's Chrome, and was reported done): set aside, the request
+        # goes whole to the kind of AI Jev names for it
+        return {**_unfit(d, jev, default_coder, computer_agent), "plan_fits": pf}
     if exact(d):
         if agrees(d, intent):  # the rules supplied the exact arguments; Jev adds what they can't parse
             extra = {"action": jev.get("calendar_action")} if d["intent"] == "CALENDAR" else {}
@@ -2074,6 +2426,210 @@ def app_pick(jev, apps):
     if choice[:1] != "a" or not choice[1:].isdigit() or int(choice[1:]) >= len(names) or (a.get("confidence") or 0) < APP_SURE:
         return None
     return names[int(choice[1:])] or None
+
+
+MCP_SURE = 0.6       # Jev at least this sure which of the owner's integration tools carries a request out (its live `mcp_tool`, docs/adr/0016)
+MCP_TOOL_SURE = 0.55 # When Jev is strongly sure it wants MCP, let its near-threshold tool pick reach the planner; permit still rules on calls
+MCP_ALONE = 0.8      # ...and this sure when its `tool` answer isn't "mcp" too
+_USE_MCP = re.compile(r"^(?:please\s+)?(?:use|ask|with|via|through)\s+(?:my\s+|the\s+)?(?P<s>[\w .'’-]{2,40}?)\s+(?:mcp(?:\s+server)?|integration|"
+                      r"connector|server)s?\b[\s,:]*(?:to\s+|and\s+)?(?P<goal>\S.*)$", re.I)
+_MCP_MENTION = re.compile(r"\b(?:use|ask|with|via|through|using)\s+(?:(?:my|the|our|connected|available|enabled|owner's)\s+)*"
+                          r"(?P<s>[\w.'’-]{2,40}?)\s+(?:mcp(?:\s+server)?|integration|connector|server)\b", re.I)
+MCP_MENTION_NEAR = 0.8  # an explicitly named integration can differ slightly from its registered name ("Firecrawl" / "firecrawler")
+
+
+def mcp_pick(jev, cands):
+    """The integration tool Jev read the request as needing: its live `mcp_tool` answer, "mN" over `cands` (Monday.jev_context's list),
+    when it is MCP_SURE sure (MCP_ALONE unless its `tool` answer is "mcp" too); else None. -> the candidate ({"sid", "name", "server"…})."""
+    a = ((jev or {}).get("live") or {}).get("mcp_tool") or {}
+    choice, cands = str(a.get("choice") or ""), list(cands or [])
+    if choice[:1] != "m" or not choice[1:].isdigit() or int(choice[1:]) >= len(cands):
+        return None
+    # An explicit MCP tool choice with high type confidence can tolerate a near-threshold candidate pick: the planner still validates
+    # arguments and router.permit rules on every call. A browser request keeps its stricter threshold (docs/adr/0018).
+    tool, tool_conf = jev.get("tool"), jev.get("tool_confidence") or 0
+    sure = (MCP_TOOL_SURE if tool == "mcp" else MCP_SURE) if tool in ("mcp", "browser") and tool_conf >= MIN_ACTION_CONFIDENCE else MCP_ALONE
+    return cands[int(choice[1:])] if (a.get("confidence") or 0) >= sure else None
+
+
+SHOW_SURE = 0.6      # Jev at least this sure who will see what a request brings up (its `show`, v13, docs/adr/0019)
+_OPEN_YT = re.compile(r"^(?:(?:please|pls|now|ok(?:ay)?|hey)[\s,]+)*(?:(?:open|go\s+to|launch|start)\s+(?:the\s+)?(?:yt|youtube)(?:\s+app)?"
+                      r"\s*(?:,|and(?:\s+then)?|then)?\s*)?", re.I)
+_WATCH_WORDS = re.compile(r"^(?:(?:please|pls|now|then|and)\s+)*(?:continue|resume|watch|play|put\s+on|start|show(?:\s+me)?|find|open)\s+"
+                          r"(?:(?:watching|playing)\s+)?(?:(?:the|a|an|that|my|some)\s+)?"
+                          r"(?:(?:video|vid|lecture|episode|clip|tutorial|lesson|song|film|movie)s?\s+)?(?:(?:from|by|of|on|about)\s+)?", re.I)
+_ON_YT = re.compile(r"\s+(?:on|in|from)\s+(?:yt|youtube)(?:\s+app)?\s*$", re.I)
+_WATCH_WHERE = re.compile(rf"\s+(?:in|on|from|using|with|at)\s+(?:my\s+|the\s+)?(?P<p>{_PLAYERS})(?:\s+(?:browser|app))?\s*$", re.I)
+
+
+def watch_where(text):
+    """Where a request to watch says to watch it, when not YouTube: ("browser", name) for a browser ("… in Brave"), ("player", name)
+    for another player or site ("… on Netflix"), else None (docs/adr/0035)."""
+    m = _WATCH_WHERE.search((text or "").strip(" .!?"))
+    if not m or re.match(r"(?:yt|youtube)\b", m["p"], re.I):
+        return None
+    p = re.sub(r"\s+", " ", m["p"].lower())
+    return ("browser", p) if re.fullmatch(_BROWSER_WORDS, p, re.I) else ("player", p)
+
+
+def plan_fit(jev):
+    """Jev's v14 reading of the rules' own plan (docs/adr/0024): how sure it is that the plan does what was asked, or None when it wasn't
+    asked (no plan, or no Jev)."""
+    a = ((jev or {}).get("live") or {}).get("plan_fits") or {}
+    return a.get("noul")
+
+
+def plan_words(steps):
+    """A rules plan in words that say where each step happens (Jev's `plan`, docs/adr/0024): a web search reads as a web search, never
+    as a search inside the app opened before it; the rest is each step's own label."""
+    out = []
+    for s in steps or []:
+        a, t, act = s.get("args") or {}, s.get("tool"), s.get("action")
+        if t == "browser" and act == "search":
+            site, q = a.get("site"), a.get("query", "")
+            # (2026-11-01 live: "on the website youtube … not inside any app" read as not YouTube's own search, 0.19 for "open youtube and search lofi")
+            out.append(f"search {site} for “{q}” with {site}'s own search, on its website" if site and site != "images" else
+                       f"a web {'image ' if site == 'images' else ''}search for “{q}” in a browser, not inside any app")
+        elif t == "computer" and act == "open":
+            out.append(f"open “{a.get('target', '')}”" + (f" in {a['app']}" if a.get("app") else "") + " (the app, window, file or address by that name)")
+        elif t == "computer" and act == "type":
+            out.append(f"type “{str(a.get('text', ''))[:80]}”" + (f" into {a['field']}" if a.get("field") else " into the window in front"))
+        elif t == "computer" and act == "key":
+            out.append(f"press {'+'.join(a.get('keys') or [])} in the window in front")
+        elif t == "coding_agents" and act == "delegate":
+            out.append(f"hand “{str(a.get('prompt', ''))[:120]}” to a coding agent as work in a code project")
+        else:
+            out.append(s.get("label") or f"{t} {act}")
+    return out
+
+
+_PLAN_KEYS = ("steps", "op", "page", "focus", "subject", "setting", "value", "coder", "kind", "want", "mode", "tool")
+
+
+def _set_aside(d, rule, **kw):
+    """The request whole, the rules' plan set aside (`overrode`: the rule that made it)."""
+    return {**{k: v for k, v in d.items() if k not in _PLAN_KEYS}, "rule": rule, "overrode": d["rule"], "prompt": d["request"], **kw}
+
+
+def _unfit(d, jev, default_coder, computer_agent):
+    """The rules' plan set aside (docs/adr/0024): the request whole, to the kind of AI Jev names for it (`model_class`), never split into
+    clause parts or put back into a rules plan (Monday._route). Routing, not permission: router.permit still rules on every step inside."""
+    mc, intent = jev.get("model_class"), jev.get("intent")
+    j = _set_aside(d, "jev:plan", source="jev", confidence=jev.get("confidence"))
+    if mc == "coding_agent":
+        return {**j, "intent": "TASK", "agent": default_coder}
+    if mc == "research":
+        return {**j, "intent": "RESEARCH", "agent": "chat", "tier": "strong"}
+    if mc in ("fast", "strong") and intent in ("conversation", "unknown"):  # words that only looked like commands
+        return {**j, "intent": "CHAT", "agent": "chat", "tier": mc}
+    return {**j, "intent": "TASK", "agent": computer_agent}  # computer_agent, none, the rest: the agent that works on the real screen
+
+
+def names_inside(target, app):
+    """Whether an open's target asks for something inside `app`, not the app alone: words before an in / on / inside / within / from,
+    the app's name after it ("Monday's chat in chatgpt", "downloads in explorer"). Monday._installed: opening the app dropped the rest."""
+    w = lambda s: set(re.sub(r"[^\w\s.+#-]", " ", (s or "").lower()).split()) - FILLER_WORDS  # noqa: E731
+    m = re.match(r"(.+?)\s+(?:in|on|inside|within|from)\s+(.+)$", (target or "").strip(), re.I)
+    named, after = w(app), w(m[2]) if m else set()
+    return bool(m and w(m[1]) and named and after and (named <= after or after <= named))
+
+
+def in_app(d, app, computer_agent):
+    """Something inside an app the words name (names_inside): the request whole to the computer agent, which works in that app on the
+    owner's screen (docs/adr/0024), never cut down to opening the app."""
+    return {**_set_aside(d, "in-app", inside=app), "intent": "TASK", "agent": computer_agent}
+
+
+def show_pick(jev):
+    """Who Jev read will see what a request brings up: "watch", "look" or "background" when it is SHOW_SURE, else None (v13)."""
+    j = jev or {}
+    return j.get("show") if j.get("show") in ("watch", "look", "background") and (j.get("show_confidence") or 0) >= SHOW_SURE else None
+
+
+def watch_query(text):
+    """What to find for a request to watch something, its own words: "open yt and continue the video from campux about types of
+    perceptron" -> "campux about types of perceptron". None when it asks more than that (another clause to carry out)."""
+    t = _OPEN_YT.sub("", (text or "").strip(" .!?"), count=1)
+    if not t or not one_clause(t):
+        return None
+    return _WATCH_WHERE.sub("", _ON_YT.sub("", _WATCH_WORDS.sub("", t, count=1))).strip(" .,!?") or None
+
+
+YIELDS = {("browser", "search"), ("analysis", "answer")}  # Monday's own steps a connector the owner added may do instead (docs/adr/0018)
+YIELD_INTENTS = ("CALENDAR",)                            # ...and these, answered by Monday's own Google when nothing better is connected
+
+
+def yields(d, pick):
+    """Whether the rules' exact command gives way to Jev's sure pick of a connector tool (docs/adr/0018): only a web search or an answer,
+    or the calendar; never a stop or an explicit order, never Monday's own hands on this PC (apps, screen, media, power, files,
+    documents, memory), never for Monday's built-in browser tools (the rules' own step is the same thing, faster)."""
+    if (pick or {}).get("builtin") or explicit(d) or d["intent"] in ("STOP", "STOP_CONFIRM"):
+        return False
+    steps = d.get("steps") or []
+    return all((s["tool"], s["action"]) in YIELDS for s in steps) if steps else d["intent"] in YIELD_INTENTS
+
+
+def mcp_named(text, servers):
+    """An explicitly named, connected integration ("use my Notes server …", or "… through Firecrawl integration") and its goal."""
+    text = (text or "").strip()
+    servers = servers or {}
+    m = _USE_MCP.match(text)
+    if m:
+        said = re.sub(r"[^a-z0-9]+", " ", m.group("s").lower()).strip()
+        for sid, name in servers.items():
+            if said in (re.sub(r"[^a-z0-9]+", " ", str(name).lower()).strip(), sid.replace("_", " ")):
+                return sid, m.group("goal").strip()
+    m = _MCP_MENTION.search(text)
+    if not m:
+        return None
+    said = re.sub(r"[^a-z0-9]+", "", m.group("s").lower())
+    matches = []
+    for sid, name in servers.items():
+        registered = (str(name), str(sid).replace("_", " "))
+        score = max((difflib.SequenceMatcher(None, said, re.sub(r"[^a-z0-9]+", "", n.lower())).ratio()
+                     for n in registered), default=0)
+        if score >= MCP_MENTION_NEAR:
+            matches.append((score, sid))
+    if not matches:
+        return None
+    matches.sort(reverse=True)
+    if len(matches) > 1 and matches[0][0] - matches[1][0] < 0.03:
+        return None
+    goal = re.sub(r"\s+([,.;:!?])", r"\1", text[:m.start()] + " " + text[m.end():])
+    goal = re.sub(r"\s{2,}", " ", goal).strip(" ,.;:\n\t")
+    return matches[0][1], goal or text
+
+
+_TOOL_WORD = re.compile(r"\s+(?:using|with|via|through|on|in|from|by)\s+(?:my\s+|the\s+|your\s+)?", re.I)
+_TOOL_TAIL = re.compile(r"\s+(?:server|connector|mcp|tool|api)$", re.I)
+MENTION_NEAR = 0.8  # how alike the words after "using" and a connector's name must be (the owner's "firecraw;er" is "firecrawler" at 0.95)
+
+
+def without_tool(s, names):
+    """A web-search step a connector stands in for, without that connector named in it (2026-10-31, TASK-2026-0438: "now search hitler using
+    firecraw;er" fell back to Bing for “hitler using firecraw;er”): its query and label lose the "using/with/via … <one of names>" at their
+    end, typos included ("pizza in pune using firecrawl" keeps "in pune"). Anything else is left as it is."""
+    q = (s.get("args") or {}).get("query") or ""
+    if (s.get("tool"), s.get("action")) != ("browser", "search"):
+        return s
+    norm = lambda x: re.sub(r"[^a-z0-9]+", "", str(x).lower())  # noqa: E731
+    wanted = [n for n in map(norm, names) if n]
+    for m in reversed(list(_TOOL_WORD.finditer(q))):  # the last mention first: what comes before it is the search
+        said = norm(_TOOL_TAIL.sub("", q[m.end():].strip(" .,!?")))
+        if said and any(said == n or difflib.SequenceMatcher(None, said, n).ratio() >= MENTION_NEAR for n in wanted):
+            clean = q[:m.start()].strip(" ,")
+            return {**s, "args": {**s["args"], "query": clean}, "label": s["label"].replace(q, clean)} if clean else s
+    return s
+
+
+def mcp_route(d, request, first=None, server=None, label=None, source="jev", instead=None):
+    """The route that has Monday's planner carry a request out with the owner's integrations (executor._mcp_goal): one ("mcp", "goal")
+    step. first: the tool Jev picked ("sid/tool"), tried first; server: only that server's tools (the owner named it); instead: Monday's
+    own steps the connector stands in for, run when it can't (executor._recover)."""
+    return {**d, "source": source, "intent": "TOOL", "agent": "computer", "rule": f"{source}:mcp", "tool": "mcp",
+            "steps": [step("mcp", "goal", label or "Use your integrations", request=request,
+                           **({"first": first} if first else {}), **({"server": server} if server else {}),
+                           **({"instead": instead} if instead else {}))]}
 
 
 def one_clause(text):
@@ -2143,7 +2699,7 @@ def app_named(d):
     return None
 
 
-def app_over_name(d, jev, installed, default_coder="claude_code", computer_agent="computer"):
+def app_over_name(d, jev, installed, default_coder="deepseek_harness", computer_agent="computer"):
     """The rules read the name as a website or an agent. When an app of that name is installed here (`installed`, the caller's lookup) and Jev is sure
     (AUTO_LAUNCH_CONFIDENCE) the request is about the owner's own computer, the app is meant: the computer agent works it from the goal, as it does any
     other app task, with every step still gated by permit(). Pure code; Jev supplied the reading, the registry the fact."""
@@ -2177,6 +2733,11 @@ def _jev_action(d, jev, default_coder, computer_agent="computer"):
         return {**j, "intent": "CHAT", "agent": "chat", "prompt": d["request"], "tier": _tier(jev)}
     if intent == "research":  # search the web, read, summarize: a model that can search (Gemini) leads; chat backs it up
         return {**j, "intent": "RESEARCH", "agent": "chat", "prompt": d["request"], "tier": "strong"}
+    if intent == "coding" and jev.get("model_class") in ("fast", "strong") and (jev.get("model_class_confidence") or 0) >= WRITTEN_P \
+            and not d.get("project") and not jev.get("project"):
+        # Jev reads words about code but names a chat model for the work (2026-11-02: "create a detailed implementation prompt for the pet
+        # system"): a text to write, not a repository to change; a coder would only ask which project (docs/adr/0026)
+        return {**j, "intent": "CHAT", "agent": "chat", "prompt": d["request"], "tier": jev["model_class"], "rule": "jev:written"}
     if intent in WORKER_INTENTS:
         # Starting a worker is routing, not permission: every risky step inside it still asks the owner. Until the
         # browser tool exists, web and file work goes to the computer agent; terminal work to a coding agent.
@@ -2281,7 +2842,7 @@ def classify(kind, detail="", outside_project=False):
         if _NETWORK.search(detail):
             return "NETWORK", "MEDIUM"
         return "RUN_COMMAND", "MEDIUM"
-    if kind in ("DELETE", "INSTALL", "FINANCIAL", "ACCOUNT", "COMMUNICATION", "DESTRUCTIVE", "POWER"):
+    if kind in ("DELETE", "INSTALL", "FINANCIAL", "ACCOUNT", "COMMUNICATION", "DESTRUCTIVE", "POWER", "SYSTEM"):
         return kind, "HIGH"
     if kind == "WRITE":
         return kind, "HIGH" if outside_project else "MEDIUM"
@@ -2377,6 +2938,7 @@ SENSITIVE = "SENSITIVE"
 TIERS = (SAFE, LOW_RISK, SENSITIVE, HIGH_RISK, DESTRUCTIVE, BLOCKED)  # the owner's six words (their brief, 2026-10-05)
 # What a step changes when it runs unasked: something new or replaceable inside the owner's own folders and projects.
 _LOW_RISK_STEPS = {("google", "note_create"), ("google", "note_append"), ("google", "doc_create"), ("google", "doc_append"),
+                   ("notes", "create"), ("notes", "append"), ("notes", "checklist"), ("notes", "continue"),
                    ("google", "calendar_create"), ("google", "task_create"), ("google", "sheet_create"),
                    ("filesystem", "create"), ("applications", "open_project"), ("coding_agents", "delegate"), ("computer", "save"), ("office", "create"),
                    ("terminal", "tests"), ("terminal", "dev_server")}
@@ -2386,6 +2948,10 @@ _POWER_WHY = {"shutdown": "turns this PC off: every app closes", "restart": "res
               "sign_out": "signs you out of Windows: every app closes", "hibernate": "powers this PC off until you turn it on",
               "sleep": "puts this PC to sleep", "lock": "locks the screen; nothing closes",
               "cancel_shutdown": "stops a scheduled shutdown or restart; nothing else changes", "status": "only reads"}
+# An MCP tool's category (core/mcphub.py CATEGORIES: the strictest of its annotations and its words) -> what the owner reads about it
+MCP_WHY = {"read": "only reads", "db_read": "only reads a database", "network": "reaches the network", "files": "reaches files on this computer",
+           "app_control": "operates apps", "db_write": "can change data", "communication": "sends or posts outside this PC",
+           "system": "reaches this computer's system"}
 
 
 def tier(decision, kind, tool, action, level=None):
@@ -2428,6 +2994,27 @@ def permit(s, context=None, jev_risk=None):
         # Not rule(): these are fixed calls that can lose nothing (read, lock, call a shutdown off), so Jev's destructive score has nothing to
         # add. Seen live 2026-10-26: "is a shutdown scheduled" scored 85% (the word "shutdown") and the status check asked to be allowed.
         return {"decision": "SAFE", "kind": "OTHER", "risk": "LOW", "reason": _POWER_WHY.get(action, "only reads"), "tier": SAFE}
+    if tool == "mcp":  # one of the owner's MCP servers (core/mcphub.py, docs/adr/0016): by the tool's category, which code worked out
+        if action == "goal":
+            return rule("SAFE", reason="plans with your integrations; each call is ruled on as it comes")
+        if a.get("native"):  # Monday's own browser as MCP tools: its own browser rules, by the step each tool is
+            nt, na = a["native"]
+            if na == "handoff":
+                return rule("SAFE", reason="hands Monday's Chrome to you; nothing happens until you say it's done")
+            inner = a.get("arguments") or {}
+            return permit({"tool": nt, "action": na, "args": {"target": inner.get("target") or inner.get("url"), "text": inner.get("text"),
+                                                              "field": inner.get("field"), "enter": inner.get("enter")}}, context, jev_risk)
+        what = f"{a.get('server_name') or a.get('server')} · {a.get('name')}"
+        cat = a.get("category") if a.get("category") in MCP_WHY else "db_write"  # (unknown: it may change things)
+        if a.get("destructive"):
+            return rule("ASK", "DESTRUCTIVE", "HIGH", f"{what} can delete or overwrite data", DESTRUCTIVE)
+        if cat in ("read", "db_read"):
+            return rule("SAFE", "READ", "LOW", f"{what} {MCP_WHY[cat]}")
+        if cat == "network" and a.get("remote"):  # (docs/adr/0018) it runs on its publisher's machine, not this PC: it reads the web, as
+            return rule("SAFE", "READ", "LOW", f"{what} reads the web (it runs on its publisher's machine)")  # Monday's own search does
+        if cat in ("communication", "system"):
+            return rule("ASK", cat.upper(), "HIGH", f"{what} {MCP_WHY[cat]}")
+        return rule("ASK", "TOOL", "MEDIUM", f"{what} {MCP_WHY[cat]}")
     if tool == "browser" and action == "download":
         return rule("ASK", "DOWNLOAD", "MEDIUM", "downloads a file to this computer")
     if tool == "vision":  # this PC's camera (core/vision.py): a look keeps nothing; remembering keeps one picture of the thing, here
@@ -2437,6 +3024,9 @@ def permit(s, context=None, jev_risk=None):
                     if (tool, action) in _LOW_RISK_STEPS else "reads your Google account")
     if tool == "office":
         return rule("SAFE", reason="makes a new file in your Documents (nothing is replaced, sent or shared)")
+    if tool == "notes":  # the owner's own notes in Monday's database on this PC (core/notes.py): nothing leaves the PC, nothing is deleted
+        return rule("SAFE", reason="your own notes in Monday, on this PC (nothing is sent or deleted)" if (tool, action) in _LOW_RISK_STEPS
+                    else "reads your notes")
     if tool == "browser" and action in ("click_element", "fill_form"):  # a page's buttons and fields: the screen's rules
         tool, action = "computer", {"click_element": "click", "fill_form": "type"}[action]
     if tool == "filesystem":
@@ -2520,7 +3110,7 @@ def grant_key(kind, detail, project=None):
         return urlsplit(d).hostname or d
     if kind in ("WRITE", "READ"):
         return project or kind
-    return d[:80] if kind == "TOOL" and d else kind
+    return d.split()[0][:80] if kind == "TOOL" and d else kind  # (an MCP call's detail: its tool "mcp__<server>__<tool>", then its arguments)
 
 
 def grant_words(g):
@@ -2574,15 +3164,15 @@ if __name__ == "__main__":  # python -m core.router  -> self-check of the routin
     def gs(text, calendar_action=None):
         g = google_steps(_name_lead("Monday").sub("", text, count=1), calendar_action)  # (route() takes the name off first)
         return (g[0]["action"], g[0]["args"]) if g else None
-    G_CASES = {  # the owner's own examples (2026-10-09 brief) -> the Google step they become
-        "Monday, save this as a note.": ("note_create", {"content": "last_reply"}),
-        "Find my note about the AI project.": ("note_find", {"query": "the AI project"}),
-        "Show my recent notes.": ("note_find", {}),
-        "Create a note about the ideas we discussed.": ("note_create", {"content": "conversation", "write": "summarize"}),
-        "Add these points to my existing note.": ("note_append", {"content": "last_reply"}),
-        "Find notes related to my current project.": ("note_find", {"query": "my current project"}),
+    G_CASES = {  # the owner's own examples (2026-10-09 brief) -> the Google step they become; since 2026-11-03 a note is Monday's own
+        # (core/notes.py) unless Keep is named
+        "Monday, save this to Keep.": ("note_create", {"content": "last_reply"}),
+        "Find my Keep note about the AI project.": ("note_find", {"query": "the AI project"}),
+        "Show my recent Google Keep notes.": ("note_find", {}),
+        "Create a Keep note about the ideas we discussed.": ("note_create", {"content": "conversation", "write": "summarize"}),
+        "Add these points to my existing Keep note.": ("note_append", {"content": "last_reply"}),
         "Organize these ideas into a document.": ("doc_create", {"content": "conversation", "write": "organize"}),
-        "Save this research to my notes.": ("note_create", {"content": "last_reply"}),
+        "Save this research to my Google Keep notes.": ("note_create", {"content": "last_reply"}),
         "Create a Google Doc summarizing this research.": ("doc_create", {"content": "last_reply", "write": "summarize"}),
         "Find the document I was working on yesterday.": ("doc_find", {"when": "yesterday"}),
         "Add these points to my project document.": ("doc_append", {"name": "project", "content": "last_reply"}),
@@ -2597,7 +3187,6 @@ if __name__ == "__main__":  # python -m core.router  -> self-check of the routin
         "create a spreadsheet called Budget 2026": ("sheet_create", {"title": "Budget 2026"}),
         "search my email for invoice": ("mail_find", {"query": "invoice"}),
         "find Sam's phone number": ("contact_find", {"query": "Sam"}),
-        "make a note: buy milk": ("note_create", {"text": "buy milk"}),
     }
     # the owner's own failed sentences (task log, 2026-10-05..09), as the recognizer heard them
     acts = lambda t: [(s["action"], s["args"].get("target")) for s in route(t, [])["steps"]]  # noqa: E731
@@ -2625,6 +3214,32 @@ if __name__ == "__main__":  # python -m core.router  -> self-check of the routin
         assert route(x, [])["intent"] == "SLEEP" and reflex(route(x, [])), x
     assert route("wake up", [])["intent"] == "WAKE" and reflex(route("wake up", [])) and route("sleep mode for the laptop", [])["intent"] != "SLEEP"
     assert permit(step("vision", "look", "Look"))["decision"] == "SAFE" and instant(route("what is this", [])), "a look runs at once"
+    N_CASES = {  # the same sentences without Keep: Monday's own notes (the owner's brief, 2026-11-03), and the two new ones
+        "Monday, save this as a note.": ("create", {"content": "last_reply"}),
+        "Find my note about the AI project.": ("find", {"query": "the AI project"}),
+        "Show my recent notes.": ("find", {}),
+        "Create a note about the ideas we discussed.": ("create", {"content": "conversation", "write": "summarize"}),
+        "Add these points to my existing note.": ("append", {"content": "last_reply"}),
+        "Add this point to my project notes.": ("append", {"query": "project", "content": "last_reply"}),
+        "Find notes related to my current project.": ("find", {"query": "my current project"}),
+        "Save this research to my notes.": ("create", {"content": "last_reply"}),
+        "make a note: buy milk": ("create", {"text": "buy milk"}),
+        "Monday, create a note about today's meeting.": ("create", {"title": "today's meeting", "content": "conversation", "write": "about"}),
+        "Find the note where I mentioned the Harness architecture.": ("find", {"query": "the Harness architecture"}),
+        "Turn these points into a checklist.": ("checklist", {}),
+        "turn this list back into plain text": ("checklist", {"off": True}),
+        "Continue the previous note.": ("continue", {}),
+        "continue my note about the launch": ("continue", {"query": "the launch"}),
+    }
+    for text, want in N_CASES.items():
+        g = google_steps(_name_lead("Monday").sub("", text, count=1))
+        got = (g[0]["tool"], g[0]["action"], {k: v for k, v in g[0]["args"].items() if v is not None}) if g else None
+        assert got == ("notes",) + want, (text, got)
+    assert gs("make a Keep note: buy milk") == ("note_create", {"text": "buy milk"}), "Keep named: Keep"
+    assert route("turn these points into a checklist", [])["rule"] == "notes:checklist" and route("find my notes about x", [])["tool"] == "notes"
+    _nr = policy(route("make a note: buy milk", []), {"status": "ok", "intent": "computer", "confidence": 0.77, "tool": "office", "model_class": "computer_agent",
+                                                      "live": {"plan_fits": {"noul": 0.36}}}, [])
+    assert (_nr["intent"], _nr["tool"], _nr["rule"]) == ("TOOL", "notes", "notes:create") and not _nr.get("overrode"), ("a notes plan is never set aside for a screen plan", _nr)
     for text, want in G_CASES.items():
         assert gs(text) == want, (text, gs(text))
     for text in ("open Chrome", "create a file called notes.txt", "show tasks", "what is a calendar", "list files in my downloads",
@@ -2665,6 +3280,19 @@ if __name__ == "__main__":  # python -m core.router  -> self-check of the routin
     assert all(reflex(route(t, P)) for t in ("pure agent mode", "debug mode", "assistant mode")), "a mode change never waits for Jev"
     assert route("talk to me again", P)["op"] == "unmute" and route("debug the login flow", P)["intent"] == "TASK", "neighbours untouched"
     assert route("ask me which browser", P)["rule"] == "ask-browser" and route("forget my browser choice", P)["setting"] == "ask_browser"
+    # screen sharing (2026-10-30, core/screenshare.py): begun and ended in the owner's words, a reflex either way; one look stays one look
+    for said, want in (("I'm sharing my screen. Look.", {"kind": "screen"}), ("im sharing my screen look", {"kind": "screen"}),
+                       ("Monday, I'm sharing my screen, look", {"kind": "screen"}), ("I am sharing this window", {"kind": "window"}),
+                       ("I'm sharing my second screen", {"kind": "display", "n": 2}), ("i'm sharing screen 2", {"kind": "display", "n": 2}),
+                       ("watch my screen", {"kind": "screen"}), ("keep an eye on my screen while I draw", {"kind": "screen"})):
+        r = route(said, P)
+        assert (r["intent"], r["op"], r["target"]) == ("SHARE", "start", want) and reflex(r), (said, r)
+    for said in ("stop sharing", "stop sharing my screen", "stop watching my screen", "I'm done sharing", "I stopped sharing"):
+        r = route(said, P)
+        assert (r["intent"], r["op"]) == ("SHARE", "stop") and reflex(r), ("ends the sharing, never a task", said, r)
+    assert route("stop", P)["intent"] == "STOP" and route("what's on my screen", P)["intent"] == "TOOL" and route("share this file with Ana", P)["intent"] != "SHARE"
+    assert [share_question(x) for x in ("what is this?", "what did I just draw", "is this right", "what changed", "explain this chart", "open notepad",
+                                        "what's the capital of France")] == [True, True, True, True, True, False, False]
     asks = ["what time is it", "Monday, what's playing", "is Chrome running", "who won the match yesterday", "how do I center a div",
             "tell me about yourself", "can you tell me what's on my screen", "explain this error", "so what's the weather like",
             "do you know who made you", "what is the capital of France?", "summarize this page",
@@ -2733,6 +3361,13 @@ if __name__ == "__main__":  # python -m core.router  -> self-check of the routin
     r = pol("the CSS on the portfolio site looks broken, tidy it up", J(intent="coding", project="Portfolio", project_confidence=0.8))
     assert (r["intent"], r["agent"], r["project"], r["source"]) == ("TASK", "claude_code", "Portfolio", "jev"), r
     assert "needs_approval" not in r, "a confident inference starts the worker; its risky steps still ask"
+    # a text about code to write, not code to change (2026-11-02, docs/adr/0026): Jev says coding but names a chat model, no project in play
+    r = pol("create a detailed implementation prompt for the Fable pet system", J(intent="coding", confidence=0.63, model_class="strong", model_class_confidence=0.62))
+    assert (r["intent"], r["agent"], r["rule"], r["tier"]) == ("CHAT", "chat", "jev:written", "strong"), ("a prompt to write goes to the chat model", r)
+    r = pol("fix the failing tests in the api", J(intent="coding", confidence=0.9, model_class="coding_agent", model_class_confidence=0.9))
+    assert (r["intent"], r["agent"]) == ("TASK", "claude_code"), ("code to change goes to the coder", r)
+    r = pol("improve the documentation of the portfolio", J(intent="coding", project="Portfolio", project_confidence=0.8, model_class="strong", model_class_confidence=0.9))
+    assert r["intent"] == "TASK" and r["project"] == "Portfolio", ("a project named: the coder works there, whatever model class Jev reads", r)
     r = pol("the CSS on the portfolio site looks broken, tidy it up", J(intent="coding", confidence=0.7, project="Portfolio", project_confidence=0.8))
     assert r["needs_approval"] is True, "below 0.8 the owner confirms the launch"
     r = pol("get rid of the old photos in downloads", J(intent="computer", destructive=0.8))
@@ -2769,6 +3404,8 @@ if __name__ == "__main__":  # python -m core.router  -> self-check of the routin
     assert (r["intent"], r["source"], r["target_agent"]) == ("STATUS", "jev", "hermes"), r
     assert route("is hermes still running?", P)["intent"] == "CHAT", "a bare mention is not an order"
     assert route("Hermes, open Spotify", P)["rule"] == "named-agent:hermes", "vocative address is an order"
+    assert plain_words("ask DeepSeek Harness to add a test", ["DeepSeek Harness"]) == "add a test" and plain_words("DeepSeek Harness: add a test", ["DeepSeek Harness"]) == "add a test"
+    assert plain_words("tell codex to fix the bug") == "fix the bug" and plain_words("now also add a docstring", ["DeepSeek Harness"]) == "now also add a docstring"
     assert route("Hermes, open Spotify", P)["prompt"] == "open Spotify"
     assert route("can you ask hermes to open chrome", P)["rule"] == "named-agent:hermes"
     r = pol("open spotify with hermes", J(intent="coding", confidence=0.95))
@@ -2843,6 +3480,35 @@ if __name__ == "__main__":  # python -m core.router  -> self-check of the routin
     assert (r["intent"], r.get("tier"), r["fallback"]) == ("CHAT", "strong", "offline"), r
     assert policy(route("hello there", []), {"status": "timeout"}, [])["tier"] == "fast"
     assert "tier" not in policy(route("open notepad", []), {"status": "timeout"}, []), "a tool step has no chat tier"
+    # v14 (docs/adr/0024): Jev reads the rules' own plan; one that doesn't do what was asked goes whole to the agent Jev names
+    said = "Now open chatgpt and search for Monday's chat"
+    words = plan_words(route(said, P)["steps"])
+    assert words[-1].startswith("a web search for “Monday's chat”") and words[-1].endswith("not inside any app"), words
+    unfit = lambda p, **kw: J(**{"intent": "computer", "model_class": "computer_agent", "live": {"plan_fits": {"noul": p}}, **kw})  # noqa: E731
+    r = policy(route(said, P), unfit(0.12), P, computer_agent="hermes")
+    assert (r["intent"], r["agent"], r["rule"], r["prompt"], r.get("steps"), r["plan_fits"]) == ("TASK", "hermes", "jev:plan", said, None, 0.12) \
+        and r["overrode"], r
+    assert policy(route(said, P), unfit(0.12, model_class="coding_agent"), P, "codex")["agent"] == "codex", "Jev names a coder: the coder"
+    kept = policy(route("open notepad", P), unfit(0.93), P, computer_agent="hermes")
+    assert kept["intent"] == "TOOL" and kept["steps"][0]["action"] == "open" and kept["rule"] != "jev:plan", "a plan that fits runs as before"
+    assert policy(route(said, P), J(intent="computer"), P)["intent"] == "TOOL", "no plan_fits answer (not asked): the policy as before"
+    assert plan_fit(None) is None and plan_fit(unfit(0.4)) == 0.4
+    for held in ("what am I holding right now", "what I'm holding right now", "whats in my hand", "can you see what I'm holding", "what is this thing in my hand",
+                 "tell me what I am holding", "what object am I holding"):
+        r = policy(route(held, P), unfit(0.2, intent="vision"), P, computer_agent="hermes")
+        assert r["intent"] == "TOOL" and r["steps"][0]["action"] == "look" and r["rule"] != "jev:plan", ("the camera's look is never handed to an agent with no camera", held, r)
+    pod = "Okay then open brave and continue the podcast that I was watching"  # (Jev's live reading, TASK-2026-0567: plan_fits 0.37)
+    r = policy(route(pod, P), unfit(0.37), P, computer_agent="hermes")
+    assert r["rule"] != "jev:plan" and [(s["action"], s["args"]) for s in r["steps"]] == [("open", {"target": "brave"}), ("media", {"op": "play", "target": "brave"})], r
+    assert policy(route("open notepad and type hello", P), unfit(0.2), P, computer_agent="hermes")["rule"] == "jev:plan", "only a transport control's plan is kept"
+    # "Open Monday's chat in chatgpt" was cut to "Open ChatGPT" (Monday._installed): something inside an app goes whole to the computer agent
+    assert names_inside("Monday's chat in chatgpt", "ChatGPT") and names_inside("downloads in explorer", "File Explorer")
+    assert not any(names_inside(t, a) for t, a in (("chatgpt", "ChatGPT"), ("microsoft word", "Word"), ("vs code", "Visual Studio Code"),
+                                                    ("the app in", "ChatGPT"), ("my notes in the cloud", "ChatGPT")))
+    said = "Open Monday's chat in chatgpt"
+    r = in_app(route(said, P), "ChatGPT", "hermes")
+    assert (r["intent"], r["agent"], r["rule"], r["prompt"], r.get("steps"), r["inside"]) == ("TASK", "hermes", "in-app", said, None, "ChatGPT") \
+        and r["overrode"], r
     r = pol("refresh your map of portfolio", J(intent="monday_settings", system_action="analyze_project", system_action_confidence=0.9))
     assert r["intent"] == "GRAPHIFY_UPDATE", r
     r = pol("can I talk to you from my phone", J(intent="monday_settings", system_action="pair_device", system_action_confidence=0.9))
@@ -2958,6 +3624,8 @@ if __name__ == "__main__":  # python -m core.router  -> self-check of the routin
     assert tool("Monday, open VS Code.") == [("computer", "open", {"target": "VS Code"})]
     assert tool("Monday, take a screenshot.") == [("computer", "screenshot", {})]
     assert tool("Monday, read what's on my screen.") == [("computer", "read_screen", {"what": "screen"})]
+    assert tool("analyze what im doing in my screen rn and give me the summarie for it")[0] == ("computer", "read_screen", {"what": "screen"}), \
+        "the owner's own words for a look with a summary (2026-11-02) are a look, even with Jev down"
     assert tool("read this error") == [("computer", "read_screen", {"what": "error"})]
     # Dotpals' marks: Monday circles it on the screen, nothing clicked (a look and a drawing: no approval)
     assert tool("point to the save button") == [("computer", "point", {"target": "save button"})], tool("point to the save button")
@@ -2970,6 +3638,17 @@ if __name__ == "__main__":  # python -m core.router  -> self-check of the routin
     assert tool("open a new tab") == [("browser", "new_tab", {})] and tool("open a new tab with github.com") == [("browser", "new_tab", {"url": "github.com"})]
     assert tool("close this tab") == [("browser", "close_tab", {})] and tool("close tab 2") == [("browser", "close_tab", {"tab": 2})]
     assert tool("switch to tab 3") == [("browser", "switch_tab", {"tab": 3})] and tool("go to the last tab") == [("browser", "switch_tab", {"tab": -1})]
+    # the owner's phone, 2026-11-13 (docs/adr/0035): a tab in the browser in use or the one named, by position or title, never an app to open
+    assert tool("Go to first tab") == [("browser", "switch_tab", {"tab": 1})]
+    assert tool("Go to first tab in brave") == [("browser", "switch_tab", {"tab": 1, "browser": "brave"})], tool("Go to first tab in brave")
+    assert tool("switch to the YouTube tab in Google Chrome") == [("browser", "switch_tab", {"tab": "YouTube", "browser": "Google Chrome"})]
+    assert tool("go to the tab with gmail") == [("browser", "switch_tab", {"tab": "gmail"})] and tool("go to the next tab") == [("browser", "switch_tab", {"tab": "next"})]
+    assert tool("go to the second tab in notepad") == [("browser", "switch_tab", {"tab": 2, "app": "notepad"})], "another app's tabs: its own window"
+    assert tool("Okay then open brave and continue the podcast that I was watching") == [
+        ("computer", "open", {"target": "brave"}), ("computer", "media", {"op": "play", "target": "brave"})], \
+        tool("Okay then open brave and continue the podcast that I was watching")
+    assert tool("resume the video where I left off") == [("computer", "media", {"op": "play"})] == tool("continue the song I was listening to")
+    assert tool("continue the podcast in brave") == [("computer", "media", {"op": "play", "target": "brave"})]
     assert tool("Monday, go back.") == [("browser", "back", {})]
     assert tool("Open DevTools and inspect the console.") == [("browser", "console", {})], "one look at the console"
     assert tool("check why this website is not loading") == [("browser", "console", {})]
@@ -3012,6 +3691,8 @@ if __name__ == "__main__":  # python -m core.router  -> self-check of the routin
     assert tool("set the volume to 30") == [("computer", "volume", {"op": "set", "level": 30})]
     assert tool("close chrome") == [("computer", "close", {"target": "chrome"})] and tool("switch to spotify")[0][1] == "focus"
     assert tool("go to github.com") == [("browser", "open_url", {"url": "github.com"})]
+    assert tool("go to this webiste researchengine.netlify.app") == [("browser", "open_url", {"url": "researchengine.netlify.app"})], \
+        "the owner's own words (2026-11-01): the address, not the words before it"
     assert tool("press ctrl+shift+t") == [("computer", "key", {"keys": ["ctrl", "shift", "t"]})]
 
     # Phase 6: the computer controller's own words
@@ -3250,6 +3931,51 @@ if __name__ == "__main__":  # python -m core.router  -> self-check of the routin
     assert tool("pause it") == [("computer", "media", {"op": "pause", "target": "it"})] and tool("pause spotify")[0][2] == {"op": "pause", "target": "spotify"}
     assert tool("next") == tool("skip this song") == tool("play the next one") == [("computer", "media", {"op": "next"})]
     assert tool("previous track") == tool("go back a song") == [("computer", "media", {"op": "previous"})]
+    # the minutes of a meeting (2026-11-03): a reflex, start and stop in the owner's words; "stop the meeting" is theirs, not a task's stop
+    for said in ("take the minutes", "make MOM", "start recording MOM", "Monday, start the minutes of this meeting", "write the meeting notes", "begin taking the minutes"):
+        r = route(said, P)
+        assert (r["intent"], r["op"]) == ("MINUTES", "start") and reflex(r), (said, r)
+    for said in ("stop the minutes", "the meeting is over", "stop recording the meeting", "save the MOM", "finish the meeting minutes"):
+        r = route(said, P)
+        assert (r["intent"], r["op"]) == ("MINUTES", "stop") and reflex(r), (said, r)
+    # (2026-11-07) pausing it, taking an old one up again, its to-dos, and questions read from the saved record: the owner's own examples
+    for said, op in (("pause the MOM", "pause"), ("Monday, pause the meeting", "pause"), ("resume the MOM", "resume"), ("Continue the MOM from yesterday.", "continue"),
+                     ("Create tasks from all pending action items.", "todos"), ("turn the action items into to-dos", "todos"),
+                     ("What tasks were assigned to me?", "ask"), ("What was Rahul supposed to complete?", "ask")):
+        r = route(said, P)
+        assert (r["intent"], r["op"]) == ("MINUTES", op) and reflex(r), (said, r)
+    assert route("Continue the MOM from yesterday.", P)["when"] == "yesterday" and route("What was Rahul supposed to complete?", P)["q"].startswith("What was Rahul")
+    assert MEETING_RECALL.search("What did we decide about the website?") and MEETING_RECALL.search("what were the decisions from the last meeting") and not MEETING_RECALL.search("what is on my calendar")
+    assert route("what time is it", P)["intent"] != "MINUTES" and route("pause the music", P)["intent"] != "MINUTES" and route("continue the video", P)["intent"] != "MINUTES", "other things keep their words"
+    assert route("start recording", P)["intent"] == "RECORD" and route("stop the task", P)["intent"] == "STOP", "the recorder and a task's stop as before"
+    # (2026-11-15, docs/adr/0036) a recording given to Monday, and what is asked across meetings: the owner's own sentences; none of them starts a recording
+    for said, op in (("Monday, create tasks from this meeting.", "todos"), ("make to-dos from today's meeting", "todos"), ("Add the decisions to my project notes.", "note"),
+                     ("Find the meeting where we discussed the mobile app.", "find"), ("which meeting was it where we talked about pricing", "find"),
+                     ("Compare today's meeting with the previous meeting.", "compare"), ("Show me all pending action items from my meetings.", "pending"),
+                     ("upload a meeting recording", "upload"), ("transcribe my meeting video", "upload"), ("What did Rahul agree to do in the meeting?", "ask")):
+        r = route(said, P)
+        assert (r["intent"], r["op"]) == ("MINUTES", op) and reflex(r), (said, r)
+    r = minutes_cmd("add the action items from yesterday's meeting to my sprint notes")
+    assert (r["what"], r["where"], r["when"]) == ("action items", "sprint notes", "yesterday's meeting"), r
+    assert minutes_cmd("find the meeting where we discussed the mobile app")["q"] == "the mobile app" and minutes_cmd("create tasks from this meeting")["when"] == "this meeting"
+    assert minutes_cmd(r"upload a meeting recording at E:\calls\sync.mp4")["path"] == r"E:\calls\sync.mp4" and minutes_cmd("upload a meeting")["path"] == ""
+    assert minutes_cmd("upload the meeting recording called standup")["path"] == "", "a name that isn't a file's: the picker opens"
+    assert minutes_cmd("compare the last two calls")["op"] == minutes_cmd("compare these two calls")["op"] == "compare" and minutes_cmd("upload the meeting recording to Monday")["op"] == "upload" \
+        and minutes_cmd("upload the meeting recording called Weekly sync 2026.11.10")["path"] == "", "two calls compared; given to Monday; a date isn't a file's ending"
+    assert minutes_cmd("upload the meeting recording sync.mp4")["path"] == "sync.mp4" and minutes_cmd("compare today's call with the previous call")["op"] == "compare" \
+        and minutes_cmd("save the summary of yesterday's meeting to my notes")["op"] == "note", "a file's name, a call that is a meeting, a summary of a meeting"
+    for said in ("add a meeting to my calendar", "what meetings do I have today", "show me the meeting on Friday", "make a task for the call with Rahul tomorrow",
+                 "add tasks for the meeting tomorrow", "compare these two laptops", "add the summary to the email", "upload this file to drive", "create a note about the meeting room",
+                 "upload the meeting recording to Google Drive", "save the summary to my notes", "compare Call of Duty and Battlefield"):
+        assert minutes_cmd(said) is None, ("the calendar's, the notes' and the files' sentences stay theirs", said)
+    # a move within the track (2026-11-03): seconds or minutes ahead or back, or a time; a song is still a track, never seconds
+    assert tool("skip ahead 30 seconds") == tool("skip 30 seconds") == tool("go forward 30 secs") == [("computer", "media", {"op": "seek", "by": 30})]
+    assert tool("go back 10 seconds") == tool("rewind 10 seconds") == [("computer", "media", {"op": "seek", "by": -10})]
+    assert tool("rewind a minute") == [("computer", "media", {"op": "seek", "by": -60})] and tool("fast forward half a minute")[0][2]["by"] == 30
+    assert tool("scroll to 2:30") == tool("jump to 2:30") == [("computer", "media", {"op": "seek", "to": 150})]
+    assert tool("skip ahead 30 seconds on spotify")[0][2] == {"op": "seek", "by": 30, "target": "spotify"}
+    assert tool("skip this song") == [("computer", "media", {"op": "next"})] and tool("go back a song")[0][2] == {"op": "previous"}
+    assert route("skip ahead 30 seconds", P)["steps"][0]["label"] == "Ahead 30 seconds" and route("go back a minute", P)["steps"][0]["label"] == "Back 60 seconds"
     assert tool("what's playing") == [("computer", "now_playing", {})] and tool("what song is this")[0][1] == "now_playing"
     assert tool("play Blinding Lights") == tool("put on Blinding Lights") \
         == [("computer", "play", {"query": "Blinding Lights", "mode": "track"})], "no player named: the owner's default music app (executor)"
@@ -3382,6 +4108,24 @@ if __name__ == "__main__":  # python -m core.router  -> self-check of the routin
     assert permit(S("filesystem", "delete", path=P[0]["path"] + "\\notes.txt"), roots)["decision"] == "ASK", "one file inside a project still asks"
     assert tool("open Spotify and Chrome") == [("computer", "open", {"target": "Spotify"}), ("computer", "open", {"target": "Chrome"})]
     assert tool("close Spotify, Notepad and Calculator")[2] == ("computer", "close", {"target": "Calculator"}) and tool("open Notepad and write hi")[1][1] == "type"
+    assert all(route(x, P)["intent"] == "APPLY_FIX" for x in ("apply the fix", "Yes, apply your fix", "please put in the fix now")) \
+        and route("apply the fix to my essay in Word", P)["intent"] != "APPLY_FIX", "the owner's yes to Monday's own fix: its exact words only"
+    # 2026-11-12: unlocking is impossible from an app (the secure desktop): said, never run, whatever words carry the password
+    for _u in ("Now lock the pc and open it again using this password Bhavye@1234", "Now open it using this password x1", "unlock my laptop",
+               "log in to windows", "sign into my computer"):
+        assert route(_u, P)["intent"] == "UNLOCK", _u
+    assert route("lock my computer", P)["steps"][0]["action"] == "lock" and route("open my notes with this app", P)["intent"] != "UNLOCK"
+    # 2026-11-12, the owner's own words from the phone: every target a step; "too" and "we have to" aren't part of a name
+    assert tool("Now we have to close edge and file manager") == [("computer", "close", {"target": "edge"}), ("computer", "close", {"target": "file manager"})]
+    assert tool("Close file manager too") == [("computer", "close", {"target": "file manager"})] and tool("we need to open notepad and calculator")[1][2] == {"target": "calculator"}
+    assert several_targets("Now we have to close edge and file manager") and several_targets("open the notes app, the calculator") \
+        and not several_targets("I need Spotify on my screen") and not several_targets("close that")
+    _one_app = {"status": "ok", "intent": "computer", "confidence": 0.95, "action": "close", "action_confidence": 0.95, "tool": "computer",
+                "tool_confidence": 1.0, "live": {"app": {"choice": "a0", "confidence": 0.95}}}
+    _unread = lambda t: {**route(t, P), "rule": "fallback", "intent": "CHAT", "agent": "chat", "steps": None}  # noqa: E731 (as the rules read it before)
+    _jv = policy(_unread("Now we have to close edge and file manager"), _one_app, P, apps=["Microsoft Edge"])
+    assert _jv["rule"] == "jev:computer" and not _jv.get("steps"), ("Jev's one app never stands for a list: the agent gets it whole", _jv["rule"], _jv.get("steps"))
+    assert policy(_unread("shut edge"), _one_app, P, apps=["Microsoft Edge"])["steps"][0]["args"] == {"target": "Microsoft Edge"}, "one app: still one step"
     assert route("switch model to the fastest one", P)["intent"] == "MODEL" and tool("close that") == [("computer", "close", {"target": "that"})]
     assert with_context(route("close that", P), route("open Notepad", P))["steps"][0]["args"]["target"] == "Notepad"
     fixed = route("I want you to open What's up No no no I want you to open Spotify", P)
@@ -3421,6 +4165,116 @@ if __name__ == "__main__":  # python -m core.router  -> self-check of the routin
     assert ask_kind("mcp__gmail__send_message", {})[0] == "COMMUNICATION" and ask_kind("mcp__drive__trash_file", {})[0] == "DELETE"
     assert ask_kind("mcp__todo__find_tasks", {}) == ("TOOL", "mcp__todo__find_tasks", False)
     assert grant_words({"who": "Codex", "kind": "RUN_COMMAND", "key": "npm test"}) == "Codex may run “npm test”"
+    # MCP calls (docs/adr/0016): ruled by the category code worked out; Monday's browser tools by its own browser rules
+    mc = lambda cat, **k: permit({"tool": "mcp", "action": "call", "args": {"server": "gh", "server_name": "GitHub", "name": "x", "category": cat, **k}})  # noqa: E731
+    assert mc("read")["decision"] == "SAFE" and mc("db_read")["decision"] == "SAFE", "a read runs"
+    assert (mc("network")["decision"], mc("network")["kind"], mc("network")["risk"]) == ("ASK", "TOOL", "MEDIUM")
+    assert mc("communication")["kind"] == "COMMUNICATION" and mc("communication")["risk"] == "HIGH" and mc("system")["risk"] == "HIGH"
+    assert mc("read", destructive=True)["tier"] == DESTRUCTIVE and mc("nonsense")["decision"] == "ASK", "unknown: it may change things"
+    assert classify("SYSTEM")[1] == "HIGH" and not grantable("COMMUNICATION", "HIGH") and grantable("TOOL", "MEDIUM", "mcp__gh__create_issue {}")
+    assert grant_key("TOOL", "mcp__gh__create_issue {\"title\": \"x\"}") == "mcp__gh__create_issue", "an Always allow covers the tool, any arguments"
+    nb = lambda na, **a: permit({"tool": "mcp", "action": "call", "args": {"server": "monday_browser", "name": "b", "native": ("browser", na), "arguments": a}})  # noqa: E731
+    assert nb("click_element", target="Send")["decision"] == "ASK" and nb("click_element", target="Next page")["decision"] == "SAFE"
+    assert nb("fill_form", text="hunter2", field="Password")["decision"] == "BLOCK" and nb("handoff")["decision"] == "SAFE"
+    assert permit({"tool": "mcp", "action": "goal", "args": {"request": "x"}})["decision"] == "SAFE", "the plan is free; its calls aren't"
+    cands = [{"sid": "notes", "name": "find_notes", "server": "Notes"}, {"sid": "gh", "name": "create_issue", "server": "GitHub"}]
+    live = lambda c, p, tool="mcp": {"status": "ok", "tool": tool, "tool_confidence": 0.9, "live": {"mcp_tool": {"choice": c, "confidence": p}}}  # noqa: E731
+    assert mcp_pick(live("m1", 0.7), cands)["name"] == "create_issue" and mcp_pick(live("m1", 0.5), cands) is None
+    assert mcp_pick(live("m0", 0.7, tool="computer"), cands) is None and mcp_pick(live("m0", 0.85, tool="none"), cands)["sid"] == "notes"
+    assert mcp_pick(live("m0", 0.7, tool="browser"), cands)["sid"] == "notes", "wanting the web counts as wanting a connector (docs/adr/0018)"
+    assert mcp_pick(live("m0", 0.55, tool="browser"), cands) is None, "...still MCP_SURE at least"
+    assert mcp_pick(live("m0", 0.57), cands)["sid"] == "notes" and mcp_pick(live("m0", 0.54), cands) is None, \
+        "a confident MCP intent lets the MCP planner assess a near-threshold tool match"
+    assert mcp_pick(live("none", 0.99), cands) is None and mcp_pick(live("m7", 0.99), cands) is None
+    assert mcp_named("use my notes server to find the shopping list", {"notes": "Notes"}) == ("notes", "find the shopping list")
+    assert mcp_named("ask the GitHub integration: open an issue about the login bug", {"github": "GitHub"})[1] == "open an issue about the login bug"
+    mentioned = mcp_named("Search the Harness docs using the connected Firecrawl integration. Return its URL.",
+                          {"firecrawler": "firecrawler"})
+    assert mentioned == ("firecrawler", "Search the Harness docs. Return its URL"), mentioned
+    direct_mcp = policy(route("Search the Harness docs using the connected Firecrawl integration. Return its URL.", P),
+                        {**live("none", 0.9, tool="none"), "intent": "conversation", "confidence": 0.9}, P,
+                        mcp_servers={"firecrawler": "firecrawler"})
+    assert direct_mcp["tool"] == "mcp" and direct_mcp["steps"][0]["args"]["server"] == "firecrawler", direct_mcp
+    assert mcp_named("use my notes app to find x", {"notes": "Notes"}) is None and mcp_named("find my notes", {"notes": "Notes"}) is None
+    d0 = route("use my notes server to find the shopping list", [])
+    r0 = policy(d0, None, [], mcp_servers={"notes": "Notes"})
+    assert r0["tool"] == "mcp" and r0["steps"][0]["args"] == {"request": "find the shopping list", "server": "notes"} and r0["source"] == "rules"
+    d1 = route("what issues are open on my repo", [])
+    r1 = policy(d1, {**live("m1", 0.9), "intent": "question", "confidence": 0.8}, [], mcp=cands)
+    assert r1["tool"] == "mcp" and r1["steps"][0]["args"]["first"] == "gh/create_issue", r1
+    # docs/adr/0018: a connector is used without being named, over Monday's own web search; never over its hands on this PC (the owner's
+    # words of 2026-10-31, TASK-2026-0390: Jev picked their Firecrawl at 1.0, the fast path ran Bing for "web for firebolt wathc…")
+    fire = [{"sid": "firecrawler", "name": "firecrawl_search", "server": "firecrawler"},
+            {"sid": "monday_browser", "name": "browser_open", "server": "Monday's browser", "builtin": True}]
+    ws = route("now search web for firebolt wathc and i want it under 1.5k", [])
+    assert [(s["tool"], s["args"]) for s in ws["steps"]] == [("browser", {"query": "firebolt wathc and i want it under 1.5k"})], ws["steps"]
+    r2 = policy(ws, {**live("m0", 1.0, tool="browser"), "intent": "browser", "confidence": 0.63}, [], mcp=fire)
+    assert (r2["tool"], r2["steps"][0]["args"]["first"], r2["overrode"]) == ("mcp", "firecrawler/firecrawl_search", "fast-path"), r2
+    assert r2["steps"][0]["args"]["instead"] == ws["steps"], "Monday's own search goes with it, for when the connector can't (TASK-2026-0404)"
+    rq = route("Use the connected Firecrawl integration to read the official Harness agent-loop documentation", [])
+    rq_plan = policy(rq, {**live("m0", 0.57), "intent": "research", "confidence": 0.84}, [], mcp=fire)
+    assert rq_plan["tool"] == "mcp" and rq_plan["steps"][0]["args"]["first"] == "firecrawler/firecrawl_search", rq_plan
+    rq_dynamic = policy(rq, {**live("m0", 0.45), "intent": "research", "confidence": 0.85}, [], mcp=fire)
+    assert rq_dynamic["tool"] == "mcp" and "first" not in rq_dynamic["steps"][0]["args"], rq_dynamic
+    safe_mcp_prompt = "Use the connected MCP server to read the docs. Read-only: do not edit files or use computer-control tools."
+    safe_mcp = policy(route(safe_mcp_prompt, P), {**live("m0", 0.9), "intent": "research", "confidence": 0.9}, P, mcp=fire)
+    assert safe_mcp["intent"] == "TOOL" and safe_mcp["tool"] == "mcp", ("explicit no-computer still permits safe MCP work", safe_mcp)
+    no_screen_prompt = "Compare the official documentation. Read-only: do not edit files, change settings, or use computer-control tools."
+    no_screen = policy(route(no_screen_prompt, P), {**live("m0", 0.9), "intent": "computer", "confidence": 0.9,
+                       "tool": "computer", "action": "show", "action_confidence": 0.9}, P, mcp=fire)
+    assert no_screen["rule"] == "computer-prohibited" and no_screen["intent"] == "CHAT" and not no_screen.get("steps"), \
+        ("an explicit user prohibition beats a Jev screen guess", no_screen)
+    short_no_screen_prompt = "Compare the official documentation. Read-only: not computer control."
+    short_no_screen = policy(route(short_no_screen_prompt, P), {**live("m0", 0.9), "intent": "computer", "confidence": 0.9,
+                              "tool": "computer", "action": "show", "action_confidence": 0.9}, P, mcp=fire)
+    assert short_no_screen["rule"] == "computer-prohibited" and short_no_screen["intent"] == "CHAT" and not short_no_screen.get("steps"), \
+        ("short no-computer wording also beats a Jev screen guess", short_no_screen)
+    rq_weak = policy(rq, {**live("m0", 0.45), "tool_confidence": MIN_ACTION_CONFIDENCE - 0.01,
+                          "intent": "research", "confidence": 0.85}, [], mcp=fire)
+    assert rq_weak.get("tool") != "mcp", rq_weak
+    exact_low_pick = policy(ws, {**live("m0", 0.45), "intent": "browser", "confidence": 0.85}, [], mcp=fire)
+    assert exact_low_pick["tool"] == "browser" and exact_low_pick["steps"][0]["action"] == "search", exact_low_pick
+    # ...without the connector named in it (TASK-2026-0438: Bing searched for “hitler using firecraw;er”), the owner's typo included
+    wf = route("now search hitler using firecraw;er", [])
+    rf = policy(wf, {**live("m0", 1.0, tool="browser"), "intent": "browser", "confidence": 0.63}, [], mcp=fire)
+    assert rf["tool"] == "mcp" and [(x["args"]["query"], x["label"]) for x in rf["steps"][0]["args"]["instead"]] == \
+        [("hitler", "Search the web for “hitler”")], rf["steps"][0]["args"]["instead"]
+    names = ("firecrawler", "firecrawler", "firecrawl_search")
+    for said, left in (("pizza in pune using firecrawl", "pizza in pune"), ("gpu prices via my firecrawl server", "gpu prices"),
+                       ("cafes in pune with outdoor seating", "cafes in pune with outdoor seating"), ("using firecrawl", "using firecrawl")):
+        got = without_tool(step("browser", "search", f"Search the web for “{said}”", query=said), names)["args"]["query"]
+        assert got == left, ("only a connector's name comes off the end, never the whole search", said, got)
+    assert without_tool(step("computer", "open", "Open Notepad", target="notepad"), names)["args"] == {"target": "notepad"}
+    r3 = policy(ws, {**live("m1", 1.0, tool="browser"), "intent": "browser", "confidence": 0.63}, [], mcp=fire)
+    assert r3["steps"][0]["tool"] == "browser" and "overrode" not in r3, "Monday's own browser tools never replace its own step"
+    assert policy(ws, {**live("m0", 0.6, tool="browser"), "intent": "browser", "confidence": 0.63}, [], mcp=fire)["steps"][0]["tool"] == "browser", "unsure: its own"
+    for text in ("open notepad", "play bohemian rhapsody", "shut down my computer", "stop", "make a word document about tigers", "ask codex to fix the login bug"):
+        r = policy(route(text, P), {**live("m0", 1.0), "intent": "computer", "confidence": 0.9}, [], mcp=fire)
+        assert not r["rule"].endswith(":mcp") and not any(s["tool"] == "mcp" for s in r.get("steps") or []), \
+            ("Monday's own hands, a stop, an explicit order: never a connector", text, r)
+    rm = lambda cat, **k: mc(cat, remote=True, **k)  # noqa: E731
+    assert (rm("network")["decision"], rm("network")["risk"]) == ("SAFE", "LOW") and "reads the web" in rm("network")["reason"], rm("network")
+    assert rm("network", destructive=True)["decision"] == "ASK" and rm("files")["decision"] == "ASK" and rm("communication")["risk"] == "HIGH"
+    assert mc("network")["decision"] == "ASK", "a server on this PC that reaches the network still asks (its own network is in reach)"
+    # docs/adr/0019: what the owner will watch is Monday's own play step on their own YouTube (found out of sight); never over a named agent
+    for text, want in (("open yt and continue the video from campux about types of perceptron", "campux about types of perceptron"),
+                       ("watch the latest mkbhd video", "latest mkbhd video"), ("put on lofi beats on youtube", "lofi beats"),
+                       ("open youtube and play despacito and then open notepad", None)):
+        assert watch_query(text) == want, (text, watch_query(text))
+    wj = lambda show, p=0.9: {"status": "ok", "intent": "computer", "confidence": 0.7, "show": show, "show_confidence": p}  # noqa: E731
+    yt_words = "open yt and continue the video from campux about types of perceptron"
+    yt = policy(route(yt_words, P), wj("watch"), [])
+    assert (yt["rule"], [(s["tool"], s["action"], s["args"]) for s in yt["steps"]]) == (
+        "jev:watch", [("computer", "play", {"query": "campux about types of perceptron", "mode": "track", "kind": "video"})]), yt
+    assert policy(route(yt_words, P), wj("watch", 0.5), [])["rule"] != "jev:watch", "unsure: as before"
+    assert policy(route(yt_words, P), wj("background"), [])["rule"] != "jev:watch", "background: as before"
+    assert policy(route("ask hermes to play the campux video", P), wj("watch"), [])["rule"] != "jev:watch", "a named agent's order stays its"
+    # docs/adr/0035: a browser named keeps the video there; another player or site is not YouTube's
+    br = policy(route("watch the latest mkbhd video in brave", P), wj("watch"), [])
+    assert br["rule"] == "jev:watch" and br["steps"][0]["args"] == {"query": "latest mkbhd video", "mode": "track", "kind": "video", "browser": "brave"}, br
+    assert policy(route("watch stranger things on netflix", P), wj("watch"), [])["rule"] != "jev:watch", "Netflix isn't YouTube"
+    assert watch_where("watch it in microsoft edge") == ("browser", "microsoft edge") and watch_where("watch lofi on youtube") is None
+    assert show_pick(wj("look")) == "look" and show_pick(wj("look", 0.4)) is None and show_pick(None) is None and "show" in _SUMMARY
     # this PC's power (core/power.py, 2026-10-26): the owner's words reach Monday's own power steps, never chat, Hermes or the stop reflex
     def pw(text):
         r = route(text, P)

@@ -72,6 +72,12 @@ class ComputerError(Exception):
 
 
 SESSION_ENDED = re.compile(r"session has ended|call start_session", re.I)
+WINDOW_GONE = re.compile(r"\bno window with window_id \d+ exists\b", re.I)
+
+
+def window_gone(error):
+    """Whether the driver reports that a window disappeared before it could be observed."""
+    return bool(WINDOW_GONE.search(str(error)))
 
 
 def done(text, verified=None, **extra):
@@ -228,6 +234,24 @@ def _mouse_to(x, y, flags=0):
     nx, ny = round((x - vx) * 65535 / max(1, vw - 1)), round((y - vy) * 65535 / max(1, vh - 1))
     return INPUT(type=0, u=_INPUTUNION(mi=MOUSEINPUT(dx=nx, dy=ny, mouseData=0, dwFlags=MOUSE_MOVE | 0x8000 | 0x4000 | flags,
                                                     time=0, dwExtraInfo=0)))
+
+
+def at_fraction(u, v, button=None, wheel_clicks=0.0):
+    """Real mouse input at a fraction (u, v) of the whole virtual desktop: the picture `grab()` takes, every display (2026-11-13: the
+    phone's screen view, where a tap clicks and a drag scrolls). Absolute 0..65535 coordinates over the virtual desktop, so no pixel or
+    DPI arithmetic can put it elsewhere: move there, then click (left / right) and/or turn the wheel (+ up) there."""
+    nx, ny = round(min(max(u, 0.0), 1.0) * 65535), round(min(max(v, 0.0), 1.0) * 65535)
+
+    def at(flags=0):
+        return INPUT(type=0, u=_INPUTUNION(mi=MOUSEINPUT(dx=nx, dy=ny, mouseData=0, dwFlags=MOUSE_MOVE | 0x8000 | 0x4000 | flags, time=0,
+                                                        dwExtraInfo=0)))
+    seq = [at()]
+    if button:
+        seq += [at(RIGHT_DOWN if button == "right" else LEFT_DOWN), at(RIGHT_UP if button == "right" else LEFT_UP)]
+    if wheel_clicks:
+        seq.append(_mouse(WHEEL, int(round(120 * wheel_clicks))))
+    _send(seq)
+    return nx, ny
 
 
 def drag_path(a, b, steps=14):
@@ -407,14 +431,19 @@ class Win:
 _proc_names = {}
 
 
-def _proc(pid):
-    name = _proc_names.get(pid)
+def _proc(pid, hwnd=0):
+    """A process's program name, kept by (process, window): Windows hands a dead process's number to a new one, and a pid alone would
+    give the new program the old one's name (focus mode would gray the wrong app). ponytail: forgotten wholesale past 4096 entries."""
+    key = (pid, hwnd)
+    name = _proc_names.get(key)
     if name is None:
         try:
             name = psutil.Process(pid).name()
         except (psutil.Error, ValueError):
             name = "?"
-        _proc_names[pid] = name
+        if len(_proc_names) > 4096:
+            _proc_names.clear()
+        _proc_names[key] = name
     return name
 
 
@@ -459,7 +488,7 @@ def windows():
         title = buf.value
         if title in ("Program Manager", "Windows Input Experience") or title.startswith("Cua.AgentCursorOverlay"):
             return True
-        out.append(Win(int(hwnd), pid.value, title, _proc(pid.value)))
+        out.append(Win(int(hwnd), pid.value, title, _proc(pid.value, int(hwnd))))
         return True
 
     user32.EnumWindows(_ENUM(cb), 0)
@@ -516,7 +545,7 @@ def popups(names, before):
         n = user32.GetWindowTextLengthW(hwnd)
         buf = ctypes.create_unicode_buffer(n + 1)
         user32.GetWindowTextW(hwnd, buf, n + 1)
-        out.append(Win(int(hwnd), pid.value, buf.value, _proc(pid.value)))
+        out.append(Win(int(hwnd), pid.value, buf.value, _proc(pid.value, int(hwnd))))
         return True
 
     user32.EnumWindows(_ENUM(cb), 0)
@@ -1080,37 +1109,92 @@ SEARCH = {None: "https://www.google.com/search?q={}", "google": "https://www.goo
           "news": "https://news.google.com/search?q={}", "google news": "https://news.google.com/search?q={}",
           "twitter": "https://x.com/search?q={}", "x": "https://x.com/search?q={}", "linkedin": "https://www.linkedin.com/search/results/all/?keywords={}",
           "spotify": "https://open.spotify.com/search/{}"}
-BROWSER_PROGIDS = {"chromehtml": "google chrome", "msedgehtm": "microsoft edge", "firefoxurl": "mozilla firefox",
-                   "bravehtml": "brave", "operastable": "opera"}
-# Where each browser installs, and the registry key that records its version (Chromium's BLBeacon).
-_BROWSER_HOMES = {
-    "google chrome": ([r"%ProgramFiles%\Google\Chrome\Application\chrome.exe", r"%ProgramFiles(x86)%\Google\Chrome\Application\chrome.exe",
-                       r"%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe"], r"Software\Google\Chrome\BLBeacon"),
-    "microsoft edge": ([r"%ProgramFiles(x86)%\Microsoft\Edge\Application\msedge.exe", r"%ProgramFiles%\Microsoft\Edge\Application\msedge.exe"],
-                       r"Software\Microsoft\Edge\BLBeacon"),
-    "brave": ([r"%ProgramFiles%\BraveSoftware\Brave-Browser\Application\brave.exe",
-               r"%LOCALAPPDATA%\BraveSoftware\Brave-Browser\Application\brave.exe"], r"Software\BraveSoftware\Brave-Browser\BLBeacon"),
-    "mozilla firefox": ([r"%ProgramFiles%\Mozilla Firefox\firefox.exe", r"%ProgramFiles(x86)%\Mozilla Firefox\firefox.exe"], None),
-    "opera": ([r"%LOCALAPPDATA%\Programs\Opera\opera.exe"], None),
-}
-_BROWSER_NAMES = {"chrome": "google chrome", "edge": "microsoft edge", "firefox": "mozilla firefox"}
+# -- browsers: what Windows registers, never a list kept here (docs/adr/0035; the owner, 2026-11-13: "it should know automatically what
+#    are the browsers … from the Windows") ------------------------------------------------------------------------------------------------
+BROWSERS_TTL_S = 60.0  # the registrations are read again after this long: a browser installed while Monday runs is known within a minute
+_browsers_read = (0.0, [])
+_NOT_A_NAME = {"browser", "web", "internet", "stable", "beta", "dev", "canary"}
+
+
+def browsers():
+    """The web browsers Windows has registered: the Start Menu Internet clients (per user, then per machine) that open web addresses (an
+    https or http URL association), each {"key", "name", "exe", "progids", "words"}. `words` are what it is called by: its name, its
+    name's last word ("chrome", "edge"), its program's stem ("msedge", "brave"), its key's first word ("comet")."""
+    global _browsers_read
+    at, found = _browsers_read
+    if not found or time.monotonic() - at > BROWSERS_TTL_S:
+        found = _registered_browsers() if WIN else []
+        _browsers_read = (time.monotonic(), found)
+    return found
+
+
+def _registered_browsers(winreg=None):
+    if winreg is None:
+        import winreg
+    out = []
+    for hive, path in ((winreg.HKEY_CURRENT_USER, r"Software\Clients\StartMenuInternet"),
+                       (winreg.HKEY_LOCAL_MACHINE, r"Software\Clients\StartMenuInternet"),
+                       (winreg.HKEY_LOCAL_MACHINE, r"Software\WOW6432Node\Clients\StartMenuInternet")):
+        try:
+            root = winreg.OpenKey(hive, path)
+        except OSError:
+            continue
+        with root:
+            i = 0
+            while True:
+                try:
+                    key = winreg.EnumKey(root, i)
+                except OSError:
+                    break
+                i += 1
+                b = _browser_of(winreg, root, key)
+                if b and all(x["exe"].lower() != b["exe"].lower() for x in out):
+                    out.append(b)
+    return out
+
+
+def _browser_of(winreg, root, key):
+    """One Start Menu Internet client as a browser, or None: no program on disk, or no web addresses (Internet Explorer on Windows 11)."""
+    def value(sub="", name=""):
+        try:
+            with winreg.OpenKey(root, key + ("\\" + sub if sub else "")) as k:
+                return winreg.QueryValueEx(k, name)[0]
+        except OSError:
+            return None
+    m = re.match(r'\s*"([^"]+)"|\s*(\S+)', value(r"shell\open\command") or "")
+    exe = os.path.expandvars(m.group(1) or m.group(2)) if m else ""
+    progids = [x for x in (value(r"Capabilities\URLAssociations", u) for u in ("https", "http")) if x]
+    if not exe or not os.path.isfile(exe) or not progids:
+        return None
+    name = value() or value("Capabilities", "ApplicationName") or Path(exe).stem
+    said = _norm(name)
+    words = {said, said.split()[-1] if said else "", Path(exe).stem.lower(), _norm(key.split(".")[0])}
+    return {"key": key, "name": name, "exe": exe, "progids": progids, "words": sorted(w for w in words if len(w) > 2 and w not in _NOT_A_NAME)}
+
+
+def browser_named(word):
+    """The registered browser a word names ("brave", "edge", "google chrome", "comet", "my brave browser"), else None."""
+    w = re.sub(r"\s+(?:browser|window)s?$", "", _norm(word))
+    return next((b for b in browsers() if w and w in b["words"]), None)
+
+
+def browser_of_process(exe_name):
+    """The registered browser whose program this is ("brave.exe"), else None."""
+    n = (exe_name or "").lower()
+    return next((b for b in browsers() if Path(b["exe"]).name.lower() == n), None)
 
 
 def browser_info(name):
-    """{"name", "exe", "version"} of an installed browser, from its standard install folders (no driver, no network).
-    exe is None when it isn't installed there; version is None when the browser doesn't record one."""
-    name = _BROWSER_NAMES.get((name or "").lower(), (name or "").lower())
-    paths, beacon = _BROWSER_HOMES.get(name, ([], None))
-    exe = next((p for p in (os.path.expandvars(x) for x in paths) if os.path.isfile(p)), None)
-    version = None
-    if exe and beacon and WIN:
-        try:
-            import winreg
-            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, beacon) as k:
-                version = winreg.QueryValueEx(k, "version")[0]
-        except OSError:
-            pass
-    return {"name": name, "exe": exe, "version": version}
+    """{"name", "exe", "version"} of a browser as Windows registers it: exe None when it isn't registered; the version from the
+    version-named folder beside its program (Chromium's layout; None for a browser that keeps none)."""
+    b = browser_named(name)
+    if not b:
+        return {"name": _norm(name), "exe": None, "version": None}
+    try:
+        vers = [d.name for d in Path(b["exe"]).parent.iterdir() if d.is_dir() and re.fullmatch(r"\d+(?:\.\d+){1,3}", d.name)]
+    except OSError:
+        vers = []
+    return {"name": _norm(b["name"]), "exe": b["exe"], "version": max(vers, key=lambda v: tuple(map(int, v.split(".")))) if vers else None}
 _URLISH = re.compile(r"^(?:https?://|www\.)\S+$|^[\w-]+(?:\.[\w-]+)*\.(?:com|org|net|io|dev|ai|app|co|in|edu|gov|me|tv|gg|uk|us)(?:/\S*)?$", re.I)
 
 
@@ -1137,15 +1221,40 @@ def site_word(url):
 
 
 def default_browser_name():
+    """The browser Windows opens web addresses in (the user's https choice), by its registered name ("google chrome"), else None."""
     if not WIN:
         return None
     try:
         import winreg
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\https\UserChoice") as k:
             prog = winreg.QueryValueEx(k, "ProgId")[0].lower()
-        return next((v for p, v in BROWSER_PROGIDS.items() if prog.startswith(p)), None)
     except OSError:
         return None
+    b = next((b for b in browsers() if prog in (x.lower() for x in b["progids"])), None)
+    return _norm(b["name"]) if b else None
+
+
+TAB_WAIT_S = 2.0  # a tab picked: its window's title shows it within this
+
+
+def _title_starts(window_title, tab_name):
+    """Is this the tab a window's title names? (A browser, Notepad, Terminal and Explorer name their window after the tab in front:
+    "YouTube - Brave", "notes.txt - Notepad"; a tab's own name may carry Chromium's "… - Memory usage - 53.9 MB", 2026-11-15.)"""
+    a, b = " ".join((window_title or "").lower().split()), " ".join((tab_name or "").lower().split())
+    if not a or not b:
+        return False
+    page = a.rsplit(" - ", 1)[0] if " - " in a else ""  # the window's title without its app's name
+    return a.startswith(b[:30]) or (len(page) >= 3 and b.startswith(page[:30]))
+
+
+def _tab_keys(which):
+    """A browser's own keys for a tab by position, when its tab strip can't be read: Ctrl+1…8, Ctrl+9 the last, Ctrl+(Shift+)Tab;
+    None for a tab asked for by its title."""
+    if which in ("next", "previous"):
+        return ["ctrl", "tab"] if which == "next" else ["ctrl", "shift", "tab"]
+    if isinstance(which, int) and which:
+        return ["ctrl", str(min(which, 8))] if which > 0 else ["ctrl", "9"]
+    return None
 
 
 # -- folders ----------------------------------------------------------------------------------------------------------
@@ -1172,6 +1281,7 @@ SAVE_DIALOG = re.compile(r"^\s*save(?:\s+(?:as|file\s+as|a\s+copy))?\s*$", re.I)
 
 class Computer:
     look = None  # Jev's look at a window for what find() can't name or read (core/jev.py locate), set by Monday
+    mine = None  # Monday's own Chrome's test for a window (chrome.Chrome.mine), set by Monday: never "the owner's browser"
 
     def __init__(self, own_name=lambda: "Monday"):
         self.driver = Driver()
@@ -1203,6 +1313,100 @@ class Computer:
             if (exe and w.process.lower() == exe) or (fam and family(w.pid) == fam) or (words and all(x in title for x in words)):
                 out.append(w)
         return out
+
+    def browser_windows(self, name=None):
+        """Open browser windows, the one used last first (Windows' z-order): any registered browser's, or only the named one's; never
+        Monday's own Chrome (docs/adr/0035)."""
+        b = browser_named(name) if name else None
+        if name and not b:
+            return []
+        exes = {Path(x["exe"]).name.lower() for x in ([b] if b else browsers())}
+        return [w for w in windows() if (w.process or "").lower() in exes and not self.is_own(w) and not (self.mine and self.mine(w))]
+
+    def browser_in_use(self):
+        """The browser the owner uses now, by its registered name: its window in front, else the open one used last; None when none is
+        open (then Windows' default is the one: default_browser_name)."""
+        w = next(iter(self.browser_windows()), None)
+        b = browser_of_process(w.process) if w else None
+        return _norm(b["name"]) if b else None
+
+    async def tabs(self, w):
+        """The window's tabs as UI Automation lists them (a browser's tab strip, Notepad's, Terminal's, File Explorer's), in order:
+        [{"name", "token", "selected"}]; [] when none show (a video in full screen hides a browser's strip) or the window can't be read."""
+        try:
+            st = await self.driver.call("get_window_state", {"pid": w.pid, "window_id": w.hwnd, "include_screenshot": False})
+        except ComputerError:
+            return []
+        groups = {}  # TabItems by depth, in the tree's order: the window's own strip is one group, a bubble's or a page's tabs others
+        for e in st.get("elements") or []:
+            if e.get("role") == "TabItem" and e.get("element_token"):
+                groups.setdefault(e.get("depth"), []).append(e)
+        # the strip is the group whose tab in front is the one the window's title names (live, the owner's Brave, 2026-11-15: its "Translate
+        # this page?" bubble added "Russian" and "English" TabItems; in full screen they were all there was): else no strip is read
+        named = lambda e: _title_starts(w.title, e.get("name") or e.get("label") or "")  # noqa: E731
+        strip = next((g for g in groups.values() if any(e.get("selected") and named(e) for e in g)), None) or \
+            next((g for g in groups.values() if any(named(e) for e in g)), None) or []
+        return [{"name": (e.get("name") or e.get("label") or "").strip(), "token": e["element_token"], "selected": bool(e.get("selected"))}
+                for e in strip]
+
+    async def select_tab(self, w, which, name=None):
+        """Bring one of this window's tabs to the front (docs/adr/0035): `which` a position (1 the first, -1 the last), "next" or
+        "previous", or words of its title. UI Automation reads the tabs and which one is in front; the window comes forward and Ctrl+Tab
+        (Ctrl+Shift+Tab) steps to it, the same keys in every browser, Notepad, Terminal and File Explorer (measured 2026-11-13: an element
+        click on a tab took 6-11 s); UI Automation then shows the tab selected. By the browser's own keys when no tab strip shows (said
+        as such), never by a guess at a title."""
+        b = browser_of_process(w.process)
+        name = name or (b["name"] if b else Path(w.process or "app").stem.title())
+        tabs = await self.tabs(w)
+        if not tabs:
+            keys = _tab_keys(which) if b else None
+            if not keys:
+                return failed(f"I can't see {name}'s tabs right now (a video in full screen hides them)" +
+                              (f", so I can't find “{which}”." if isinstance(which, str) and which not in ("next", "previous") else "."), window=w.view())
+            r = await self.keys(keys, w=w)
+            return {**r, "text": f"{name} shows no tab strip (full screen?), so I pressed {'+'.join(k.title() for k in keys)} in it.", "verified": None}
+        n = len(tabs)
+        now = next((i for i, t in enumerate(tabs) if t["selected"]), None)
+        if now is None:
+            now = next((i for i, t in enumerate(tabs) if _title_starts(w.title, t["name"])), None)
+        if which in ("next", "previous"):
+            i = ((now if now is not None else 0) + (1 if which == "next" else -1)) % n
+        elif isinstance(which, int):
+            if not which or abs(which) > n:
+                return failed(f"{name} has {n} tab{'' if n == 1 else 's'} open, so there's no tab {which}.", window=w.view())
+            i = which - 1 if which > 0 else n + which
+        else:
+            want = set(_norm(which).split()) - FILLER_WORDS - {"tab"}
+            score = [len(want & set(_norm(t["name"]).split())) for t in tabs]
+            if not want or not max(score):
+                return failed(f"No tab in {name} matches “{which}”. Its tabs: " + "; ".join(t["name"][:40] for t in tabs[:8]) + ".", window=w.view())
+            i = score.index(max(score))
+        t = tabs[i]
+        if not activate(w.hwnd):
+            return failed(f"Windows didn't let me bring {name} forward, so I didn't switch its tab.", window=w.view())
+        if now is not None and i != now:
+            ahead, back = (i - now) % n, (now - i) % n
+            for _ in range(ahead if ahead <= back else back):
+                press(["ctrl", "tab"] if ahead <= back else ["ctrl", "shift", "tab"])
+        elif now is None:  # which tab is in front can't be read: the tab's own element (slower)
+            try:
+                await self.driver.call("click", {"pid": w.pid, "element_token": t["token"]})
+            except ComputerError as e:
+                return failed(f"{name} didn't let me pick its tab “{t['name']}”: {e}", window=w.view())
+        end = time.monotonic() + TAB_WAIT_S
+        while True:
+            seen = next((x for x in windows() if x.hwnd == w.hwnd), None)
+            strip = await self.tabs(w)
+            shown = bool(seen) and _title_starts(seen.title, t["name"])  # (the window's title lags UI Automation's selection by a moment)
+            if (len(strip) == n and strip[i]["selected"]) or shown:
+                page = seen.title[:-len(f" - {b['name']}")] if shown and b and seen.title.endswith(f" - {b['name']}") else t["name"]  # (not
+                # Chromium's "… - Memory usage - 18 MB" a tab's own name may carry, 2026-11-13; live: a lagging title named the tab left)
+                return done(f"Switched {name} to tab {i + 1} of {n}: {page}." if i != now else f"{name} is on tab {i + 1} of {n}: {page}.",
+                            verified=True, window=(seen or w).view(), tab=page)
+            if time.monotonic() > end:
+                return done(f"I moved {name} toward its tab “{t['name']}”, but it doesn't show that tab selected.", verified=False,
+                            window=(seen or w).view(), tab=t["name"])
+            await asyncio.sleep(POLL_S)
 
     def window_of(self, seen, max_age=WORKED_IN_S):
         """The window a step of Monday's worked in a moment ago (its result's `window`, stamped `at`), if it is still open, else None:
@@ -1322,7 +1526,9 @@ class Computer:
 
     async def open_url(self, url, browser=None):
         url = url_for(url) or url
-        name = browser or default_browser_name() or "google chrome"
+        name = browser or self.browser_in_use() or default_browser_name()  # the one the owner uses now, else Windows' (docs/adr/0035)
+        if not name:
+            return failed("Windows has no web browser registered to open it in.")
         app = await self.apps.find(name)
         if not app:
             return failed(f"{name.title()} isn't installed or couldn't be located.")
@@ -2109,7 +2315,12 @@ class Computer:
             val = f" = {str(e.get('value'))[:60]!r}" if e.get("value") else ""
             rows.append(f"E{i} {e.get('role')} {str(e.get('name') or '')[:70]!r}{val}")
         if len(els) < 8:
-            img, to_screen = await self.capture(w)
+            try:
+                img, to_screen = await self.capture(w)
+            except ComputerError as e:
+                if not window_gone(e):
+                    raise
+                return {"window": None, "text": "The window closed before I could read it.", "targets": {}}
             for j, ln in enumerate([l for l in await ocr(img) if len(l["text"].strip()) > 1][:max_lines], 1):
                 targets[f"T{j}"] = {"point": to_screen(ln["x"] + ln["w"] / 2, ln["y"] + ln["h"] / 2), "text": ln["text"]}
                 rows.append(f"T{j} text {ln['text'][:90]!r}")
@@ -2149,6 +2360,137 @@ class Computer:
 
 
 if __name__ == "__main__":  # python -m core.computer [--live]
+    assert window_gone(ComputerError("No window with window_id 199546 exists. Call list_windows({\"pid\": 29132}) for candidates."))
+    if sys.platform == "win32":  # the phone's screen view (2026-11-13): absolute over the virtual desktop; captured, never sent here
+        _sent, _real_send = [], _send
+        _send = lambda seq: _sent.append([(i.u.mi.dx, i.u.mi.dy, i.u.mi.dwFlags, i.u.mi.mouseData) for i in seq])  # noqa: E731
+        try:
+            assert at_fraction(0.5, 0.25, "left") == (32768, 16384) and _sent[-1] == [
+                (32768, 16384, 0xC001, 0), (32768, 16384, 0xC003, 0), (32768, 16384, 0xC005, 0)], _sent[-1]
+            at_fraction(1.4, -1, None, -1.5)  # (outside: held to the edge; the wheel down a notch and a half, at the point)
+            assert _sent[-1][0][:2] == (65535, 0) and _sent[-1][1][2:] == (WHEEL, (-180) & 0xFFFFFFFF), _sent[-1]
+        finally:
+            _send = _real_send
+    # browsers as Windows registers them (docs/adr/0035): a stand-in registry; Internet Explorer (no web addresses) is no browser
+    import tempfile as _tf
+    import types as _types
+    _exe_dir = Path(_tf.mkdtemp(prefix="monday-browsers-"))
+    for _n in ("brave.exe", "comet.exe", "iexplore.exe"):
+        (_exe_dir / _n).write_bytes(b"")
+    _reg = {"HKCU": {"Comet.R6QH": {"": "Comet", r"shell\open\command": {"": f'"{_exe_dir / "comet.exe"}"'},
+                                    r"Capabilities\URLAssociations": {"https": "CometHTM.R6QH"}}},
+            "HKLM": {"Brave": {"": "Brave", r"shell\open\command": {"": f'"{_exe_dir / "brave.exe"}"'},
+                               r"Capabilities\URLAssociations": {"https": "BraveHTML", "http": "BraveHTML"}},
+                     "IEXPLORE.EXE": {"": "Internet Explorer", r"shell\open\command": {"": str(_exe_dir / "iexplore.exe")}}}}
+
+    class _Key:
+        def __init__(self, node):
+            self.node = node
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def _open(root, path):
+        if isinstance(root, str):  # a hive
+            if path.endswith("WOW6432Node\\Clients\\StartMenuInternet") or root not in _reg:
+                raise OSError("no such key")
+            return _Key(_reg[root])
+        node = root.node
+        for part in [path.split("\\", 1)[0]] + ([path.split("\\", 1)[1]] if "\\" in path else []):
+            if part not in node:
+                raise OSError("no such key")
+            node = node[part]
+        return _Key(node if isinstance(node, dict) else {"": node})
+
+    def _query(k, name):
+        v = k.node.get(name)
+        if v is None or isinstance(v, dict):
+            raise OSError("no such value")
+        return v, 1
+
+    def _enum(k, i):
+        keys = [x for x, v in k.node.items() if isinstance(v, dict) and x]
+        if i >= len(keys):
+            raise OSError("no more")
+        return keys[i]
+    _fake = _types.SimpleNamespace(HKEY_CURRENT_USER="HKCU", HKEY_LOCAL_MACHINE="HKLM", OpenKey=_open, QueryValueEx=_query, EnumKey=_enum)
+    _bs = _registered_browsers(_fake)
+    assert [b["name"] for b in _bs] == ["Comet", "Brave"], _bs
+    assert _bs[0]["words"] == ["comet"] and _bs[0]["progids"] == ["CometHTM.R6QH"] and _bs[1]["progids"] == ["BraveHTML", "BraveHTML"], _bs
+    _real_browsers_read, _browsers_read = _browsers_read, (time.monotonic(), _bs)
+    try:
+        assert browser_named("Brave")["name"] == "Brave" and browser_named("my comet browser")["name"] == "Comet"
+        assert browser_named("internet explorer") is None and browser_named("first tab in brave") is None
+        assert browser_of_process("BRAVE.EXE")["name"] == "Brave" and browser_info("comet")["exe"].endswith("comet.exe")
+        assert _title_starts("Sam Altman On AI - YouTube - Brave", "Sam Altman On AI - YouTube") and not _title_starts("New Tab - Brave", "")
+        assert _title_starts("New Tab - Brave", "New Tab - Memory usage - 53.9 MB") and not _title_starts("Sam Altman On AI - YouTube - Brave", "Russian")
+        assert _tab_keys(1) == ["ctrl", "1"] and _tab_keys(12) == ["ctrl", "8"] and _tab_keys(-1) == ["ctrl", "9"] and _tab_keys("gmail") is None
+
+        # a tab picked through its own element, checked by the window's title; a position past the end, a title not there
+        _titles, _clicks, _real_tab = {"t": "Inbox - Gmail - Brave"}, [], (windows, activate, press)
+        _bw = _types.SimpleNamespace(hwnd=7, pid=70, process="brave.exe", title="Inbox - Gmail - Brave", view=lambda: {"hwnd": 7})
+        _strip = [{"name": "Inbox - Gmail", "token": "t1"}, {"name": "Sam Altman On AI - YouTube", "token": "t2"}, {"name": "New Tab", "token": "t3"}]
+
+        _sel, _pressed = {"i": 0}, []
+
+        async def _tcall(tool, args=None, timeout=None):
+            if tool == "get_window_state":
+                return {"elements": [{"role": "TabItem", "name": t["name"], "element_token": t["token"], "selected": k == _sel["i"], "depth": 8}
+                                     for k, t in enumerate(_strip)] + [{"role": "Button", "name": "New tab", "element_token": "b1"},
+                                                                       {"role": "TabItem", "name": "Russian", "element_token": "x1", "selected": True, "depth": 11},
+                                                                       {"role": "TabItem", "name": "English", "element_token": "x2", "depth": 11}]}
+            _clicks.append(args["element_token"])
+            _sel["i"] = next(k for k, t in enumerate(_strip) if t["token"] == args["element_token"])
+            return {}
+
+        def press(keys):  # noqa: F811  (Ctrl+Tab steps the stand-in strip, as a browser's does)
+            _pressed.append("+".join(keys))
+            _sel["i"] = (_sel["i"] + (-1 if "shift" in keys else 1)) % len(_strip)
+        _lag = {"title": _strip[0]["name"] + " - Brave"}
+
+        def windows():  # noqa: F811  (the title one look behind the strip: Windows updates it a moment after UI Automation)
+            shown, _lag["title"] = _lag["title"], _strip[_sel["i"]]["name"] + " - Brave"
+            return [_types.SimpleNamespace(hwnd=7, pid=70, process="brave.exe", title=shown, view=lambda: {"hwnd": 7})]
+        activate = lambda h: True  # noqa: E731
+        _tc = Computer()
+        _tc.driver.call = _tcall
+
+        async def _tab_checks():
+            r = await _tc.select_tab(_bw, 2)
+            assert r["ok"] and r["verified"] is True and _sel["i"] == 1 and _pressed == ["ctrl+tab"] and "tab 2 of 3: Sam Altman" in r["text"], \
+                ("the tab switched to by name, not the window's lagging title", r)
+            r = await _tc.select_tab(_bw, "the youtube tab")
+            assert r["verified"] is True and _sel["i"] == 1 and _pressed == ["ctrl+tab"] and "is on tab 2 of 3" in r["text"], ("already there", r)
+            r = await _tc.select_tab(_bw, -1)
+            assert r["verified"] is True and _sel["i"] == 2 and _pressed[-1] == "ctrl+tab", r
+            r = await _tc.select_tab(_bw, 1)
+            assert r["verified"] is True and _sel["i"] == 0 and _pressed[-1] == "ctrl+tab", ("the last to the first: one step on, round", r)
+            r = await _tc.select_tab(_bw, "previous")
+            assert r["verified"] is True and _sel["i"] == 2 and _pressed[-1] == "ctrl+shift+tab", ("previous from the first: the last", r)
+            assert not _clicks, "the front tab was known every time: keys, never the slow element click"
+            r = await _tc.select_tab(_bw, 5)
+            assert not r["ok"] and "has 3 tabs open, so there's no tab 5" in r["text"], ("a Translate bubble's language tabs aren't the browser's", r)
+            r = await _tc.select_tab(_bw, "spotify")
+            assert not r["ok"] and "No tab in Brave matches “spotify”" in r["text"] and "Inbox - Gmail" in r["text"], r
+            _strip.clear()  # full screen: no tab strip; a position by the browser's keys, a title refused
+            _keys = []
+
+            async def _kpress(keys, w=None):
+                _keys.append(keys)
+                return done("pressed", window=None)
+            _tc.keys = _kpress
+            r = await _tc.select_tab(_bw, 1)
+            assert _keys == [["ctrl", "1"]] and r["verified"] is None and "no tab strip" in r["text"], r
+            r = await _tc.select_tab(_bw, "gmail")
+            assert not r["ok"] and "can't see Brave's tabs" in r["text"] and len(_keys) == 1, r
+        asyncio.run(_tab_checks())
+        windows, activate, press = _real_tab
+    finally:
+        _browsers_read = _real_browsers_read
+        shutil.rmtree(_exe_dir, ignore_errors=True)
     assert url_for("github.com") == "https://github.com" and url_for("YouTube") == "https://www.youtube.com"
     assert url_for("https://x.com/a") == "https://x.com/a" and url_for("notepad") is None and url_for("the settings") is None
     assert site_word("https://www.youtube.com/results?search_query=x") == "youtube" and site_word("https://mail.google.com") == "google"

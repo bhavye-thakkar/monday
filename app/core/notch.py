@@ -9,7 +9,8 @@ PetArt draws the pets). The WinForms notch that lived here was retired on 2026-1
 - Words: perm_words, ask_words, chat_turns, who_menu, agent_places, mail_draft_parse.
 - One of the owner's agents in detail (Home's agent view, after Dotpals; the retired notch had it): code_card (the last edit), meter_rows
   (the plan / context / limits bars, a bar only where Core says how far), agent_actions (Next agent, Story, Rewind…, Steps),
-  steps_view (Dotpals' filters and Files), State.next_agent, say_words (Write to), rewind_words / rewind_button (Rewind…).
+  steps_view (Dotpals' filters and Files), State.next_agent, say_words (Write to), rewind_words / rewind_button (Rewind…); the AI tile's
+  whole view on it since 2026-11-04: plan_view (its to-do), think_words (its thinking's N/A), State.mine (one of Monday's own tasks in the same shape).
 
     python -m core.notch --check     self-check: prefs, file kinds, the tones, the motion, the state reducer, the words
 """
@@ -18,6 +19,8 @@ import os
 import re
 import time
 from pathlib import Path
+
+from .chat import plan_lines, step_lines
 
 OPEN_W = 640                 # the open notch's width: the owner's reference (2026-10-17, 797 px wide at 125 %)
 PAD = 10                     # the black shell around the cards
@@ -54,7 +57,7 @@ THREAD_STATES = ("idle", "listening", "asked", "answer", "working", "hearing", "
 # chat in these (an approval, a file or a result shows its own card); an agent's chat is on Home's agent view
 IDE_COLOURS = {"vscode": "#2F9BEF", "cursor": "#C9CED6", "kiro": "#9D6BFF", "antigravity": "#F2667A", "windsurf": "#27C2A0", "claude": "#D97757",
                "codex": "#21C55C", "zed": "#4E8CF7", "trae": "#F2C94C", "void": "#B07CFF"}  # a pill's light under the mouse and while it works
-LIVELY = ("TASK_CREATED", "TASK_STARTED", "TASK_STEP", "TASK_COMPLETED", "TASK_FAILED", "TASK_CANCELLED", "PERMISSION_REQUIRED",
+LIVELY = ("TASK_CREATED", "TASK_STARTED", "TASK_STEP", "TASK_COMPLETED", "TASK_FAILED", "TASK_CANCELLED", "TASK_INTERRUPTED", "PERMISSION_REQUIRED",
           "MESSAGE_CREATED", "WAKE")  # what counts as something happening (a component check every few seconds doesn't)
 
 # -- the pets ------------------------------------------------------------------------------------------------------------------------
@@ -72,6 +75,10 @@ PETS = {  # kind -> (what the owner reads, default name, body, accent)
     "nova": ("Nova", "Nova", "#FF7A2F", "#FFFFFF"), "byte": ("Byte", "Byte", "#16C6AE", "#FFFFFF"), "webby": ("Webby", "Webby", "#6F5CFF", "#FFFFFF"),
     "pal": ("My own pal (build it)", "My pal", "#FF7A2F", "#FFFFFF"),
 }
+from .pets import kinds as _pixel_kinds  # noqa: E402  (the pixel pets of the owner's 2026-11-02 "Mini & Pets" recording: static/pets, and the
+#                                                   owner's own in data/pets)
+PIXEL = _pixel_kinds()   # their PETS entries, kept apart: a bot's face is never one (core/bots.py PET_KINDS); the gallery lists them first
+PETS.update(PIXEL)
 # Dotpals' pal builder (its src/custom.js, MIT): bodies, eyes and tops in its 200x200 box, scaled by DP_K about (100, DP_Y) into a pet's box.
 # A shape: (its words, its outline as SVG path commands M L C Q Z, the head's top, where ears attach, the eyes' (y, spread), the mouth's y,
 # the cheeks' distance). The frog's two eye bumps are circles (its SVG draws them with arcs).
@@ -305,6 +312,10 @@ STATES = {  # state -> (pet mood, title, the dot's colour)
     "asleep": ("sleepy", "Asleep", MUTED), "listening": ("listening", "Listening", ACCENT), "idle": ("idle", "All quiet", GOOD),
     # Dotpals' (2026-10-17): an alert worth a look (a request going in circles, two agents on one file), and the day's first brief
     "alert": ("waiting", "Worth a look", WARN), "brief": ("happy", "Good morning", ACCENT),
+    # 2026-10-30: the owner's screen watched while they share it (core/screenshare.py): red, like a camera's light
+    "sharing": ("listening", "Watching your screen", BAD),
+    # 2026-11-05: the room being recorded for its minutes (core/minutes.py): red too, shown while it lasts
+    "meeting": ("listening", "Recording MOM", BAD),
 }
 ALERT_S, BRIEF_S = 12.0, 10.0  # how long an alert and the morning brief stay in the notch
 NOTIFY_WAIT_S = 20.0           # an approval still waiting this long is also a Windows notification (at once while the notch is hidden)
@@ -431,6 +442,11 @@ class State:
         self.asks = {}              # their permission requests waiting on the owner (AGENT_ASK; core/approve_hook.py), by id
         self.agent_result = None    # an agent's own line (Dotpals' alert, a standing yes): the closed notch and the agent view, never Chat
         self.agent = None           # the session Home's agent view shows (agent_view), apart from `watching` (the closed notch's)
+        self.sharing = None         # the owner's screen, watched while they share it (SCREEN_SHARE, core/screenshare.py): what, since when
+        self.meeting = None         # the room recorded for its minutes (MINUTES, core/minutes.py): GET /api/minutes' state while it is on
+        self.reading = None         # (line, at, command): what Monday's Chrome reads for an answer on its way (WEB_READING), until it comes
+        self.plans, self.talk, self.trail = {}, {}, {}  # each of Monday's own tasks: its agent's to-do (TASK_PLAN), its words and thinking (WORKER_LIVE), its steps by index (TASK_STEP)
+        self.ended = None           # the last of them to end, as Core sent it: the AI view stays on it (`mine`), so only its rows are kept
         self.last = time.monotonic()
 
     def feed(self, ev, now=None):
@@ -438,10 +454,12 @@ class State:
         k, d = ev.get("type"), ev.get("data") or {}
         if k in LIVELY:
             self.last = now
-        if k in ("TASK_CREATED", "TASK_STARTED", "TASK_PROGRESS", "TASK_TESTS", "TASK_COMPLETED", "TASK_FAILED", "TASK_CANCELLED") and d.get("task"):
+        if k in ("TASK_CREATED", "TASK_STARTED", "TASK_PROGRESS", "TASK_TESTS", "TASK_COMPLETED", "TASK_FAILED", "TASK_CANCELLED",
+                 "TASK_INTERRUPTED") and d.get("task"):
             t = d["task"]
-            if t.get("status") in ("COMPLETED", "FAILED", "CANCELLED"):
-                st = {"COMPLETED": "done", "FAILED": "failed", "CANCELLED": "cancelled"}[t["status"]]
+            if t.get("status") in ("COMPLETED", "FAILED", "CANCELLED", "INTERRUPTED"):
+                # an interrupted task (Core stopped under it, docs/adr/0021) shows as stopped, its error saying why
+                st = {"COMPLETED": "done", "FAILED": "failed", "CANCELLED": "cancelled", "INTERRUPTED": "cancelled"}[t["status"]]
                 tests = t.get("tests") if isinstance(t.get("tests"), dict) and t["tests"].get("changed") else None
                 text = (t.get("error") if st != "done" else t.get("result")) or t.get("title") or ""
                 if st == "done" and tests:  # code changed: its tests say whether it's done for sure (core/evidence.py), never the agent's word
@@ -449,18 +467,36 @@ class State:
                 self.result = (st, None, text, now, RESULT_S)
                 self.tasks.pop(t["id"], None)
                 self.steps.pop(t["id"], None)
+                if self.ended and self.ended["id"] != t["id"]:
+                    for kept in (self.plans, self.talk, self.trail):
+                        kept.pop(self.ended["id"], None)
+                self.ended = t
             else:
                 self.tasks[t["id"]] = t
+        elif k == "TASK_PROGRESS" and d.get("current_action") and ev.get("task_id") in self.tasks:  # (what it is on, as its worker says it)
+            self.tasks[ev["task_id"]] = {**self.tasks[ev["task_id"]], "current_action": d["current_action"]}
         elif k == "TASK_STEP" and ev.get("task_id") and d.get("step"):
             self.steps[ev["task_id"]] = d["step"]
+            self.trail.setdefault(ev["task_id"], {})[d["step"].get("index")] = d["step"]
+        elif k == "TASK_PLAN" and ev.get("task_id"):  # an agent's to-do (docs/adr/0029): the pill shows the step it is on, "2/5 · Write the test"
+            self.plans[ev["task_id"]] = d.get("plan") or []
+            on = next((p for p in d.get("plan") or [] if isinstance(p, dict) and p.get("status") == "running"), None)
+            if on:
+                self.steps[ev["task_id"]] = {"index": on.get("index"), "total": on.get("total"), "label": on.get("label"), "status": "running"}
+        elif k == "WORKER_LIVE" and (ev.get("task_id") in self.tasks or ev.get("task_id") == (self.ended or {}).get("id")):
+            self.talk[ev["task_id"]] = d.get("turns") or []  # (each one carries all that's kept: only the last matters)
         elif k in ("PERMISSION_REQUIRED", "PERMISSION_GRANTED", "PERMISSION_DENIED") and d.get("permission"):
             p = d["permission"]
             if p.get("status") == "PENDING":
                 self.perms[p["id"]] = p
             else:
                 self.perms.pop(p["id"], None)
+        elif k == "WEB_READING" and d.get("text") and not d.get("chatroom"):
+            self.reading = (d["text"], now, d.get("reply_to"))
         elif k == "MESSAGE_CREATED" and d.get("message"):
             m = d["message"]
+            if self.reading and m.get("role") == "monday" and (m.get("meta") or {}).get("reply_to") == self.reading[2]:
+                self.reading = None  # (its answer, or why there is none)
             if m.get("role") == "monday" and (m.get("meta") or {}).get("reply_to") in self.asked \
                     and m.get("kind") in ("text", "error", "completion"):
                 self.result = ("failed" if m.get("kind") == "error" else "answer", None, said(m), now, ANSWER_S)
@@ -481,6 +517,22 @@ class State:
                                      now, RESULT_S)
         elif k == "AGENT_WATCH":
             self.watch = d.get("sessions") or []
+        elif k == "MINUTES":
+            st = d.get("state")
+            if isinstance(st, dict):
+                self.meeting = st if st.get("on") else None
+        elif k == "SCREEN_SHARE":  # on: shown while it lasts (and its dot drawn whatever else shows); off: why it ended, for a while
+            if d.get("on"):
+                self.sharing = d
+            elif self.sharing is not None:
+                self.sharing = None
+                self.result = ("done", "Stopped watching your screen", d.get("why") or "", now, RESULT_S)
+
+    def reading_line(self, now=None):
+        """What Monday's Chrome is reading for an answer now ("Reading ollama.com/pricing in my Chrome (page 2)"), until the answer comes
+        or ASKED_S passes without a new line; else None."""
+        now = now if now is not None else time.monotonic()
+        return self.reading[0] if self.reading and now - self.reading[1] < ASKED_S else None
 
     def live(self, wall=None, keep=WATCH_SHOWN_S):
         """The owner's own agents' sessions the notch can show: the working ones, then those that finished within `keep` seconds
@@ -541,11 +593,10 @@ class State:
             return "hearing", STATES["hearing"][1], self.heard or "…"
         if self.tasks:
             tid, t = list(self.tasks.items())[-1]
-            s = self.steps.get(tid)
-            step = (f"{s['index']}/{s['total']} · {s['label']}" if s.get("total") else s["label"]) if s and s.get("status") == "running" \
-                else t.get("current_action")
             more = f" (+{len(self.tasks) - 1} more)" if len(self.tasks) > 1 else ""
-            return "working", _line(t.get("title") or STATES["working"][1], 48) + more, step or "Working…"
+            return "working", _line(t.get("title") or STATES["working"][1], 48) + more, self._on_now(tid, t) or "Working…"
+        if self.reading_line(now):
+            return "working", "Researching", self.reading_line(now)
         if self.asked_text and now - self.asked_text[1] < ASKED_S:
             return "asked", STATES["asked"][1], self.asked_text[0]
         if self.speaking:
@@ -556,11 +607,49 @@ class State:
         if w:  # an agent the owner runs themselves (Dotpals): what it is on, what was asked, its last edit, the tests, its limits (a minute after it ends)
             self.watching = w[1]
             return self._session_words(w)
+        if self.meeting:
+            from .minutes import clock
+            n = self.meeting.get("lines") or 0
+            if self.meeting.get("paused"):
+                return "meeting", "MOM paused: not listening", f"{clock(self.meeting.get('seconds') or 0)} · {n} line{'' if n == 1 else 's'}"
+            return "meeting", STATES["meeting"][1], f"{clock(self.meeting.get('seconds') or 0)} · {n} line{'' if n == 1 else 's'} · say “Monday, stop the MOM”"
+        if self.sharing:
+            return "sharing", "Watching your screen", f"{(self.sharing.get('what') or 'your screen').capitalize()} · say “stop sharing”"
         if self.asleep:
             return "asleep", STATES["asleep"][1], "Two claps, a snap or a whistle wake me."
         if self.mic:
             return "listening", STATES["listening"][1], "Talk to me · Ctrl+M turns the mic off"
         return "idle", STATES["idle"][1], "Click me, or drop a file on me"
+
+    def _on_now(self, tid, t):
+        """What one of Monday's own tasks is on: its step's words ("2/5 · Write the test"), else its current action, as Core said them."""
+        s = self.steps.get(tid)
+        return (f"{s['index']}/{s['total']} · {s['label']}" if s.get("total") else s["label"]) if s and s.get("status") == "running" \
+            else t.get("current_action")
+
+    def mine(self, tid=None, name=None):
+        """One of Monday's own tasks as the notch's AI view shows one of the owner's sessions (the same shape; `task` says which it is):
+        what its agent says and thinks as it comes (`turns`, WORKER_LIVE), its to-do (`plan`, TASK_PLAN), what was asked and what it is on.
+        tid: that one, running or the last to end; else the newest running; None: none. name(agent key) -> the agent's name. Only what Core sent."""
+        tid = tid if tid is not None else next(reversed(self.tasks), None)
+        ended = self.ended if (self.ended or {}).get("id") == tid else None
+        t = self.tasks.get(tid) or ended
+        if not t:
+            return None
+        who = (name or str)(t.get("agent") or "Agent")
+        steps = step_lines(list((self.trail.get(tid) or {}).values()))
+        asked = t.get("prompt") or t.get("title")
+        lines = ([f"You asked: {_line(asked, 160)}"] if asked else []) + [f"{mark} {words}" for mark, words in steps]
+        turns = list(self.talk.get(tid) or [])
+        if ended:  # how it ended, last, unless its agent's own words already said it
+            ok = t.get("status") == "COMPLETED"
+            end = (t.get("result") if ok else t.get("error")) or STATES["done" if ok else "cancelled" if t.get("status") == "CANCELLED" else "failed"][1]
+            turns += [] if any(str(end).strip() in str(x.get("text")) for x in turns) else [{"who": "agent", "text": str(end)}]
+        elif not steps:
+            lines.append(self._on_now(tid, t) or "Working…")
+        return {"key": f"task:{tid}", "task": tid, "agent": who, "state": "done" if ended else "working", "failed": bool(ended and t.get("status") != "COMPLETED"),
+                "title": f"{who} · {_line(t.get('title') or 'a task', 60)}", "lines": lines, "plan": self.plans.get(tid) or [], "turns": turns,
+                "diff": [], "meters": [], "steps": [], "rewind": None, "where": {}}
 
     def _session_words(self, w):
         more, head = len(self.live()) - 1, self.agents_line()
@@ -696,9 +785,10 @@ def agent_places(ides, sessions):
 
 
 # -- one of the owner's agents in detail: Home's agent view (core/qtnotch.py), after Dotpals and the retired WinForms notch -------------
-AGENT_TAIL = 280             # an agent's turn at work is many pieces: its newest words this long (the Story has the rest)
-AGENT_TURNS = 4              # the agent's chat on its view: its last turns (GET /api/agents/chat reads them from its log)
-CHAT_EVERY_S = 3.0           # that chat is read again at most this often while the view shows
+AGENT_TAIL = 1600            # an agent's turn at work is many pieces: its newest words this long (the Story has the rest)
+THINK_TAIL = 800             # ...and its thinking, this long
+AGENT_TURNS = 8              # the agent's chat on its view: its last turns (GET /api/agents/chat reads them from its log)
+CHAT_EVERY_S = 0.9           # that chat is read again at most this often while the view shows (a second's tick asks: its words as its log gets them)
 CHANGE_WORDS = {"restore": "put back as it was", "delete": "deleted: the request made it", "recreate": "made again: the request deleted it"}
 DIFF_HEAD = re.compile(r"^(.*)  −(\d+) \+(\d+)$")   # watch.diff_words' first row: "billing.ts  −1 +1"
 
@@ -766,12 +856,35 @@ def meter_rows(meters):
     return out
 
 
-def agent_actions(w, live):
+def plan_view(w):
+    """The AI view's to-do from a session's or a task's `plan` (watch.plan_rows, TASK_PLAN) -> (its heading, [(mark, label)] around the step
+    it is on); no list: N/A, never one made up."""
+    every = plan_lines(w.get("plan"), None)
+    if not every:
+        return "To-do: N/A · " + (f"{w.get('agent') or 'its agent'} hasn't written one" if w.get("task") else "none in its log for this request"), []
+    return f"To-do · {sum(m == '✓' for m, _ in every)} of {len(every)} done", plan_lines(w["plan"])
+
+
+def think_words(w, turns, thinks):
+    """The AI view's line when it has no thinking to show, else "": N/A with why. turns: the turns on show; thinks: what Core said of the
+    session's log (watch.chat_view: "hidden", or None for none; "?": not read yet, nothing said). One of Monday's own tasks: its agent reported none."""
+    if any(t.get("who") == "thinking" for t in turns):
+        return ""
+    if w.get("task"):
+        return f"Thinking: N/A · {w.get('agent') or 'its agent'} hasn't reported any"
+    return "" if thinks in ("?", "shown") else "Thinking: N/A · its log doesn't keep the words" if thinks == "hidden" else "Thinking: N/A · none in its log"
+
+
+def agent_actions(w, live, tasks=0):
     """The agent view's buttons (Dotpals'), only those that can act now: Next agent while several are live, its Story, Rewind… when Core
-    kept a restore point of its last request (the watch's `rewind`; once rewound, to undo it), Steps once it ran or edited something.
+    kept a restore point of its last request (the watch's `rewind`; once rewound, to undo it), Steps once it ran or edited something; on one
+    of Monday's own tasks (`task`) its Stop while it runs, and the way to the owner's sessions; tasks: how many of Monday's own run now.
     -> [(action, words, what a screen reader says)]."""
     who, keys, rw = w.get("agent") or "it", [s.get("key") for s in live], w.get("rewind") or {}
-    out = []
+    if w.get("task"):
+        return ([("stop", "Stop", f"Stop this task of {who}'s")] if w.get("state") == "working" else []) + \
+            ([("next", "Your agents", f"Show your {len(keys)} agent{'s' * (len(keys) != 1)} instead")] if keys else [])
+    out = [("mine", "Monday's task", "Show what Monday's own task is doing")] if tasks else []
     if len(keys) > 1:
         i = keys.index(w.get("key")) + 1 if w.get("key") in keys else 1
         out.append(("next", "Next agent", f"Show the next of your {len(keys)} agents (this is {i} of {len(keys)})"))
@@ -833,13 +946,22 @@ DESK_REST_MS = 100  # its frames at rest (10 a second: the bob and the blink sti
 
 
 if __name__ == "__main__":
+    mom = State()  # MOM recording: the closed notch says so, red, while it lasts (2026-11-05)
+    mom.online = True
+    mom.feed({"type": "MINUTES", "data": {"state": {"on": True, "seconds": 125, "lines": 2}}})
+    assert mom.view()[:2] == ("meeting", "Recording MOM") and mom.view()[2].startswith("02:05 · 2 lines") and STATES["meeting"][2] == BAD, mom.view()
+    mom.feed({"type": "MINUTES", "data": {"state": {"on": False}}})
+    assert mom.meeting is None and mom.view()[0] != "meeting", mom.view()
     import sys
     if "--check" in sys.argv:
         assert folder_words(r"E:\monday\app") == "monday › app" and folder_words("/home/b/proj") == "b › proj" and folder_words("C:\\") == "" \
             and folder_words(None) == "" and folder_words("E:/one") == "one", folder_words(r"E:\monday\app")
         assert prefs(None) == PET_DEFAULTS and prefs({"kind": "fox"})["name"] == "Ember" and prefs({"kind": "fox"})["body"] == PETS["fox"][2]
         from .bots import PET_KINDS
-        assert set(PETS) - {"pal"} == set(PET_KINDS), "a bot's face is one of these pets (core/bots.py PET_KINDS); the owner's own pal is theirs"
+        assert set(PETS) - {"pal"} - set(PIXEL) == set(PET_KINDS), \
+            "a bot's face is one of Monday's drawn pets (core/bots.py PET_KINDS); the owner's own pal is theirs, the pixel pets the gallery's"
+        assert PIXEL and prefs({"kind": "beep"})["name"] == "Beep" and prefs({"kind": "beep"})["body"] == PETS["beep"][2], \
+            "a pixel pet is a kind like any other: its own name and colours"
         assert set(DP_PRESETS) | {"pal"} <= set(PETS) and all(s in DP_SHAPES and e in DP_EYES and t in DP_TOPS for s, e, t in DP_PRESETS.values())
         q = prefs({"kind": "pal", "shape": "heart", "eyes": "visor", "top": "crown", "fur": False})
         assert (q["shape"], q["eyes"], q["top"], q["fur"]) == ("heart", "visor", "crown", False) and prefs({"shape": "cube", "eyes": "x"})["shape"] == "round", \
@@ -914,6 +1036,9 @@ if __name__ == "__main__":
         s.feed({"type": "TASK_CREATED", "data": {"task": {"id": "T1", "title": "Open YouTube and play it", "status": "QUEUED"}}}, now=1)
         s.feed({"type": "TASK_STEP", "task_id": "T1", "data": {"step": {"index": 2, "total": 4, "label": "Open YouTube", "status": "running"}}}, now=2)
         assert s.view(2) == ("working", "Open YouTube and play it", "2/4 · Open YouTube"), s.view(2)
+        s.feed({"type": "TASK_PLAN", "task_id": "T1", "data": {"plan": [{"index": 1, "total": 3, "label": "Open YouTube", "status": "done"},
+                                                                         {"index": 2, "total": 3, "label": "Find the song", "status": "running"}]}}, now=2.5)
+        assert s.view(2.6) == ("working", "Open YouTube and play it", "2/3 · Find the song"), ("an agent's to-do: the step it is on", s.view(2.6))
         s.feed({"type": "PERMISSION_REQUIRED", "data": {"permission": {"id": 7, "title": "Hermes wants to run a command.", "status": "PENDING"}}}, now=3)
         assert s.view(3)[0] == "waiting" and s.view(3)[2] == "Allow Hermes to run a command?" and s.needs_owner(), "an approval comes first"
         s.feed({"type": "PERMISSION_GRANTED", "data": {"permission": {"id": 7, "status": "GRANTED"}}}, now=4)
@@ -940,6 +1065,16 @@ if __name__ == "__main__":
         s.feed({"type": "MESSAGE_CREATED", "data": {"message": {"role": "monday", "kind": "text", "text": "It says the launch moved.", "meta": {"reply_to": 41}}}}, now=31)
         s.feed({"type": "MESSAGE_CREATED", "data": {"message": {"role": "monday", "kind": "text", "text": "not ours", "meta": {"reply_to": 99}}}}, now=32)
         assert s.view(32) == ("answer", "Answer", "It says the launch moved.") and s.asked_text is None, "only answers to what was asked here"
+        s3 = State()  # research in Monday's Chrome (2026-10-30): which page it reads now, until the answer to that request comes
+        s3.asked_text = ("what does ollama cost?", 50.0)
+        s3.feed({"type": "WEB_READING", "data": {"text": "Reading ollama.com/pricing in my Chrome (page 1)", "reply_to": 51}}, now=52)
+        assert s3.view(53) == ("working", "Researching", "Reading ollama.com/pricing in my Chrome (page 1)"), s3.view(53)
+        s3.feed({"type": "WEB_READING", "data": {"text": "a room's research", "reply_to": 60, "chatroom": "r1"}}, now=54)
+        s3.feed({"type": "MESSAGE_CREATED", "data": {"message": {"role": "monday", "kind": "text", "text": "x", "meta": {"reply_to": 99}}}}, now=55)
+        assert s3.reading_line(55) == "Reading ollama.com/pricing in my Chrome (page 1)", "a room's line, another request's answer: not this one"
+        assert s3.reading_line(52 + ASKED_S + 1) is None, "a line not followed by another for ASKED_S is no longer said"
+        s3.feed({"type": "MESSAGE_CREATED", "data": {"message": {"role": "monday", "kind": "text", "text": "Pro is $20.", "meta": {"reply_to": 51}}}}, now=56)
+        assert s3.reading is None and s3.view(56)[0] == "asked", "its answer ends the line"
         assert s.view(31 + RESULT_S + 5)[0] == "answer" and s.view(31 + ANSWER_S + 1)[0] == "listening", "an answer stays long enough to read"
         s2 = State()  # a long answer made into a document (2026-10-25): the notch shows its brief, not the head of the whole
         s2.asked.add(41)
@@ -979,8 +1114,46 @@ if __name__ == "__main__":
         # ...but the opened notch keeps it, with its last edit, while Core lists it (the owner, 2026-10-20: the IDE's changes in the notch)
         assert s.watched(wall=later)[1]["title"].endswith("1m 47s") and s.agent_view(102)[0] == "done" and s.agent is not None
         assert s.watched(wall=time.time() + WATCH_SHOWN_S + 10) is None, "gone with Core's listing"
+        # the notch's AI view (2026-11-04): one of Monday's own tasks in a session's shape, only what Core sent; to-do and thinking N/A otherwise
+        m = State()
+        assert m.mine() is None and m.mine("T7") is None, "no task: nothing to show"
+        m.feed({"type": "TASK_STARTED", "task_id": "T7", "data": {"task": {"id": "T7", "title": "Tidy notes", "prompt": "Tidy the notes", "agent": "hermes", "status": "RUNNING"}}})
+        w = m.mine(name=lambda k: "Monday's agent" if k == "hermes" else k)
+        assert (w["task"], w["agent"], w["state"], w["title"], w["lines"], w["plan"], w["turns"]) == ("T7", "Monday's agent", "working", "Monday's agent · Tidy notes",
+                                                                                                      ["You asked: Tidy the notes", "Working…"], [], []), w
+        assert plan_view(w) == ("To-do: N/A · Monday's agent hasn't written one", []) and think_words(w, [], "?") == "Thinking: N/A · Monday's agent hasn't reported any", plan_view(w)
+        assert agent_actions(w, []) == [("stop", "Stop", "Stop this task of Monday's agent's")] and "Your agents" in [a[1] for a in agent_actions(w, [{"key": "s"}])]
+        m.feed({"type": "TASK_PROGRESS", "task_id": "T7", "data": {"current_action": "Reading notes.txt"}})
+        assert m.mine()["lines"][-1] == "Reading notes.txt" and m.view(1)[2] == "Reading notes.txt", "what its worker says it is on, on the view and the bar"
+        m.feed({"type": "TASK_STEP", "task_id": "T7", "data": {"step": {"index": 1, "total": None, "label": "Read notes.txt", "status": "done"}}})
+        m.feed({"type": "TASK_STEP", "task_id": "T7", "data": {"step": {"index": 2, "total": None, "label": "Sort them", "status": "running"}}})
+        assert m.mine()["lines"][1:] == ["✓ Read notes.txt", "● Sort them"], m.mine()["lines"]
+        m.feed({"type": "TASK_PLAN", "task_id": "T7", "data": {"plan": [{"index": 1, "total": 2, "label": "Read", "status": "done"}, {"index": 2, "total": 2, "label": "Sort", "status": "running"}]}})
+        m.feed({"type": "WORKER_LIVE", "task_id": "T7", "data": {"turns": [{"who": "thinking", "text": "Two repeat."}, {"who": "agent", "text": "Sorting"}]}})
+        w = m.mine()
+        assert plan_view(w) == ("To-do · 1 of 2 done", [("✓", "Read"), ("●", "Sort")]) and think_words(w, w["turns"], "?") == "", plan_view(w)
+        m.feed({"type": "TASK_COMPLETED", "task_id": "T7", "data": {"task": {"id": "T7", "title": "Tidy notes", "agent": "hermes", "status": "COMPLETED", "result": "Sorted."}}})
+        assert m.mine() is None, "the newest running: none now"
+        w = m.mine("T7")
+        assert w and w["state"] == "done" and not w["failed"] and w["turns"][-1] == {"who": "agent", "text": "Sorted."} and len(w["turns"]) == 3 and w["plan"] \
+            and agent_actions(w, []) == [], "it ended: kept on show, how it ended last"
+        m.feed({"type": "WORKER_LIVE", "task_id": "T7", "data": {"turns": [{"who": "agent", "text": "All Sorted."}]}})
+        assert m.mine("T7")["turns"] == [{"who": "agent", "text": "All Sorted."}], "its last piece, coming after its end, which says it already"
+        m.feed({"type": "WORKER_LIVE", "task_id": "T1", "data": {"turns": [{"who": "agent", "text": "Whose?"}]}})
+        assert "T1" not in m.talk, "a task it doesn't know keeps nothing"
+        m.feed({"type": "TASK_FAILED", "task_id": "T8", "data": {"task": {"id": "T8", "title": "Next", "agent": "hermes", "status": "FAILED", "error": "No such folder."}}})
+        assert "T7" not in m.talk and "T7" not in m.plans and "T7" not in m.trail and m.mine("T7") is None, "only the last one's rows are kept"
+        assert m.mine("T8")["failed"] and m.mine("T8")["turns"][-1]["text"] == "No such folder.", m.mine("T8")
+        assert plan_view({"agent": "Codex", "plan": []}) == ("To-do: N/A · none in its log for this request", []), "a session: N/A, never a list made up"
+        assert plan_view({"agent": "Codex", "plan": [{"label": "A", "status": "completed"}, {"label": "B", "status": "in_progress"}, {"label": "C", "status": "pending"}]}) \
+            == ("To-do · 1 of 3 done", [("✓", "A"), ("●", "B"), ("○", "C")]), "an agent's own words for a status, as its log has them"
+        big = plan_view({"plan": [{"label": str(k), "status": "completed" if k < 11 else "in_progress" if k == 11 else "pending"} for k in range(20)]})
+        assert big[0] == "To-do · 11 of 20 done" and len(big[1]) == 8 and ("●", "11") in big[1], big
+        assert think_words({"agent": "Codex"}, [], "hidden") == "Thinking: N/A · its log doesn't keep the words" and think_words({}, [], None) == "Thinking: N/A · none in its log"
+        assert think_words({}, [], "?") == "" and think_words({}, [], "shown") == "" and think_words({}, [{"who": "thinking", "text": "x"}], None) == "", "before Core's read: said nothing yet"
+        assert agent_actions({"agent": "Codex"}, [], 1)[0][0] == "mine" and agent_actions({"agent": "Codex"}, [])[0][0] != "mine", "the way to Monday's own task, while one runs"
         s.tasks["T9"] = {"id": "T9", "title": "Monday's own"}
-        assert s.view(102)[1] == "Monday's own" and s.watching is None, "Monday's own work comes first (no Story button on it)"
+        assert s.view(102)[1] == "Monday's own" and s.watching is None, "Monday's own work comes first (no Story buttonon it)"
         s.tasks.clear()
         s.result = ("done", "In your mail app", "To a@b.co: press Send there.", 103, RESULT_S)
         assert s.view(103)[1] == "In your mail app", "what the owner's own click did comes before an agent they run"

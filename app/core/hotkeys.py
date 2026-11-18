@@ -33,7 +33,8 @@ ACTIONS = (
     ("circle", "Circle part of the screen and ask", "Ctrl+Alt+C", True, False, "Ctrl+Alt+J"),
     ("mic", "Turn the microphone on or off", "Ctrl+Alt+L", False, False, "Ctrl+Alt+V"),
     ("window", "Open Monday's window", "Ctrl+Alt+O", False, False, "Ctrl+Alt+W"),
-    ("pets", "Open the pet's wardrobe", "Ctrl+Alt+G", False, False, "Ctrl+Alt+P"),
+    ("pets", "Show and focus your pet", "Ctrl+Alt+G", False, False, "Ctrl+Alt+P"),  # (2026-11-02: the pet on the desktop, as the Mini & Pets
+    #                                                                                 recording; the wardrobe is the notch's Settings → Dress…)
 )
 NAMES = {a[0]: a[1] for a in ACTIONS}
 HELD = {a[0] for a in ACTIONS if a[4]}

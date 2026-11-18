@@ -9,6 +9,7 @@ automation (COM, pywin32) in a window the owner sees, block by block, then saves
 - `build(kind, blocks, path, visible=True, cursor=None)`: the file made in Word, PowerPoint or Excel and saved -> {"count", "unit"}: a
   document's pages (Word's own count), a deck's slides, a sheet's rows.
 - `available(kind)`: whether this PC's Office can make it, and if not, why.
+- `docx_bytes(blocks)`, `plain_text(blocks)`: the same blocks as a .docx or as text, made here with no Office and nothing opening (a meeting's MOM saved as a file).
 Self-check: python -m core.office (the parsing) · python -m core.office --live (each app hidden; files in data/tmp, deleted after)
 """
 import os
@@ -116,6 +117,123 @@ def with_pictures(blocks, pics):
 
 def title_of(blocks, default="Document"):
     return next((plain(t) for k, t, _ in blocks if k == "title"), None) or next((plain(t) for k, t, _ in blocks if k == "h1"), None) or default
+
+
+# -- a document as a file without Office (2026-11-15, docs/adr/0036: a meeting's MOM saved as .docx or .txt, also on a PC with no Word, and with nothing opening on
+# the owner's screen). The same blocks as `build` takes; a .docx is a zip of XML: headings as Word's own styles, lists, tables and tick boxes kept.
+_BOX = re.compile(r"^\[( |x|X)\]\s+")
+DOCX_FONT, DOCX_INDIC = "Calibri", "Nirmala UI"  # (Hindi and Gujarati lines are drawn by Windows' own Indic font)
+_DOCX_STYLES = (("Title", "Title", 52, 0, 200), ("Heading1", "heading 1", 32, 320, 120), ("Heading2", "heading 2", 26, 240, 80), ("Heading3", "heading 3", 24, 200, 60))
+
+
+def _box(text):
+    """A list item's tick box as a character: "[ ] task" -> "☐ task", "[x] task" -> "☑ task"."""
+    m = _BOX.match(text)
+    return ("☑ " if m[1] in "xX" else "☐ ") + text[m.end():] if m else text
+
+
+def plain_text(blocks):
+    """The blocks as plain text: headings underlined, lists with their dashes and tick boxes, a table's columns lined up."""
+    out, n = [], 0
+    for kind, text, level in blocks:
+        n = n + 1 if kind == "number" else 0
+        if kind == "table":
+            rows = [[plain(c).strip() for c in r] for r in text]
+            wide = [max(len(r[i]) if i < len(r) else 0 for r in rows) for i in range(max(len(r) for r in rows))]
+            for j, r in enumerate(rows):
+                out.append("  ".join((r[i] if i < len(r) else "").ljust(w) for i, w in enumerate(wide)).rstrip())
+                if j == 0:
+                    out.append("  ".join("-" * w for w in wide))
+            out.append("")
+            continue
+        t = plain(text)
+        if kind in ("title", "h1"):
+            out += ["" if out and out[-1] else None, t, ("=" if kind == "title" else "-") * len(t), ""]
+        elif kind in ("h2", "h3"):
+            out += ["" if out and out[-1] else None, t, ""]
+        elif kind == "bullet":
+            out.append("  " * level + "- " + t)
+        elif kind == "number":
+            out.append(f"{n}. {t}")
+        else:
+            out += ["" if out and out[-1] and out[-1].lstrip()[:2] in ("- ",) else None, ("Note: " if kind == "notes" else "") + t, ""]
+    return "\n".join(x for x in out if x is not None).strip() + "\n"
+
+
+def docx_bytes(blocks, title=None):
+    """The blocks as a Word document's bytes, made here (a zip of XML: no Word, nothing opens): the title and headings in Word's own styles (its outline and its
+    table of contents see them), **bold** kept, bullets by their level, tick boxes as ☐ ☑, numbered items, tables with a bold first row and borders."""
+    import io
+    import zipfile
+    from xml.sax.saxutils import escape
+
+    def runs(text, bold=False):
+        out = []
+        for i, part in enumerate(re.split(r"\*\*(.+?)\*\*", text)):
+            if part:
+                b = "<w:b/>" if bold or i % 2 else ""
+                out.append(f'<w:r><w:rPr>{b}</w:rPr><w:t xml:space="preserve">{escape(part)}</w:t></w:r>')
+        return "".join(out)
+
+    def para(text, style=None, left=0, hanging=0, bold=False, after=None):
+        ppr = (f'<w:pStyle w:val="{style}"/>' if style else "") + (f'<w:spacing w:after="{after}"/>' if after is not None else "") + \
+              (f'<w:ind w:left="{left}" w:hanging="{hanging}"/>' if left else "")
+        return f"<w:p><w:pPr>{ppr}</w:pPr>{runs(text, bold)}</w:p>"
+
+    body, n = [], 0
+    for kind, text, level in blocks:
+        n = n + 1 if kind == "number" else 0
+        if kind == "table":
+            cols = max(len(r) for r in text)
+            edge = "".join(f'<w:{s} w:val="single" w:sz="4" w:space="0" w:color="BFBFBF"/>' for s in ("top", "left", "bottom", "right", "insideH", "insideV"))
+            rows = []
+            for j, r in enumerate(text):
+                cells = "".join(f'<w:tc><w:tcPr><w:tcW w:w="0" w:type="auto"/></w:tcPr>{para(r[i] if i < len(r) else "", bold=j == 0, after=0)}</w:tc>' for i in range(cols))
+                rows.append(f"<w:tr>{'<w:trPr><w:tblHeader/></w:trPr>' if j == 0 else ''}{cells}</w:tr>")
+            grid = "<w:tblGrid>" + "<w:gridCol/>" * cols + "</w:tblGrid>"  # (the schema asks for it; Word is forgiving, other readers less so)
+            body.append(f'<w:tbl><w:tblPr><w:tblW w:w="5000" w:type="pct"/><w:tblBorders>{edge}</w:tblBorders><w:tblCellMar><w:left w:w="80" w:type="dxa"/>'
+                        f'<w:right w:w="80" w:type="dxa"/></w:tblCellMar></w:tblPr>{grid}{"".join(rows)}</w:tbl>' + para("", after=0))
+        elif kind in ("title", "h1", "h2", "h3"):
+            body.append(para(plain(text), {"title": "Title", "h1": "Heading1", "h2": "Heading2", "h3": "Heading3"}[kind]))
+        elif kind == "bullet":
+            t = _box(text)
+            body.append(para(t if t != text else "•\t" + text, left=360 * (level + 1), hanging=260, after=40))
+        elif kind == "number":
+            body.append(para(f"{n}.\t{text}", left=360, hanging=300, after=40))
+        else:
+            body.append(para(("Note: " if kind == "notes" else "") + text))
+    fonts = f'<w:rFonts w:ascii="{DOCX_FONT}" w:hAnsi="{DOCX_FONT}" w:cs="{DOCX_INDIC}" w:eastAsia="{DOCX_FONT}"/>'
+    styles = [f'<w:docDefaults><w:rPrDefault><w:rPr>{fonts}<w:sz w:val="22"/><w:szCs w:val="22"/><w:lang w:val="en-US"/></w:rPr></w:rPrDefault>'
+              '<w:pPrDefault><w:pPr><w:spacing w:after="120" w:line="264" w:lineRule="auto"/></w:pPr></w:pPrDefault></w:docDefaults>',
+              '<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style>']
+    for i, (sid, name, size, before, after) in enumerate(_DOCX_STYLES):
+        level = f'<w:outlineLvl w:val="{i - 1}"/>' if i else ""
+        styles.append(f'<w:style w:type="paragraph" w:styleId="{sid}"><w:name w:val="{name}"/><w:basedOn w:val="Normal"/><w:next w:val="Normal"/><w:pPr><w:keepNext/>'
+                      f'<w:spacing w:before="{before}" w:after="{after}"/>{level}</w:pPr><w:rPr><w:b/><w:sz w:val="{size}"/><w:szCs w:val="{size}"/></w:rPr></w:style>')
+    ns = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"'
+    head = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+    parts = {
+        "[Content_Types].xml": head + '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" '
+                                      'ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/>'
+                                      '<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>'
+                                      '<Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>'
+                                      '<Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/></Types>',
+        "_rels/.rels": head + '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" '
+                              'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/><Relationship Id="rId2" '
+                              'Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/></Relationships>',
+        "word/_rels/document.xml.rels": head + '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" '
+                                               'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>',
+        "word/styles.xml": head + f"<w:styles {ns}>{''.join(styles)}</w:styles>",
+        "word/document.xml": head + f'<w:document {ns}><w:body>{"".join(body)}<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1134" w:right="1134" '
+                                    'w:bottom="1134" w:left="1134" w:header="708" w:footer="708" w:gutter="0"/></w:sectPr></w:body></w:document>',
+        "docProps/core.xml": head + '<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/">'
+                                    f"<dc:title>{escape(str(title or title_of(blocks)))}</dc:title><dc:creator>Monday</dc:creator></cp:coreProperties>",
+    }
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        for name, xml in parts.items():
+            z.writestr(name, xml)
+    return buf.getvalue()
 
 
 def slides(blocks):
@@ -444,6 +562,23 @@ if __name__ == "__main__":
         [("h1", "B"), ("bullet", "b"), ("h1", "C"), ("para", "c")] and len(with_pictures(doc, [{"caption": "x"}] * 4)) == len(doc) + 4, \
         "a section with no paragraph: its picture after the next one's"
     assert _kinds(with_pictures([("para", "x", 0)], [{"caption": "1"}])) == [("para", "x"), ("picture", "1")] and with_pictures(doc, []) == doc
+    # a document as a file without Office: plain text, and a .docx that is a real one (a zip of well-formed XML, its headings Word's own styles)
+    mom = outline("# Sync\n\n**Date:** today\n\n## Decisions\n\n- Ship on **Friday**\n  - with tests\n- [ ] Priya writes the email\n- [x] Book the room\n\n"
+                  "| Done | Action | Owner |\n|---|---|---|\n| yes | Fix login | Rahul |\n\n1. First\n2. Second\n\nAT&T <said> so. नमस्ते दोस्त")
+    txt = plain_text(mom)
+    assert txt.startswith("Sync\n====\n\nDate: today\n") and "Decisions\n---------\n" in txt and "1. First\n2. Second" in txt, txt
+    assert "- Ship on Friday\n  - with tests\n- [ ] Priya writes the email\n- [x] Book the room" in txt and "Done  Action     Owner\n----  ---------  -----\nyes   Fix login  Rahul" in txt, txt
+    import io
+    import zipfile
+    from xml.dom import minidom
+    z = zipfile.ZipFile(io.BytesIO(docx_bytes(mom)))
+    assert z.testzip() is None and set(z.namelist()) == {"[Content_Types].xml", "_rels/.rels", "word/document.xml", "word/styles.xml", "word/_rels/document.xml.rels", "docProps/core.xml"}
+    for part in z.namelist():
+        minidom.parseString(z.read(part))  # (well-formed, every part: Word refuses a file that isn't)
+    x = z.read("word/document.xml").decode("utf-8")
+    assert '<w:pStyle w:val="Title"/>' in x and '<w:pStyle w:val="Heading1"/>' in x and "<w:tbl>" in x and "<w:tblHeader/>" in x and x.count("<w:tr>") == 2, "headings and the table are Word's own"
+    assert '<w:b/></w:rPr><w:t xml:space="preserve">Friday</w:t>' in x and "☐ Priya writes the email" in x and "☑ Book the room" in x and "1.\tFirst" in x, "bold, tick boxes and numbers kept"
+    assert "AT&amp;T &lt;said&gt; so. नमस्ते दोस्त" in x and "<dc:title>Sync</dc:title>" in z.read("docProps/core.xml").decode("utf-8"), "what a transcript holds is text, never markup"
     import tempfile
     with tempfile.TemporaryDirectory() as tmp:
         assert target(tmp, 'A/B: "C"?', ".docx").name == "AB C.docx" and target(tmp, "con", ".pptx").name == "con document.pptx"

@@ -20,6 +20,8 @@ import re
 import sys
 import time
 
+from . import clips as C
+
 COLS, ROWS = 4, 2
 GRID = (COLS, ROWS)                   # classic's Home; a look may have its own (dims: the floating island's ISLAND_GRID)
 SIZES = {"small": (1, 1), "wide": (2, 1), "big": (2, 2)}
@@ -38,8 +40,9 @@ WIDGETS = {  # key -> (its name in the menu, its colour: its tile in the menu an
     "agents": ("Agents", "#E26FA6", "No agents open"),
     "plan": ("Plan", "#E2A93B", "No plan use read yet"),
     "github": ("GitHub", "#E35D5B", "Not signed in"),
+    "minutes": ("MOM", "#F27D7D", "Not recording"),  # the minutes of a meeting (core/minutes.py, 2026-11-03)
 }
-MENU = ("music", "ai", "focus", "tray", "clipboard", "note", "settings", "clock", "agents", "plan", "github")  # the menu's two columns, row by row
+MENU = ("music", "ai", "focus", "tray", "clipboard", "note", "settings", "clock", "agents", "plan", "github", "minutes")  # the menu's two columns, row by row
 LAYOUTS = {  # key -> (its name, its widgets as (key, size, x, y)): the recordings' ready-made layouts
     # the 2026-10-26 recording's Home: the session on the left, the agents on the right (the default since then; the owner's own stays theirs)
     "agents": ("Agents", (("ai", "big", 0, 0), ("agents", "big", 2, 0))),
@@ -378,6 +381,58 @@ def focus_words(st):
     return clock, f"Paused · {n}" if st["phase"] == "paused" else f"Pomodoro {n}"
 
 
+# -- focus mode: the apps it blocks (the owner, 2026-11-18: "a toggle … I can choose the applications … grayed out … when I click on it, it
+# would suggest that this has to be stopped") --------------------------------------------------------------------------------------------
+# On until the owner turns it off (its own switch, beside the timer, not tied to a pomodoro). Kept in data/desktop.json beside the timer:
+# {"on": bool, "apps": [{"key": "chrome.exe", "name": "Chrome"}]}. An app is its program's file, a Store app (ApplicationFrameHost) its
+# window's title, as learn.app_key has it. The notch grays a blocked app's windows over (qtlooks.FocusShield); nothing is closed or killed.
+BLOCK_NEVER = {"monday.exe", "explorer.exe", "python.exe", "pythonw.exe", "taskmgr.exe", "searchhost.exe", "startmenuexperiencehost.exe",
+               "shellexperiencehost.exe", "lockapp.exe", "textinputhost.exe", "applicationframehost.exe", "systemsettings.exe", "consent.exe"}
+BLOCK_MAX = 40          # apps on the list at most
+
+
+def app_of(process, title=""):
+    """A window's app -> {"key", "name"}, or None for one focus mode never blocks: Monday itself, the desktop and taskbar, Task Manager, the
+    lock screen, Windows' own shell (an escape stays open)."""
+    proc = str(process or "").strip()
+    low = proc.lower()
+    if low == "applicationframehost.exe":  # a Store app: its frame belongs to Windows, its title says whose it is
+        t = " ".join(str(title or "").split())
+        return {"key": t.lower(), "name": t} if t else None
+    if not low or low in BLOCK_NEVER:
+        return None
+    stem = proc[:-4] if low.endswith(".exe") else proc
+    return {"key": low, "name": stem[:1].upper() + stem[1:]}
+
+
+def block_state(b):
+    """The stored focus mode, whatever was kept -> {"on", "apps"} (on only with an app to block)."""
+    b = b if isinstance(b, dict) else {}
+    seen, apps = set(), []
+    for a in b.get("apps") if isinstance(b.get("apps"), list) else []:
+        if isinstance(a, dict) and str(a.get("key") or "").strip() and a["key"].lower() not in seen and a["key"].lower() not in BLOCK_NEVER:
+            seen.add(a["key"].lower())
+            apps.append({"key": a["key"].lower(), "name": str(a.get("name") or a["key"])[:60]})
+    apps = apps[:BLOCK_MAX]
+    return {"on": bool(b.get("on")) and bool(apps), "apps": apps}
+
+
+def blocking(b, process, title=""):
+    """The blocked app this window belongs to ({"key", "name"}) while focus mode is on, else None."""
+    st = block_state(b)
+    app = app_of(process, title) if st["on"] else None
+    return next((a for a in st["apps"] if app and a["key"] == app["key"]), None)
+
+
+def block_words(b):
+    """The Focus page's line under its switch."""
+    st = block_state(b)
+    if not st["apps"]:
+        return "Choose the apps focus mode blocks"
+    names = ", ".join(a["name"] for a in st["apps"][:3]) + (f" and {len(st['apps']) - 3} more" if len(st["apps"]) > 3 else "")
+    return ("Blocking " if st["on"] else "Blocks ") + names
+
+
 # -- the clipboard ----------------------------------------------------------------------------------------------------------------------
 CLIP_KEEP = 1000        # every copy since the PC started (the owner, 2026-10-26: "all the things that ever copied until shutdown");
 #                         ponytail: a ceiling so a long day's copying can't grow without end, not a window of the last few
@@ -399,22 +454,82 @@ def clip_private(formats):
     return False
 
 
-def clip_add(items, text, at=None):
-    """The list (newest first, [{"text", "at"}]) with a new copy on top: blank ones ignored, the same text again moved up, CLIP_KEEP kept."""
-    if not (text or "").strip():
+def clip_entry(x, at=None):
+    """A copy as an entry (core/clips.py's shape): words given as a string become a text entry (the shape until 2026-11-03); an entry
+    is given an id, a kind, a hash and its time when it lacks them. None for blank or secret words."""
+    if isinstance(x, str):
+        x = C.text_entry(x[:CLIP_CHARS], at=at)
+        return x
+    if not isinstance(x, dict):
+        return None
+    e = dict(x)
+    e.setdefault("kind", "text")
+    e["at"] = float(e.get("at") or (time.time() if at is None else at)) if at is None else float(at)
+    e.setdefault("id", C.new_id())
+    e.setdefault("pinned", False)
+    if e["kind"] in ("text", "link", "html"):
+        e["text"] = str(e.get("text") or "")[:CLIP_CHARS]
+        if not e["text"].strip():
+            return None
+    e.setdefault("hash", C.content_hash(e["kind"], e.get("text"), None, [f["path"] for f in e.get("files") or []]))
+    return e
+
+
+def clip_find(items, hash_):
+    """The copy with this content already in the list, or None (so a picture isn't written twice for the same copy)."""
+    return next((c for c in items if c.get("hash") == hash_), None)
+
+
+def clip_add(items, x, at=None):
+    """The list (newest first) with a new copy on top: a string is a text copy; blank or secret ones ignored; the same content again (its
+    hash) moved up, its pin kept; CLIP_KEEP kept, a pinned copy never dropped."""
+    e = clip_entry(x, at)
+    if e is None:
         return list(items)
-    text, at = text[:CLIP_CHARS], time.time() if at is None else at
-    return ([{"text": text, "at": at}] + [c for c in items if c["text"] != text])[:CLIP_KEEP]
+    same = clip_find(items, e["hash"])
+    if same is not None:
+        e = {**same, **{k: v for k, v in e.items() if k not in ("id", "pinned", "image", "thumb")}, "pinned": same.get("pinned") or e.get("pinned", False)}
+    rest = [c for c in items if c.get("hash") != e["hash"]]
+    out = [e] + rest
+    return out[:CLIP_KEEP] + [c for c in out[CLIP_KEEP:] if c.get("pinned")]
+
+
+def clip_remove(items, cid):
+    return [c for c in items if c.get("id") != cid]
+
+
+def clip_pin(items, cid, on):
+    return [{**c, "pinned": bool(on)} if c.get("id") == cid else c for c in items]
+
+
+def clips_filter(items, q=None, kind=None):
+    """The copies with these words (in their text, their files' names) and of this kind (text: text, link and html; image; files)."""
+    kinds = {"text": ("text", "link", "html"), "image": ("image",), "files": ("files",), "link": ("link",)}.get(kind) if kind else None
+    words = [w.lower() for w in str(q or "").split() if w]
+    out = []
+    for c in items:
+        if kinds and c.get("kind", "text") not in kinds:
+            continue
+        hay = (str(c.get("text") or "") + " " + " ".join(f.get("name", "") for f in c.get("files") or [])).lower()
+        if words and not all(w in hay for w in words):
+            continue
+        out.append(c)
+    return out
 
 
 def clips_load(path, boot):
-    """The copies kept since this boot ([{"text", "at"}], newest first), else none: a restart of Monday keeps them, a restart or a shutdown
-    of the PC doesn't (the owner, 2026-10-26: "until shutdown"). A file that can't be read is none."""
+    """The copies kept since this boot (newest first), else only the pinned ones: a restart of Monday keeps them all, a restart or a
+    shutdown of the PC keeps what the owner pinned (the owner, 2026-10-26: "until shutdown"; pins since 2026-11-03). A file that can't be
+    read is none. Entries of the old shape ({"text", "at"}) become text entries."""
     try:
         d = json.loads(open(path, encoding="utf-8").read())
-        if abs(float(d["boot"]) - boot) > BOOT_SLACK_S:
-            return []
-        return [{"text": str(c["text"])[:CLIP_CHARS], "at": float(c["at"])} for c in d["clips"]][:CLIP_KEEP]
+        same_boot = abs(float(d["boot"]) - boot) <= BOOT_SLACK_S
+        out = []
+        for c in d["clips"]:
+            e = clip_entry(c, float(c.get("at") or 0) or None) if isinstance(c, dict) else None
+            if e is not None and (same_boot or e.get("pinned")):
+                out.append(e)
+        return out[:CLIP_KEEP] + [c for c in out[CLIP_KEEP:] if c.get("pinned")]
     except (OSError, ValueError, KeyError, TypeError):
         return []
 
@@ -429,7 +544,9 @@ def clips_save(path, boot, clips):
 
 
 def clip_line(text, n=80):
-    """A copy as one line: its first non-blank line, spaces collapsed, cut with … at n."""
+    """A copy as one line: its first non-blank line, spaces collapsed, cut with … at n; an entry of another kind says what it is."""
+    if isinstance(text, dict):
+        return C.words_of(text, n)
     line = next((ln for ln in (text or "").splitlines() if ln.strip()), "")
     line = re.sub(r"\s+", " ", line).strip()
     return line if len(line) <= n else line[:n - 1].rstrip() + "…"
@@ -494,6 +611,25 @@ def clock_words(dt, h24):
     return hm, ap, f"{WEEKDAYS[dt.weekday()]} {dt.day} {MONTHS[dt.month - 1]}", (dt.hour * 3600 + dt.minute * 60 + dt.second) / 86400
 
 
+def minutes_words(st):
+    """(title, line, on) for the Minutes tile from GET /api/minutes (core/minutes.py): taking them, how long and how many lines; else idle."""
+    st = st or {}
+    srcs = st.get("sources")
+    if st.get("on") and not st.get("paused") and (st.get("state") == "starting" or (isinstance(srcs, dict) and not any((s or {}).get("state") == "on" for s in srcs.values()))):
+        bad = next((s for s in (srcs or {}).values() if (s or {}).get("state") in ("lost", "silent")), None)  # (never "Recording" before a device opened: 2026-11-10)
+        return "Starting MOM", f"{bad.get('label')}: {bad.get('words')}"[:60] if bad else "Opening the audio…", True
+    if st.get("on"):
+        from .minutes import clock
+        n = st.get("lines") or 0
+        return "MOM paused" if st.get("paused") else "Recording MOM", f"{clock(st.get('seconds') or 0)} · {n} line{'s' if n != 1 else ''}" + (" · reading…" if st.get("reading") else "") \
+            + (f" · {st['language']}" if st.get("language") else ""), True
+    if st.get("state") in ("stopping", "processing"):
+        return "Writing the MOM", "Reading the last words" if st.get("state") == "stopping" else "Writing it up", False
+    if st.get("error"):
+        return "MOM", str(st["error"])[:60], False
+    return "MOM", WIDGETS["minutes"][2], False
+
+
 def music_words(x, readable=True):
     """(title, line, playing) for the music tile from the session shown (media.view: app, name, status, title, artist; or None).
     readable False: Windows' media sessions can't be read here. playing: True, False (paused) or None (nothing to play or pause)."""
@@ -509,7 +645,7 @@ def music_words(x, readable=True):
     return title, who or (status or "").capitalize(), None
 
 
-OUTCOMES = {"COMPLETED": ("✓ Done", "ok"), "FAILED": ("✗ Failed", "bad"), "CANCELLED": ("Stopped", "off")}
+OUTCOMES = {"COMPLETED": ("✓ Done", "ok"), "FAILED": ("✗ Failed", "bad"), "CANCELLED": ("Stopped", "off"), "INTERRUPTED": ("Interrupted", "off")}
 
 
 def last_task(t):
@@ -600,7 +736,16 @@ def _check():
     check("the owner's own layout, stored, comes back as they made it (never the new default)",
           normal([item("ai", "big", 0, 0), item("note", "small", 2, 0), item("focus", "small", 3, 0)]) ==
           [item("ai", "big", 0, 0), item("note", "small", 2, 0), item("focus", "small", 3, 0)])
-    check("the new widgets have their place in the menu and the registry", {"agents", "plan", "github"} <= set(MENU) <= set(WIDGETS))
+    check("the new widgets have their place in the menu and the registry", {"agents", "plan", "github", "minutes"} <= set(MENU) <= set(WIDGETS))
+    check("the Minutes tile's words: idle, taking them (time and lines), an error",
+          minutes_words(None) == ("MOM", "Not recording", False) and minutes_words({"on": True, "seconds": 125, "lines": 3})[1] == "02:05 · 3 lines"
+          and minutes_words({"on": True, "seconds": 5, "lines": 1, "reading": True}) == ("Recording MOM", "00:05 · 1 line · reading…", True)
+          and minutes_words({"on": True, "seconds": 5, "lines": 1, "language": "Hindi"})[1] == "00:05 · 1 line · Hindi"
+          and minutes_words({"error": "The microphone didn't open."})[1].startswith("The microphone")
+          and minutes_words({"on": True, "state": "starting"}) == ("Starting MOM", "Opening the audio…", True)
+          and minutes_words({"on": True, "state": "recording", "sources": {}})[0] == "Starting MOM"
+          and minutes_words({"on": True, "state": "recording", "sources": {"mic": {"state": "silent", "words": "only silence", "label": "Microphone"}}})[1] == "Microphone: only silence"
+          and minutes_words({"on": True, "state": "recording", "seconds": 5, "lines": 0, "sources": {"mic": {"state": "on"}}})[0] == "Recording MOM")
     t0 = time.mktime((2026, 10, 26, 12, 0, 0, 0, 0, -1))  # a Monday noon, this PC's own time
     check("resets: within the day in hours, within the week by its day, later by its date", (resets(t0 + 3 * 3600 + 5 * 60, t0),
           resets(t0 + 6 * 86400 + 6 * 3600, t0), resets(time.mktime((2026, 11, 20, 16, 3, 0, 0, 0, -1)), t0), resets(t0 - 5, t0)) ==
@@ -735,19 +880,37 @@ def _check():
     c = clip_add([], "one", 1)
     c = clip_add(c, "two", 2)
     c = clip_add(c, "one", 3)
-    check("the same text moves up", [x["text"] for x in c] == ["one", "two"] and clip_add(c, "  ", 4) == c)
+    check("the same text moves up (one entry, its kind text, an id and a hash)", [x["text"] for x in c] == ["one", "two"] and clip_add(c, "  ", 4) == c
+          and c[0]["kind"] == "text" and c[0]["id"] and c[0]["hash"] and c[0]["at"] == 3)
+    check("a secret is never kept", clip_add(c, "sk-abcdefghijklmnopqrstuvwxyz", 5) == c)
     many = []
     for i in range(CLIP_KEEP + 5):
         many = clip_add(many, f"t{i}", i)
     check("keeps every copy up to CLIP_KEEP (1000: the owner's \"all the things that ever copied\"), the newest first",
           CLIP_KEEP >= 1000 and len(many) == CLIP_KEEP and many[0]["text"] == f"t{CLIP_KEEP + 4}")
+    pinned = clip_pin(many, many[-1]["id"], True)
+    for i in range(3):
+        pinned = clip_add(pinned, f"u{i}", 5000 + i)
+    check("a pinned copy is never dropped past the cap", any(x["pinned"] and x["text"] == many[-1]["text"] for x in pinned) and len(pinned) == CLIP_KEEP + 1)
+    pic = {"kind": "image", "image": "p.png", "thumb": "p-thumb.png", "w": 2, "h": 2, "size": 9, "hash": "h-pic", "id": "i1"}
+    c2 = clip_add(c, pic, 6)
+    c2 = clip_add(c2, {**pic, "id": "i2", "image": "q.png"}, 7)
+    check("a picture copied twice is one entry, the first's file kept", [x["kind"] for x in c2] == ["image", "text", "text"] and c2[0]["id"] == "i1"
+          and c2[0]["image"] == "p.png" and c2[0]["at"] == 7 and clip_find(c2, "h-pic")["id"] == "i1")
+    fl = clip_add(c2, {"kind": "files", "files": [{"path": "C:/v/clip.mp4", "name": "clip.mp4", "kind": "video", "size": 5}], "text": "C:/v/clip.mp4"}, 8)
+    check("the filters: by kind and by words", [x["kind"] for x in clips_filter(fl, kind="files")] == ["files"] and [x["text"] for x in clips_filter(fl, "one")] == ["one"]
+          and [x["kind"] for x in clips_filter(fl, "clip")] == ["files"] and len(clips_filter(fl, kind="text")) == 2 and len(clips_filter(fl)) == 4)
+    check("removed by id", [x["id"] for x in clip_remove(fl, "i1")] == [x["id"] for x in fl if x["id"] != "i1"])
     import tempfile
     with tempfile.TemporaryDirectory() as d:
         f = os.path.join(d, "clips.json")
-        clips_save(f, 1000.0, [{"text": "a", "at": 1.0}])
-        check("the copies until the PC shuts down: back after a restart of Monday (the same boot), none after the PC's own restart, none "
-              "from a file that isn't there", clips_load(f, 1030.0) == [{"text": "a", "at": 1.0}] and clips_load(f, 9000.0) == []
-              and clips_load(os.path.join(d, "none.json"), 1.0) == [])
+        clips_save(f, 1000.0, [{"text": "a", "at": 1.0}, {"kind": "text", "text": "p", "at": 2.0, "id": "x", "hash": "hp", "pinned": True}])
+        back = clips_load(f, 1030.0)
+        check("the copies until the PC shuts down: back after a restart of Monday (the same boot; an old-shape entry becomes a text entry), "
+              "only the pinned one after the PC's own restart, none from a file that isn't there",
+              [(x["text"], x["at"], x["kind"]) for x in back] == [("a", 1.0, "text"), ("p", 2.0, "text")] and back[0]["id"] and back[0]["hash"]
+              and [x["text"] for x in clips_load(f, 9000.0)] == ["p"] and clips_load(os.path.join(d, "none.json"), 1.0) == [])
+    check("clip_line on an entry says what it is", clip_line({"kind": "image", "w": 3, "h": 4, "size": 10}).startswith("Picture · 3 × 4"))
     check("clip_line", clip_line("\n\n  first   line  \nsecond") == "first line" and clip_line("x" * 100, 10) == "x" * 9 + "…")
     check("ago", ago(100, 130) == "now" and ago(0, 600) == "10 min" and ago(0, 7200) == "2 h" and ago(0, 90000) == "yesterday")
     # the words
@@ -795,6 +958,17 @@ def _check():
           "current_action": "Waiting for E:\\proj: TASK-2026-0012 is using it"})[1] == "waiting for E:\\proj (TASK-2026-0012 is using it)")
     everything = task_rows(tasks, steps) + task_rows(six) + task_rows({"TASK-9": {"title": "Send it", "status": "RUNNING"}}, perms={"p1": {"task_id": "TASK-9"}})
     check("AI rows: no percentage anywhere (no invented progress)", everything and not any("%" in r for r in everything))
+    # focus mode: the apps it blocks (2026-11-18)
+    fm = {"on": True, "apps": [{"key": "Chrome.exe", "name": "Chrome"}, {"key": "chrome.exe", "name": "Chrome"}, {"key": "Monday.exe"}, "x",
+                                {"key": "whatsapp", "name": "WhatsApp"}]}
+    check("focus mode: an app once, never Monday or the shell", block_state(fm)["apps"] == [{"key": "chrome.exe", "name": "Chrome"}, {"key": "whatsapp", "name": "WhatsApp"}])
+    check("focus mode: a blocked app's window, by its program or a Store app's title", blocking(fm, "chrome.exe", "YouTube - Google Chrome")["name"] == "Chrome"
+          and blocking(fm, "ApplicationFrameHost.exe", "WhatsApp")["name"] == "WhatsApp" and blocking(fm, "Code.exe", "x") is None)
+    check("focus mode: off blocks nothing; on with no app is off", blocking({**fm, "on": False}, "chrome.exe") is None and not block_state({"on": True})["on"])
+    check("focus mode: Monday, Explorer, Task Manager are never blocked", app_of("Monday.exe") is None and app_of("explorer.exe") is None
+          and app_of("Taskmgr.exe") is None and app_of("ApplicationFrameHost.exe", "") is None and app_of("Spotify.exe") == {"key": "spotify.exe", "name": "Spotify"})
+    check("focus mode: its line says what it blocks", block_words(fm) == "Blocking Chrome, WhatsApp" and block_words({}) == "Choose the apps focus mode blocks"
+          and block_words({"apps": [{"key": f"a{i}.exe", "name": f"A{i}"} for i in range(5)]}) == "Blocks A0, A1, A2 and 2 more")
     return ok
 
 

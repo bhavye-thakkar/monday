@@ -19,6 +19,7 @@ Self-check: python -m core.speech
 import asyncio
 import base64
 import io
+import json
 import os
 import re
 import subprocess
@@ -500,7 +501,110 @@ class Custom:
         raise SpeechError(why)
 
 
-TTS = {p.id: p for p in (Custom(), FishAudio(), GoogleFree(), Browser(), Gemini(), GoogleCloud())}
+NATURAL_DIR = Path(os.environ.get("MONDAY_KOKORO_DIR", r"E:\monday\voice\kokoro"))
+NATURAL_START_S = 40.0     # the engine's start: its model and a first sentence (~3 s here; a cold disk more)
+NATURAL_SYNTH_S = 30.0     # one sentence (about a third of the time it plays, on this PC's CPU)
+
+
+class Natural:
+    """Monday's natural voice on this PC (the owner, 2026-11-07: "download which one is good and suitable"; docs/adr/0032): Kokoro through core/say.py in the voice environment, on
+    its pipes. Offline, faster than it plays, and a sentence at a time, so what hasn't been said yet can be dropped. Discovered, never assumed: a missing model says so."""
+    id, label, keys = "natural", "Monday's natural voice (Kokoro, on this PC)", ()
+    pricing = "Free, offline: Kokoro-82M (its weights Apache-2.0) on this computer."
+    speaks_on_server = True
+    VOICES = {"af_heart": ("Heart", "female", "en-US"), "af_bella": ("Bella", "female", "en-US"), "af_nicole": ("Nicole", "female", "en-US"), "af_sarah": ("Sarah", "female", "en-US"),
+              "bf_emma": ("Emma", "female", "en-GB"), "bf_isabella": ("Isabella", "female", "en-GB"), "hf_alpha": ("Alpha", "female", "hi-IN"), "hf_beta": ("Beta", "female", "hi-IN"),
+              "am_michael": ("Michael", "male", "en-US"), "am_fenrir": ("Fenrir", "male", "en-US"), "bm_george": ("George", "male", "en-GB"), "hm_omega": ("Omega", "male", "hi-IN")}
+
+    def __init__(self):
+        self.proc, self.lock, self.starting, self.why, self.n = None, None, None, None, 0
+
+    def key(self):
+        return "local", None
+
+    def missing(self):
+        """What keeps it from running here, in words; None when all is there."""
+        if not Path(setting("MONDAY_VOICE_PYTHON") or VOICE_PYTHON).exists():
+            return f"The voice environment isn't installed ({setting('MONDAY_VOICE_PYTHON') or VOICE_PYTHON})."
+        for f in ("kokoro-v1.0.fp16.onnx", "voices-v1.0.bin", "config.json"):
+            if not (NATURAL_DIR / f).exists():
+                return f"The natural voice's file {f} isn't in {NATURAL_DIR}."
+        return None
+
+    async def list(self, client, key):
+        why = self.missing()
+        if why:
+            raise SpeechError(why)
+        return [{"provider": "natural", "id": k, "name": f"{n} ({lang})", "lang": lang, "gender": g, "style": "natural", "natural": True, "offline": True, "rank": 0 if k == "af_heart" else 1,
+                 "label": f"natural · offline · {lang}"} for k, (n, g, lang) in self.VOICES.items()]
+
+    async def ensure(self):
+        """The engine running with its model -> None, or why not."""
+        if self.proc is not None and self.proc.returncode is None:
+            return None
+        if self.starting is None or self.starting.done():
+            self.starting = asyncio.ensure_future(self._spawn())
+        return await asyncio.shield(self.starting)
+
+    async def _spawn(self):
+        why = self.missing()
+        if why:
+            return why
+        self.lock = self.lock or asyncio.Lock()
+        env = {k: v for k, v in os.environ.items() if not k.startswith("CLAUDE_CODE_")}
+        env.update(PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1", OPENBLAS_NUM_THREADS="1")
+        from .desktop import named_python
+        proc = await asyncio.create_subprocess_exec(named_python(setting("MONDAY_VOICE_PYTHON") or VOICE_PYTHON), "-m", "core.say", cwd=str(ROOT), env=env, stdin=asyncio.subprocess.PIPE,
+                                                    stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL, limit=2 ** 25,
+                                                    creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0)
+        try:
+            line = await asyncio.wait_for(proc.stdout.readline(), NATURAL_START_S)
+            ev = json.loads(line) if line else {"message": "it exited"}
+        except (asyncio.TimeoutError, ValueError) as e:
+            ev = {"message": f"it didn't load in {NATURAL_START_S:g} s" if isinstance(e, asyncio.TimeoutError) else "it said something unreadable"}
+        if ev.get("type") != "ready":
+            if proc.returncode is None:
+                proc.kill()
+            return f"The natural voice didn't start: {ev.get('message')}"
+        self.proc = proc  # (only once it said ready: a sentence asked for meanwhile waits for this start, never reads its pipe)
+        return None
+
+    async def release(self):
+        """Kokoro leaves memory while a MOM records (Monday.meeting_room: Monday is silent then); the next sentence starts it again."""
+        if self.starting is not None and not self.starting.done():
+            await asyncio.wait({self.starting})
+        proc, self.proc = self.proc, None
+        if proc is not None and proc.returncode is None:
+            proc.kill()  # (its pipes have no goodbye, and no sentence is under way)
+            await proc.wait()
+
+    async def synthesize(self, client, key, text, voice_id, lang, speed=None):
+        why = await self.ensure()
+        if why:
+            raise SpeechError(why)
+        async with self.lock:  # (one sentence at a time)
+            self.n += 1
+            try:
+                self.proc.stdin.write((json.dumps({"id": self.n, "text": text, "voice": voice_id, "speed": float(speed or 1.0)}) + "\n").encode())
+                await self.proc.stdin.drain()
+                while True:
+                    line = await asyncio.wait_for(self.proc.stdout.readline(), NATURAL_SYNTH_S)
+                    if not line:
+                        raise SpeechError("The natural voice stopped; it starts again with the next sentence.")
+                    ev = json.loads(line)
+                    if ev.get("id") == self.n:
+                        break
+            except (asyncio.TimeoutError, OSError, ValueError, AttributeError) as e:
+                if self.proc is not None and self.proc.returncode is None:
+                    self.proc.kill()
+                self.proc = None
+                raise SpeechError(f"The natural voice didn't answer ({type(e).__name__}).") from e
+        if ev.get("error"):
+            raise SpeechError(f"The natural voice couldn't say that: {ev['error']}")
+        return base64.b64decode(ev["wav"]), "audio/wav"
+
+
+TTS = {p.id: p for p in (Natural(), Custom(), FishAudio(), GoogleFree(), Browser(), Gemini(), GoogleCloud())}
 STT = [
     {"id": "google_cloud", "label": "Google Cloud Speech-to-Text", "status": "not_built",
      "detail": f"Not built: Monday's ear uses Google's free recognizer (the one Chrome's speech recognition used) instead. Cloud "
@@ -516,6 +620,7 @@ class Speech:
         self._audio = OrderedDict()       # (provider, voice, text) -> (bytes, mime)
         self._client = None
         self.custom = TTS["custom"] = Custom(data_dir)  # the owner's voice lives beside this Core's data (test Cores have their own)
+        self.natural = TTS["natural"] = Natural()
 
     def forget(self, pid):
         """Drop the cached audio of a provider (the owner's recording was replaced: the old voice must not replay)."""
@@ -585,8 +690,8 @@ class Speech:
                          "server": p.speaks_on_server})
         return rows
 
-    async def synthesize(self, pid, voice_id, text, lang=None):
-        """Audio for text in a server provider's voice: (bytes, mime). Raises SpeechError with an honest reason."""
+    async def synthesize(self, pid, voice_id, text, lang=None, speed=None):
+        """Audio for text in a server provider's voice: (bytes, mime). Raises SpeechError with an honest reason. speed: the owner's setting, for a voice that makes its own pace."""
         p = TTS.get(pid)
         if p is None or not p.speaks_on_server:
             raise SpeechError("That voice is spoken by the browser, not by Monday Core.")
@@ -597,12 +702,13 @@ class Speech:
         if not key:
             raise SpeechError("Your voice isn't set up yet: add your recording first (the voice panel's Replace sample)." if pid == "custom"
                               else f"{p.label} isn't configured: add {p.keys[0]} to Monday\\.env.")
-        ck = (pid, voice_id, text)
+        paced = pid == "natural"
+        ck = (pid, voice_id, text, speed if paced else None)
         if ck in self._audio:
             self._audio.move_to_end(ck)
             return self._audio[ck]
         try:
-            out = await p.synthesize(self.client(), key, text, voice_id, lang)
+            out = await (p.synthesize(self.client(), key, text, voice_id, lang, speed=speed) if paced else p.synthesize(self.client(), key, text, voice_id, lang))
         except httpx.HTTPError as e:
             raise SpeechError(f"{p.label} unreachable ({type(e).__name__}).") from e
         self._audio[ck] = out
@@ -750,6 +856,11 @@ if __name__ == "__main__":  # python -m core.speech: parsing, ordering and hones
     except SpeechError as e:
         assert "couldn't turn Google's MP3 into WAV" in str(e)
     assert http_error("Gemini", R(502, "<html>bad gateway</html>")).startswith("Gemini error 502")
+    nat = asyncio.run(Natural().list(None, "local")) if not Natural().missing() else []
+    if nat:
+        fem, _ = split(nat, "en-US")
+        assert fem[0]["id"] == "af_heart" and all(v["offline"] and v["gender"] for v in nat), "Kokoro's voices, its best first; the gender its names state"
+    assert TTS["natural"].key()[0] and not TTS["natural"].keys, "no key"
     assert brief("Claude Code finished TASK-2026-0012: Fix the login redirect. 4 files changed, tests pass.") == "Claude Code finished Fix the login redirect."
     assert brief("x " * 200).endswith("…") and len(brief("x " * 200)) <= 141
     assert brief("Done.") == "Done." and brief("") == ""

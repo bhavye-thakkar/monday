@@ -41,7 +41,9 @@ WEB = re.compile(r"\.(html?|css|js|chm)$", re.I)  # packages' docs and web parts
 OLD_SHELL = ("webview", "bottle", "proxy_tools", "pywebview")  # pylib's WebView2 shell, gone 2026-10-15: nothing imports it
 PACKAGES = ["fastapi", "httpx", "psutil", "pydantic", "uvicorn", "pillow", "pywin32", "typesafe-sdk", "httpx2", "PyYAML", "pypdf",
             "requests", "cryptography", "winrt-runtime", "winrt-Windows.Foundation", "winrt-Windows.Foundation.Collections", "winrt-Windows.Globalization",
-            "winrt-Windows.Graphics.Imaging", "winrt-Windows.Media.Control", "winrt-Windows.Media.Ocr", "winrt-Windows.Storage.Streams"]
+            "winrt-Windows.Graphics.Imaging", "winrt-Windows.Media.Control", "winrt-Windows.Media.Ocr", "winrt-Windows.Storage.Streams",
+            "playwright",  # (2026-10-30: the web is Monday's own Chrome by default, driven by Playwright through the PC's installed Chrome)
+            "mcp"]  # (2026-10-30: MCP servers through the official SDK, docs/adr/0016; it brings mcp-types, sse-starlette, jsonschema…)
 
 
 def version():
@@ -141,7 +143,8 @@ def check(msi):
         names = {str(p).replace("\\", "/").lower() for p in files}
         for need in ("app/core/desktop.py", "app/core/__main__.py", "app/core/qtwindow.py", "app/static/monday.ico", "pylib/clr.py",
                      "pylib/PySide6/__init__.py", "lib/fastapi/__init__.py", "lib/pywin32.pth", "lib/psutil/__init__.py",
-                     "lib/cryptography/__init__.py", "app/core/update.py"):
+                     "lib/cryptography/__init__.py", "app/core/update.py", "lib/playwright/__init__.py", "lib/playwright/driver/node.exe",
+                     "app/core/screenshare.py"):
             assert any(n.endswith(need.lower()) for n in names), f"missing from the package: {need}"  # (names are lowercased above)
         inside = [Path(*p.parts[p.parts.index("Monday") + 1:]) if "Monday" in p.parts else p for p in files]  # (under the install folder)
         bad = [str(p) for p in inside if NEVER.search(str(p)) or PRIVATE.search(str(p))]

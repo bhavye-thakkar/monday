@@ -14,7 +14,8 @@ pet is qtkit's PetArt (notch.Pet's drawing).
 Home's agent view (2026-10-19, what the retired notch had, after Dotpals): one of the owner's own coding agents in detail, from Core's
 AGENT_WATCH only: its words, the last edit as a code card (CodeCard), the plan / context / limits bars (Meters), Steps with Dotpals'
 filters and Files, Story with Copy today, Next agent, its chat, Write to (POST /api/agents/say; copied and its window brought forward when
-it can't take the words) and Rewind… (RewindDialog: Core's preview, the rewind, Undo).
+it can't take the words) and Rewind… (RewindDialog: Core's preview, the rewind, Undo). Since 2026-11-04 it is the AI tile's whole view (ai_tap):
+its words as its log gets them, its to-do (PlanList) and its thinking, or N/A; one of Monday's own tasks the same way (show_task, WORKER_LIVE).
 
 The island (2026-10-24, the owner's TwoCode recording "Make the island yours"; docs/adr/0006): Home is a grid of widgets the owner arranges
 (core/qtisland.py draws them, core/island.py holds the rules, data/desktop.json keeps them as "island"); held, they wiggle to be removed,
@@ -34,16 +35,19 @@ import threading
 import time
 import urllib.parse
 
+from . import clips as C
 from . import island as I
 from . import qtisland as Q
 from . import qtkit as K
 from . import qtlooks as L
+from . import qtnotes as N
 from . import usage as U
+from .chat import PLAN_SHOWN
 from .notch import (ACCENT, ACTIONS, AGENT_TAIL, AGENT_TURNS, ANSWER_MAX, AUTOCLOSE, CARD_R, CHAT_EVERY_S, CHUNK, CIRCLE_ACTIONS, CLOSE_CURVE,
                     CLOSE_MS, CORNER, DASH_S, DROP_CHIPS, HOOKS, HOVER_S, KIND_WORDS, NOTIFY_WAIT_S, OPEN_W, PAD, PILL_COLOURS, RESULT_S,
                     STATES, THREAD_STATES, TURN_CHARS, Spring, State, _head, _plain, _tail, agent_actions, agent_words, ask_words, chat_turns,
                     breakable, code_card, dock_pills, examine, folder_words, meter_rows, perm_words, prefs, rewind_button, rewind_words,
-                    said_elsewhere, say_words, size_words, steps_view, tone_wav, wear_now, dragging)
+                    said_elsewhere, say_words, size_words, steps_view, think_words, THINK_TAIL, plan_view, tone_wav, wear_now, dragging)
 from .notch import HATS as WEAR_HATS, WEAR  # noqa: E402  (the wardrobe's outfits)
 from .qtkit import (EDGE, GREEN, ICON, PALS, RED, TEXT, TEXT_2, TEXT_3, Button, Chip, IconButton, PetArt, Toggle, font, label, mix,
                     reduced_motion)
@@ -87,7 +91,8 @@ TOP_IN = 10                 # the open shell's tabs sit this far under its top (
 TAB_GAP = 6                 # between the tabs and the cards (so the cards still start 44 down, as in the recording)
 CARD_H = {"home": I.ROWS * Q.CELL_H + (I.ROWS - 1) * Q.GAP, "settings": 145, "drop": 123, "note": Q.NOTE_H, "wardrobe": 112}  # each view's cards (Chat
 #                             grows with its thread; Home is the island's grid of widgets since 2026-10-24, its two rows)
-ISLAND_KEY = "island"       # data/desktop.json: the island's widgets {"layout", "note", "focus"} (core/island.py; docs/adr/0006)
+ISLAND_KEY = "island"       # data/desktop.json: the island's widgets {"layout", "note", "focus", "block"} (core/island.py; docs/adr/0006)
+BLOCK_TICK_MS = 400         # focus mode: how often the blocked apps' windows are looked for and grayed over
 SETTINGS_GAP = 10           # between Settings' own card and the widget menu under it
 ISLAND_TICK_MS = 1000       # the open island's clock, focus timer and music progress move on this often
 CHAT_MIN, CHAT_MAX = 150, 330
@@ -103,7 +108,8 @@ LIVE_FLUSH_MS = 50          # a reply being written (MESSAGE_DELTA, every 80 ms 
 CHAT_W = OPEN_W - 2 * PAD - 20 - 84 - 8 - 24 - 4  # Chat's thread's width before it was ever laid out: the inner card, less the pet and margins
 LONG_TURN, LONG_SHOWN = 1200, 600  # a stored turn longer than this (a paste, a report) shows this much and "Show all", which shows the rest
 #                                    (3500 / 1500 until 2026-10-24: laying out the long answers was most of the first opening's stop)
-AGENT_MIN, AGENT_MAX = 150, 430   # Home's agent view grows with what it shows, to this (its middle scrolls past it)
+AGENT_MIN, AGENT_MAX = 150, 540   # Home's agent view grows with what it shows, to this (its middle scrolls past it)
+AGENT_FOLLOW_PX = 24              # read within this of its end, the agent view follows its newest words; scrolled further up, it stays where the owner is reading
 FRAME_MS = 33               # the pet's frames while the notch shows something moving (30 a second); 15 at rest
 ANIM_MS = 15                # the outline's frames while it opens, grows or closes
 ANIM_MAX_DT = 0.1           # one frame moves the spring at most this much time (a frame late by more: the motion skips ahead, not on)
@@ -118,12 +124,16 @@ FILE_ROW = 3               # a dropped file's actions on the first row; more go 
 FILE_ROW2_H = 30
 HOME_ASK_H = 140           # Home's card while one of the owner's agents asks (its words, up to four lines, and Deny / Always / Allow)
 QUESTION_H, QUESTION_ROW_H = 112, 30  # Home's card for one of Claude Code's questions: its words and footer, and each row of options
+QUESTION_W = OPEN_W - 2 * PAD - 8 - 12 - HOME_PET - 8  # ...its options' width: the card, less its margins and the pet beside them
 OTHER_CHARS = 500           # the owner's own answer to one of them, at most (Core keeps as many: monday.ANSWER_CHARS)
 NOTCH_QSS = ("QScrollBar:vertical { background: transparent; width: 6px; margin: 2px 0; } "  # the notch's own scrollbars: thin and dark
              "QScrollBar::handle:vertical { background: #3a3e43; border-radius: 3px; min-height: 24px; } "  # (the window's are the
              "QScrollBar::add-line, QScrollBar::sub-line { height: 0; width: 0; } "  # recording's grey ones; the recording's notch
              "QScrollBar::add-page, QScrollBar::sub-page { background: transparent; }")  # shows none)
 UPLOAD_TIMEOUT_S = 300      # a 100 MB file copied to Core on this computer takes seconds; this is only the ceiling
+SEEK_SEND_WAIT_MS = 450     # (checks: a burst of seek steps has gone to the player by then: qtlooks.SEEK_SEND_MS and a margin)
+CLIP_SETTLE_MS, CLIP_RETRIES = 120, 4  # the clipboard read this long after it changed (the app that copied may still be writing it, and
+#                             Windows' own history service reads it the same instant), and again this many times while it reads empty
 SHELL = "#000000"
 CARD_BG, CARD_EDGE = "#121316", "#1F2024"      # notch.py's measured cards
 INNER_BG, INNER_EDGE = "#141818", "#202428"     # a card in a card (the recording's chat: its providers' card, sampled)
@@ -174,25 +184,7 @@ def touchpad_natural():
         return True  # (not set: Windows' default)
 
 
-def store_logo(exe):
-    """A Store app's own logo for a dark ground (the notch is black): its package (the folder holding AppxManifest.xml above its program,
-    under WindowsApps) names its Square44x44Logo, and the "altform-unplated" size of it is the one Windows puts on a dark taskbar. The
-    program's icon read from there came back grey with a padlock (the Codex app's, 2026-10-21: "the codex mascot still not showing"). None:
-    not a Store app, or no such file."""
-    import glob
-    if "windowsapps" not in str(exe or "").lower():
-        return None
-    d = os.path.dirname(str(exe))
-    while os.path.dirname(d) != d and not os.path.isfile(os.path.join(d, "AppxManifest.xml")):
-        d = os.path.dirname(d)
-    try:
-        with open(os.path.join(d, "AppxManifest.xml"), encoding="utf-8", errors="replace") as f:
-            m = re.search(r'Square44x44Logo="([^"]+)"', f.read())
-    except OSError:
-        return None
-    stem, ext = os.path.splitext(m.group(1).replace("\\", "/")) if m else ("", "")
-    found = glob.glob(os.path.join(d, stem + "*" + ext)) if stem else []
-    return max(found, key=lambda f: ("altform-unplated" in f.lower(), os.path.getsize(f)), default=None)
+store_logo = K.store_logo  # (a Store app's own logo: in the design kit since 2026-10-30, with every app's mark: K.app_mark)
 
 
 def chat_link(w):
@@ -249,6 +241,9 @@ def shell_path(w, h, hanging, radius) -> QPainterPath:
     path.quadTo(0, h, 0, h - r)
     path.closeSubpath()
     return path
+
+
+UPLOAD_CHOOSE_MS = 250    # Upload meeting from the notch: the window's page is up this long before its file chooser opens over it
 
 
 class NCard(QFrame):
@@ -453,6 +448,127 @@ class CodeCard(QWidget):
             p.setPen(QColor(TEXT if hue else TEXT_2))
             lay.draw(p, QPointF(text_x, top + self.PAD))
         p.end()
+
+
+class FoldHead(K._Keyed, K.QAbstractButton):
+    """A Fold's one line: its words on one line (cut with … to the width) and a chevron after them, pointing down when it is open."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.words, self.on = "", False
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setFixedHeight(20)
+
+    def set(self, words, on):
+        self.words, self.on = words, on
+        self.setAccessibleName(f"{words}: {'open; press to close' if on else 'closed; press to open'}")
+        self.update()
+
+    def sizeHint(self):
+        return QSize(120, 20)
+
+    def paintEvent(self, _e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        f = font(11.5, 500)
+        p.setFont(f)
+        fm = QFontMetricsF(f)
+        room = max(10.0, self.width() - 20)
+        words = fm.elidedText(self.words, Qt.TextElideMode.ElideRight, room)
+        p.setPen(QColor(TEXT_2 if self.underMouse() or self.hasFocus() else TEXT_3))
+        p.drawText(QRectF(0, 0, room, self.height()), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, words)
+        x, c = fm.horizontalAdvance(words) + 4, QPointF(fm.horizontalAdvance(words) + 10, self.height() / 2)
+        p.translate(c)
+        p.rotate(90 if self.on else 0)
+        p.translate(-c)
+        K.paint_icon(p, "chevron_right", QRectF(x, self.height() / 2 - 6, 12, 12), TEXT_3)
+        p.end()
+
+    def enterEvent(self, e):
+        self.update()
+        super().enterEvent(e)
+
+    def leaveEvent(self, e):
+        self.update()
+        super().leaveEvent(e)
+
+
+class Fold(QWidget):
+    """A run of an agent's steps ("Ran 3 commands, edited app.py") or its thinking ("Thinking · its newest line") in the agent view: one line
+    that opens and closes, as the Claude app's (the owner, 2026-11-19), the rest under it. Which are open is the notch's (`opened`), kept while
+    the chat redraws; a fold is told apart by what it starts with."""
+
+    def __init__(self, who, text, opened):
+        super().__init__()
+        self.who, self.opened, self._text, self._head, self._body = who, opened, "", "", ""
+        v = QVBoxLayout(self)
+        v.setContentsMargins(0, 0, 0, 0)
+        v.setSpacing(2)
+        self.head = FoldHead()
+        self.head.clicked.connect(self.flip)
+        self.body = label("", 11, 400, TEXT_3, wrap=True, select=True)
+        self.body.setTextFormat(Qt.TextFormat.PlainText)  # (an agent's words are never markup)
+        self.body.setContentsMargins(10, 0, 0, 2)
+        v.addWidget(self.head)
+        v.addWidget(self.body)
+        self.setText(text)
+
+    def key(self):
+        return self.who, self._body.split("\n", 1)[0][:80]  # (its first line: what comes after it grows, its start stays)
+
+    def text(self):
+        return self._text
+
+    def setText(self, text):
+        self._text = text
+        if self.who == "steps":
+            self._head, _, self._body = text.partition("\n")
+        else:  # (thinking: its newest line in its closed line, the whole of it open)
+            last = next((ln.strip(" *") for ln in reversed(text.splitlines()) if ln.strip(" *")), "")
+            self._head, self._body = "Thinking" + (f" · {last}" if last else ""), text
+        self._show()
+
+    def flip(self):
+        self.opened.symmetric_difference_update({self.key()})
+        self._show()
+
+    def _show(self):
+        on = self.key() in self.opened
+        self.head.set(self._head, on)
+        self.body.setText(self._body)
+        self.body.setVisible(on and bool(self._body.strip()))
+
+
+class PlanList(QWidget):
+    """The AI view's to-do (notch.plan_view), kept under what the agent says as the Claude app keeps its list under its message (the owner,
+    2026-11-03): its heading, a row per item with the step it is on bright, and the line saying its thinking is N/A (notch.think_words)."""
+    INK = {"●": TEXT, "✓": TEXT_3, "✗": K.RED_TEXT, "–": TEXT_3}
+
+    def __init__(self):
+        super().__init__()
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 2, 0, 0)
+        lay.setSpacing(1)
+        self.head = K.Elided("", 11, 600, TEXT_3)
+        lay.addWidget(self.head)
+        self.rows = [K.Elided("", 11.5, 400, TEXT_2) for _ in range(PLAN_SHOWN)]
+        for r in self.rows:
+            r.hide()
+            lay.addWidget(r)
+        self.no_think = K.Elided("", 11, 400, TEXT_3)
+        self.no_think.hide()
+        lay.addWidget(self.no_think)
+
+    def set_plan(self, head, rows, think):
+        self.head.set(head)
+        for i, lb in enumerate(self.rows):
+            lb.setVisible(i < len(rows))
+            if i < len(rows):
+                lb.set(f"{rows[i][0]} {rows[i][1]}")
+                lb.setStyleSheet(f"color: {self.INK.get(rows[i][0], TEXT_2)}; background: transparent;")
+        self.no_think.set(think)
+        self.no_think.setVisible(bool(think))
 
 
 class Meters(QWidget):
@@ -782,13 +898,12 @@ class Pill(QWidget):
 
     def __init__(self, name, color, detail="", exe=None, state=None):
         super().__init__()
-        self.name, self.art, self.logo, self.color, self.state = name, K.pal(color), None, color, state  # state: (dot, words) or None
+        # its program's own logo (the owner, 2026-10-17: "each IDE's own logo"), from the OS; without one its outline on its colour (K.app_mark,
+        # 2026-10-30: a pal stood in for another app until then)
+        more = bool(re.fullmatch(r"\d+ more", str(name)))  # ("4 more": the dock's rest, its outline the "more" one)
+        self.name, self.art, self.logo, self.color, self.state = name, K.app_mark(name, color=color, glyph="more" if more else None), None, color, state
         self.alert = False  # its agent asks the owner now: the 2026-10-26 recording's orange "!" on the pill's corner
-        if exe and os.path.isfile(exe):  # the program's own logo (the owner, 2026-10-17: "each IDE's own logo"), from the OS
-            from PySide6.QtCore import QFileInfo
-            from PySide6.QtWidgets import QFileIconProvider
-            ic = QFileIconProvider().icon(QFileInfo(exe))
-            self.logo = None if ic.isNull() else ic
+        self.logo = K.program_icon(exe) if exe else None
         self.setFixedHeight(PILL_H)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         words = detail or (state[1] if state else "")
@@ -1106,7 +1221,8 @@ class Notch(QWidget):
         self._messages: list[dict] = []        # Monday's chat as Core sent it (chat_turns reads the turns from these)
         self.models: dict = {}
         self.mood, self.shown = "idle", ("idle", STATES["idle"][1], "")
-        self.view, self.opened, self.peek = "home", False, False
+        self.view, self.opened, self.peek = ("home" if win.store.get("chat_visible") is False else "chat"), False, False
+        self._chat_return_view = "home"  # Chat is one of the notch's views; hiding it returns to the last page without closing the notch
         self.places: list[dict] = []
         self.hooks, self.hooks_asking = None, False   # Monday's hooks in Claude Code as Core said them; asked and not answered yet
         self._asks_drawn = None                # the agent ask Home's Deny / Always / Allow were built for
@@ -1138,6 +1254,11 @@ class Notch(QWidget):
         self.toast = None                      # (title, words) -> the OS's notification: core/desktop.py gives the tray's
         self.story = None                      # the agent view's Story or Steps while one shows: {"live": "story" | "steps", "key", ...}
         self.agent_talk = (None, [], 0.0)      # (session key, its chat's turns, read at) for the agent view (GET /api/agents/chat)
+        self.agent_thinks = "?"                # what Core said of that log's thinking (watch.chat_view), "?" before it is read
+        self.ag_task = None                    # one of Monday's own tasks on the agent view (ai_tap, show_task), instead of a session of the owner's
+        self._live_think: dict = {}            # replies being written: stream id -> their thinking so far (MESSAGE_THINKING)
+        self._ag_open = set()  # the agent view's folds the owner opened (Fold.key), kept while its chat redraws
+        self._ag_rows, self._ag_labels, self._ag_for = [], [], None  # the agent view's turns on show: (who, faint), their word labels, whose
         self.rewinder = None                   # Rewind's window, while there is one
         self._agent_drawn = None               # what the agent view last drew (it is rebuilt only when that changes)
         self._t0 = time.monotonic()
@@ -1203,12 +1324,18 @@ class Notch(QWidget):
         self._focus_t.setSingleShot(True)
         self._focus_t.timeout.connect(self._focus_due)
         self._focus_arm()
+        self.shields = {}  # focus mode's gray over each window of a blocked app now (hwnd -> qtlooks.FocusShield)
+        self._block_t = QTimer(self)  # focus mode: the windows looked at this often while it is on
+        self._block_t.setInterval(BLOCK_TICK_MS)
+        self._block_t.timeout.connect(self._block_tick)
+        self._block_arm()
         self._usage_t = QTimer(self)  # the limits look reads every AI's limits while closed too (at most every USAGE_CLOSED_S)
         self._usage_t.setInterval(60_000)
         self._usage_t.timeout.connect(lambda: self._load_sources(only="usage") if self.mode == "limits" else None)
         self._apply_mode(first=True)  # Home's widgets as the owner left them, in the look they chose (the recording's Default at first)
         self._pets = self.findChildren(PetView)  # (made in _build and again when the tiles change: the frames never walk the whole tree)
         self._watch_clip(True)  # (every copy until the PC shuts down, whether the Clipboard widget is on Home or not: the owner, 2026-10-26)
+        QTimer.singleShot(1500, self._minutes_load)  # (the minutes' state after a start: taken already, or not)
         QTimer.singleShot(WARM_FONTS_MS, self._warm_fonts)
         self._placing = False
         self._press, self._press_t = None, 0.0  # where and when the left button went down (a click or a drag: notch.dragging)
@@ -1244,11 +1371,13 @@ class Notch(QWidget):
         tabs = QHBoxLayout()
         tabs.setSpacing(4)
         self.tab_btns = {}
-        for key, icon_name, name in (("home", "home", "Home"), ("chat", "chat", "Chat"), ("drop", "plus", "Drop a file")):
+        for key, icon_name, name in (("home", "home", "Home"), ("chat", "chat", "Chat"), ("drop", "plus", "Drop a file"), ("minutes", "mic", "MOM: the minutes of a meeting")):
             b = IconButton(icon_name, name, size=28)
             b.setFixedSize(34, 26)  # (the recording's chosen tab is a pill, not a circle)
-            b.clicked.connect(lambda _=False, k=key: self.show_view(k))
+            b.clicked.connect(self.toggle_chat if key == "chat" else lambda _=False, k=key: self.show_view(k))
             self.tab_btns[key] = b
+            if key == "chat":
+                self.chat_btn = b
             tabs.addWidget(b)
         # arranging the widgets (the recording's edit mode): Done, and what can be done (new ones come from Settings, the owner 2026-10-25)
         self.done_pill = Q.Lime("Done", "Done arranging your widgets", height=24, width=62)
@@ -1296,25 +1425,30 @@ class Notch(QWidget):
         self.views.addWidget(self._drop())
         self.views.addWidget(self._settings())
         self.views.addWidget(self._agent())
-        self.note_view, self.clip_view = Q.NoteView(self), Q.ClipView(self)
+        self.note_view, self.clip_view = N.NotesView(self), Q.ClipView(self)  # (the notes since 2026-11-03: core/qtnotes.py over /api/notes)
+        self.note_view.tall = bool(self.island.get("notes_tall"))
         for w in (self.note_view, self.clip_view):
             self.views.addWidget(w)
         self.views.addWidget(self._wardrobe())
         self.music_view, self.focus_view = L.MusicView(self), L.FocusView(self)  # the island's own Music and Focus pages (2026-10-29)
         for w in (self.music_view, self.focus_view):
             self.views.addWidget(w)
+        self._minutes_busy = False  # a press of MOM's button on its way
+        self.minutes, self.minutes_view = {}, Q.MinutesView(self)  # the minutes of a meeting (core/minutes.py, 2026-11-03): GET /api/minutes
+        self.views.addWidget(self.minutes_view)
         v.addWidget(self.views, 1)
         self.island_tabs = L.IslandTabs(self)  # the island's tabs, under its views (the recording's)
         self.island_tabs.hide()
         v.addWidget(self.island_tabs)
         self.view_index = {"home": 0, "chat": 1, "drop": 2, "settings": 3, "agent": 4, "note": 5, "clip": 6, "wardrobe": 7, "music": 8,
-                           "focus": 9}
+                           "focus": 9, "minutes": 10}
         self.fade = QGraphicsOpacityEffect(self.views)
         self.fade.setOpacity(1.0)
         self.views.setGraphicsEffect(self.fade)
         self._fade_at = None
         self.body.hide()
         self.handle = Handle(self)  # (above the body: the strip under the cards is the notch's own)
+        self._sync_chat_control()
 
     def _home(self):
         """Home (2026-10-24, the owner's TwoCode recording): the island's widgets on their grid (core/qtisland.py: AI, Music, Focus, Tray,
@@ -1522,6 +1656,14 @@ class Notch(QWidget):
         self.look_seg.changed.connect(self.set_mode)
         r0.addWidget(self.look_seg)
         r0.addStretch(1)
+        # the owner's connectors (MCP servers, docs/adr/0016, 0017): their state here in every look, managed in the window's Connectors page
+        self.mcp_dot = K.Dot("off", 8)
+        r0.addWidget(self.mcp_dot)
+        self.mcp_words = label("Connectors: …", 12.5, 400, TEXT_2)
+        r0.addWidget(self.mcp_words)
+        mcp = Button("Connectors…", "ghost", height=26, name="Your connectors in Monday's window")
+        mcp.clicked.connect(lambda: self.open_window("mcp"))
+        r0.addWidget(mcp)
         card.lay.addLayout(r0)
         r1 = QHBoxLayout()
         r1.addWidget(label("Sound", 13, 600))
@@ -1625,8 +1767,9 @@ class Notch(QWidget):
 
     def _agent(self):
         """Home's agent view (the retired notch's, after Dotpals): one of the owner's own agents in detail: what it is on, its last edit
-        as a code card, its plan / context / limits bars, its buttons (Next agent, Story, Rewind…, Steps), its chat, and the prompt
-        writing to it (Write to). No Stop: it isn't Monday's work. Filled by _show_agent from State."""
+        as a code card, its plan / context / limits bars, its buttons (Next agent, Story, Rewind…, Steps), its chat with its thinking, its
+        to-do under them, and the prompt writing to it (Write to). No Stop: it isn't Monday's work. Since 2026-11-04 the AI tile's whole view:
+        one of Monday's own tasks too (`ag_task`: its agent's words as they come, its Stop, no Write to). Filled by _show_agent from State."""
         card = NCard()
         card.lay.setContentsMargins(12, 8, 12, 10)
         card.lay.setSpacing(6)
@@ -1667,6 +1810,8 @@ class Notch(QWidget):
         self.ag_scroll.setAccessibleName("What your agent is doing")
         K.SmoothScroll(self.ag_scroll)
         card.lay.addWidget(self.ag_scroll, 1)
+        self.ag_plan = PlanList()  # (out of the scroll: its to-do stays on show under its newest words)
+        card.lay.addWidget(self.ag_plan)
         self.ag_buttons = QHBoxLayout()
         self.ag_buttons.setSpacing(6)
         card.lay.addLayout(self.ag_buttons)
@@ -1701,8 +1846,7 @@ class Notch(QWidget):
         elif self.view == "home" and self.home_card_now() is not None:  # (Home's card: an approval, an agent asking, a question's options,
             c = self.home_card_now()                                     # a finished card, the plan: the 2026-10-26 recording's)
             qs = list(self.state.asks.values())[-1].get("questions") if c["kind"] == "question" and self.state.asks else None
-            rows = 1 if self._q_typing else math.ceil((len(qs[min(self._q_at, len(qs) - 1)]["options"]) + 1) / 2) if qs else 0  # (+ "Other…")
-            card = QUESTION_H + QUESTION_ROW_H * rows if qs else HOME_ASK_H
+            card = QUESTION_H + self._options_h(qs[min(self._q_at, len(qs) - 1)]) if qs else HOME_ASK_H
         elif self.view == "home":  # the look's own Home: the grid at its size, or every AI's limits
             card = self.limits_view.height_for() if self.mode == "limits" else self.grid.height()
         elif self.view in ("music", "focus"):  # the island's own pages
@@ -1711,9 +1855,22 @@ class Notch(QWidget):
             card = CARD_H["settings"] + (SETTINGS_GAP + self.menu.height_for() if self.mode != "limits" else 0)  # limits look (no grid)
         elif self.view == "clip":
             card = self.clip_view.height_for()
+        elif self.view == "minutes":
+            card = self.minutes_view.height_for()
+        elif self.view == "note":  # the notes' list (its rows), or the editor (taller with its ⤢ switch and its toolbar)
+            card = self.note_view.height_for()
         else:  # (a file with more actions than one row holds: its second row)
             card = CARD_H[self.view] + (FILE_ROW2_H if self.view == "drop" and self.file_btns2.count() > 1 else 0)
         return OPEN_W + (2 * L.EAR if self.mode == "island" else 0), self._chrome_h() + card
+
+    def _options_h(self, q):
+        """Home's question card: its options' height, "Other…" with them. With a description under an option, a row each, as tall as its
+        words wrap at the card's width; without any, two a row."""
+        if self._q_typing:
+            return QUESTION_ROW_H
+        if any(o["description"] for o in q["options"]):
+            return QUESTION_ROW_H + sum(K.OptionRow.measure(o["description"], QUESTION_W) + self.ask_grid.verticalSpacing() for o in q["options"])
+        return QUESTION_ROW_H * math.ceil((len(q["options"]) + 1) / 2)
 
     def _chat_height(self):
         """Chat's natural height: its thread measured at the width it has (QScrollArea keeps its first size hint: the notch stayed two
@@ -1981,12 +2138,40 @@ class Notch(QWidget):
             self._switch(view)
             self._go()
 
+    def toggle_chat(self):
+        """Show Chat in this notch, or return to the page it replaced. The notch, Core and its tasks stay running either way."""
+        if self.view == "chat":
+            return self.show_view(self._chat_return_view if self._chat_return_view != "chat" else "home")
+        self.show_view("chat")
+
+    def _sync_chat_control(self):
+        """The Chat tab is the reversible visibility control in every notch look."""
+        shown = self.view == "chat"
+        name = "Hide Chat" if shown else "Show Chat"
+        self.chat_btn.icon_name = "eye_off" if shown else "chat"
+        self.chat_btn.setAccessibleName(name)
+        self.chat_btn.setToolTip(name)
+        self.chat_btn.set_lit(shown)
+        self.chat_btn.update()
+        for tabs in (getattr(self, "island_tabs", None), getattr(self, "limit_tabs", None)):
+            if tabs is not None:
+                tabs.sync_buttons()
+                tabs.update()
+
     def _switch(self, view):
         old = self.view
+        if view == "chat" and old != "chat":
+            self._chat_return_view = old if old in self.view_index else "home"
+            self.win.keep("chat_visible", True)
+        elif old == "chat" and view != "chat":
+            self._chat_return_view = view if view in self.view_index else "home"
+            self.win.keep("chat_visible", False)
         if old == "note" and view != "note":
             self.note_view.keep()
             if self.note_view.box.hasFocus():
                 self.give_keys()  # (the keyboard back to the owner's app it came from)
+        if old == "chat" and view != "chat" and self.prompt.hasFocus():
+            self.give_keys()  # Chat's words stay in its field; the keyboard returns to the app under the notch
         self.view = view
         if view != "home":
             self.grid.edit(False)
@@ -1996,12 +2181,12 @@ class Notch(QWidget):
             b.set_lit(k == tab)
         self.views.setCurrentIndex(self.view_index[view])
         self.head.update()
-        self.island_tabs.update()
-        self.limit_tabs.update()
+        self._sync_chat_control()
         if view == "home":
             self._load_home()
         elif view == "settings":
             self._load_hooks()  # (its "Claude Code: …" line)
+            self._load_mcp()  # (its "Connectors: …" line)
             self.menu.open(at=self._menu_at)  # (the widget menu under it: for the empty cell whose + opened it, else where there is room)
             self._menu_at = None
         elif view == "chat":
@@ -2009,11 +2194,14 @@ class Notch(QWidget):
         elif view == "agent":
             self._agent_chat(force=True)
         elif view == "note":
-            self.note_view.load()
+            if self.note_view.mode == "list":  # (a note being written stays open as it was)
+                self.note_view.load()
             if self.isVisible() and not self.testAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen):
                 QTimer.singleShot(0, self._note_keys)  # (opened to write in: the keyboard comes here, never in an off-screen picture)
         elif view == "clip":
             self.clip_view.load()
+        elif view == "minutes":
+            self.minutes_view.load()
         elif view == "wardrobe":
             self._fill_wardrobe()
         elif view == "music":
@@ -2351,8 +2539,8 @@ class Notch(QWidget):
                 return logo
         exe = next((str(t.get("exe") or "") for t in (self.tools or {}).values() if str(t.get("name") or "").lower() in who
                     or who in str(t.get("name") or "").lower()), "")
-        return self._logo(exe) or K.pal(PILL_COLOURS.get(who.replace(" ", "_"), PALS["purple"]))  # (no logo: a pal in its colour, as
-        # the dock's pills: never the owner's own pet for another app's work, 2026-10-26)
+        return self._logo(exe) or K.app_mark(who, color=PILL_COLOURS.get(who.replace(" ", "_"), PALS["purple"]))  # (no logo: its outline on
+        # its colour, as the dock's pills (K.app_mark, 2026-10-30): never the owner's own pet for another app's work, 2026-10-26)
 
     def _app_exe(self, entry):
         """The running program of the app a session's log names (watch.APPS: the Claude app, the ChatGPT app, VS Code, Kiro…), found once
@@ -2380,13 +2568,9 @@ class Notch(QWidget):
         exe = str(exe or "")
         if not exe or not os.path.isfile(exe):
             return None
-        if exe not in self._logos:
-            from PySide6.QtCore import QFileInfo
-            from PySide6.QtGui import QIcon
-            from PySide6.QtWidgets import QFileIconProvider
-            png = store_logo(exe)  # (a Store app: its package's own logo, not the padlocked icon)
-            ic = QIcon(png) if png else QFileIconProvider().icon(QFileInfo(exe))
-            self._logos[exe] = None if ic.isNull() else K.LogoPal(ic)
+        if exe not in self._logos:  # (a Store app: its package's own logo, not the padlocked icon; a file with no icon of its own: none)
+            ic = K.program_icon(exe)
+            self._logos[exe] = None if ic is None else K.LogoPal(ic)
         return self._logos[exe]
 
     def _front_key(self):
@@ -2488,6 +2672,7 @@ class Notch(QWidget):
     def _online(self, s):
         if s == "ONLINE" and self.api_dot.state != "ok":  # Core back after a gap: a reply that was being written then won't finish
             self._live.clear()
+            self._live_think.clear()
             self._live_model.clear()
         self.state.online = {"ONLINE": True, "OFFLINE": False}.get(s, self.state.online)
         starting = s != "ONLINE" and getattr(self, "core_phase", None) in ("starting", "restarting")  # (core/desktop.py's word: it is
@@ -2496,6 +2681,8 @@ class Notch(QWidget):
                                {"ONLINE": "Monday Core: answering", "RECONNECTING": "Monday Core: reconnecting…"}.get(s, "Monday Core: offline"))
         if s == "ONLINE" and self.booting:
             self._hello()  # (the stream is up: Core's own word on whether it is ready, before any greeting)
+        if s == "ONLINE":
+            self.notes_migrate()  # (the one note of the old Note widget into the notes, once)
         if s == "ONLINE" and self.opened and self.view in ("home", "settings", "chat"):  # Core back: what it couldn't say before, asked
             {"home": self._load_home, "settings": self._load_hooks, "chat": self._load_chat}[self.view]()  # again (Chat: Core replays at
         elif s == "ONLINE":  # most 500 events after a gap; the thread stays when nothing is newer, _got_messages. 2026-10-27)
@@ -2523,20 +2710,34 @@ class Notch(QWidget):
                 sid = d["stream_id"]
                 if self._live_model.get(sid, d.get("model")) != d.get("model"):  # another model took the reply over (the first refused,
                     self._live[sid] = ""                                          # called a tool or stalled): its words alone, 2026-10-27
+                    self._live_think.pop(sid, None)
                 self._live_model[sid] = d.get("model")
                 self._live[sid] = self._live.get(sid, "") + (d.get("delta") or "")
                 if self.opened and self.view == "chat" and not self._live_t.isActive():
                     self._live_t.start()
             return
+        if k == "MESSAGE_THINKING":  # a thinking model's thinking, as it comes (shown in Chat above its words, until the stored reply)
+            if d.get("stream_id") and not d.get("chatroom"):
+                self._live_think[d["stream_id"]] = (self._live_think.get(d["stream_id"], "") + (d.get("delta") or ""))[-THINK_TAIL * 4:]
+                if self.opened and self.view == "chat" and not self._live_t.isActive():
+                    self._live_t.start()
+            return
+        if k == "WORKER_LIVE":  # one of Monday's own tasks: its agent's words and thinking (State keeps them); drawn only on its own view
+            if self.opened and self.view == "agent" and self.ag_task == ev.get("task_id"):
+                self._show_agent()
+            return
         self._notify(ev)
         self._finish_card(k, d)
-        if k in ("TASK_COMPLETED", "TASK_FAILED", "TASK_CANCELLED") and d.get("task"):
+        if k in ("TASK_COMPLETED", "TASK_FAILED", "TASK_CANCELLED", "TASK_INTERRUPTED") and d.get("task"):
             self.last_task = I.last_task(d["task"]) or self.last_task  # (the AI tile's "Last: …", as it ended)
         if k == "MESSAGE_CREATED" and d.get("message"):
             m = d["message"]
             self._live.pop((m.get("meta") or {}).get("stream_id"), None)  # (the stored reply takes the place of its words so far)
+            self._live_think.pop((m.get("meta") or {}).get("stream_id"), None)  # (and its thinking: never stored)
             self._live_model.pop((m.get("meta") or {}).get("stream_id"), None)
             self._merge([m])  # (refresh() below draws it, when Chat shows)
+        if k == "MCP_CHANGED" and self.opened and self.view == "settings":
+            self._load_mcp()
         if k == "PERMISSION_REQUIRED":  # Monday's own approval: Home's card (the 2026-10-26 recording), unless the owner is in the chat
             self._sound("needs")
             self.open("chat" if self.opened and self.view == "chat" else "home")
@@ -2555,13 +2756,26 @@ class Notch(QWidget):
             self._sound("error")
         elif k == "AGENT_WATCH" and self.opened and self.view == "home":
             self._fill_dock()
-        elif k == "AGENT_WATCH" and self.opened and self.view == "agent":
-            self._agent_chat()  # its chat as it goes (CHAT_EVERY_S at most); refresh() below draws the rest
         elif k == "SCREEN_MARKS":  # Monday shows where something is (core/qtoverlay.py Marks), the notch shown or not; a look at the
             self.marks_show(d.get("marks") or [], d.get("avoid"), d.get("front"), d.get("hold"))  # screen sends its words (`avoid`: the
             #   labels stay off them), the window it looked at (`front`) and how long they stay unsaid (`hold`); none: they go ("stop")
         elif k == "UI_NAVIGATE":  # "open your pet", "hide your pet", "go home": asked of Core (Monday.cmd_ui), done here
-            self.navigate(d.get("page"))
+            self.navigate(d.get("page"), d)
+        elif k == "MINUTES":  # the minutes of a meeting (core/minutes.py): the tile's clock and lines, the page's rows
+            if isinstance(d.get("state"), dict):
+                self.minutes = d["state"]
+            if "minutes" in self.grid.tiles:
+                self.grid.tiles["minutes"].fill()
+            if self.opened and self.view == "minutes":
+                self.minutes_view.fill()
+                self._go()
+            self.island_tabs.update()  # (the red light on MOM's tab)
+            self.limit_tabs.update()
+        elif k == "NOTE_CHANGED":  # a note made or changed (the notch's own save, or Monday's: core/notes.py): the view and the tile follow
+            if self.opened and self.view == "note":
+                self.note_view.on_changed(d)
+            else:
+                self.note_view.load(done=self.note_typed)
         waiting = bool(self.state.asks or self.state.perms)
         if (set(self.state.asks) != was_asks or waiting != was_waiting) and self.win.hotkeys is not None:  # Ctrl+Alt+Y / N taken only
             for a in ("allow", "deny"):                                                                  # while something asks
@@ -2583,8 +2797,14 @@ class Notch(QWidget):
             if action == "allow" and a.get("questions"):  # (a question is answered with a pick, not Allow: Home shows its options)
                 return self.open("home")
             self.answer_ask(a, action)
-        elif action == "pets":  # the wardrobe in the island (the 2026-10-26 recording's Ctrl+Alt+G)
-            self.open("wardrobe")
+        elif action == "pets":  # the 2026-11-02 "Mini & Pets" recording: the pet on the desktop, shown and waving (the wardrobe: Settings' Dress…)
+            if not self.p["desk"]:
+                self.set_pref("desk", True)
+            if self.desk is not None:
+                self.desk.show_pet()
+                self.desk.raise_()
+                self.poke()
+                self.desk.update()
         elif action == "window":
             self.open_window("home")
         elif action == "mic":
@@ -2592,8 +2812,18 @@ class Notch(QWidget):
         elif action == "circle":
             self.circle()
 
-    def navigate(self, page):
-        """The pet asked for: the notch shown (kept on) with Monday's window put away; hidden (while the desk pet stays); or home: the window."""
+    def navigate(self, page, d=None):
+        """The pet asked for: the notch shown (kept on) with Monday's window put away; hidden (while the desk pet stays); or home: the window;
+        a note (Monday made or found one, core/executor._notes): the notch open on it."""
+        if page == "note":
+            nid = (d or {}).get("id")
+            if self.opened:
+                self.show_view("note")
+            else:
+                self.open("note")
+            if nid:
+                self.note_view.open_note(nid)
+            return
         if page == "pet":
             if not self.p["visible"]:
                 self.set_pref("visible", True)
@@ -2601,6 +2831,8 @@ class Notch(QWidget):
                 self.win.hide()
         elif page == "pet_hide" and self.p["visible"]:
             self.set_pref("visible", False)  # (kept on when the desk pet is off: one of the two always shows)
+        elif page == "minutes" and (d or {}).get("upload"):  # "upload a meeting recording": the MOM page with its file chooser open
+            self.minutes_upload()
         elif page in getattr(self.win, "screens", {}):  # home, or one of the window's pages ("open your Statistics page")
             self.open_window(page)
 
@@ -2856,6 +3088,20 @@ class Notch(QWidget):
         self.hooks_asking = True
         self.bridge.get("/api/agents/hooks", self._got_hooks)
 
+    def _load_mcp(self):
+        self.bridge.get("/api/mcp", self._got_mcp)
+
+    def _got_mcp(self, d, err):
+        """The settings' "Connectors: …" line from Core's hub: how many are connected, and how many need the owner (a sign-in, a token, a fix)."""
+        s = None if err else (d or {}).get("summary")
+        if not s:
+            self.mcp_dot.set("off")
+            return self.mcp_words.setText("Connectors: N/A")
+        need = len(s.get("attention") or [])
+        self.mcp_dot.set("bad" if need else "ok" if s.get("connected") else "off")
+        self.mcp_words.setText(f"Connectors: {need} need{'s' if need == 1 else ''} you" if need else
+                               f"Connectors: {s.get('connected', 0)} of {s.get('enabled', 0)} connected" if s.get("enabled") else "Connectors: none on")
+
     def _got_hooks(self, d, err):
         self.hooks_asking = False
         self.hooks = None if err or (d or {}).get("error") else d
@@ -2971,9 +3217,13 @@ class Notch(QWidget):
         return {"title": t, "dot": dot, "line": line, "sub": sub, "outcome": outcome}
 
     def ai_tap(self):
-        """The AI tile tapped: the session on it, its view (its real edits, Steps, Story; the owner, 2026-10-20); else Monday's chat."""
-        if self.card_session:
+        """The AI tile tapped (the owner, 2026-11-03: "when we click on the AI… we'll get the whole view"): the session on it, its view (what
+        it says, thinks and has to do, its real edits, Steps, Story); else Monday's own task at work, the same view of its agent; else Monday's
+        chat, where a reply's words and thinking come as they are written."""
+        if self.state.live():  # (what the tile says it shows: ai_face. Not card_session: a layout with no AI tile, the island's tab, never fills it)
             return self.show_agent()
+        if self.state.tasks:
+            return self.show_task(next(reversed(self.state.tasks)))
         self.show_view("chat")
 
     def _got_last(self, d, err):
@@ -3069,6 +3319,14 @@ class Notch(QWidget):
         f = self._finished  # the end of what the owner just allowed from this card (decide / answer_ask), as Core reported it
         if f and now - f["at"] < RESULT_S and self._card_seen != f["id"]:
             return {**f, "until": f["at"] + RESULT_S}
+        sh = self.state.sharing  # the owner's screen watched while they share it (core/screenshare.py): its Stop, until they hide the card
+        if sh and self._card_seen != ("share", sh.get("since")):
+            since = time.strftime("%H:%M", time.localtime(sh["since"])) if sh.get("since") else None
+            n = sh.get("moments") or 0
+            return {"kind": "share", "id": ("share", sh.get("since")), "who": "Monday", "verb": "is watching your screen", "dot": K.Dot.COLORS["bad"],
+                    "badge": None, "result": f"{(sh.get('what') or 'your screen').capitalize()}" + (f" since {since}" if since else "")
+                    + f" · {n} change{'s' * (n != 1)} seen", "line": sh.get("last") or "Kept in memory on this PC; a picture goes to a model only "
+                                                                                          "when you ask about it."}
         if self._plan_card_at is not None and self._card_seen != ("plan", self._plan_card_at):  # the plan pill's click, until OK
             rows = I.plan_rows(self.plan)
             p = rows[0] if rows else None
@@ -3157,6 +3415,14 @@ class Notch(QWidget):
             go.clicked.connect(lambda _=False, c=card: self._update_go(c))
             self.ask_buttons.addWidget(later)
             self.ask_buttons.addWidget(go)
+        elif card["kind"] == "share":  # (Hide: the card goes until the next session; the red dot stays while it lasts)
+            hide = Button("Hide", "secondary", height=26, size=12, name="Hide: put this card away while I keep watching")
+            hide.clicked.connect(lambda _=False, c=card: self._card_ok(c))
+            stop = Button("Stop sharing", "light", height=26, size=12, name="Stop sharing: Monday stops watching your screen")
+            stop.clicked.connect(lambda _=False: self.bridge.post("/api/screen/share", {"on": False}, lambda _d, err: (
+                self._said(f"It didn't stop: {err}") if err else None)))
+            self.ask_buttons.addWidget(hide)
+            self.ask_buttons.addWidget(stop)
         elif card["kind"] in ("perm", "ask"):
             for words, decision, kind in (("Deny", "deny", "secondary"), ("Always", "always", "secondary"), ("Allow", "allow", "light")):
                 if decision == "always" and not card.get("always"):
@@ -3193,7 +3459,7 @@ class Notch(QWidget):
         """The end of what the owner allowed from Home's card, as Core reports it (TASK_COMPLETED / FAILED for Monday's task; a session of
         that agent in that folder done after the answer): kept for Home's "finished" card."""
         t = d.get("task") or {}
-        if k in ("TASK_COMPLETED", "TASK_FAILED") and t.get("id") in self._flow:
+        if k in ("TASK_COMPLETED", "TASK_FAILED", "TASK_INTERRUPTED") and t.get("id") in self._flow:  # (interrupted: its error says why)
             self._flow.discard(t["id"])
             ok = k == "TASK_COMPLETED"
             first = next((x.strip() for x in str((t.get("result") if ok else t.get("error")) or t.get("title") or "").split("\n") if x.strip()), "Done.")
@@ -3220,8 +3486,9 @@ class Notch(QWidget):
                          lambda _d, err: self._said(f"Your answer wasn't recorded: {err}" if err else None))
 
     def _question_buttons(self, a):
-        """The question on show's options, two a row (each one's description as its tip), "Other…" (the owner's own words, as Claude
-        Code's prompt offers: 2026-10-20, "I can't see the other option"), Done for a multi-select, and "Answer in Claude Code"."""
+        """The question on show's options: a row each with its description in a small line under its label, as Claude's own question cards
+        show them (the owner, 2026-11-03); none has one, two a row. "Other…" (the owner's own words, as Claude Code's prompt offers:
+        2026-10-20, "I can't see the other option"), Done for a multi-select, and "Answer in Claude Code"."""
         q = a["questions"][self._q_at]
         picks = self._q_picks.get(self._q_at) or []
         self.q_field = None
@@ -3230,7 +3497,7 @@ class Notch(QWidget):
             f.setMaxLength(OTHER_CHARS)
             f.returnPressed.connect(lambda: self._other(a, f.text()))
             self.ask_grid.addWidget(f, 0, 0, 1, 2)
-            send = Button("Send", "light", height=24, size=11.5, name="Send your answer")
+            send = K.UpButton("Send your answer", 24)  # (the composer's ↑: the owner, 2026-10-31, "in all the ui … the upward arrow")
             send.clicked.connect(lambda: self._other(a, f.text()))
             back = Button("Back to the options", "quiet", height=24, size=11.5)
             back.clicked.connect(lambda: self._typing(False))
@@ -3238,18 +3505,19 @@ class Notch(QWidget):
             self.ask_buttons.addWidget(back)
             QTimer.singleShot(0, lambda: self.q_field is f and self.take_keys(f))
             return
+        lines = any(o["description"] for o in q["options"])
         for i, o in enumerate(q["options"]):
             on = o["label"] in picks
-            b = Button(("✓ " if on else "") + o["label"], "light" if on else "secondary", height=24, size=11.5,
-                       name=o["label"] + (f": {o['description']}" if o["description"] else ""))
-            b.setToolTip(o["description"])
+            name = o["label"] + (f": {o['description']}" if o["description"] else "")
+            b = K.OptionRow(o["label"], o["description"], on, name=name) if lines else \
+                Button(o["label"], "light" if on else "secondary", icon_name="check" if on else None, height=24, size=11.5, name=name)
             b.clicked.connect(lambda _=False, lab=o["label"]: self._pick(a, lab))
-            self.ask_grid.addWidget(b, i // 2, i % 2)
+            self.ask_grid.addWidget(b, i, 0, 1, 2) if lines else self.ask_grid.addWidget(b, i // 2, i % 2)
         n = len(q["options"])
         other = Button("Other…", "secondary", height=24, size=11.5, name="Other: type your own answer")
         other.setToolTip("Type your own answer")
         other.clicked.connect(lambda: self._typing(True))
-        self.ask_grid.addWidget(other, n // 2, n % 2)
+        self.ask_grid.addWidget(other, n, 0, 1, 2) if lines else self.ask_grid.addWidget(other, n // 2, n % 2)
         if q["multi"]:
             done = Button("Done", "light", height=24, size=11.5, name="Done: send these picks")
             done.setEnabled(bool(picks))
@@ -3304,8 +3572,23 @@ class Notch(QWidget):
         """Home's agent view on one of the owner's sessions (a pal in the dock, Home's Details): that one, else the one Home shows."""
         if key:
             self.state.pick = key
-        self.story = None
+        self.story, self.ag_task = None, None
         self.show_view("agent")
+
+    def show_task(self, tid):
+        """The agent view on one of Monday's own tasks: its agent's words and thinking as they come, its to-do, its Stop."""
+        self.story, self.ag_task = None, tid
+        return self.refresh() if self.opened and self.view == "agent" else self.show_view("agent")
+
+    def _agent_shown(self):
+        """(state, what the agent view shows now): the task of Monday's it was opened on, else the owner's session (State.watched), or None."""
+        w = self.state.mine(self.ag_task, self.agent_name) if self.ag_task else None
+        return (w["state"], w) if w else self.state.watched()
+
+    def agent_name(self, key):
+        """An agent's name as the owner reads it: Monday's own words for it (no "Hermes" in the UI: 2026-10-20), else as Core lists it (a custom engine)."""
+        from .native import AGENT_NAMES
+        return AGENT_NAMES.get(key) or (self.tools or {}).get(key, {}).get("name") or str(key).replace("_", " ").title()
 
     def _agent_back(self):
         """Its ←: from Story or Steps back to what it's doing now; else back to Home's cards."""
@@ -3316,7 +3599,12 @@ class Notch(QWidget):
     def _agent_act(self, act):
         w = self.state.agent or {}
         if act == "next":
+            self.ag_task = None
             self.next_agent()
+        elif act == "mine" and self.state.tasks:
+            self.show_task(next(reversed(self.state.tasks)))
+        elif act == "stop" and w.get("task"):
+            self.bridge.post(f"/api/tasks/{w['task']}/stop", None, lambda _d, err: self._said(f"It didn't stop: {err}" if err else None))
         elif act == "story":
             self.story_show()
         elif act == "steps":
@@ -3328,16 +3616,18 @@ class Notch(QWidget):
         """The agent view from State: the session shown (the owner's pick, else the first live one) with its words, its code card and
         bars, its buttons and its chat; its Story or Steps in their place while one shows. Rebuilt only when what it shows changed.
         -> False when there is no session to show (it finished over a minute ago), or one of the owner's agents asks: Home answers that."""
-        got = self.state.watched()
+        got = self._agent_shown()
         if not got or self.state.asks:
             return False
         self.state.agent = w = got[1]
-        st, title, detail = self.state._session_words(got)
+        mine = bool(w.get("task"))
+        st, title, detail = (w["state"], w["title"], "\n".join(w["lines"])) if mine else self.state._session_words(got)
         if self.story and self.story.get("key") != w.get("key"):  # another session shown now (Next agent, a pal): its own view
             self.story = None
         mode, now = (self.story or {}).get("live"), time.monotonic()
         r = self.state.agent_result if self.state.agent_result and now - self.state.agent_result[3] < self.state.agent_result[4] else None
-        turns = (self.agent_talk[1] if self.agent_talk[0] == w.get("key") else [])[-AGENT_TURNS:]
+        turns = (w["turns"] if mine else self.agent_talk[1] if self.agent_talk[0] == w.get("key") else [])[-AGENT_TURNS:]
+        thinks = self.agent_thinks if self.agent_talk[0] == w.get("key") else "?"
         view, chips = None, []
         if mode == "steps":
             view, lines, chips = steps_view(w, self.story.get("view"))
@@ -3346,15 +3636,19 @@ class Notch(QWidget):
             words = "\n".join(self.story.get("lines") or [])
         else:
             words = said_elsewhere(_plain(detail), turns)
-        acts = [] if mode else agent_actions(w, self.state.live())
+        acts = [] if mode else agent_actions(w, self.state.live(), 0 if mine else len(self.state.tasks))
         pl = self._place_of(w)
         note = f"{r[1] or STATES[r[0]][1]}: {r[2]}" if r else ""
+        todo, no_think = plan_view(w), think_words(w, turns, thinks)
         sig = (w.get("key"), st, title, words, note, mode, view, tuple(chips), bool((self.story or {}).get("text")), str(w.get("diff")),
-               str(w.get("meters")), tuple(a[:2] for a in acts), str(turns) if not mode else "", (pl or {}).get("hwnd"))
+               str(w.get("meters")), tuple(a[:2] for a in acts), str(turns) if not mode else "", (pl or {}).get("hwnd"), str(todo), no_think)
         if sig == self._agent_drawn:
             return True
         self._agent_drawn = sig
-        self.ag_dot.set("wait" if st == "working" else "ok")
+        self.ag_dot.set("bad" if w.get("failed") else "wait" if st == "working" else "ok")
+        self.ag_plan.set_plan(*todo, no_think)
+        self.ag_plan.setVisible(not mode)
+        self.say_box.setVisible(not mine)
         self.ag_title.set(title)
         self.ag_back.setAccessibleName("Back to what it's doing now" if mode else "Back to Home")
         self.ag_back.setToolTip(self.ag_back.accessibleName())
@@ -3364,7 +3658,7 @@ class Notch(QWidget):
         self.ag_line.setText(words)
         self.ag_line.setVisible(bool(words))
         self.code.set_card(None if mode else code_card(w.get("diff")), (w.get("where") or {}).get("cwd"))  # (its last edit, done too)
-        self.meters.set_rows([] if mode else meter_rows(w.get("meters")))
+        self.meters.set_rows([] if mode else [m for m in meter_rows(w.get("meters")) if m[0] != "plan" or not plan_view(w)[1]])  # (the to-do under it says the plan's step)
         self.ag_goto.setVisible(bool(pl))
         if pl:
             self.ag_goto.setText(f"Go to {pl.get('name')}")
@@ -3392,60 +3686,98 @@ class Notch(QWidget):
         for act, words_, name in acts:
             add(Button(words_, "secondary", height=24, name=name), lambda _=False, a=act: self._agent_act(a))
         self.ag_buttons.addStretch(1)
-        self._fill_agent_thread([] if mode else turns)
+        self._fill_agent_thread([] if mode else turns, w.get("key"))
         if self.opened and self.view == "agent":
             self._go()
         return True
 
-    def _fill_agent_thread(self, turns):
-        """The agent's chat, its last turns (Core's, from its log): the owner's words on the right in a bubble (faint while they wait for
-        its next step: Write to), the agent's on the left in plain words, a long turn at work as its newest words."""
-        while self.ag_thread.count():
-            it = self.ag_thread.takeAt(0)
-            if it.widget():
-                it.widget().hide()
-                it.widget().deleteLater()
+    def _fill_agent_thread(self, turns, key=None):
+        """The agent's chat, its last turns (Core's, from its log; a task of Monday's as they come): the owner's words on the right in a
+        bubble (faint while they wait for its next step: Write to), the agent's on the left in plain words, a long turn at work as its
+        newest words, its thinking dim under a small heading. The same turns with newer words keep their labels (words as they come
+        never rebuild it), and it follows the newest words unless the owner scrolled up to read."""
+        rows = []
         for t in turns:
-            mine, waiting, copied = t.get("who") == "you", bool(t.get("waiting")), bool(t.get("copied"))
-            text = _head(str(t.get("text") or ""), 300) if mine else _tail(_plain(t.get("text")), AGENT_TAIL)
+            mine, thinks, waiting, copied = t.get("who") == "you", t.get("who") == "thinking", bool(t.get("waiting")), bool(t.get("copied"))
+            if t.get("who") == "steps":  # (a run of steps: its head, then a line a step: the newest forty)
+                head, _, lines = str(t.get("text") or "").partition("\n")
+                rows.append(("steps", False, head + "\n" + "\n".join(lines.splitlines()[-40:])))
+                continue
+            text = _head(str(t.get("text") or ""), 300) if mine else _tail(_plain(t.get("text")), THINK_TAIL if thinks else AGENT_TAIL)
             how = ("\n(waking it with them)" if t.get("how") == "wake" else "\n(queued in Codex: read when it next runs)" if t.get("how") == "queue"
                    else "\n(waiting for its next step)") if waiting else "\n(copied: paste it in its chat)" if copied else ""
-            lb = label(text + how, 12, 400, TEXT_3 if how else TEXT if mine else TEXT_2, wrap=True, select=True)
-            if mine:
-                lb.setStyleSheet(f"color: {TEXT_3 if how else TEXT}; background: #1D1E23; border-radius: 10px; padding: 5px 9px;")
-                holder = QWidget()
-                row = QHBoxLayout(holder)
-                row.setContentsMargins(0, 0, 0, 0)
-                row.addStretch(1)
-                row.addWidget(lb, 4)
-                lb = holder
-            self.ag_thread.addWidget(lb)
-            lb.show()  # (now: the view measures itself right after)
-        bar = self.ag_scroll.verticalScrollBar()  # the chat from its newest turn; a Story or Steps from its top
-        QTimer.singleShot(0, lambda: bar.setValue(bar.maximum() if turns else 0))
+            if text.strip():  # (a long path or link wraps too, within the notch)
+                rows.append(("you" if mine else "thinking" if thinks else "agent", bool(how), breakable(text) + how))
+        bar = self.ag_scroll.verticalScrollBar()
+        follow = key != self._ag_for or not self._ag_rows or bar.value() >= bar.maximum() - AGENT_FOLLOW_PX
+        self._ag_for = key
+        if [r[:2] for r in rows] == self._ag_rows:
+            for lb, r in zip(self._ag_labels, rows):
+                if lb.text() != r[2]:
+                    lb.setText(r[2])
+        else:
+            self._ag_rows, self._ag_labels = [r[:2] for r in rows], []
+            while self.ag_thread.count():
+                it = self.ag_thread.takeAt(0)
+                if it.widget():
+                    it.widget().hide()
+                    it.widget().deleteLater()
+            for who, faint, text in rows:
+                row, lb = (Fold(who, text, self._ag_open),) * 2 if who in ("steps", "thinking") else self._agent_turn(who, faint, text)
+                self._ag_labels.append(lb)
+                self.ag_thread.addWidget(row)
+                row.show()  # (now: the view measures itself right after)
+        if follow or not rows:  # the chat from its newest turn; a Story or Steps from its top
+            QTimer.singleShot(0, lambda: bar.setValue(bar.maximum() if rows else 0))
+
+    @staticmethod
+    def _agent_turn(who, faint, text):
+        """One turn of the agent view's chat -> (its widget, the label holding its words)."""
+        lb = label(text, 11.5 if who == "thinking" else 12, 400, TEXT if who == "you" and not faint else TEXT_3 if faint or who == "thinking" else TEXT_2,
+                   wrap=True, select=True)
+        lb.setTextFormat(Qt.TextFormat.PlainText)  # (an agent's words are never markup, whatever they look like)
+        holder = QWidget()
+        row = (QHBoxLayout if who == "you" else QVBoxLayout)(holder)
+        row.setContentsMargins(0, 0, 0, 0)
+        if who == "you":
+            lb.setStyleSheet(f"color: {TEXT_3 if faint else TEXT}; background: #1D1E23; border-radius: 10px; padding: 5px 9px;")
+            row.addStretch(1)
+            row.addWidget(lb, 4)
+        elif who == "thinking":  # (dim, under its small heading, a thin rule at its side)
+            holder.setObjectName("thinking")
+            holder.setStyleSheet(f"#thinking {{ border-left: 2px solid {EDGE}; }}")
+            row.setContentsMargins(8, 0, 0, 0)
+            row.setSpacing(1)
+            row.addWidget(label("Thinking", 10.5, 600, TEXT_3))
+            row.addWidget(lb)
+        else:
+            row.addWidget(lb)
+        return holder, lb
 
     def _agent_chat(self, force=False):
         """The chat of the session shown (GET /api/agents/chat: the owner's words and the agent's own from its log, then the owner's words
         still waiting for it), read at most every CHAT_EVERY_S while the view shows; force: now (it opened, Write to)."""
-        got = self.state.watched()
+        got = self._agent_shown()
         w = got[1] if got else None
-        if not w or not w.get("key"):
+        if not w or not w.get("key") or w.get("task"):  # (Monday's own task: its words come by WORKER_LIVE)
             return
         key, turns, at = self.agent_talk
         if not force and key == w["key"] and time.monotonic() - at < CHAT_EVERY_S:
             return
         self.agent_talk = (w["key"], turns if key == w["key"] else [], time.monotonic())
+        self.agent_thinks = self.agent_thinks if key == w["key"] else "?"
         self.bridge.get("/api/agents/chat?key=" + urllib.parse.quote(w["key"], safe=""),
                         lambda d, err, k=w["key"]: self._got_agent_chat(k, d, err))
 
     def _got_agent_chat(self, key, d, err):
         if err or self.agent_talk[0] != key:  # (a chat Core can't read shows none: never an old one as if new)
             if err and self.agent_talk[0] == key:
-                self.agent_talk = (key, [], self.agent_talk[2])
+                self.agent_talk, self.agent_thinks = (key, [], self.agent_talk[2]), "?"
             return self.refresh() if self.opened and self.view == "agent" else None
         turns = [t for t in (d or {}).get("turns") or [] if isinstance(t, dict)]
-        if turns != self.agent_talk[1]:
-            self.agent_talk = (key, turns, self.agent_talk[2])
+        thinks = (d or {}).get("thinking", "?")  # ("?": a Core on older code hasn't said: nothing said about it)
+        if turns != self.agent_talk[1] or thinks != self.agent_thinks:
+            self.agent_talk, self.agent_thinks = (key, turns, self.agent_talk[2]), thinks
             if self.opened and self.view == "agent":
                 self.refresh()
 
@@ -3550,8 +3882,8 @@ class Notch(QWidget):
         return self.rewinder
 
     # -- Chat: Monday's conversation, its state, the prompt --------------------------------------------------------------------------------
-    def _load_chat(self):
-        self.bridge.get(f"/api/messages?limit={CHAT_PAGE}", self._got_messages)
+    def _load_chat(self):  # (the current chat only: that day's, Monday.day_chat; the window keeps every chat)
+        self.bridge.get(f"/api/messages?limit={CHAT_PAGE}&current=1", self._got_messages)
         self.bridge.get("/api/models", self._got_models)
         self.bridge.get("/api/voice", self._got_voice_pick)
 
@@ -3604,16 +3936,21 @@ class Notch(QWidget):
         self._fill_thread()
 
     def _near_top(self, v):
-        """Scrolled up to the oldest words loaded: the page before them (the owner, 2026-10-23: the whole conversation, not its last turns)."""
+        """Remember whether the owner is following new words, and load the prior page at the top (2026-10-23: the whole conversation)."""
+        bar = self.thread_scroll.verticalScrollBar()
+        self._follow_thread = v >= bar.maximum() - 8
         if v <= OLDER_AT_PX and self._older and not self._loading_older and self._messages and self.opened and self.view == "chat":
             self._loading_older = True
-            self.bridge.get(f"/api/messages?before={self._messages[0]['id']}&limit={CHAT_PAGE}", self._got_older)
+            self.bridge.get(f"/api/messages?before={self._messages[0]['id']}&limit={CHAT_PAGE}&current=1", self._got_older)
 
     def _merge(self, msgs):
         """Core's messages into the thread: once each by id (a page read again or an event replayed after a reconnect adds nothing),
         oldest first; never a room's conversation or the preflight's tests."""
         mine = {m["id"]: m for m in self._messages}
         for m in msgs:
+            if (m.get("meta") or {}).get("chat_start") and (m.get("id") or 0) > max(mine, default=0):  # a new chat began (the day's first
+                mine, self._older = {}, False  # message, or New chat): the notch shows only it from here (2026-11-01)
+                continue
             if m.get("id") is not None and not (m.get("meta") or {}).get("chatroom") and m.get("source") != "preflight":
                 mine[m["id"]] = m
         self._messages = sorted(mine.values(), key=lambda m: m["id"])
@@ -3667,10 +4004,11 @@ class Notch(QWidget):
         # bar's state, which a running task outranks and whose ASKED_S ends before a cold local model answers, 2026-10-27)
         if asked and (not turns or turns[-1]["who"] != "you"):
             tail.append({"who": "you", "text": self.state.asked_text[0], "key": "asked"})
+        tail += [{"who": "thinking", "text": _tail(_plain(w), THINK_TAIL), "key": ("think", sid)} for sid, w in self._live_think.items() if w.strip()]
         live = [{"who": "Monday", "text": w, "key": ("live", sid)} for sid, w in self._live.items() if w.strip()]
         tail += live
-        if asked and not live:
-            tail.append({"who": "Monday", "text": "…", "key": "waiting"})
+        if asked and not live:  # (what Monday's Chrome reads for it meanwhile, when it researches: WEB_READING)
+            tail.append({"who": "Monday", "text": f"{self.state.reading_line()}…" if self.state.reading_line() else "…", "key": "waiting"})
         if not turns and not tail:
             turns = [{"who": "hint", "text": "Ask Monday anything: it answers here and in the window's chat.", "key": "hint"}]
         return turns, tail
@@ -3682,6 +4020,8 @@ class Notch(QWidget):
         if t["who"] == "hint":
             lb = label(t["text"], 12, 400, TEXT_3, wrap=True)
             return lb, lb
+        if t["who"] == "thinking":
+            return self._agent_turn("thinking", False, breakable(t["text"]))
         mine = t["who"] == "you"
         words = t["text"][:TURN_CHARS] if mine else _head(_plain(t["text"]), TURN_CHARS)
         shown = _head(words, LONG_SHOWN) if fold and len(words) > LONG_TURN else words
@@ -3718,7 +4058,7 @@ class Notch(QWidget):
         kept = {}
         for b in have:
             t = keys.get(b[0])
-            if t is not None and (t["text"] == b[1] or t["who"] == "Monday"):
+            if t is not None and (t["text"] == b[1] or t["who"] in ("Monday", "thinking")):
                 kept[b[0]] = b
             else:
                 lay.removeWidget(b[2])
@@ -3757,7 +4097,7 @@ class Notch(QWidget):
         self._tail, kept_tail = self._redraw(self.tail.layout(), self._tail, tail)
         self.tail.setVisible(bool(self._tail))  # (hidden, it takes no room and no spacing)
         drawn = self._bubbles + self._tail
-        older = first is not None and self._bubbles[0][0] != first and first in kept  # turns put above the ones on show: the page before them
+        older = first is not None and bool(self._bubbles) and self._bubbles[0][0] != first and first in kept  # turns put above the ones on show: the page before them
         mine = any(t["who"] == "you" and t["key"] not in kept and t["key"] not in kept_tail for t in (hist + tail)[-2:])  # the owner's own
         self._follow_thread = (at_end or mine or not before) and not older  # new words: the newest in sight
         if older:
@@ -3817,7 +4157,7 @@ class Notch(QWidget):
         """One of the island's Chat chips: Monday asked about the owner's latest copy (the clipboard's newest that wasn't private), through
         the chat as if typed; nothing copied yet: said, nothing sent."""
         ask = dict((k, a) for k, _w, a in L.CHIPS).get(key)
-        text = (self.clips[0]["text"] if self.clips else "").strip()
+        text = next((str(c.get("text") or "").strip() for c in self.clips if c.get("kind", "text") in ("text", "html", "link")), "")
         if not ask or not text:
             return self.said_island("Copy some text first: these work on your latest copy.")
         self.prompt.setPlainText(f"{ask}\n\n{text[:4000]}")
@@ -3920,31 +4260,46 @@ class Notch(QWidget):
             self.island["layout"] = [dict(it) for it in self.grid.layout_]
         self.win.keep(ISLAND_KEY, dict(self.island))
 
-    _note_live = None  # the note as it is being written (its tile shows it at once; it is kept NOTE_SAVE_MS after the last key)
-
     def note_now(self):
-        """The note's words now: as they are being written, else as kept."""
-        return self._note_live if self._note_live is not None else (self.island.get("note") or "")
+        """The Note tile's words: the note being written as it is written, else the newest note (core/qtnotes.NotesView.words_now)."""
+        return self.note_view.words_now()
 
-    def note_typed(self, text):
-        self._note_live = text
+    def note_typed(self, _text=None):
         if "note" in self.grid.tiles:
             self.grid.tiles["note"].fill()
 
-    def keep_note(self, text):
-        self._note_live = None
-        if (self.island.get("note") or "") != text:
-            self.island["note"] = text
+    def notes_tall_changed(self, tall):
+        """The editor's ⤢ switch, kept with the island's choices."""
+        self.island["notes_tall"] = bool(tall)
+        self.win.keep(ISLAND_KEY, dict(self.island))
+
+    def notes_migrate(self):
+        """The Note widget's one note (data/desktop.json "island.note", until 2026-11-03) becomes the first of the notes, once Core answers:
+        POST /api/notes, then the old words are cleared from the file (a check's window keeps nothing to disk)."""
+        text = (self.island.get("note") or "").strip()
+        if not text or getattr(self, "_migrating", False):
+            return  # (a check's window keeps nothing to disk: win.keep is a no-op there, so its stub is the only thing written to)
+        self._migrating = True
+
+        def done(data, err):
+            self._migrating = False
+            if err or not isinstance(data, dict) or not data.get("id"):
+                return  # (kept in the file; tried again when Core answers next)
+            self.island.pop("note", None)
             self.win.keep(ISLAND_KEY, dict(self.island))
-        if "note" in self.grid.tiles:
-            self.grid.tiles["note"].fill()
+            self.note_view.load(done=self.note_typed)
+        self.bridge.post("/api/notes", {"title": "Quick note", "body": text}, done)
 
     def _note_keys(self):
-        """The Note opened to write in: the keyboard comes to it, the caret after the last word (the notch never takes the keyboard by
-        itself, so typing went to the app in front: the owner's note of 2026-10-25 never arrived); leaving it gives the keyboard back."""
+        """The Note view opened: the keyboard comes to it (the editor, its caret after the last word; the search field over the list), since
+        the notch never takes the keyboard by itself (typing went to the app in front: the owner's note of 2026-10-25 never arrived);
+        leaving it gives the keyboard back."""
         if self.opened and self.view == "note":
-            self.take_keys(self.note_view.box)
-            self.note_view.box.moveCursor(QTextCursor.MoveOperation.End)
+            if self.note_view.mode == "edit":
+                self.take_keys(self.note_view.editor)
+                self.note_view.editor.moveCursor(QTextCursor.MoveOperation.End)
+            else:
+                self.take_keys(self.note_view.search)
 
     def said_island(self, words):
         """Something the island couldn't do, said where the owner looks (the state's line: the closed bar and Chat say it too)."""
@@ -3953,7 +4308,9 @@ class Notch(QWidget):
 
     def _island_tick(self):
         """Once a second while open: the clock, the focus timer and the music's progress move on (only the tiles that show them)."""
-        if self.view == "home" and self.mode == "limits":
+        if self.view == "agent":
+            self._agent_chat()  # (its words as its log gets them: a thinking or text block alone sends no AGENT_WATCH)
+        elif self.view == "home" and self.mode == "limits":
             self.limits_view.fill()  # (the readings' ages and the resets' "in 1 hr 20 min" move on)
         elif self.view == "home" and not self.grid.editing:
             self.grid.tick()
@@ -4033,6 +4390,70 @@ class Notch(QWidget):
             self.grid.tiles["focus"].fill()
         self.refresh()
 
+    # focus mode (island.block_state / blocking; the owner, 2026-11-18): its switch on the Focus page, the apps it blocks grayed over
+    def focus_block(self, on):
+        """The Focus page's switch, or a gray's Stop focus mode. On with no app chosen yet: the apps are asked for first."""
+        b = I.block_state(self.island.get("block"))
+        if on and not b["apps"]:
+            return self.focus_block_choose(turn_on=True)
+        self._block_keep({**b, "on": bool(on)})
+
+    def focus_block_choose(self, turn_on=False):
+        from . import computer
+        b = I.block_state(self.island.get("block"))
+        open_now = [a for a in (I.app_of(w.process, w.title) for w in computer.windows()) if a]
+        d = L.AppPicker(b["apps"], open_now)
+        if d.exec() != QDialog.DialogCode.Accepted:
+            return self.focus_view.fill()  # (its switch back as it was)
+        apps = d.apps()
+        self._block_keep({"on": (b["on"] or turn_on) and bool(apps), "apps": apps})
+
+    def _block_keep(self, b):
+        self.island["block"] = I.block_state(b)
+        self.win.keep(ISLAND_KEY, dict(self.island))
+        self.focus_view.fill()
+        self._block_arm()
+
+    def _block_arm(self):
+        if I.block_state(self.island.get("block"))["on"] and sys.platform == "win32":
+            if not self._block_t.isActive():
+                self._block_t.start()
+                self._block_tick()
+        else:
+            self._block_t.stop()
+            self._unshield()
+
+    def _unshield(self, keep=()):
+        for h in [h for h in self.shields if h not in keep]:
+            s = self.shields.pop(h)
+            s.hide()
+            s.deleteLater()
+
+    def _block_tick(self):
+        """Every window of a blocked app on screen now grayed over, just above it; the grays of windows gone, minimized or let go of, away."""
+        from . import computer
+        b = self.island.get("block")
+        try:
+            if computer.locked():
+                return
+            u, _ = L._win32()
+            mine = {int(s.winId()) for s in self.shields.values()}
+            seen = set()
+            for w in computer.windows():  # (the top of the order first: each gray goes just over its window)
+                app = None if w.hwnd in mine else I.blocking(b, w.process, w.title)
+                if not app or u.IsIconic(w.hwnd):
+                    continue
+                s = self.shields.get(w.hwnd)
+                if s is None:
+                    s = self.shields[w.hwnd] = L.FocusShield(self)
+                s.cover(w.hwnd, app["name"])
+                seen.add(w.hwnd)
+            self._unshield(keep=seen)
+        except Exception as e:  # (a window gone between the look and the move: the next tick sees it as it is)
+            if repr(e) != getattr(self, "_block_err", None):  # (said once, not every tick)
+                self._block_err = repr(e)
+                print(time.strftime("%H:%M:%S"), f"focus mode: {e!r}"[:200], flush=True)
+
     # the music (Windows' media sessions, read and controlled here: the owner's own click, like a media key)
     def _watch_media(self):
         on = (self.opened and ((self.view == "home" and "music" in self.grid.tiles) or (self.view == "settings" and self.menu.pick == "music"))
@@ -4055,13 +4476,25 @@ class Notch(QWidget):
     # the clipboard (the owner, 2026-10-26: "all the things that ever copied until shutdown"): watched from the start, every copy kept
     # beside Monday's state with the PC's boot time (island.clips_load); a copy a password manager marks private is never read
     def _clips_load(self):
-        """The copies since the PC started, and their file rewritten so a past boot's are gone from it at once. The desktop app's own
-        window only: a check's notch never reads or writes the owner's file."""
+        """The copies since the PC started (and the pinned ones from before), and their file rewritten so a past boot's are gone from it at
+        once, their pictures with them (clips.prune). The desktop app's own window only: a check's notch never reads or writes the owner's
+        file, nor its pictures."""
         if not self.win.persist:
             return []
         clips = I.clips_load(self._clips_file(), boot_time())
         I.clips_save(self._clips_file(), boot_time(), clips)
+        C.prune(clips, self.clips_dir())
         return clips
+
+    def clips_dir(self):
+        """Where a copy's picture and thumbnail live: data/clips for the desktop app's own window; a folder of its own for a check's."""
+        if self.win.persist:
+            return C.CLIPS_DIR
+        if getattr(self, "_clips_tmp", None) is None:
+            import tempfile
+            self._clips_tmp = tempfile.TemporaryDirectory(prefix="monday-clips-", ignore_cleanup_errors=True)
+        from pathlib import Path
+        return Path(self._clips_tmp.name)
 
     def _clips_keep(self):
         if self.win.persist:
@@ -4072,54 +4505,274 @@ class Notch(QWidget):
         from . import desktop
         return desktop.STATE.with_name("clips.json")
 
+    # the minutes of a meeting (core/minutes.py, docs/adr/0030): the tile and the page over GET /api/minutes, Start / Stop as POSTs
+    def _minutes_load(self):
+        def got(d, err):
+            if isinstance(d, dict):
+                self.minutes = d
+                self.state.meeting = d if d.get("on") else None  # (a window started during a meeting)
+                self.island_tabs.update()
+                self.limit_tabs.update()
+                if "minutes" in self.grid.tiles:
+                    self.grid.tiles["minutes"].fill()
+                if self.opened and self.view == "minutes":
+                    self.minutes_view.fill()
+                    self._go()
+        self.bridge.get("/api/minutes", got)
+
+    def minutes_toggle(self):
+        """The tile's or the page's button: start taking the minutes, or stop (the note then gets the minutes written under its lines)."""
+        from .minutes import CALL_WAIT_S
+        if self._minutes_busy:
+            return
+        on = bool((self.minutes or {}).get("on"))
+        self._minutes_busy = True
+        self.minutes_view.busy("Stopping…" if on else "Starting…")
+        body = {} if on else {"sources": self.minutes_view.pick.value}
+
+        def done(d, err):
+            self._minutes_busy = False
+            self.minutes_view.err = str(err)[:200] if err else ""
+            self.minutes_view.btn.setEnabled(True)
+            self.minutes_view.fill()
+            if self.opened and self.view == "minutes":
+                self._go()
+            self._minutes_load()
+        # (a start waits for the engine's first word: 13 s measured cold, 2026-11-05; a stop answers at once, the writing goes on behind it)
+        self.bridge.post(f"/api/minutes/{'stop' if on else 'start'}", body, done, timeout=CALL_WAIT_S)
+
+    def minutes_pause(self):
+        """Pause closes the devices; Resume opens them again."""
+        paused = bool((self.minutes or {}).get("paused"))
+
+        def done(d, err):
+            self.minutes_view.err = str(err)[:200] if err else ""
+            if isinstance(d, dict):
+                self.minutes = d
+            self.minutes_view.fill()
+        self.bridge.post(f"/api/minutes/{'resume' if paused else 'pause'}", {}, done)
+
+    def minutes_open(self):
+        """The whole MOM, its transcript and its action items: Monday's window (a notch is no place to read an hour of it)."""
+        self.open_window("minutes")
+
+    def minutes_waiting(self, what):
+        """A MOM Monday closed on: record more of it, or write it up from what it holds. Only ever on this press."""
+        w = getattr(self.minutes_view, "waiting", None)
+        if not w:
+            return
+
+        def done(_d, err):
+            self.minutes_view.err = str(err)[:200] if err else ""
+            self.minutes_view.fill()
+            self._minutes_load()
+        if what == "resume":
+            self.bridge.post("/api/minutes/start", {"resume": w["id"]}, done, timeout=100)
+        else:
+            self.bridge.post(f"/api/meetings/{w['id']}/finish", {}, done, timeout=100)
+
+    def minutes_past(self):
+        """Past MOMs: the window's page lists them; the notes they went into stay in Notes."""
+        self.minutes_open()
+
+    def minutes_upload(self):
+        """Upload meeting (docs/adr/0036): the window's MOM page and its file chooser. The recording is read where it is; nothing is recorded."""
+        self.open_window("minutes")
+        page = getattr(self.win, "screens", {}).get("minutes")
+        if page is not None:
+            QTimer.singleShot(UPLOAD_CHOOSE_MS, page.choose_upload)
+
     def _watch_clip(self, on):
         if on == self._clip_on:
             return
         self._clip_on = on
         cb = QGuiApplication.clipboard()
         if on:
-            cb.dataChanged.connect(self._on_clip)
+            cb.dataChanged.connect(self._clip_changed)
         else:
             try:
-                cb.dataChanged.disconnect(self._on_clip)
+                cb.dataChanged.disconnect(self._clip_changed)
             except (RuntimeError, TypeError):
                 pass
 
-    def _on_clip(self, mime=None):
-        """A copy anywhere on this PC: kept until the PC shuts down unless it is private (island.clip_private) or not words."""
+    def _clip_changed(self):
+        """Windows' clipboard changed: read it CLIP_SETTLE_MS later (never the same instant: the copying app or Windows' history service may
+        still hold it, and Qt then reads nothing)."""
+        QTimer.singleShot(CLIP_SETTLE_MS, lambda: self._on_clip(None, 0))
+
+    @staticmethod
+    def _clip_log(what, names):
+        """One line in desktop.log per change: what was kept, or why not, and the formats' names (never a copy's content)."""
+        short = [n.split("value=")[-1].strip('"') for n in names[:6]]
+        print(f"{time.strftime('%H:%M:%S')} clipboard: {what} · {len(names)} formats: {', '.join(short)}{'…' if len(names) > 6 else ''}", flush=True)
+
+    def _on_clip(self, mime=None, tries=0):
+        """A copy anywhere on this PC (Qt's clipboard signal: Windows' own clipboard listener, no polling): kept until the PC shuts down
+        unless it is private (island.clip_private) or a secret (clips.looks_secret). A picture is kept as its own PNG bytes (never
+        recompressed), files as their paths with the first one's thumbnail from the shell, formatted words with their plain words. Given
+        no mime (the signal's way), the clipboard is read here; empty, it is read again CLIP_RETRIES times, CLIP_SETTLE_MS apart."""
         if self._copying_back:
             return
-        mime = mime if mime is not None else QGuiApplication.clipboard().mimeData()
+        given = mime is not None
+        mime = mime if given else QGuiApplication.clipboard().mimeData()
         if mime is None:
             return
-        formats = {f: (bytes(mime.data(f)) if I.HISTORY_FLAG.lower() in f.lower() else None) for f in mime.formats()}
-        if I.clip_private(formats) or not mime.hasText():
+        names = list(mime.formats())
+        if not names and not given:
+            if tries < CLIP_RETRIES:
+                QTimer.singleShot(CLIP_SETTLE_MS, lambda: self._on_clip(None, tries + 1))
+            else:
+                self._clip_log("read nothing (Qt couldn't obtain it)", names)
             return
-        self.clips = I.clip_add(self.clips, mime.text())
+        formats = {f: (bytes(mime.data(f)) if I.HISTORY_FLAG.lower() in f.lower() else None) for f in names}
+        if I.clip_private(formats):
+            self._clip_log("private, not kept", names)
+            return
+        entry = self._clip_entry(mime, names)
+        self._clip_log(f"kept as {entry['kind']}" if entry else "skipped (no words, a secret, or an empty copy)", names)
+        if entry is None:
+            return
+        self.clips = I.clip_add(self.clips, entry)
         self._clips_keep()
         if "clipboard" in self.grid.tiles:
             self.grid.tiles["clipboard"].fill()
         if self.opened and self.view == "clip":
             self.clip_view.load()
+            self._go()
+
+    def _clip_entry(self, mime, formats):
+        """What the copy is (core/clips.py): a picture (the source's own PNG when it gave one, else the bitmap as a lossless PNG), files
+        (Explorer's Copy), formatted words, a link, words. The same content as a copy already kept: that entry (moved up, no new file)."""
+        from PySide6.QtCore import QBuffer, QIODevice
+        from PySide6.QtGui import QImageReader
+        png_format = next((f for f in formats if f == "PNG" or f.endswith('value="PNG"')), None)
+        if mime.hasImage() or png_format:
+            png = bytes(mime.data(png_format)) if png_format else b""
+            if not png[:8] == b"\x89PNG\r\n\x1a\n":
+                img = mime.imageData()
+                img = img if isinstance(img, QImage) else QImage(img) if img is not None else QImage()
+                if img.isNull():
+                    return None
+                buf = QBuffer()
+                buf.open(QIODevice.OpenModeFlag.WriteOnly)
+                img.save(buf, "PNG")
+                png, size = bytes(buf.data()), img.size()
+            else:
+                buf = QBuffer()
+                buf.setData(png)
+                buf.open(QIODevice.OpenModeFlag.ReadOnly)
+                size = QImageReader(buf).size()
+            same = I.clip_find(self.clips, C.content_hash("image", data=png[:1 << 20] + len(png).to_bytes(8, "little")))
+            return same or C.image_entry(png, size.width(), size.height(), self.clips_dir())
+        if mime.hasUrls():
+            paths = [u.toLocalFile() for u in mime.urls() if u.isLocalFile()]
+            if paths:
+                return I.clip_find(self.clips, C.content_hash("files", paths=paths)) or C.files_entry(paths, self.clips_dir())
+        text = mime.text() if mime.hasText() else ""
+        html = mime.html() if mime.hasHtml() else ""
+        if not text.strip() and html.strip():
+            from PySide6.QtGui import QTextDocumentFragment
+            text = QTextDocumentFragment.fromHtml(html).toPlainText()
+        return C.text_entry(text, html)
 
     _copying_back = False
 
-    def copy_back(self, text):
-        """A copy clicked in the Clipboard view: on the clipboard again (moved to the top of the list), said for a moment."""
+    def _copy_mime(self, md):
+        QGuiApplication.clipboard().setMimeData(md)
+
+    def _mime_of(self, e):
+        """A kept copy as what goes on the clipboard again: a picture as a bitmap and its own PNG, files as Explorer's file list (a paste in
+        Explorer copies the files; a video goes as the file it is), formatted words with their plain words, words."""
+        from PySide6.QtCore import QByteArray, QMimeData, QUrl
+        md = QMimeData()
+        k = e.get("kind", "text")
+        if k == "image":
+            png = (self.clips_dir() / e["image"]).read_bytes()
+            md.setImageData(QImage.fromData(png))
+            md.setData("PNG", QByteArray(png))
+        elif k == "files":
+            md.setUrls([QUrl.fromLocalFile(f["path"]) for f in e.get("files") or []])
+        elif k == "html":
+            md.setHtml(e.get("html") or "")
+            md.setText(e.get("text") or "")
+        else:
+            md.setText(e.get("text") or "")
+        return md
+
+    def copy_back(self, e):
+        """A copy clicked in the Clipboard view: on the clipboard again as what it was (moved to the top of the list), said for a moment."""
+        e = I.clip_entry(e) if isinstance(e, str) else e
         self._copying_back = True
         try:
-            self._copy(text)
-        finally:
-            self._copying_back = False
-        self.clips = I.clip_add(self.clips, text)
+            self._copy_mime(self._mime_of(e))
+        except OSError as err:  # (its picture file is gone)
+            self.clip_view.said.setText(f"Couldn't: {err.strerror or err}")
+            return
+        finally:  # (the clipboard's change signal comes a moment later, and the read CLIP_SETTLE_MS after that: the flag outlives both)
+            QTimer.singleShot(CLIP_SETTLE_MS * 2, lambda: setattr(self, "_copying_back", False))
+        self.clips = I.clip_add(self.clips, e)
         self._clips_keep()
         self.clip_view.load()
         self.clip_view.said.setText("Copied")
         QTimer.singleShot(1800, lambda: self.clip_view.said.setText(""))
 
-    def clips_forget(self):
-        self.clips = []
+    _paste_keys = staticmethod(C.paste_keys)
+
+    def _paste_target(self):
+        """The window a paste goes to: the one in front (the notch never takes the keyboard by itself), or, while the notch holds the keys,
+        the window it took them from; None when there is none (the notch opened from the desktop)."""
+        fg = C.foreground_window()
+        try:
+            mine = fg == int(self.winId())
+        except (RuntimeError, TypeError):
+            mine = False
+        return self.prev_fg if (not fg or mine) else fg
+
+    def clip_click(self, e):
+        """A copy clicked: pasted into the app in front, as Windows' own clipboard history does (the owner, 2026-11-04: "when I'm clicking
+        on the copied item, I'm not able to paste it"); with no app in front, copied back only."""
+        if self._paste_target():
+            return self.paste_back(e)
+        self.copy_back(e)
+
+    def paste_back(self, e):
+        """Paste: the copy on the clipboard again, the notch closed, Ctrl+V to the window that was in front (_paste_target)."""
+        target = self._paste_target()
+        self.copy_back(e)
+        self.close_notch()
+        QTimer.singleShot(150, lambda: self._paste_keys(target))
+
+    def clip_pin(self, e, on):
+        self.clips = I.clip_pin(self.clips, e["id"], on)
         self._clips_keep()
+        self.clip_view.load()
+
+    def clip_delete(self, e):
+        self.clips = I.clip_remove(self.clips, e["id"])
+        self._clips_keep()
+        C.prune(self.clips, self.clips_dir())
+        self.clip_view.load()
+        if "clipboard" in self.grid.tiles:
+            self.grid.tiles["clipboard"].fill()
+        self._go()
+
+    def clip_open(self, e):
+        """A picture opened in the app Windows uses for PNGs, a file in its own app, a link in the owner's browser."""
+        from PySide6.QtCore import QUrl
+        from PySide6.QtGui import QDesktopServices
+        k = e.get("kind", "text")
+        if k == "image" and e.get("image"):
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.clips_dir() / e["image"])))
+        elif k == "files" and e.get("files"):
+            QDesktopServices.openUrl(QUrl.fromLocalFile(e["files"][0]["path"]))
+        elif k == "link":
+            QDesktopServices.openUrl(QUrl(e.get("text") or ""))
+
+    def clips_forget(self):
+        """Forget them: every copy but the pinned ones, their pictures with them."""
+        self.clips = [c for c in self.clips if c.get("pinned")]
+        self._clips_keep()
+        C.prune(self.clips, self.clips_dir())
         self.clip_view.load()
         if "clipboard" in self.grid.tiles:
             self.grid.tiles["clipboard"].fill()
@@ -4510,6 +5163,7 @@ class Notch(QWidget):
         closed = not self.opened and h <= CLOSED_LINE[1] + 8
         if self.mode == "island" and closed and not self.lined:  # the floating island's pill and its bubbles: their own outlines
             L.paint_island(self, p, w, h)
+            self._paint_share_light(p, w, h)
             return p.end()
         open_k = min(1.0, max(0.0, (h - CLOSED[1]) / 60))
         radius = CORNER[0] + (CORNER[1] - CORNER[0]) * open_k
@@ -4524,7 +5178,27 @@ class Notch(QWidget):
             p.drawPath(path)
         if closed and not (self.mode == "limits" and not self.lined and L.paint_limits(self, p, w, h)):
             self._paint_closed(p, w, h)
+        if closed:
+            self._paint_share_light(p, w, h)
         p.end()
+
+    def _paint_share_light(self, p, w, h):
+        """The owner's screen is watched (core/screenshare.py): a red light at the closed notch's right end, in every look."""
+        if not (self.state.sharing or self.state.meeting):
+            return
+        if self.mode == "island" and self.shown[0] == "meeting":  # (the pill's own dot is the red light, its clock at the right end)
+            return
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(K.Dot.COLORS["bad"]))
+        k = 3 if h <= LINE[1] + 4 else 4
+        p.drawEllipse(QPointF(self.share_light_x(w), h / 2), k, k)
+
+    def share_light_x(self, w):
+        """Where the sharing light sits on the closed notch: its right end; the floating island's pill's own right end (its window is wider:
+        the flared corners, the bubbles)."""
+        if self.mode == "island" and not self.lined:  # (the pill's own width: on the wider one the light sat under the pet, 2026-11-05)
+            return L.EAR + (ISLAND_CLOSED if self.shown[0] in ("idle", "listening", "asleep") else ISLAND_LIVE)[0] - 8
+        return w - 9
 
     def bar_words(self):
         """What the closed bar says while the mouse rests on it (the owner, 2026-10-20 night): the session it watches, by its app's own name
@@ -4560,19 +5234,21 @@ class Notch(QWidget):
             return
         if st not in ("idle", "listening", "asleep"):
             dot = QColor(K.Dot.COLORS.get({"waiting": "wait", "working": "wait", "asked": "wait", "failed": "bad", "offline": "off",
-                                           "alert": "wait"}.get(st, "ok"), GREEN))
+                                           "alert": "wait", "sharing": "bad", "meeting": "bad"}.get(st, "ok"), GREEN))
             p.setPen(QColor(TEXT))
             p.setFont(font(12.5, 600))
             text = p.fontMetrics().elidedText(title, Qt.TextElideMode.ElideRight, int(w - pet.right() - 70))
             p.drawText(QRectF(pet.right() + 10, 0, w - pet.right() - 60, h), Qt.AlignmentFlag.AlignVCenter, text)
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(dot)
-            p.drawEllipse(QPointF(w - 22, h / 2), 4, 4)
+            if st not in ("sharing", "meeting"):  # (these two have their own light at the right end)
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(dot)
+                p.drawEllipse(QPointF(w - 22, h / 2), 4, 4)
             return
         for i, pl in enumerate(self._dock_items()[:DOCK_SHOWN]):  # the dock's pills, two by two (the recording's frame 26, at 4x): real ones only
             cx = w - CLUSTER_RIGHT - (1 - i % 2) * CLUSTER_STEP
             cy = h / 2 + (-8 if i < 2 else 8)
-            (self._logo(pl.get("exe")) or K.pal(self._colour(pl))).draw(p, QRectF(cx - 10.5, cy - 10.5, 21, 21), 1.0, "idle")  # its own logo first
+            (self._logo(pl.get("exe")) or K.app_mark(pl.get("name") or pl.get("app"), color=self._colour(pl))).draw(  # its own logo first
+                p, QRectF(cx - 10.5, cy - 10.5, 21, 21), 1.0, "idle")
 
 
 # -- Rewind… (Dotpals'; the retired notch's RewindDialog, on Qt) -----------------------------------------------------------------------
@@ -4740,11 +5416,15 @@ def no_activate(w, on=True):
 
 
 class DeskPet(QWidget):
-    """The pet on the desktop (2026-10-16, the owner: "I'm only getting the notch, not the pet"): no frame, see-through around the pet,
-    on top, never taking the focus; bottom right of the main screen, standing on the taskbar, until the owner drags it (kept). The
-    notch's own pet in the notch's mood. Above it its name with ⤢ (Monday's window) and × (put it away); a click on the pet pokes it
-    (three quick ones: dizzy, and it says so). Frames at 10 a second at rest, 30 while it moves."""
-    NAME_H, BUBBLE_H, GAP = 26, 34, 6
+    """The pet on the desktop (2026-10-16, the owner: "I'm only getting the notch, not the pet"; its layout the owner's "Mini & Pets"
+    recording of 2026-11-02): no frame, see-through around it (a click on a see-through pixel reaches what is under it: a layered
+    window's hit test), on top, never taking the focus; bottom right of the main screen until the owner drags it (kept by its
+    bottom-right corner, so another size stands in the same place). The notch's own pet in the notch's mood. Under it the recording's
+    bar: Chat (the notch's chat, the keys taken), Talk (the microphone) and ⌃ (a menu: Monday's window, Mini & Pets, Hide the pet).
+    To its left the recording's card: what Monday is on, from State alone (a task's title and its step, an approval waiting, the last
+    result while the notch shows it) and, with the mouse on the pet, its name and state. A click on the pet pokes it and opens the
+    notch's chat (three quick pokes: dizzy, and it says so). Frames at 10 a second at rest, 30 while it moves or the mouse is on it."""
+    BAR_W, BAR_H, GAP, CARD_W, CARD_H, MARGIN = 116, 36, 8, 262, 50, 12
 
     def __init__(self, notch):
         super().__init__(None, Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.Tool
@@ -4752,9 +5432,11 @@ class DeskPet(QWidget):
         self.n = notch
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+        self.setMouseTracking(True)
         self.setWindowTitle("Your pet on the desktop")
         self.setAccessibleName("Your pet on the desktop")
-        self.press, self.parts, self._placing = None, {}, False
+        self.press, self.parts, self._placing, self.over = None, {}, False, None  # over: the part under the mouse
+        self._key = None  # what the last frame showed (a pixel pet): the next is painted only when it differs
         self._t = QTimer(self)
         self._t.timeout.connect(self._frame)
         self._save_t = QTimer(self)
@@ -4764,16 +5446,33 @@ class DeskPet(QWidget):
         self.sizes()
 
     def sizes(self):
-        """Its square from General's "Size on the desktop" (DESK px at 1.0), and room above it for its name and its bubble."""
+        """Its pet's square from the owner's size (General's, or Mini & Pets' Customize: DESK px at 1.0), the bar under it, the card
+        beside it."""
         from .notch import DESK
         self.P = int(DESK * self.n.p["desk_size"])
-        self.setFixedSize(max(270, self.P), self.BUBBLE_H + self.NAME_H + self.GAP + self.P)
+        col = max(self.P, self.BAR_W)
+        self.setFixedSize(self.CARD_W + 10 + col, max(self.P, self.CARD_H) + self.GAP + self.BAR_H)
+        self.parts = self.rects()
+
+    def rects(self):
+        """Where its parts are: the pet column at the right (the pet over the bar's three thirds), the card to the left, level with the
+        pet's upper half."""
+        w, h, P = self.width(), self.height(), self.P
+        col = max(P, self.BAR_W)
+        cx = w - col / 2
+        bar = QRectF(cx - self.BAR_W / 2, h - self.BAR_H, self.BAR_W, self.BAR_H)
+        pet = QRectF(cx - P / 2, bar.top() - self.GAP - P, P, P)
+        third = self.BAR_W / 3
+        card = QRectF(0, max(0.0, pet.top() + P * 0.3 - self.CARD_H / 2), self.CARD_W, self.CARD_H)
+        return {"pet": pet, "bar": bar, "chat": QRectF(bar.x(), bar.y(), third, bar.height()),
+                "mic": QRectF(bar.x() + third, bar.y(), third, bar.height()), "menu": QRectF(bar.x() + 2 * third, bar.y(), third, bar.height()),
+                "card": card}
 
     def show_pet(self):
         from .notch import DESK_REST_MS
         size = self.size()
         self.sizes()
-        if not self.isVisible() or size != self.size():  # (a new size stands where its feet were)
+        if not self.isVisible() or size != self.size():  # (a new size stands where its corner was)
             self._placing = True
             self.move(self._where())
             self._placing = False
@@ -4787,65 +5486,99 @@ class DeskPet(QWidget):
         self.hide()
 
     def _where(self):
-        """Where the owner left it while that is on a screen, else the bottom right of the main screen, standing on the taskbar."""
+        """Where the owner left it (by its bottom-right corner: another size stands in the same place) while that is on a screen, else
+        the bottom right of the main screen, over the taskbar."""
         pl = self.n.win.store.get(DESK_KEY) or {}
         x, y = pl.get("x"), pl.get("y")
-        if isinstance(x, int) and isinstance(y, int) and any(s.availableGeometry().contains(QPoint(x + 10, y + 10))
-                                                             for s in QGuiApplication.screens()):
-            return QPoint(x, y)
+        if isinstance(x, int) and isinstance(y, int):
+            if isinstance(pl.get("w"), int) and isinstance(pl.get("h"), int):  # kept with its size: the same corner
+                x, y = x + pl["w"] - self.width(), y + pl["h"] - self.height()
+            if any(s.availableGeometry().contains(QPoint(x + self.width() - 10, y + self.height() - 10)) for s in QGuiApplication.screens()):
+                return QPoint(x, y)
         a = QGuiApplication.primaryScreen().availableGeometry()
-        return QPoint(a.right() + 1 - self.width() - 16, a.bottom() + 1 - self.height())
+        return QPoint(a.right() + 1 - self.width() - self.MARGIN, a.bottom() + 1 - self.height() - self.MARGIN)
+
+    def card_words(self):
+        """(title, words) for the recording's card, or None: what State shows now unless Monday is just quiet; with the mouse on the pet
+        at rest, its name and its state. Never made up: State's own line (a task's title and step, an approval, a result)."""
+        st, title, detail = self.n.shown
+        if st not in ("idle", "listening", "asleep"):
+            return title, (detail or "").split("\n")[0]
+        if self.over == "pet":
+            return self.n.art.p.get("name") or "Monday", title
+        return None
 
     def _frame(self):
         from .notch import DESK_REST_MS, EAT_S, REACT_S
         art, now = self.n.art, time.monotonic()
-        moving = now - art.react_at < REACT_S or art.dizzy(now) or now - art.eat_at < EAT_S or \
+        moving = now - art.react_at < REACT_S or art.dizzy(now) or now - art.eat_at < EAT_S or self.over == "pet" or \
             self.n.shown[0] in ("working", "speaking", "hearing")
         want = FRAME_MS if moving and art.motion else DESK_REST_MS
         if self._t.interval() != want:
             self._t.setInterval(want)
-        self.update()
+        key = art.frame_key(now, self.n.mood)  # a pixel pet: repainted only when its frame, its bob, the card or the hover changed
+        key = None if key is None else (key, self.over, self.card_words(), self.n.shown[0])
+        if key is None or key != self._key:
+            self._key = key
+            self.update()
 
     def paintEvent(self, _e):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        art, now, w, h, P = self.n.art, self.n.clock(), self.width(), self.height(), self.P
-        name = art.p.get("name") or "Monday"
-        p.setFont(font(12, 600))
-        tw, iw, ph = p.fontMetrics().horizontalAdvance(name), 22, self.NAME_H
-        pw = 28 + tw + 2 * iw + 6
-        x0, y0 = (w - pw) / 2, self.BUBBLE_H
+        art, now = self.n.art, self.n.clock()
+        self.parts = r = self.rects()
+        words = self.card_words()
+        if words:  # the recording's card: a line in bold, its words under it, the state's dot
+            title, detail = words
+            c = r["card"]
+            p.setPen(QPen(QColor(EDGE), 1))
+            p.setBrush(K.alpha("#121316", 0.96))
+            p.drawRoundedRect(c.adjusted(0.5, 0.5, -0.5, -0.5), 14, 14)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(STATES.get(self.n.shown[0], STATES["idle"])[2]))
+            p.drawEllipse(QPointF(c.x() + 16, c.center().y()), 3.5, 3.5)
+            x0, tw = c.x() + 28, c.width() - 40
+            p.setPen(QColor(TEXT))
+            p.setFont(font(13, 600))
+            fm = p.fontMetrics()
+            p.drawText(QRectF(x0, c.y() + 7, tw, 18), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                       fm.elidedText(title or "", Qt.TextElideMode.ElideRight, int(tw)))
+            p.setPen(QColor(TEXT_2))
+            p.setFont(font(12))
+            fm = p.fontMetrics()
+            p.drawText(QRectF(x0, c.y() + 26, tw, 16), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                       fm.elidedText(detail or "", Qt.TextElideMode.ElideRight, int(tw)))
+        art.draw(p, r["pet"], now, self.n.mood)
+        b = r["bar"]  # the recording's bar: Chat · Talk · ⌃
         p.setPen(QPen(QColor(EDGE), 1))
         p.setBrush(K.alpha("#0e0e11", 0.94))
-        p.drawRoundedRect(QRectF(x0, y0, pw, ph), ph / 2, ph / 2)
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(art.body)
-        p.drawEllipse(QPointF(x0 + 15, y0 + ph / 2), 4, 4)
-        p.setPen(QColor(TEXT))
-        p.drawText(QRectF(x0 + 24, y0, tw + 2, ph), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, name)
-        xo, xc = x0 + pw - 6 - 2 * iw, x0 + pw - 6 - iw
-        K.paint_icon(p, "open", QRectF(xo + 4, y0 + ph / 2 - 7, 14, 14), TEXT_2, 2.0)
-        K.paint_icon(p, "x", QRectF(xc + 4, y0 + ph / 2 - 7, 14, 14), TEXT_2, 2.0)
-        self.parts = {"name": QRectF(x0, y0, xo - x0, ph), "open": QRectF(xo, y0, iw, ph), "close": QRectF(xc, y0, iw, ph),
-                      "pet": QRectF((w - P) / 2, h - P, P, P)}
-        if art.dizzy(now):  # Dotpals' "Whoa, too many pokes at once!"
-            words = "Whoa, too many pokes at once!"
-            p.setFont(font(12))
-            bw, bh = min(w - 2, p.fontMetrics().horizontalAdvance(words) + 20), 26
-            bx = (w - bw) / 2
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QColor("#ffffff"))
-            p.drawRoundedRect(QRectF(bx, 0, bw, bh), 9, 9)
-            tip = QPainterPath()
-            tip.moveTo(w / 2 - 6, bh - 1)
-            tip.lineTo(w / 2 + 6, bh - 1)
-            tip.lineTo(w / 2, bh + 6)
-            tip.closeSubpath()
-            p.drawPath(tip)
-            p.setPen(QColor("#16161a"))
-            p.drawText(QRectF(bx, 0, bw, bh), Qt.AlignmentFlag.AlignCenter, words)
-        art.draw(p, QRectF((w - P) / 2, h - P, P, P), now, self.n.mood)
+        p.drawRoundedRect(b.adjusted(0.5, 0.5, -0.5, -0.5), b.height() / 2, b.height() / 2)
+        for i, (part, icon_name) in enumerate((("chat", "chat"), ("mic", "mic"), ("menu", "up"))):
+            cell = r[part]
+            if self.over == part:
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(K.alpha("#ffffff", 0.08))
+                p.drawRoundedRect(cell.adjusted(3, 4, -3, -4), 8, 8)
+            if i:
+                p.fillRect(QRectF(cell.x(), b.y() + 10, 1, b.height() - 20), QColor(K.DIVIDER))
+            lit = part == "mic" and bool(self.n.win.ear and self.n.win.ear.on)
+            K.paint_icon(p, icon_name, QRectF(cell.center().x() - 8, cell.center().y() - 8, 16, 16), GREEN if lit else TEXT_2, 1.9)
         p.end()
+
+    def _part_at(self, pos):
+        return next((k for k, rc in self.parts.items() if k != "bar" and rc.contains(pos)), None)
+
+    def _hover(self, pos):
+        part = self._part_at(pos) if pos is not None else None
+        if part != self.over:
+            self.over = part
+            self.n.art.hover = part == "pet"
+            self.setCursor(Qt.CursorShape.PointingHandCursor if part else Qt.CursorShape.ArrowCursor)
+            self.update()
+
+    def leaveEvent(self, e):
+        self._hover(None)
+        super().leaveEvent(e)
 
     def mousePressEvent(self, e):
         if e.button() == Qt.MouseButton.LeftButton:
@@ -4856,19 +5589,36 @@ class DeskPet(QWidget):
                 time.monotonic() - self.press_t, (e.globalPosition().toPoint() - self.press).manhattanLength(), QApplication.startDragDistance()):
             self.press = None
             self.windowHandle().startSystemMove()
+            return
+        self._hover(e.position())
 
     def mouseReleaseEvent(self, e):
         if self.press is None or e.button() != Qt.MouseButton.LeftButton:
             return
         self.press = None
-        part = next((k for k, r in self.parts.items() if r.contains(e.position())), None)
-        if part == "close":
-            self.n.set_pref("desk", False)
-        elif part in ("open", "name"):
-            self.n.open_window("home")
+        part = self._part_at(e.position())
+        if part == "chat":
+            self.n.open("chat")
+            self.n.take_keys()
+        elif part == "mic":
+            self.n.win.toggle_mic()
+        elif part == "menu":
+            self.make_menu().exec(QCursor.pos())
+        elif part == "card":
+            self.n.open("home")
         elif part == "pet":
             self.n.poke()
+            self.n.open("chat")
             self.update()
+
+    def make_menu(self):
+        """⌃: Monday's window, Mini & Pets (the gallery, Customize), Hide the pet (General's "Pet on the desktop", off)."""
+        m = QMenu(self)
+        m.addAction("Open Monday").triggered.connect(lambda: self.n.open_window("home"))
+        m.addAction("Mini & Pets…").triggered.connect(lambda: self.n.open_window("pets"))
+        m.addSeparator()
+        m.addAction("Hide the pet").triggered.connect(lambda: self.n.set_pref("desk", False))
+        return m
 
     def moveEvent(self, e):
         if not self._placing and self.isVisible():
@@ -4876,7 +5626,8 @@ class DeskPet(QWidget):
         super().moveEvent(e)
 
     def _moved(self):
-        """A drag ended: inside its screen it stays (put back when past an edge), and it is kept there."""
+        """A drag ended: inside its screen it stays (put back when past an edge), and it is kept there with its size (another size later
+        stands in the same bottom-right corner)."""
         g = self.geometry()
         a = (QGuiApplication.screenAt(g.center()) or QGuiApplication.primaryScreen()).availableGeometry()
         x, y = max(a.left(), min(a.right() + 1 - g.width(), g.x())), max(a.top(), min(a.bottom() + 1 - g.height(), g.y()))
@@ -4884,7 +5635,7 @@ class DeskPet(QWidget):
             self._placing = True
             self.move(x, y)
             self._placing = False
-        self.n.win.keep(DESK_KEY, {"x": x, "y": y})
+        self.n.win.keep(DESK_KEY, {"x": x, "y": y, "w": g.width(), "h": g.height()})
 
 
 # -- checks and pictures ---------------------------------------------------------------------------------------------------------------
@@ -4912,7 +5663,7 @@ def _stub_window(answers=None):
             return None, "Monday Core is unreachable."
     core = Stub(answers or {})
     bridge = Bridge(core)
-    win = Window(bridge, store={"pet": {"kind": "witch", "sounds": False}}, ear=False)
+    win = Window(bridge, store={"pet": {"kind": "witch", "sounds": False}, "chat_visible": False}, ear=False)
     return win, bridge, core
 
 
@@ -4925,6 +5676,117 @@ def _fits(view):
     """Every button showing in a view has the room its words need: none cut on both sides or squeezed (the owner's 2026-10-20 notch read
     "en Visual Studio Co")."""
     return all(b.width() >= b.sizeHint().width() - 1 for b in view.findChildren(Button) if b.isVisible())
+
+
+def _overflows(root):
+    """What spills in a view (2026-10-30, the owner: "some text lines and UI elements overflow their containers"): a showing label whose
+    longest line is wider than the label (cut: neither wrapped nor elided), or a showing widget that reaches past the view's own sides.
+    -> ["what", …]"""
+    from PySide6.QtWidgets import QLabel
+    out, W = [], root.width()
+    for w in root.findChildren(QWidget):
+        if not w.isVisibleTo(root) or w.width() <= 0 or w.height() <= 0:
+            continue
+        x = w.mapTo(root, QPoint(0, 0)).x()
+        name = w.accessibleName() or (w.text()[:40] if isinstance(w, QLabel) else type(w).__name__)
+        if x + w.width() > W + 1 or x < -1:
+            out.append(f"{type(w).__name__} “{name}” reaches past the side ({x}..{x + w.width()} of {W})")
+        rich = isinstance(w, QLabel) and (w.textFormat() == Qt.TextFormat.RichText or w.text().lstrip().startswith("<"))
+        if isinstance(w, QLabel) and w.text() and not w.wordWrap() and not rich:
+            line = max(w.text().split("\n"), key=len)
+            m = w.contentsMargins()
+            need = QFontMetricsF(w.font()).horizontalAdvance(line) + m.left() + m.right()
+            if need > w.width() + 2:
+                out.append(f"label “{line[:40]}” needs {need:.0f} px, has {w.width()}")
+        elif isinstance(w, QLabel) and w.text() and w.wordWrap() and w.heightForWidth(w.width()) > w.height() + 2:  # (squeezed: its last lines cut)
+            out.append(f"label “{w.text()[:40]}” needs {w.heightForWidth(w.width())} px tall, has {w.height()}")
+    return out
+
+
+def _check_overflow(check, n, bridge, core, win):
+    """Long words wherever the notch shows them (2026-10-30, the owner's brief: long URLs, agent, provider and model names, task titles,
+    streamed answers, code, usage): nothing cut or spilling past its card in any look; the whole of a long thing still reachable (a tip, Show
+    all, the window)."""
+    url = "https://example.com/" + "a-very-long-path-segment-without-any-space-" * 6
+    title = "Rewrite the whole checkout flow so the totals, the taxes and the discounts agree everywhere " * 2
+    model = "nemotron-3-super-extended-reasoning-preview-2026-10-30:cloud"
+    n.state.perms.clear()
+    n.state.asks.clear()
+    n.state.result, n.state.agent_result, n._finished, n._card_seen = None, None, None, None
+    for mode in ("classic", "island", "limits"):
+        n.set_mode(mode)
+        n.open("chat")
+        for _ in range(60):
+            n._step()
+        n.on_event({"type": "MESSAGE_CREATED", "data": {"message": {"id": 901, "role": "user", "kind": "text", "text": f"read {url}"}}})
+        n.on_event({"type": "MESSAGE_CREATED", "data": {"message": {"id": 902, "role": "monday", "kind": "text", "text":
+                                                                    f"Here it is: {url}\n\n```python\n{'total = price * quantity + tax; ' * 12}\n```",
+                                                                    "meta": {"model": model}}}})
+        n._fill_thread()
+        for _ in range(12):  # (Qt's chain of layout requests, as a running app's event loop takes it: one pass leaves the scroll area a step behind)
+            QApplication.processEvents()
+            time.sleep(0.005)
+        shots = os.environ.get("MONDAY_OVERFLOW_SHOTS")  # (a folder: each state's picture, to be looked at)
+        if shots:
+            n.grab().save(os.path.join(shots, f"overflow_{mode}_chat.png"))
+        spill = _overflows(n)
+        check(f"{mode}: Chat with a long address, a long line of code and a long model name: nothing spills or is cut", not spill, "; ".join(spill[:4]))
+        n.open("home")
+        n._finished = {"kind": "finished", "id": ("t", mode), "who": "Monday", "verb": "finished", "dot": GREEN, "badge": "done", "at": time.monotonic(),
+                       "result": f"{title} {url}", "line": url, "tint": CARD_TINTS["done"]}
+        n.refresh()
+        for _ in range(30):
+            n._step()
+        QApplication.processEvents()
+        if shots:
+            n.grab().save(os.path.join(shots, f"overflow_{mode}_home.png"))
+        spill = _overflows(n)
+        check(f"{mode}: Home's card with a long result, a long address on its line: nothing spills or is cut", not spill, "; ".join(spill[:4]))
+        n._finished, n._card_seen = None, None
+    # every AI's limits with long words (the limits look's Home), and the island's Home with a long song, session and agents' names
+    now, long_name = time.time(), "Extended reasoning and agentic coding preview window"
+    n.set_mode("limits")
+    n._got_usage([U.card("codex", "ok", [U.window(long_name, 86, resets_at=now + 4800), U.window("This week", 41, resets_at=now + 86400 * 3)],
+                         source="Codex session log in a very deep folder of the owner's", at=now - 120, plan="Enterprise Plus Annual", now=now),
+                  U.card("openrouter", "ok", [U.window(long_name, count=(3, 50))], source="OpenRouter /api/v1/key", at=now, plan="Free", now=now),
+                  U.card("claude_code", "unsupported", note="Its plan use shows only inside Claude Code, in its own status line, " * 2, now=now)])
+    n.open("home")
+    for _ in range(80):
+        n._step()
+    for _ in range(12):
+        QApplication.processEvents()
+        time.sleep(0.005)
+    shots = os.environ.get("MONDAY_OVERFLOW_SHOTS")
+    if shots:
+        n.grab().save(os.path.join(shots, "overflow_limits_cards.png"))
+    spill = _overflows(n)
+    check("limits: every AI's card with long window names, a long plan, a long note: nothing spills or is cut", not spill, "; ".join(spill[:4]))
+    n.media.now = {"app": "Spotify.exe", "name": "Spotify", "status": "playing", "title": "A very long song title (extended live version) " * 2,
+                   "artist": "An orchestra with a very long name and its guests " * 2}
+    n.places = [{"name": "Claude Code in a very long-named workspace", "folder": "monday", "exe": None, "state": ("ok", "working")},
+                {"name": "Antigravity IDE with an extension's long name", "folder": "app", "exe": None, "state": ("ok", "open")}]
+    s = {"key": "long1", "agent": "claude", "state": "working", "title": f"{title} {url}", "name": title, "lines": [url], "where": {"cwd": url}}
+    n.on_event({"type": "AGENT_WATCH", "data": {"sessions": [s]}})
+    for mode in ("classic", "island"):  # (classic: the session's card and the agents' pills; the island: its own row, AI, Music, Focus)
+        n.set_mode(mode)
+        n.open("home")
+        for _ in range(80):
+            n._step()
+        for _ in range(12):
+            QApplication.processEvents()
+            time.sleep(0.005)
+        if shots:
+            n.grab().save(os.path.join(shots, f"overflow_{mode}_home_long.png"))
+        spill = _overflows(n)
+        check(f"{mode}: Home with a long session, long agents' names and a long song: nothing spills or is cut", not spill, "; ".join(spill[:4]))
+    n.media.now, n.places = None, None
+    n.on_event({"type": "AGENT_WATCH", "data": {"sessions": []}})
+    n.usage = None
+    n.set_mode("classic")
+    n.close_notch()
+    for _ in range(80):
+        n._step()
+    win.store.pop(I.UI_KEY, None)
 
 
 def _burst(target, at, dx=0, dy=0, events=40, gap=0.0):
@@ -5278,6 +6140,220 @@ def _check_agent_view(check, n, bridge, core):
     n.places = []
 
 
+def _check_ai_view(check, n, bridge, core):
+    """The AI tile's whole view (the owner, 2026-11-03: "what Claude or ChatGPT or any other AI is doing right now… a text, a to-do list… what
+    are they thinking?"), against the stub Core: a session's words, to-do and thinking from Core only, N/A where Core has none; one of Monday's
+    own tasks the same way (WORKER_LIVE, TASK_PLAN); a chat model's thinking in Chat; the small line under a question's options."""
+    from PySide6.QtTest import QTest
+    app = QApplication.instance()
+    n.state.perms.clear()
+    n.state.asks.clear()
+    n.state.watch, n.state.tasks, n._finished, n._card_seen, n.places = [], {}, None, None, []
+    n.state.result = n.state.agent_result = None
+
+    def tap():
+        n.open("home")
+        bridge.settle()
+        n.refresh()
+        QTest.mouseClick(n.grid.tiles["ai"].title, Qt.MouseButton.LeftButton)
+        bridge.settle()
+        app.processEvents()
+
+    def chat_says(answer):
+        core.answers["/api/agents/chat"] = answer
+        n._agent_chat(force=True)
+        bridge.settle()
+        app.processEvents()
+
+    def todo():
+        return n.ag_plan.head.accessibleName(), [lb.accessibleName() for lb in n.ag_plan.rows if not lb.isHidden()]
+
+    def buttons():
+        return [b.text() for b in n.views.widget(4).findChildren(Button) if not b.isHidden() and b is not n.ag_goto]
+    plan = [{"label": "Read the docs", "status": "completed"}, {"label": "Fix the rounding", "status": "in_progress"},
+            {"label": "Run the tests", "status": "pending"}]
+    s = {"key": "s", "agent": "Claude Code", "state": "working", "title": "Claude Code · shop · 2/3 · Fix the rounding", "done_at": None,
+         "lines": ["You asked: Fix the VAT rounding"], "diff": [], "meters": [], "where": {"cwd": "work/shop"}, "steps": [], "rewind": None, "plan": plan}
+    said = [{"who": "you", "text": "Fix the VAT rounding"}, {"who": "thinking", "text": "The floor drops half a cent."},
+            {"who": "Claude Code", "text": "Looking at **billing.ts**."}]
+    core.answers["/api/agents/chat"] = {"agent": "Claude Code", "thinking": "shown", "turns": said}
+    n.on_event({"type": "AGENT_WATCH", "data": {"sessions": [s]}})
+    tap()
+    check("the AI tile tapped: the whole view of your session: what it says and thinks in order, its to-do under them, the step it is on bright, "
+          "nothing said N/A that Core has", n.view == "agent" and todo() == ("To-do · 1 of 3 done", ["✓ Read the docs", "● Fix the rounding", "○ Run the tests"])
+          and f"color: {TEXT};" in n.ag_plan.rows[1].styleSheet() and [r[0] for r in n._ag_rows] == ["you", "thinking", "agent"]
+          and n._ag_labels[1].text() == "The floor drops half a cent." and n._ag_labels[2].text() == "Looking at billing.ts."
+          and n.ag_plan.no_think.isHidden() and not n.say_box.isHidden() and "Stop" not in buttons(), f"{todo()} {n._ag_rows}")
+    kept = list(n._ag_labels)
+    chat_says({"agent": "Claude Code", "thinking": "shown", "turns": [*said[:2], {"who": "Claude Code", "text": "Looking at billing.ts. Found it."}]})
+    check("…its next words: the same labels, only the words change (never rebuilt for a few words)", all(a is b for a, b in zip(kept, n._ag_labels))
+          and n._ag_labels[2].text().endswith("Found it."), n._ag_labels[2].text())
+    steps_turn = {"who": "steps", "text": "Ran 2 commands, edited billing.ts\nRan npm test\nEdited billing.ts\nRan npm test"}
+    chat_says({"agent": "Claude Code", "thinking": "shown", "turns": [*said, steps_turn]})
+    fold = n._ag_labels[-1]
+    closed = (isinstance(fold, Fold) and fold.head.words == "Ran 2 commands, edited billing.ts" and fold.body.isHidden()
+              and n._ag_labels[1].head.words == "Thinking · The floor drops half a cent." and n._ag_labels[1].body.isHidden())
+    fold.head.click()
+    app.processEvents()
+    opened = not fold.body.isHidden() and fold.body.text().startswith("Ran npm test")
+    chat_says({"agent": "Claude Code", "thinking": "shown", "turns": [*said, {**steps_turn, "text": steps_turn["text"].replace("Ran 2", "Ran 3") + "\nRan git status"}]})
+    still = not n._ag_labels[-1].body.isHidden() and n._ag_labels[-1].head.words.startswith("Ran 3 commands")
+    check("the agent's steps and its thinking as the Claude app shows them: one line each that opens and closes, kept open while more steps come",
+          closed and opened and still, f"{closed} {opened} {still}")
+    calls = len(core.calls)
+    n.agent_talk = (n.agent_talk[0], n.agent_talk[1], 0.0)
+    n._island_tick()
+    bridge.settle()
+    check("…a second's tick asks Core for its chat while the view shows (a thinking or text block alone sends no AGENT_WATCH)",
+          any(c[1].startswith("/api/agents/chat") for c in core.calls[calls:]))
+    long_turn = {"who": "Claude Code", "text": "Reading the invoices and the rates they use. " * 40}
+    earlier = [{"who": "thinking", "text": "Which rate applies to which invoice? " * 30 + "E:\\work\\shop\\" + "invoices\\" * 40},
+               {**long_turn, "text": "Reading the rates first. " * 60 + "https://example.com/" + "rates/" * 60}]
+    chat_says({"agent": "Claude Code", "thinking": "shown", "turns": [*earlier, long_turn]})
+    n._go()
+    bar = n.ag_scroll.verticalScrollBar()
+    for _ in range(80):
+        n._step()
+    app.processEvents()
+    bar.setValue(bar.maximum())
+    tall = n.target_size()[1] - n._chrome_h()
+    fits_tall = bar.maximum() > 0 and tall <= AGENT_MAX and _fits(n.views.widget(4)) and not _overflows(n.views.widget(4))
+    bar.setValue(0)
+    chat_says({"agent": "Claude Code", "thinking": "shown", "turns": [*earlier, {**long_turn, "text": long_turn["text"] + "One more."}]})
+    stayed = bar.value() == 0
+    bar.setValue(bar.maximum())
+    chat_says({"agent": "Claude Code", "thinking": "shown", "turns": [*earlier, {**long_turn, "text": long_turn["text"] + "One more. And another."}]})
+    check("…a long turn: its middle scrolls within AGENT_MAX; scrolled up to read it stays there, at its end it follows the newest words",
+          fits_tall and stayed and bar.value() == bar.maximum(), f"{tall} {stayed} {bar.value()}/{bar.maximum()} {_overflows(n.views.widget(4))}")
+    n.on_event({"type": "AGENT_WATCH", "data": {"sessions": [{**s, "plan": []}]}})
+    chat_says({"agent": "Claude Code", "thinking": "hidden", "turns": said[:1]})
+    check("no to-do, and thinking with no words in its log: each said N/A with why, no rows made up",
+          todo() == ("To-do: N/A · none in its log for this request", []) and n.ag_plan.no_think.accessibleName() == "Thinking: N/A · its log doesn't keep the words",
+          f"{todo()} {n.ag_plan.no_think.accessibleName()}")
+    chat_says({"agent": "Claude Code", "thinking": None, "turns": said[:1]})
+    check("…no thinking in its log at all: N/A too", n.ag_plan.no_think.accessibleName() == "Thinking: N/A · none in its log", n.ag_plan.no_think.accessibleName())
+    n.story_show()
+    bridge.settle()
+    app.processEvents()
+    in_story = n.ag_plan.isHidden()
+    n.story_close()
+    app.processEvents()
+    check("its Story or Steps in the view's place: the to-do steps aside, and comes back", in_story and not n.ag_plan.isHidden())
+    t1 = {"id": "T1", "title": "Tidy the notes", "prompt": "Tidy the notes folder", "agent": "hermes", "status": "RUNNING"}
+    n.on_event({"type": "TASK_STARTED", "task_id": "T1", "data": {"task": t1}})
+    n.refresh()
+    app.processEvents()
+    on_session = "Monday's task" in buttons()
+    next(b for b in n.views.widget(4).findChildren(Button) if b.text() == "Monday's task").click() if on_session else None
+    app.processEvents()
+    went = n.ag_task == "T1" and "Your agents" in buttons()
+    next(b for b in n.views.widget(4).findChildren(Button) if b.text() == "Your agents").click() if went else None
+    app.processEvents()
+    check("your session and Monday's own task at once: each view has the way to the other", on_session and went and n.ag_task is None
+          and n.state.agent["key"] == "s", f"{on_session} {went} {n.ag_task}")
+    n.on_event({"type": "AGENT_WATCH", "data": {"sessions": []}})
+    n.on_event({"type": "TASK_PROGRESS", "task_id": "T1", "data": {"current_action": "Reading notes.txt", "agent": "hermes"}})
+    tap()
+    check("Monday's own task on the tile: the same view of its agent: what was asked, what it is on, its Stop; no Write to; to-do and thinking "
+          "N/A while its agent reported none", n.view == "agent" and n.ag_task == "T1" and n.ag_title.accessibleName() == "Monday's agent · Tidy the notes"
+          and n.ag_line.text() == "You asked: Tidy the notes folder\nReading notes.txt" and n.say_box.isHidden() and buttons() == ["Stop"]
+          and todo() == ("To-do: N/A · Monday's agent hasn't written one", []) and n.ag_plan.no_think.accessibleName() == "Thinking: N/A · Monday's agent hasn't reported any",
+          f"{n.view} {n.ag_task} {n.ag_title.accessibleName()} {n.ag_line.text()!r} {buttons()} {todo()}")
+    n.on_event({"type": "TASK_PLAN", "task_id": "T1", "data": {"plan": [{"index": 1, "total": 2, "label": "Read the notes", "status": "done"},
+                                                                        {"index": 2, "total": 2, "label": "Sort them", "status": "running"}], "agent": "hermes"}})
+    n.on_event({"type": "WORKER_LIVE", "task_id": "T1", "data": {"agent": "hermes", "turns": [{"who": "thinking", "text": "Two notes repeat."},
+                                                                                           {"who": "agent", "text": "Sorting"}]}})
+    app.processEvents()
+    kept = list(n._ag_labels)
+    check("…its to-do (TASK_PLAN) and its words and thinking (WORKER_LIVE) as they come", todo() == ("To-do · 1 of 2 done", ["✓ Read the notes", "● Sort them"])
+          and [r[0] for r in n._ag_rows] == ["thinking", "agent"] and n.ag_plan.no_think.isHidden(), f"{todo()} {n._ag_rows}")
+    n.on_event({"type": "WORKER_LIVE", "task_id": "T1", "data": {"agent": "hermes", "turns": [{"who": "thinking", "text": "Two notes repeat."},
+                                                                                           {"who": "agent", "text": "Sorting them now"}]}})
+    app.processEvents()
+    check("…its next words: the same labels", all(a is b for a, b in zip(kept, n._ag_labels)) and n._ag_labels[1].text() == "Sorting them now", n._ag_labels[1].text())
+    next(b for b in n.views.widget(4).findChildren(Button) if b.text() == "Stop").click()
+    bridge.settle()
+    check("…its Stop: Core's own stop for that task", any(c[:2] == ("POST", "/api/tasks/T1/stop") for c in core.calls))
+    n.on_event({"type": "TASK_COMPLETED", "task_id": "T1", "data": {"task": {**t1, "status": "COMPLETED", "result": "Sorted 2 notes."}}})
+    app.processEvents()
+    check("…it ended: the view stays on it with how it ended, its words still there, no Stop", n.view == "agent" and n.ag_task == "T1"
+          and n._ag_labels[-1].text() == "Sorted 2 notes." and "Stop" not in buttons() and [r[0] for r in n._ag_rows] == ["thinking", "agent", "agent"],
+          f"{n.view} {[lb.text() for lb in n._ag_labels]} {buttons()}")
+    n.on_event({"type": "TASK_STARTED", "task_id": "T2", "data": {"task": {**t1, "id": "T2", "title": "Next"}}})
+    n.on_event({"type": "TASK_FAILED", "task_id": "T2", "data": {"task": {**t1, "id": "T2", "title": "Next", "status": "FAILED", "error": "No such folder."}}})
+    check("…the next task's end: only the last one's words and to-do are kept", "T1" not in n.state.talk and "T1" not in n.state.plans)
+    n.ag_task = None
+    n.show_view("home")
+    bridge.settle()
+    n.state.result = None
+    tap()
+    check("nothing at work: the tile opens Monday's chat, as before", n.view == "chat", n.view)
+    n.on_event({"type": "MESSAGE_THINKING", "data": {"stream_id": "c1", "delta": "Let me count the days.", "model": "qwen3"}})
+    n.on_event({"type": "MESSAGE_DELTA", "data": {"stream_id": "c1", "delta": "Three days.", "model": "qwen3"}})
+    n.on_event({"type": "MESSAGE_THINKING", "data": {"stream_id": "room", "delta": "Room talk.", "model": "qwen3", "chatroom": 3}})
+    n._live_t.stop()
+    n._fill_thread()
+    app.processEvents()
+    words = [lb.text() for lb in n.views.widget(1).findChildren(QLabel) if lb.isVisible()]
+    check("a chat model with thinking on: Chat shows its thinking above its words as they come; a room's isn't this chat's",
+          "Let me count the days." in words and "Three days." in words and words.index("Let me count the days.") < words.index("Three days.") and "Room talk." not in words, str(words)[-200:])
+    n.on_event({"type": "MESSAGE_CREATED", "data": {"message": {"id": 90, "role": "monday", "kind": "text", "text": "Three days.", "meta": {"stream_id": "c1"}}}})
+    n._fill_thread()
+    QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete.value)
+    app.processEvents()
+    words = [lb.text() for lb in n.views.widget(1).findChildren(QLabel) if lb.isVisible()]
+    check("…its stored reply takes the place of both: thinking is never kept", "Let me count the days." not in words and "c1" not in n._live_think)
+    # the small line under a question's options (the owner, 2026-11-03)
+    long_words = "Drop the fraction and keep every total a little lower, simpler to explain, but it owes the tax office a few cents over a year of invoices."
+    qs = [{"question": "Which fix first?", "header": "Fix", "multi": False, "options": [
+        {"label": "Round up", "description": "Half a cent rounds up, as the tax office says."}, {"label": "Truncate", "description": long_words},
+        {"label": "Ask later", "description": ""}]},
+          {"question": "Which files?", "header": "", "multi": True, "options": [{"label": "billing.ts", "description": "The rounding."},
+                                                                                {"label": "rates.ts", "description": ""}]}]
+    n.open("home")
+    bridge.settle()
+    n.on_event({"type": "AGENT_ASK", "data": {"ask": {"id": "q20", "agent": "Claude Code", "what": "ask you 2 questions", "tool": "AskUserQuestion", "questions": qs}}})
+    n._go()
+    for _ in range(80):
+        n._step()
+    app.processEvents()
+    rows = [b for b in n.views.widget(0).findChildren(K.OptionRow) if b.isVisible()]
+    other = next((b for b in n.views.widget(0).findChildren(Button) if b.isVisible() and b.text() == "Other…"), None)
+    inside = other is not None and other.mapTo(n.home_card, QPoint(0, other.height())).y() <= n.home_card.height() - 1
+    check("a question's options as Claude's own cards show them: a row each, its description in a small line under its label, wrapped whole; the card as tall "
+          "as they need, nothing cut", [(b.text(), b.description) for b in rows] == [(o["label"], o["description"]) for o in qs[0]["options"]]
+          and rows[1].height() > rows[0].height() > rows[2].height() and all(b.height() >= b.heightForWidth(b.width()) for b in rows) and all(b.width() > 300 for b in rows)
+          and rows[0].accessibleName() == "Round up: Half a cent rounds up, as the tax office says." and inside and _fits(n.views.widget(0)),
+          f"{[(b.width(), b.height(), b.heightForWidth(b.width())) for b in rows]} {inside} {n.home_card.height()}")
+    img = rows[1].grab().toImage()
+    ratio = img.width() / max(1, rows[1].width())
+    fill = img.pixelColor(int(4 * ratio), int(img.height() / 2))
+    under = range(int((K.OptionRow.PAD_Y + 18) * ratio), int((rows[1].height() - K.OptionRow.PAD_Y) * ratio))
+    ink = sum(img.pixelColor(x, y).lightness() > fill.lightness() + 60 for y in under for x in range(int(12 * ratio), int(rows[1].width() * ratio) - 12, 3))
+    check("…the line is really drawn: grey words under the label", ink > 60, f"{ink} bright pixels under the label")
+    rows[0].click()
+    bridge.settle()
+    app.processEvents()
+    rows2 = [b for b in n.views.widget(0).findChildren(K.OptionRow) if b.isVisible()]
+    n._pick(n.state.asks["q20"], "billing.ts")
+    app.processEvents()
+    picked = next((b for b in n.views.widget(0).findChildren(K.OptionRow) if b.isVisible() and b.text() == "billing.ts"), None)
+    check("…a pick moves on as ever (a multi-select's row lit with its check, its line still under it)", n.agent_verb.text() == "asks you (2 of 2)" and len(rows2) == 2
+          and picked is not None and picked.kind == "light" and picked.icon_name == "check" and picked.description == "The rounding.")
+    n._next_question(n.state.asks["q20"])
+    bridge.settle()
+    check("…its answers go to Core", ("POST", "/api/agents/ask/q20", {"decision": "allow", "answers": {"Which fix first?": "Round up", "Which files?": "billing.ts"}}) in core.calls)
+    n.on_event({"type": "AGENT_ASK_DONE", "data": {"id": "q20"}})
+    n.on_event({"type": "AGENT_ASK", "data": {"ask": {"id": "q21", "agent": "Claude Code", "what": "ask you", "tool": "AskUserQuestion", "questions": [
+        {"question": "Reload now?", "header": "", "multi": False, "options": [{"label": "Yes", "description": ""}, {"label": "No", "description": ""}]}]}}})
+    app.processEvents()
+    check("…options with no description: two a row, as before, no line made up", not [b for b in n.views.widget(0).findChildren(K.OptionRow) if b.isVisible()]
+          and {"Yes", "No", "Other…"} <= {b.text() for b in n.views.widget(0).findChildren(Button) if b.isVisible()})
+    n.on_event({"type": "AGENT_ASK_DONE", "data": {"id": "q21"}})
+    QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete.value)
+    n.state.ended, n.state.result = None, None
+
+
 def _check_cards(check, n, bridge, core):
     """Home's card as the 2026-10-26 recording draws it, against the stub Core: Monday's own approval ("needs permission", the act in its field,
     Deny / Allow with their keys, the "!" badge, the amber light), Ctrl+Alt+Y answering it, the end of what was allowed ("finished", its result,
@@ -5394,6 +6470,25 @@ def _check_cards(check, n, bridge, core):
     n._got_update({"state": "up_to_date", "action": None, "latest": {"version": "0.3.0"}}, None)
     check("up to date: no card", n.home_card_now() is None or n.home_card_now()["kind"] != "update")
     n._card_seen = None
+    # the owner's screen watched while they share it (2026-10-30, core/screenshare.py): a red light on the closed bar whatever it shows,
+    # Home's card with Stop sharing (it posts the stop) and Hide; when it ends, why
+    n.on_event({"type": "SCREEN_SHARE", "data": {"on": True, "what": "your screen", "since": time.time() - 120, "moments": 3,
+                                                 "last": "12:00:01: scrolled down"}})
+    b = shown()
+    check("sharing: Home's card says Monday is watching your screen, since when and what it saw, Hide and Stop sharing, nothing cut",
+          n.home_card_now()["kind"] == "share" and n.agent_verb.text() == "is watching your screen"
+          and n.card_result.accessibleName().startswith("Your screen since ") and n.card_result.accessibleName().endswith("3 changes seen")
+          and [x.text() for x in b] == ["Hide", "Stop sharing"] and _fits(n.views.widget(0)),
+          f"{n.agent_verb.text()} / {n.card_result.accessibleName()} / {[x.text() for x in b]} / fits {_fits(n.views.widget(0))}")
+    n.state.result, n.state.tasks, n.state.agent_result = None, {}, None  # (the checks above left a fresh result line: it would show first)
+    check("…the closed notch's line says it when nothing newer shows", n.state.view()[:2] == ("sharing", "Watching your screen"), str(n.state.view()))
+    next(x for x in b if x.text() == "Stop sharing").click()
+    bridge.settle()
+    check("Stop sharing posts the stop", any(c[:2] == ("POST", "/api/screen/share") for c in core.calls))
+    n.on_event({"type": "SCREEN_SHARE", "data": {"on": False, "why": "you stopped it"}})
+    check("…and when it ends: no card, the line says it stopped and why", n.state.sharing is None and n.home_card_now() is None
+          and n.state.view()[1:] == ("Stopped watching your screen", "you stopped it"), str(n.state.view()))
+    n._card_seen, n.state.result = None, None
 
 
 def _check_screenshot(check, n, bridge):
@@ -5491,7 +6586,7 @@ def _check_new_widgets(check, n, bridge, core):
                              "days": days, "repos": ["o/coucou", "o/old"], "at": t0, "missing": [], "stars_all": 3900, "repo_count": 12})
     app.processEvents()
     check("GitHub widget (Big): the stars across all the owner's repositories, the last 7 days as squares, My PRs, To review, the default "
-          "branch's CI in its words", gt.stars.text() == "★ 3.9k" and "12 repositories" in gt.stars.toolTip()
+          "branch's CI in its words", gt.stars.text() == "3.9k" and "12 repositories" in gt.stars.toolTip()
           and gt.row_btns["prs"][1].text() == "1" and gt.row_btns["review"][1].text() == "2"
           and gt.row_btns["ci"][1].text() == "all green" and gt.row_btns["ci"][0].text() == "CI on coucou" and len(gt.week.days) == 7,
           f"{gt.stars.text()} {[v.text() for _b, v in gt.row_btns.values()]}")
@@ -5570,9 +6665,20 @@ def _check_new_widgets(check, n, bridge, core):
     # the wardrobe (the 2026-10-26 recording's "Dress Mochi up"): Ctrl+Alt+G, the outfits on the owner's own pet, kept with it
     keep_pet = dict(n.p)
     n.set_prefs({**n.p, "kind": "blu", "wear": "none"})
+    n.desk = DeskPet(n)
+    n.desk.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)  # (checked off screen: never on the owner's desktop)
+    was_desk = n.p["desk"]
     n._hotkey("pets")
     app.processEvents()
-    check("Ctrl+Alt+G opens the wardrobe in the island (Settings lit): its 13 outfits, none on yet", n.view == "wardrobe"
+    check("the pets shortcut shows the pet on the desktop and it waves (the 2026-11-02 recording's Alt+Win+P)", n.desk.isVisible()
+          and n.p["desk"] is True and time.monotonic() - n.art.react_at < 1.0)
+    n.set_pref("desk", was_desk)
+    n.desk.hide_pet()
+    n.desk.deleteLater()
+    n.desk = None
+    n.open("wardrobe")
+    app.processEvents()
+    check("Settings' Dress… opens the wardrobe in the island (Settings lit): its 13 outfits, none on yet", n.view == "wardrobe"
           and n.tab_btns["settings"].lit and len(n.outfits) == 13 and n.outfits["none"].on and n.outfit_name.text() == "Nothing",
           f"{n.view} {n.outfit_name.text()}")
     n.outfits["crown"].click()
@@ -5640,11 +6746,11 @@ def _check_island(check, n, bridge, core, win):
           [it["w"] for it in lay] == ["ai", "music", "focus", "tray", "settings"] and placed and g.isVisible()
           and n.height() == TOP_IN + 28 + TAB_GAP + CARD_H["home"] + PAD and n.width() == OPEN_W, f"{n.width()}x{n.height()}")
     check("the AI tile says Monday's last finished task as Core lists it, how it ended, when and where (the recording's \"Last: …  ✓ Done\")",
-          ai.line.accessibleName() == "Last: Fix the checkout total" and ai.outcome.text() == "✓ Done" and ai.sub.accessibleName().endswith("· webshop"),
+          ai.line.accessibleName() == "Last: Fix the checkout total" and ai.outcome.text() == "Done" and ai.sub.accessibleName().endswith("· webshop"),
           f"{ai.line.accessibleName()} / {ai.outcome.text()} / {ai.sub.accessibleName()}")
     n.on_event({"type": "TASK_FAILED", "data": {"task": {"id": "T8", "title": "Book the train", "status": "FAILED", "finished_at": time.time()}}})
     check("…and the next one as it ends (an event, not a guess): failed, said so", ai.line.accessibleName() == "Last: Book the train"
-          and ai.outcome.text() == "✗ Failed", ai.outcome.text())
+          and ai.outcome.text() == "Failed", ai.outcome.text())
     # 2026-10-27: Monday's own tasks, every one a row on the AI tile (island.task_rows): the newest first and bright, a plan's step, what
     # another is on, one waiting for the screen and who has it (Monday.lease's words); the head counts them; all over → the line is back
     for i, (t, act) in enumerate((("Open Spotify and play some jazz", None), ("Find my photos", "mcp__computer__launch_app: Photos"),
@@ -5729,6 +6835,21 @@ def _check_island(check, n, bridge, core, win):
           k == "default" and g.layout_ == I.preset("default") and g.editing, k)
     n.show_view("settings")
     check("…and the menu marks the one in use", n.menu.layout_rows["default"].on and not n.menu.layout_rows["music"].on)
+    # the owner's MCP servers (docs/adr/0016): their state in the notch's settings, in every look; the page itself is the window's
+    core.answers["/api/mcp"] = {"summary": {"servers": 3, "enabled": 2, "connected": 1, "tools": 4, "attention": [{"id": "gh", "state": "auth_required"}]}}
+    n._load_mcp()
+    bridge.settle()
+    check("settings: the Connectors line from Core's hub (one needs a token)", n.mcp_words.text() == "Connectors: 1 needs you" and n.mcp_dot.state == "bad",
+          n.mcp_words.text())
+    opened = []
+    real_open, n.open_window = n.open_window, lambda page: opened.append(page)
+    next(b for b in n.findChildren(Button) if b.accessibleName() == "Your connectors in Monday's window").click()
+    n.open_window = real_open
+    check("settings: Connectors… opens the window's Connectors page", opened == ["mcp"])
+    core.answers["/api/mcp"] = {"summary": {"servers": 2, "enabled": 2, "connected": 2, "tools": 9, "attention": []}}
+    n._load_mcp()
+    bridge.settle()
+    check("settings: all connected", n.mcp_words.text() == "Connectors: 2 of 2 connected" and n.mcp_dot.state == "ok", n.mcp_words.text())
     n.show_view("home")
     g.change(I.preset("small8"))
     g.edit(False)
@@ -5777,6 +6898,10 @@ def _check_island(check, n, bridge, core, win):
     watched = n._clip_on and not n.win.persist and n.clips is not None  # (a check's notch keeps no file of the owner's)
     g.set_layout(mine_)
     n._watch_clip(False)  # (the copies below are handed to it: the owner's own copies stay out of a check)
+    real_on_clip = n._on_clip  # (a read already on the timer before the watch went off read the owner's clipboard into the check, 2026-11-04)
+    n._on_clip = lambda mime=None, tries=0: real_on_clip(mime, tries) if mime is not None else None
+    mimes, pasted = [], []
+    n._copy_mime, n._paste_keys = mimes.append, (lambda hwnd=None: pasted.append(hwnd))  # (never the owner's clipboard or keys from a check)
     m = QMimeData()
     m.setText("npm run build")
     n._on_clip(m)
@@ -5788,44 +6913,177 @@ def _check_island(check, n, bridge, core, win):
     flagged.setText("another-secret")
     flagged.setData('application/x-qt-windows-mime;value="CanIncludeInClipboardHistory"', QByteArray(b"\x00\x00\x00\x00"))
     n._on_clip(flagged)
+    key = QMimeData()
+    key.setText("sk-abcdefghijklmnopqrstuvwxyz0123")
+    n._on_clip(key)
     check("Clipboard: every copy is watched for, its widget on Home or not (the owner, 2026-10-26: \"all the things that ever copied until "
-          "shutdown\"); a copy shows on its tile; a copy a password manager marks private (either of Windows' signs) is never kept",
-          [c["text"] for c in n.clips] == ["npm run build"] and g.tiles["clipboard"].line.accessibleName() == "npm run build" and watched,
-          str([c["text"] for c in n.clips]))
+          "shutdown\"); a copy shows on its tile; a copy a password manager marks private (either of Windows' signs) or one that looks like "
+          "a key is never kept", [c["text"] for c in n.clips] == ["npm run build"] and g.tiles["clipboard"].line.accessibleName() == "npm run build"
+          and watched and n.clips[0]["kind"] == "text", str([c.get("text") for c in n.clips]))
     m2 = QMimeData()
     m2.setText("https://example.com/invoice")
     n._on_clip(m2)
-    QTest.mouseClick(g.tiles["clipboard"], Qt.MouseButton.LeftButton, pos=g.tiles["clipboard"].rect().center())
-    rows = n.clip_view.findChildren(Q.ClipRow)
-    rows[-1].click() if rows else None
-    check("…its view lists them newest first; a click copies one back (to the top)", n.view == "clip" and [r.item["text"] for r in rows]
-          == ["https://example.com/invoice", "npm run build"] and copied == ["npm run build"] and n.clips[0]["text"] == "npm run build")
-    n.clip_view.forget.click()
-    check("…Forget them: none kept", not n.clips and n.clip_view.empty.isVisible())
+    rich = QMimeData()
+    rich.setHtml("<p>Hello <b>bold</b> world</p>")
+    rich.setText("Hello bold world")
+    n._on_clip(rich)
+    from PySide6.QtCore import QBuffer, QIODevice, QUrl
+    pic = QImage(40, 30, QImage.Format.Format_ARGB32)
+    pic.fill(QColor(10, 200, 30, 128))
+    buf = QBuffer()
+    buf.open(QIODevice.OpenModeFlag.WriteOnly)
+    pic.save(buf, "PNG")
+    png = bytes(buf.data())
+    im = QMimeData()
+    im.setImageData(pic)
+    im.setData('application/x-qt-windows-mime;value="PNG"', QByteArray(png))  # (a browser's or a screenshot tool's own PNG beside the bitmap)
+    n._on_clip(im)
+    n._on_clip(im)  # (the same picture again: one entry, moved up)
+    import tempfile as _tf
+    with _tf.TemporaryDirectory() as _d:
+        from pathlib import Path as _P
+        vid = _P(_d) / "holiday.mp4"
+        vid.write_bytes(b"\0" * 2048)
+        fm = QMimeData()
+        fm.setUrls([QUrl.fromLocalFile(str(vid))])
+        fm.setText(f"file:///{vid}")  # (Qt's clipboard says the file's address as text too: still a file copy)
+        n._on_clip(fm)
+        kinds = [c["kind"] for c in n.clips]
+        kept = (n.clips_dir() / n.clips[1]["image"]).read_bytes() if n.clips[1].get("kind") == "image" and n.clips[1].get("image") else b""
+        check("…a picture is kept as its own PNG bytes (never recompressed) with a thumbnail, a file copied in Explorer as the file with its kind "
+              "and size, formatted words with their plain words, a link as a link; the same picture twice is one copy",
+              kinds == ["files", "image", "html", "link", "text"] and kept == png and n.clips[1]["w"] == 40 and n.clips[1]["thumb"]
+              and (n.clips_dir() / n.clips[1]["thumb"]).exists() and n.clips[0]["files"][0]["kind"] == "video" and n.clips[0]["files"][0]["size"] == 2048
+              and n.clips[0]["files"][0]["name"] == "holiday.mp4" and n.clips[2]["html"].startswith("<p>") and n.clips[2]["text"] == "Hello bold world",
+              f"{kinds} {len(kept)} {n.clips[1].get('w')} {n.clips[0].get('files')}")
+        QTest.mouseClick(g.tiles["clipboard"], Qt.MouseButton.LeftButton, pos=g.tiles["clipboard"].rect().center())
+        rows = n.clip_view.findChildren(Q.ClipRow)
+        shown = [r.line1 for r in rows]
+        fg_real, C.foreground_window = C.foreground_window, (lambda: 777)  # the app in front: a stand-in (never the real one from a check)
+        rows[-1].click() if rows else None
+        QTest.qWait(250)
+        check("…its view lists them newest first with what each is (the video's name, the picture's size, the words); a click pastes one into the "
+              "app in front: on the clipboard again (to the top) as what it was, the notch closed, Ctrl+V to that app (2026-11-04)",
+              n.view == "clip" and shown[0] == "holiday.mp4" and shown[1] == "Picture · 40 × 30" and shown[-1] == "npm run build"
+              and mimes and mimes[-1].text() == "npm run build" and n.clips[0]["text"] == "npm run build" and rows[-1].line2 == "Text"
+              and pasted == [777] and not n.opened, f"{shown} {len(mimes)} {pasted} {n.opened}")
+        C.foreground_window, n.prev_fg = (lambda: None), None
+        n.open("clip")
+        rows = n.clip_view.findChildren(Q.ClipRow)
+        rows[0].click() if rows else None
+        QTest.qWait(250)
+        check("…with no app in front (the notch opened from the desktop) a click only copies it back; the notch stays open",
+              pasted == [777] and n.opened and mimes[-1].text() == "npm run build", f"{pasted} {n.opened} {mimes[-1].formats()}")
+        C.foreground_window = fg_real
+        n.copy_back(next(c for c in n.clips if c["kind"] == "image"))
+        n.copy_back(next(c for c in n.clips if c["kind"] == "files"))
+        check("…a picture copied back carries its PNG and its bitmap; files their paths (Explorer pastes the files)",
+              bytes(mimes[-2].data("PNG")) == png and mimes[-2].hasImage() and mimes[-1].hasUrls() and mimes[-1].urls()[0].toLocalFile() == str(vid).replace("\\", "/"),
+              f"{mimes[-2].formats()} {mimes[-1].formats()}")
+        n.clip_view.search.setText("holiday")
+        only = [Q.clip_lines(e)[0] for e in n.clip_view.shown]
+        n.clip_view.search.setText("")
+        n.clip_view._set_kind("image")
+        pics = [e["kind"] for e in n.clip_view.shown]
+        n.clip_view._set_kind("")
+        check("…search and the kind filter narrow the rows", only == ["holiday.mp4"] and pics == ["image"] and n.clip_view.filter_btn.text() == "All", f"{only} {pics}")
+        target = next(c for c in n.clips if c["kind"] == "link")
+        n.clip_pin(target, True)
+        n.paste_back(next(c for c in n.clips if c["kind"] == "html"))
+        check("…Pin marks a copy; Paste puts it on the clipboard again, closes the notch and sends Ctrl+V to the app in front",
+              next(c for c in n.clips if c["kind"] == "link")["pinned"] and mimes[-1].html().startswith("<p>") and not n.opened, f"{len(pasted)}")
+        QTest.qWait(200)
+        check("…(the keys after the notch has closed, to the window that was in front)", len(pasted) == 2, str(pasted))
+        n.open("clip")
+        n.clip_delete(next(c for c in n.clips if c["kind"] == "image"))
+        gone = not any(c["kind"] == "image" for c in n.clips) and not list(n.clips_dir().glob("*.png"))
+        n.clip_view.forget.click()
+        check("…Delete forgets one copy and its picture files; Forget them keeps only the pinned one",
+              gone and [c["kind"] for c in n.clips] == ["link"] and n.clips[0]["pinned"] and not n.clip_view.empty.isVisible(), str([c["kind"] for c in n.clips]))
+        n.clip_pin(n.clips[0], False)
+        n.clip_view.forget.click()
+        check("…Forget them: none kept", not n.clips and n.clip_view.empty.isVisible())
+    del n._copy_mime, n._paste_keys
     # the note (the owner, 2026-10-25: "if I'm writing something then it should be seen there"): opened, it takes the keyboard (the
     # notch takes none by itself: their first note went to the app in front); what is typed shows on its tile at once and is kept
     took = []
     n.take_keys, n.give_keys = (lambda box=None: took.append(box)), (lambda: None)  # (a check never moves the owner's keyboard focus)
+    notes_db, keep_call = {}, core.call  # the stub Core's notes (core/notes.py's shapes), answered by method
+
+    def notes_call(method, path, body=None, timeout=None):
+        if not path.startswith("/api/notes"):
+            return keep_call(method, path, body, timeout)
+        core.calls.append((method, path, body))
+        if path.startswith("/api/notes/"):
+            nid = path.split("/")[3]
+            if method == "PATCH":
+                notes_db[nid].update(body or {})
+                notes_db[nid]["updated_at"] = time.time()
+            elif method == "DELETE":
+                notes_db[nid]["deleted"] = True
+            return (notes_db.get(nid), None) if nid in notes_db else (None, "No such note.")
+        if method == "POST":
+            nid = f"n{len(notes_db) + 1}"
+            notes_db[nid] = {"id": nid, "title": (body or {}).get("title") or "", "body": (body or {}).get("body") or "", "tags": [], "folder": None,
+                             "pinned": False, "archived": False, "updated_at": time.time(), "source": "desktop"}
+            return notes_db[nid], None
+        rows = [{k: v for k, v in r.items() if k != "body"} | {"snippet": N.NT.snippet(N.NT.text_of(r["body"]), r["title"]), "empty": not (r["title"] or r["body"].strip())}
+                for r in sorted(notes_db.values(), key=lambda r: -r["updated_at"]) if not r.get("deleted")]
+        return {"notes": rows, "folders": [], "tags": [], "counts": {"live": len(rows), "archived": 0, "deleted": 0}}, None
+    core.call = notes_call
+    win.store[ISLAND_KEY]["note"] = "Call the bank"  # (the old Note widget's one note: migrated into the notes once Core answers)
+    n.island["note"] = "Call the bank"
+    n.notes_migrate()
+    bridge.settle()
+    QApplication.processEvents()
+    migrated = "n1" in notes_db and notes_db["n1"]["body"] == "Call the bank" and notes_db["n1"]["title"] == "Quick note" and not win.store[ISLAND_KEY].get("note")
     n.show_view("home")
     QTest.mouseClick(g.tiles["note"], Qt.MouseButton.LeftButton, pos=g.tiles["note"].rect().center())
+    bridge.settle()
     QApplication.processEvents()
-    in_note, no_keys_offscreen = n.view == "note", not took
-    n._note_keys()  # (what opening it on the screen does)
-    keys = took == [n.note_view.box]
-    box = n.note_view.box
-    QTest.keyClicks(box, "Call the bank")
-    live = g.tiles["note"].text.text() == "Call the bank" and (win.store[ISLAND_KEY].get("note") or "") != "Call the bank"
-    QTest.qWait(Q.NOTE_SAVE_MS + 200)
-    kept = win.store[ISLAND_KEY].get("note") == "Call the bank"
-    QTest.keyClick(box, Qt.Key.Key_Return)
+    in_note, no_keys_offscreen = n.view == "note" and n.note_view.mode == "list", not took
+    listed = len(n.note_view.rows) == 1 and n.note_view.rows[0]["title"] == "Quick note"
+    n._note_keys()  # (what opening it on the screen does: the search field over the list)
+    keys_list = took == [n.note_view.search]
+    n.note_view.new_btn.click()
+    bridge.settle()
+    QApplication.processEvents()
+    n._note_keys()
+    editing = n.note_view.mode == "edit" and n.note_view.note and n.note_view.note["id"] == "n2" and took[-1] is n.note_view.editor
+    box = n.note_view.editor
+    QTest.keyClicks(n.note_view.title, "Groceries")
+    n.note_view.title.textEdited.emit("Groceries")
     QTest.keyClicks(box, "Buy milk")
+    live = g.tiles["note"].text.text().startswith("Groceries") and "Buy milk" in g.tiles["note"].text.text() and notes_db["n2"]["body"] == ""
+    QTest.qWait(N.NOTE_SAVE_MS + 200)
+    bridge.settle()
+    QApplication.processEvents()
+    kept = notes_db["n2"]["body"] == "Buy milk\n" and notes_db["n2"]["title"] == "Groceries" and n.note_view.kept.text() == "Saved"
+    box.toggle_list(N.QTextListFormat.Style.ListDisc, checklist=True)
+    QTest.keyClick(box, Qt.Key.Key_Return)
+    QTest.keyClicks(box, "Eggs")
     n.show_view("home")  # (leaving it keeps it at once)
+    bridge.settle()
+    QApplication.processEvents()
+    patched = [c for c in core.calls if c[0] == "PATCH" and c[1] == "/api/notes/n2"]
     del n.take_keys, n.give_keys
-    check("Note: its tile opens it with the keyboard (never in an off-screen picture); typed words show on the tile as they are typed, kept "
-          f"{Q.NOTE_SAVE_MS} ms after the last key, and at once on leaving; the tile shows the words themselves, wrapped", in_note
-          and no_keys_offscreen and keys and live and kept and win.store[ISLAND_KEY].get("note") == "Call the bank\nBuy milk"
-          and g.tiles["note"].text.text() == "Call the bank\nBuy milk" and g.tiles["note"].text.isVisible(),
-          f"{in_note} {no_keys_offscreen} {keys} {live} {kept} {win.store[ISLAND_KEY].get('note')!r} {g.tiles['note'].text.text()!r}")
+    check("Notes: the old widget's note becomes the first note (migrated once Core answers); the tile opens the list with the keyboard on its "
+          "search (never in an off-screen picture); New makes a note (its id from Core) and writes in it; words typed show on the tile at once, "
+          f"kept {N.NOTE_SAVE_MS} ms after the last key and at once on leaving, as Markdown, never as a second note",
+          migrated and in_note and no_keys_offscreen and listed and keys_list and editing and live and kept and len(patched) == 2
+          and notes_db["n2"]["body"] == "- [ ] Buy milk\n- [ ] Eggs\n" and len(notes_db) == 2,
+          f"{migrated} {in_note} {no_keys_offscreen} {listed} {keys_list} {editing} {live} {kept} {len(patched)} {notes_db.get('n2', {}).get('body')!r} {len(notes_db)}")
+    n.on_event({"type": "UI_NAVIGATE", "data": {"page": "note", "id": "n1"}})
+    bridge.settle()
+    QApplication.processEvents()
+    check("Monday's note (UI_NAVIGATE note): the notch opens on it", n.opened and n.view == "note" and n.note_view.mode == "edit" and n.note_view.note["id"] == "n1")
+    notes_db["n1"]["body"] = "Call the bank\n\n- [ ] pay rent\n"
+    n.on_event({"type": "NOTE_CHANGED", "data": {"id": "n1", "op": "update", "by": "monday"}})
+    bridge.settle()
+    QApplication.processEvents()
+    check("…and Monday's change to the open note shows at once (NOTE_CHANGED)", "pay rent" in n.note_view.editor.toPlainText())
+    core.call = keep_call
+    n.show_view("home")
     # the music: what Windows' sessions say, nothing else
     g.change(I.preset("music"))
     mt = g.tiles["music"]
@@ -5938,8 +7196,8 @@ def _check_looks(check, n, bridge, core, win):
     a = n.screen_area()
     check("island: hangs from the top edge as the recording's does, wider with something running", n.mode == "island" and n.hanging()
           and int(n.top) == a.top() and n.height() == ISLAND_LIVE[1] and n.width() >= ISLAND_LIVE[0] + 2 * L.EAR, f"{n.geometry()}")
-    check("island: the running task's time on the pill, from Core's own start (nothing invented)", L.elapsed(n).startswith("1:2"),
-          L.elapsed(n))
+    check("island: the running task's time on the pill, from Core's own start (nothing invented)", L.elapsed(n).startswith("1:") and L.elapsed(n) >= "1:20",
+          L.elapsed(n))  # (started 80 s before the checks began: 1:2x on a quick run, later on a loaded PC, 2026-11-03; never 0:00 or invented)
     check("island: the running task, the chat and its messages are the same objects after the switch", n.state.tasks is tasks
           and "T9" in n.state.tasks and n._messages is msgs and n.talk is talk)
     stopped = [c for c in core.calls[calls:] if c[0] == "POST" and any(w in c[1] for w in ("/cancel", "/stop", "/shutdown", "/pause"))]
@@ -5984,6 +7242,18 @@ def _check_looks(check, n, bridge, core, win):
         shown_at[key] = n.view
     check("island: each tab shows its page", shown_at == {"music": "music", "focus": "focus", "drop": "drop", "clip": "clip",
           "note": "note", "chat": "chat", "home": "home"}, str(shown_at))
+    # the ⌃ in every look (the owner, 2026-11-01: "the upward arrow should have in all the UIs in the notch"): shown, clear of the tabs
+    t, last_tab = n.island_tabs, max(r.right() for r in n.island_tabs.rects().values())
+    check("island: the ⌃ that folds the notch is in its row too, at the right, clear of the tabs and of the sound switch",
+          t.fold.isVisible() and t.fold.x() > t.sound.x() >= last_tab and t.fold.geometry().right() <= t.width(),
+          f"tabs end {last_tab:.0f}, sound {t.sound.x()}, ⌃ {t.fold.x()}..{t.fold.geometry().right()} of {t.width()}")
+    t.fold.click()
+    for _ in range(120):
+        n._step()
+    check("island: its ⌃ folds the whole notch to its line, as the classic one does", n.lined and not n.opened, f"lined={n.lined} opened={n.opened}")
+    n.open("home")
+    for _ in range(80):
+        n._step()
     n.media.now, n.media.cover, n.media.ok, n.media.pos = None, None, True, None
     n.show_view("music")
     check("island: Music with nothing playing says so, its controls off (nothing made up)", n.music_view.title.accessibleName() != ""
@@ -5993,7 +7263,263 @@ def _check_looks(check, n, bridge, core, win):
     n.music_view.fill()
     check("island: Music playing: the track, its player, play turns to pause", "Test Track" in n.music_view.accessibleName()
           and n.music_view.app.text() == "Spotify" and n.music_view.play.icon_name == "pause" and n.music_view.play.isEnabled())
+    from PySide6.QtCore import QPoint, QPointF
+    from PySide6.QtGui import QWheelEvent
+    from PySide6.QtTest import QTest
+    mv, asked = n.music_view, []
+    keep_control, n.media.control = n.media.control, lambda op: asked.append(op)  # (never the owner's real player from a check)
+    n.media.now["can"] = {"seek": True, "next": False, "previous": True}
+    mv.fill()
+    check("island: Music: only what the player allows is on (no Next when it says so); the bar and ±10 s on when it says where it is",
+          mv.back.isEnabled() and not mv.fwd.isEnabled() and mv.rew.isEnabled() and mv.ff.isEnabled() and mv.seekable())
+    bar = mv.bar_rect()
+    QTest.mousePress(mv, Qt.MouseButton.LeftButton, pos=QPointF(bar.left() + bar.width() * 0.5, bar.center().y()).toPoint())
+    to = QPointF(bar.left() + bar.width() * 0.75, bar.center().y() - 30).toPoint()
+    QTest.mouseMove(mv, to)
+    held = mv.drag
+    QTest.mouseRelease(mv, Qt.MouseButton.LeftButton, pos=to)
+    check("island: Music: a drag on the bar asks the player for that second (three quarters of 200 s), the bar following the mouse",
+          held is not None and abs(held - 0.75) < 0.02 and len(asked) == 1 and abs(asked[0].get("to", -1) - 150.0) < 3.0 and mv.drag is None, str(asked))
+    n.media.pos = (30.0, 200.0, time.time(), True)
+    mv.ff.click()
+    mv.ff.click()
+    QTest.qWait(SEEK_SEND_WAIT_MS)
+    check("island: Music: two 'ahead 10 s' taps add up to one ask, 20 s on from where it is", len(asked) == 2 and abs(asked[1].get("to", -1) - 50.0) < 2.5, str(asked[1:]))
+    n.media.pos = (30.0, 200.0, time.time(), True)
+    at = QPointF(bar.center().x(), 40)
+    for _ in range(2):  # two notches up over the page: 10 s ahead, one ask
+        QApplication.sendEvent(mv, QWheelEvent(at, mv.mapToGlobal(at), QPoint(), QPoint(0, 120), Qt.MouseButton.NoButton,
+                                               Qt.KeyboardModifier.NoModifier, Qt.ScrollPhase.NoScrollPhase, False))
+    QTest.qWait(SEEK_SEND_WAIT_MS)
+    check("island: Music: the wheel over the page scrubs, a notch 5 s, a burst one ask", len(asked) == 3 and abs(asked[2].get("to", -1) - 40.0) < 2.5, str(asked[2:]))
+    n.media.now["can"]["seek"] = False
+    mv.fill()
+    QApplication.sendEvent(mv, QWheelEvent(at, mv.mapToGlobal(at), QPoint(), QPoint(0, 120), Qt.MouseButton.NoButton,
+                                           Qt.KeyboardModifier.NoModifier, Qt.ScrollPhase.NoScrollPhase, False))
+    QTest.qWait(SEEK_SEND_WAIT_MS)
+    check("island: Music: a player that allows no move within the track: its bar still, the wheel and ±10 s off, nothing asked",
+          not mv.rew.isEnabled() and not mv.ff.isEnabled() and not mv.seekable() and len(asked) == 3)
+    n.media.asked = (120.0, time.time())  # a move asked for 1 s ago; the player's reading is older: the bar keeps the asked place
+    n.media._got({"ok": True, "now": dict(n.media.now), "pos": (30.0, 200.0, time.time() - 5)})
+    kept = n.media.pos[0]
+    n.media._got({"ok": True, "now": dict(n.media.now), "pos": (118.0, 200.0, time.time() + 1)})  # the player said since: its word
+    check("island: Music: a move asked for stays on the bar until the player says where it is since (then the player's word)",
+          kept == 120.0 and n.media.pos[0] == 118.0 and n.media.asked is None, f"{kept} {n.media.pos}")
+    n.media.control = keep_control
     n.media.now, n.media.pos = None, None
+    # the minutes of a meeting (core/minutes.py, 2026-11-03): the tile's words and button, the page's rows, Stop and Start as POSTs
+    core.answers["/api/minutes"] = {"on": True, "state": "recording", "note": "n-mom", "title": "MOM · Tue 3 Nov 2026, 23:10", "seconds": 125, "lines": 2, "reading": False,
+                                    "speakers": False, "shown": [{"t0": 0.4, "text": "Let's start with the budget.", "speaker": "Speaker ?"},
+                                                                 {"t0": 3.0, "text": "We agreed to ship on Friday.", "speaker": "Speaker ?", "confidence": 0.3}],
+                                    "partial": {"mic": {"text": "and Rahul will handle"}}, "sources": {"mic": {"state": "on", "words": "Array", "label": "Microphone"}, "system": {"state": "lost", "words": "gone", "label": "System audio"}},
+                                    "who": [{"id": 1, "name": "Speaker 1"}, {"id": 2, "name": "Priya"}],
+                                    "notes": {"decision": {"count": 3, "shown": [{"text": "Ship on Friday"}]}, "action": {"count": 1, "shown": [{"text": "Do the frontend", "owner": "Rahul", "due": "Friday"}]}}}
+    kept_layout = [dict(it) for it in n.grid.layout_]  # (the island's own layout, put back after: the checks below compare it)
+    n.grid.set_layout([I.item("minutes", "wide", 0, 0), I.item("clock", "small", 2, 0)])
+    n._minutes_load()
+    bridge.settle()
+    mt = n.grid.tiles["minutes"]
+    check("island: the Minutes tile says it is taking them, for how long and how many lines; its button reads Stop",
+          mt.title.accessibleName() == "Recording MOM" and mt.line.accessibleName() == "02:05 · 2 lines" and mt.btn.text() == "Stop",
+          f"{mt.title.accessibleName()!r} {mt.line.accessibleName()!r} {mt.btn.text()!r}")
+    n.open("minutes")
+    for _ in range(40):
+        n._step()
+    rows = [r.accessibleName() for r in n.minutes_view.rows if r.isVisible()]
+    mv = n.minutes_view
+    check("island: the MOM page while recording: the last lines (time, who, the words; a doubted one says so), the words still being said, Stop and Pause, Open for the whole of it",
+          n.view == "minutes" and len(rows) == 2 and rows[0].startswith("00:00 Speaker ?: Let's start") and "(unclear)" in rows[1] and mv.partial.accessibleName().endswith("and Rahul will handle")
+          and mv.btn.text() == "Stop MOM" and mv.past_btn.isHidden() and not mv.pause_btn.isHidden() and not mv.open_btn.isHidden() and mv.pick.isHidden(), str(rows))
+    check("island: each source says its own state; who has spoken; decisions and action items as they are noted, with who and by when",
+          not mv.chips["mic"].isHidden() and mv.chips["mic"].accessibleName() == "Microphone: on" and mv.chips["system"].accessibleName() == "System audio: lost" and "Priya" in mv.meta.accessibleName()
+          and mv.note_cols["decision"][0].text() == "Decisions 3" and mv.note_cols["action"][1][0].accessibleName() == "Rahul: Do the frontend (Friday)", f"{mv.meta.accessibleName()} {mv.note_cols['action'][1][0].accessibleName()}")
+    calls0 = len(core.calls)
+    mv.pause_btn.click()
+    bridge.settle()
+    check("island: Pause posts /api/minutes/pause", any(c[:2] == ("POST", "/api/minutes/pause") for c in core.calls[calls0:]), str(core.calls[calls0:][:2]))
+    n._minutes_load()
+    bridge.settle()
+    core.answers["/api/minutes"] = {**core.answers["/api/minutes"], "paused": True, "state": "paused"}
+    n._minutes_load()
+    bridge.settle()
+    check("island: paused: said, and its button resumes", mv.pause_btn.text() == "Resume" and mv.state.accessibleName() == "MOM paused" and mv.empty.text().startswith("Paused"), mv.empty.text())
+    core.answers["/api/minutes"] = {**core.answers["/api/minutes"], "paused": False, "state": "recording"}
+    n._minutes_load()
+    bridge.settle()
+    calls0 = len(core.calls)
+    n.minutes_view.btn.click()
+    bridge.settle()
+    check("island: the page's Stop posts /api/minutes/stop", any(c[:2] == ("POST", "/api/minutes/stop") for c in core.calls[calls0:]), str(core.calls[calls0:][:3]))
+    core.answers["/api/minutes"] = {"on": False, "note": None, "title": None, "seconds": 0, "lines": 0, "shown": [], "speakers": False, "reading": False}
+    n._minutes_load()
+    bridge.settle()
+    calls1 = len(core.calls)
+    mt.btn.click()
+    bridge.settle()
+    check("island: idle, the tile says 'Not recording' and its Start posts /api/minutes/start",
+          mt.line.accessibleName() == "Not recording" and mt.btn.text() == "Start" and n.minutes_view.btn.text() == "Start MOM"
+          and any(c[:2] == ("POST", "/api/minutes/start") for c in core.calls[calls1:]), f"{mt.line.accessibleName()!r} {core.calls[calls1:][:3]}")
+    # MOM where the owner looks (2026-11-05: "I can't see the MOM anywhere in the Monday"): a tab in every look, however full Home is
+    tabs = n.island_tabs
+    room = []
+    saved_width = tabs.width()
+    for width in (320, 360, 400, 420, 450, 480, 520, 540, 620, 800):
+        tabs.resize(width, tabs.height())
+        for k_, _i, _name in tabs.tabs:  # every selected tab, including its label when the row has room
+            tabs.current = lambda k=k_: k
+            tabs.sync_buttons()
+            room.append(max(r.right() for r in tabs.rects().values()) <= tabs.sound.x())
+    tabs.resize(saved_width, tabs.height())
+    del tabs.current
+    tabs.sync_buttons()
+    check("island: MOM has its own tab in the floating look and the limits look, and a button in the classic row; the row still fits with any tab showing",
+          ("minutes", "mic", "MOM") in L.ISLAND_TABS and ("minutes", "mic", "MOM") in L.LIMITS_TABS and "minutes" in n.tab_btns and all(room), f"{room} {tabs.width()}")
+    n.show_view("home")
+    mom = tabs.buttons["minutes"]
+    check("island: MOM is labeled, visible at rest, and exposed as a keyboard-accessible button",
+          mom.accessibleName() == "MOM: the minutes of a meeting" and mom.focusPolicy() == Qt.FocusPolicy.StrongFocus
+          and tabs.rects()["minutes"].width() > L.TAB_W and mom.geometry().contains(tabs.rects()["minutes"].center().toPoint()))
+    mom.setFocus()
+    QTest.keyClick(mom, Qt.Key.Key_Space)
+    check("island: Space opens MOM from its accessible tab", n.view == "minutes" and n.minutes_view.btn.text() == "Start MOM", n.view)
+    n.show_view("home")
+    chat = tabs.buttons["chat"]
+    running = {"id": "CHAT-KEEP", "title": "Keep running", "status": "RUNNING"}
+    n.state.tasks[running["id"]] = running
+    kept_tasks = n.state.tasks
+    kept_ids = [message.get("id") for message in n._messages]
+    hist, tail = n._thread_turns()
+    kept_turns = [(turn["key"], turn["text"]) for turn in hist + tail]
+    chat_page = n.views.widget(n.view_index["chat"])
+    pet_visible = n.desk.isVisible()
+    thread_bar = n.thread_scroll.verticalScrollBar()
+    thread_bar.setValue(thread_bar.maximum() // 2)
+    QTest.qWait(10)
+    scroll_at = thread_bar.value()
+    check("island: scrolling up stops Chat from following the newest turn", scroll_at < thread_bar.maximum() - 8 and not n._follow_thread,
+          f"{scroll_at}/{thread_bar.maximum()}, follow={n._follow_thread}")
+    calls_at = len(core.calls)
+    chat.click()
+    check("island: Chat becomes Hide Chat when shown, with its eye-off icon and saved visibility", n.view == "chat"
+          and chat.accessibleName() == "Hide Chat" and n.tab_btns["chat"].icon_name == "eye_off" and win.store.get("chat_visible") is True)
+    chat.click()
+    check("island: Hide Chat returns to Home, keeps the notch open, preserves the thread and running task, and sends no stop",
+          n.view == "home" and n.opened and win.store.get("chat_visible") is False and [message.get("id") for message in n._messages] == kept_ids
+          and n.state.tasks is kept_tasks and n.state.tasks.get(running["id"]) is running and thread_bar.value() == scroll_at
+          and not any(c[0] == "POST" and re.search(r"/(?:stop|cancel)(?:/|$)", c[1]) for c in core.calls[calls_at:]))
+    chat.click()
+    bridge.settle()
+    hist, tail = n._thread_turns()
+    check("island: Show Chat restores the same conversation and scroll position", n.view == "chat"
+          and [message.get("id") for message in n._messages] == kept_ids
+          and [(turn["key"], turn["text"]) for turn in hist + tail] == kept_turns
+          and thread_bar.value() == scroll_at and win.store.get("chat_visible") is True
+          and n.views.widget(n.view_index["chat"]) is chat_page and not chat_page.isWindow() and n.desk.isVisible() == pet_visible,
+          f"view={n.view}, before_ids={kept_ids}, after_ids={[m.get('id') for m in n._messages]}, "
+          f"scroll={thread_bar.value()}/{scroll_at}, saved={win.store.get('chat_visible')}")
+    n.set_mode("limits")
+    limit_chat = n.limit_tabs.buttons["chat"]
+    check("limits: Chat is shown with Hide Chat and the eye-off icon", n.view == "chat" and limit_chat.accessibleName() == "Hide Chat"
+          and n.limit_tabs.buttons["chat"].isVisible() and n.limit_tabs.current() == "chat")
+    limit_chat.click()
+    check("limits: Hide Chat keeps the notch open and changes its control to Show Chat",
+          n.view == "home" and n.opened and win.store.get("chat_visible") is False and limit_chat.accessibleName() == "Show Chat")
+    n.set_mode("island")
+    check("island: hidden Chat stays hidden when the notch look changes", n.view == "home" and win.store.get("chat_visible") is False)
+    n.set_mode("limits")
+    limit_chat.click()
+    check("limits: Show Chat reopens the same panel", n.view == "chat" and win.store.get("chat_visible") is True
+          and limit_chat.accessibleName() == "Hide Chat")
+    limit_mom = n.limit_tabs.buttons["minutes"]
+    limit_mom.click()
+    check("limits: MOM is directly clickable", n.view == "minutes" and n.minutes_view.btn.text() == "Start MOM")
+    n.set_mode("island")
+    check("island: the selected page survives switching back from limits", n.view == "minutes" and win.store.get("chat_visible") is False)
+    n.show_view("chat")
+    chat.click()
+    check("island: Hide Chat returns to the selected page after switching modes", n.view == "minutes" and win.store.get("chat_visible") is False)
+    chat.click()
+    check("island: Show Chat works after switching modes", n.view == "chat" and win.store.get("chat_visible") is True)
+    n.state.tasks.pop(running["id"])
+    saved_chat = win.store.get("chat_visible")
+    from . import desktop as D
+    from pathlib import Path as _Path
+    saved_persist, saved_state_path = win.persist, D.STATE
+    win.persist = True
+    try:
+        with tempfile.TemporaryDirectory(prefix="monday-chat-visible-") as d:
+            D.STATE = _Path(d) / "desktop.json"
+            for wanted in (None, True, False):
+                win.keep("chat_visible", wanted)
+                store_before = win.store
+                persisted = D.load_state()
+                win.store = persisted  # the next process reads this freshly decoded desktop.json
+                restarted = Notch(win, show_on_start=False)
+                expected = "home" if wanted is False else "chat"  # new installs and no saved choice start with Chat open
+                check(f"notch restart: chat visibility {wanted} survives a desktop.json write/read",
+                      restarted.view == expected and persisted.get("chat_visible") is wanted)
+                for timer in restarted.findChildren(QTimer):
+                    timer.stop()
+                restarted.deleteLater()
+                QApplication.sendPostedEvents(restarted, QEvent.Type.DeferredDelete)
+                win.store = store_before
+    finally:
+        D.STATE = saved_state_path
+        win.persist = saved_persist
+        win.keep("chat_visible", saved_chat)
+    QTest.mouseClick(tabs, Qt.MouseButton.LeftButton, pos=tabs.rects()["minutes"].center().toPoint())
+    check("island: a click on the tab opens MOM's page, Start MOM on it", n.view == "minutes" and L.TAB_OF_VIEW[n.view] == "minutes" and n.minutes_view.btn.text() == "Start MOM", n.view)
+    n.on_event({"type": "MINUTES", "data": {"state": {"on": True, "seconds": 65, "lines": 3, "note": "n-mom", "shown": []}}})
+    check("island: recording, the state is held for the closed notch's words and its red light", (n.state.meeting or {}).get("lines") == 3 and n.minutes.get("on"), str(n.state.meeting))
+    n.on_event({"type": "MINUTES", "data": {"state": {"on": False, "lines": 0, "shown": []}}})
+    check("island: …and gone when it stops", n.state.meeting is None)
+    seen, real_post = {}, n.bridge.post
+    n.bridge.post = lambda path, body=None, done=None, timeout=None: seen.update(path=path, timeout=timeout, done=done)
+    n.minutes_toggle()
+    n.minutes_toggle()  # (a second press while the first is on its way: nothing)
+    n.bridge.post = real_post
+    pressed = n.minutes_view.btn.text(), n.minutes_view.btn.isEnabled()
+    seen["done"](None, "The ear's Python isn't installed")
+    bridge.settle()
+    check("island: a press waits as long as a start or a stop can take, says so on the button; a refusal stays on the page in Core's words",
+          seen["timeout"] >= 85 and pressed == ("Starting…", False) and n.minutes_view.btn.isEnabled() and "isn't installed" in n.minutes_view.empty.text(),
+          f"{seen.get('timeout')} {pressed} {n.minutes_view.empty.text()!r}")
+    n.minutes_view.err = ""
+    n.minutes_view.fill()
+    opened = []
+    keep_open = n.open_window
+    n.open_window = opened.append
+    n.minutes_view.past_btn.click()
+    bridge.settle()
+    check("island: Past MOMs opens MOM's page in Monday's window", opened == ["minutes"], str(opened))
+    chosen, page_ = [], getattr(n.win, "screens", {}).get("minutes")
+    if page_ is not None:  # (docs/adr/0036) Upload meeting from the notch: the window's MOM page, and its file chooser over it; the spoken "upload a meeting" lands there too
+        page_.choose_upload = lambda: chosen.append("chooser")
+        opened.clear()
+        n.minutes_view.up_btn.click()
+        QTest.qWait(UPLOAD_CHOOSE_MS + 150)
+        n.navigate("minutes", {"upload": True})
+        QTest.qWait(UPLOAD_CHOOSE_MS + 150)
+        n.navigate("minutes", {})
+        check("island: Upload beside Start MOM opens the MOM page and its file chooser; so does “upload a meeting”; a plain “open MOM” only opens the page",
+              not n.minutes_view.up_btn.isHidden() and opened == ["minutes", "minutes", "minutes"] and chosen == ["chooser", "chooser"], f"{opened} {chosen}")
+        del page_.choose_upload
+    core.answers["/api/minutes"] = {"on": False, "state": "idle", "seconds": 0, "lines": 0, "shown": [], "waiting": [{"id": "MOM-1", "title": "Budget", "status": "interrupted", "error": "Monday closed."}]}
+    n._minutes_load()
+    bridge.settle()
+    calls2 = len(core.calls)
+    n.minutes_view.wait_finish.click()
+    bridge.settle()
+    check("island: a MOM Monday closed on is offered, Resume or Finish, on a press only: Finish posts its finish", not n.minutes_view.wait_line.isHidden() and "interrupted" in n.minutes_view.wait_line.accessibleName()
+          and any(c[:2] == ("POST", "/api/meetings/MOM-1/finish") for c in core.calls[calls2:]), str(core.calls[calls2:][:2]))
+    n.open_window = keep_open
+    core.answers["/api/minutes"] = {"on": False, "note": None, "title": None, "seconds": 0, "lines": 0, "shown": [], "speakers": False, "reading": False}
+    n._minutes_load()
+    bridge.settle()
+    n.close_notch()
+    n.grid.set_layout(kept_layout)
+    for _ in range(40):
+        n._step()
     # the island's Chat chips: the latest copy asked about through the chat; nothing copied, nothing sent
     sent, keep_send = [], n.send
     n.send = lambda: sent.append(n.prompt.toPlainText())
@@ -6025,6 +7551,13 @@ def _check_looks(check, n, bridge, core, win):
     check("island: Focus +5 min moves its end", round(n.island["focus"]["ends"] - before) == I.MORE_S)
     fv.stop.click()
     check("island: Focus Stop: ready again at its picked length", I.focus_now(n.island["focus"])["phase"] == "ready" and fv.field.minutes == 50)
+    n._block_keep({"on": True, "apps": [{"key": "no-such-app-xyz.exe", "name": "Nothing open"}]})  # (an app that isn't open: nothing on screen is grayed)
+    check("island: focus mode on: its switch, what it blocks, the windows watched", fv.block.isChecked() and fv.block_line.text() == "Blocking Nothing open"
+          and (n._block_t.isActive() or sys.platform != "win32") and not n.shields and n.win.store[ISLAND_KEY]["block"]["on"])
+    n.focus_block(False)
+    check("island: focus mode off: kept off, nothing watched, its apps remembered", not fv.block.isChecked() and not n._block_t.isActive()
+          and fv.block_line.text() == "Blocks Nothing open" and not n.win.store[ISLAND_KEY]["block"]["on"])
+    n.island.pop("block", None)
     n.island.pop("focus", None)
     n.show_view("home")
     for _ in range(80):
@@ -6058,6 +7591,24 @@ def _check_looks(check, n, bridge, core, win):
           and shown == ["claude_code", "codex", "openrouter", "ollama"], str(shown))
     check("limits: its own row of icons over the cards (the recording's), the limits page lit, no classic tabs", n.limit_tabs.isVisible()
           and not n.tabs_box.isVisible() and n.limit_tabs.current() == "home" and n.limit_tabs.compact)
+    lt, last_tab = n.limit_tabs, max(r.right() for r in n.limit_tabs.rects().values())
+    check("limits: the ⌃ that folds the notch is in its row too (2026-11-01: \"in all the UIs\"), right of Settings and Sound, clear of the tabs",
+          lt.fold.isVisible() and lt.fold.x() > lt.sound.x() > lt.gear.x() >= last_tab and lt.fold.geometry().right() <= lt.width(),
+          f"tabs end {last_tab:.0f}, gear {lt.gear.x()}, sound {lt.sound.x()}, ⌃ {lt.fold.x()} of {lt.width()}")
+    check("limits: MOM stays labeled and has an accessible button in the compact row",
+          lt.buttons["minutes"].accessibleName() == "MOM: the minutes of a meeting"
+          and lt.rects()["minutes"].width() > L.TAB_W and lt.buttons["minutes"].focusPolicy() == Qt.FocusPolicy.StrongFocus)
+    limits_room, saved_width = [], lt.width()
+    for width in (320, 360, 400, 420, 450, 480, 520, 540, 620, 800):
+        lt.resize(width, lt.height())
+        for k_, _i, _name in lt.tabs:
+            lt.current = lambda k=k_: k
+            lt.sync_buttons()
+            limits_room.append(max(r.right() for r in lt.rects().values()) <= lt.gear.x())
+    lt.resize(saved_width, lt.height())
+    del lt.current
+    lt.sync_buttons()
+    check("limits: its compact navigation and MOM stay clear of Settings at screen widths from 320 to 800 px", all(limits_room), str(limits_room))
     codex = next(c for c in n.limits_view.inner.findChildren(L.UsageCard) if c.c["key"] == "codex" and c.isVisible())
     check("limits: a card says its windows, their % and resets, and how old the reading is", "5 hours: 86%" in codex.accessibleName()
           and "Resets " in codex.accessibleName() and "read 2 min ago" in codex.accessibleName(), codex.accessibleName())
@@ -6105,6 +7656,47 @@ def _check_looks(check, n, bridge, core, win):
     check("classic again: its own grid and layout exactly as before, its tabs on top, no header and no island or limits row", n.grid.dims == I.GRID
           and n.grid.layout_ == classic and n.tabs_box.isVisible() and not n.head.isVisible() and not n.island_tabs.isVisible()
           and not n.limit_tabs.isVisible() and not n.chat_chips.isVisible())
+    classic_mom = n.tab_btns["minutes"]
+    check("classic: the MOM tab is visible, named, and keyboard-accessible", classic_mom.isVisible()
+          and classic_mom.accessibleName() == "MOM: the minutes of a meeting" and classic_mom.focusPolicy() == Qt.FocusPolicy.StrongFocus)
+    classic_mom.setFocus()
+    QTest.keyClick(classic_mom, Qt.Key.Key_Space)
+    check("classic: Space opens MOM", n.view == "minutes", n.view)
+    n.show_view("home")
+    n.chat_btn.click()
+    check("classic: Show Chat opens the panel and changes its icon to eye-off", n.view == "chat" and n.opened
+          and n.chat_btn.accessibleName() == "Hide Chat" and n.chat_btn.icon_name == "eye_off")
+    n.close_notch()
+    check("classic: hiding the notch leaves visible Chat and its saved preference intact", not n.opened and n.view == "chat"
+          and win.store.get("chat_visible") is True)
+    n.open()
+    check("classic: reopening the notch restores Chat", n.opened and n.view == "chat" and n.chat_btn.accessibleName() == "Hide Chat")
+    n.chat_btn.click()
+    n.close_notch()
+    check("classic: hiding the notch also preserves the hidden Chat preference", not n.opened and n.view == "home"
+          and win.store.get("chat_visible") is False)
+    n.open()
+    check("classic: reopening the notch keeps Chat hidden", n.opened and n.view == "home" and n.chat_btn.accessibleName() == "Show Chat")
+    n.chat_btn.click()
+    check("classic: Show Chat reopens it after the notch returns", n.view == "chat" and win.store.get("chat_visible") is True)
+    n.chat_btn.click()
+    desk_pref = n.p["desk"]
+    n.set_pref("desk", True)  # allow Hide Notch while keeping the desktop pet independent
+    n.set_pref("visible", False)
+    check("classic: hiding the notch leaves hidden Chat hidden", not n.isVisible() and n.view == "home"
+          and win.store.get("chat_visible") is False)
+    n.set_pref("visible", True)
+    check("classic: showing the notch does not reopen hidden Chat", n.isVisible() and n.view == "home"
+          and win.store.get("chat_visible") is False and n.chat_btn.accessibleName() == "Show Chat")
+    n.chat_btn.click()
+    n.set_pref("visible", False)
+    check("classic: hiding the notch does not close visible Chat", not n.isVisible() and n.view == "chat"
+          and win.store.get("chat_visible") is True)
+    n.set_pref("visible", True)
+    check("classic: showing the notch restores visible Chat", n.isVisible() and n.view == "chat"
+          and win.store.get("chat_visible") is True and n.chat_btn.accessibleName() == "Hide Chat")
+    n.chat_btn.click()
+    n.set_pref("desk", desk_pref)
     kids = len(n.findChildren(QWidget))
     for _ in range(3):
         for mode in ("island", "limits", "classic"):
@@ -6147,6 +7739,27 @@ def _check_looks(check, n, bridge, core, win):
     n._read_source = keep_read
     n._reading.discard("usage")
     check("classic at rest again: the recording's slim bar, hanging", (n.width(), n.height()) == CLOSED and n.hanging(), f"{n.geometry()}")
+    # the screen watched (2026-10-30, core/screenshare.py): its red light at the closed notch's right end in every look, gone when it ends
+    lit = {}
+    for mode in ("classic", "island", "limits"):
+        n.set_mode(mode)
+        n.close_notch()
+        for _ in range(80):
+            n._step()
+        for on in (True, False):
+            n.state.sharing = {"on": True, "what": "your screen", "since": time.time()} if on else None
+            n.repaint()
+            img = n.grab().toImage()
+            dpr = img.devicePixelRatio()
+            px = img.pixelColor(int(n.share_light_x(n.width()) * dpr), int(n.height() / 2 * dpr))
+            lit[(mode, on)] = px.red() > 180 and px.green() < 110 and px.blue() < 110
+    check("sharing: the red light on the closed notch in each look (classic, island, limits), none without it",
+          all(lit[(m, True)] and not lit[(m, False)] for m in ("classic", "island", "limits")), str(lit))
+    n.set_mode("classic")
+    n.close_notch()
+    for _ in range(80):
+        n._step()
+    win.store.pop(I.UI_KEY, None)
 
 
 def _check_start(check, n, bridge, core, win):
@@ -6645,6 +8258,11 @@ def _check():
     check("Chat: a question asked while a task runs (the closed bar says Working, not Asked) still shows under the thread, with Monday's “…” "
           "until its answer (2026-10-27)", n.shown[0] == "working" and [b[:2] for b in n._tail] == [("asked", "and the date?"), ("waiting", "…")],
           f"{n.shown[0]} {[b[:2] for b in n._tail]}")
+    n.on_event({"type": "WEB_READING", "data": {"text": "Reading ollama.com/pricing in my Chrome (page 2)", "reply_to": 12}})
+    n._fill_thread()
+    check("Chat: while Monday's Chrome reads for the answer, Monday's “…” says which page (2026-10-30)",
+          [b[:2] for b in n._tail][-1] == ("waiting", "Reading ollama.com/pricing in my Chrome (page 2)…"), [b[:2] for b in n._tail])
+    n.state.reading = None
     n.state.tasks.clear()
     n.state.asked_text = None
     n.refresh()
@@ -6662,6 +8280,20 @@ def _check():
     n._got_messages({"messages": [{"id": i, "role": "user", "kind": "text", "text": f"turn {i}"} for i in range(30, 41)], "has_more": True}, None)
     check("Chat: a thread seeded by the stream before any page was read offers the pages before it once a page reaches its oldest turn "
           "(has_more; 2026-10-27: no scroll-back)", n._older and n._messages[0]["id"] == 30, f"{n._older} {n._messages[0]['id']}")
+    n._messages, n._older = held, older
+    n._merge([])
+    n._fill_thread()
+    # a new chat each day (2026-11-01: "in the notch we'll only get … that day's chat"): asked for as the current chat only, and a new
+    # chat's line (the day's first message, or New chat) starts the notch's thread afresh; the window keeps every chat
+    check("Chat: the notch reads the current chat only (?current=1)", any(p.startswith("/api/messages?") and "current=1" in p
+                                                                          for _m, p, _b in core.calls), [p for _m, p, _b in core.calls][:4])
+    held, older = list(n._messages), n._older
+    n.on_event({"type": "MESSAGE_CREATED", "data": {"message": {"id": 100, "role": "monday", "kind": "system", "text": "New chat",
+                                                                "meta": {"chat_start": True}}}})
+    n.on_event({"type": "MESSAGE_CREATED", "data": {"message": {"id": 101, "role": "user", "kind": "text", "text": "good morning"}}})
+    n._fill_thread()
+    check("Chat: a new chat starts the notch's thread afresh: the day before's turns go from it", [m["id"] for m in n._messages] == [101]
+          and not n._older and n._bubbles[-1][1] == "good morning", [m["id"] for m in n._messages])
     n._messages, n._older = held, older
     n._merge([])
     n._fill_thread()
@@ -6749,16 +8381,51 @@ def _check():
     n.desk.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)  # (checked off screen: never on the owner's desktop)
     n.set_pref("desk", True)
     a = QGuiApplication.primaryScreen().availableGeometry()
-    check("the pet on the desktop: shown when on, bottom right of the main screen, on the taskbar", n.desk.isVisible()
-          and n.desk.geometry().bottom() == a.bottom() and n.desk.geometry().right() == a.right() - 16, str(n.desk.geometry()))
+    check("the pet on the desktop: shown when on, bottom right of the main screen, over the taskbar", n.desk.isVisible()
+          and n.desk.geometry().bottom() == a.bottom() - DeskPet.MARGIN and n.desk.geometry().right() == a.right() - DeskPet.MARGIN,
+          str(n.desk.geometry()))
     n.desk.grab()  # a frame: where its parts are
+    parts = n.desk.parts
+    check("under it the recording's bar (Chat, Talk, ⌃), the pet over it, the card to its left (the 2026-11-02 recording)",
+          {"pet", "chat", "mic", "menu", "card"} <= set(parts) and parts["chat"].bottom() <= n.desk.height()
+          and parts["pet"].bottom() <= parts["chat"].top() and parts["card"].right() < parts["pet"].left()
+          and parts["chat"].right() <= parts["mic"].left() + 0.01 and parts["mic"].right() <= parts["menu"].left() + 0.01)
+    n.state.perms.clear()
+    n.state.asks.clear()
+    n.state.result = n.state.agent_result = None
+    n.on_event({"type": "TASK_STARTED", "data": {"task": {"id": "D1", "status": "RUNNING", "title": "Audit the agent runtime",
+                                                          "current_action": "Reading the runtime"}}})
+    n.refresh()
+    check("its card says what Monday is on, from State alone (the task's title, its step)",
+          n.desk.card_words() == ("Audit the agent runtime", "Reading the runtime"), str(n.desk.card_words()))
+    n.on_event({"type": "TASK_STEP", "task_id": "D1", "data": {"step": {"index": 2, "total": 3, "label": "Checking the diff", "status": "running"}}})
+    n.refresh()
+    check("…and its step as the steps come", n.desk.card_words() == ("Audit the agent runtime", "2/3 · Checking the diff"), str(n.desk.card_words()))
+    n.on_event({"type": "TASK_COMPLETED", "data": {"task": {"id": "D1", "status": "COMPLETED", "title": "Audit the agent runtime", "result": "Done."}}})
+    n.refresh()
+    check("the task's end: the result, while the notch shows it; the pet happy", n.desk.card_words() == ("Done", "Done.") and n.mood == "happy",
+          f"{n.desk.card_words()} {n.mood}")
+    n.state.result = None
+    n.refresh()
+    quiet = n.desk.card_words()
+    n.desk.over = "pet"
+    check("at rest no card; with the mouse on the pet its name and state", quiet is None and n.desk.card_words() == (n.p["name"], STATES["idle"][1]),
+          f"{quiet} {n.desk.card_words()}")
+    n.desk.over = None
+    pt = n.desk.parts["pet"].center()
+    n.desk.press, n.desk.press_t = n.desk.mapToGlobal(pt.toPoint()), time.monotonic()
+    n.desk.mouseReleaseEvent(QMouseEvent(QEvent.Type.MouseButtonRelease, pt, n.desk.mapToGlobal(pt), Qt.MouseButton.LeftButton,
+                                         Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier))
+    check("a click on the pet pokes it and opens the notch's chat (the recording's click)", n.opened and n.view == "chat"
+          and time.monotonic() - n.art.react_at < 1.0, f"{n.opened} {n.view}")
+    n.close_notch()
     n.set_pref("visible", False)
     hidden = not n.isVisible()
-    close = n.desk.parts["close"].center()
-    n.desk.press = n.desk.mapToGlobal(close.toPoint())
-    n.desk.mouseReleaseEvent(QMouseEvent(QEvent.Type.MouseButtonRelease, close, n.desk.mapToGlobal(close), Qt.MouseButton.LeftButton,
-                                         Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier))
-    check("its × puts it away, and with the notch off the notch comes back (one of the two always shows)", hidden and n.isVisible()
+    menu = n.desk.make_menu()
+    check("⌃'s menu: Monday's window, Mini & Pets, Hide the pet", [x.text() for x in menu.actions() if not x.isSeparator()]
+          == ["Open Monday", "Mini & Pets…", "Hide the pet"])
+    next(x for x in menu.actions() if x.text() == "Hide the pet").trigger()
+    check("Hide the pet puts it away, and with the notch off the notch comes back (one of the two always shows)", hidden and n.isVisible()
           and not n.desk.isVisible() and n.p["desk"] is False and n.p["visible"] is True and win.store["pet"]["desk"] is False)
     for _ in range(3):
         n.poke()
@@ -6794,12 +8461,14 @@ def _check():
     n.open_window = keep
     check("“open your Statistics page”: the window comes forward on that page; a page it hasn't, nothing", got == ["stats", "pills"], str(got))
     _check_agent_view(check, n, bridge, core)
+    _check_ai_view(check, n, bridge, core)
     _check_island(check, n, bridge, core, win)
     _check_cards(check, n, bridge, core)
     _check_new_widgets(check, n, bridge, core)
     _check_screenshot(check, n, bridge)
     _check_looks(check, n, bridge, core, win)
     _check_start(check, n, bridge, core, win)
+    _check_overflow(check, n, bridge, core, win)
     n.close_notch()
     for _ in range(60):
         n._step()
@@ -6875,9 +8544,31 @@ def shots(folder, base=None):
         n.open("home")
         grab(f"island_{k}")
     n.grid.set_layout(mine)
+    if not n.clips:  # (a picture of the clipboard with copies of each kind on it: samples, never the owner's clipboard)
+        from PySide6.QtCore import QBuffer, QIODevice, QMimeData, QByteArray
+        from PySide6.QtGui import QImage
+        n._watch_clip(False)
+        for kind, val in (("text", "npm run build"), ("link", "https://example.com/invoice"), ("html", "<p>Hello <b>bold</b> world</p>")):
+            m = QMimeData()
+            (m.setHtml if kind == "html" else m.setText)(val)
+            if kind == "html":
+                m.setText("Hello bold world")
+            n._on_clip(m)
+        pic = QImage(320, 200, QImage.Format.Format_ARGB32)
+        pic.fill(QColor(60, 140, 220, 255))
+        m = QMimeData()
+        m.setImageData(pic)
+        n._on_clip(m)
     for v in ("note", "clip"):
         n.open(v)
         grab(f"island_{v}")
+        if v == "note" and n.note_view.rows:  # (a Core with notes: the first one open in the editor, its toolbar shown)
+            n.note_view.open_note(n.note_view.rows[0]["id"])
+            bridge.settle(20)
+            n.note_view.show_tools = True
+            n.note_view._selection()
+            grab("island_note_edit")
+            n.note_view.to_list()
     # the update card (docs/adr/0010), drawn from a sample offer: what Home shows when the channel has a newer Monday; put away after
     keep_offer, keep_seen = n.update_offer, n._card_seen
     n._card_seen = None
