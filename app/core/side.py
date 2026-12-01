@@ -189,7 +189,8 @@ if __name__ == "__main__":  # python -m core.side
         now = time.time()
         for i, st in enumerate(("COMPLETED", "RUNNING", "FAILED")):
             db.insert("tasks", id=f"TASK-T-{i}", title=f"t{i}", prompt=f"p{i}", agent="computer", status=st, created_at=now + i)
-        assert [t["id"] for t in db.tasks()] == ["TASK-T-2", "TASK-T-1", "TASK-T-0"]
+        db.insert("tasks", id="TASK-T-P", title="READY", prompt="[preflight]", agent="hermes", status="COMPLETED", created_at=now + 9, source="preflight")
+        assert [t["id"] for t in db.tasks()] == ["TASK-T-2", "TASK-T-1", "TASK-T-0"], "a preflight's test task is in no list (2026-11-26)"
         update(db, "task", "TASK-T-0", {"title": "  Renamed   task ", "pinned": True})
         assert db.task("TASK-T-0")["title"] == "Renamed task" and db.task("TASK-T-0")["prompt"] == "p0", "the words said stay as the prompt"
         g = group_create(db, "Work")

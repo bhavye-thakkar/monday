@@ -16,7 +16,10 @@ import 'mjpeg.dart';
 import 'models.dart';
 
 const kRequestTimeout = Duration(seconds: 12);
-const kAppVersion = '0.3.1';
+// this app's version and build number, given at build time (flutter build … --dart-define=APP_VERSION=… --dart-define=APP_BUILD=…):
+// the PC offers a newer build to install (2026-11-30)
+const kAppVersion = String.fromEnvironment('APP_VERSION', defaultValue: '0.3.6');
+const kAppBuild = int.fromEnvironment('APP_BUILD', defaultValue: 6012);
 const kNearWait = Duration(
     milliseconds:
         2500); // the PC's own addresses, tried together, get this long before ngrok
@@ -74,7 +77,7 @@ class PairingClient {
     if (uri == null || uri.host.isEmpty) {
       // (2026-10-31: an empty address raised an error nothing caught: the spinner never ended)
       throw const ApiException(0,
-          'That isn\'t an address: type the one Monday shows on the PC in Settings → Phone, like https://192.168.29.172:8790.');
+          'That isn\'t an address: type the one Monday shows on the PC in Settings → Phone, like https://192.168.1.20:8790.');
     }
     final parts = splitPairingCode(code);
     if (parts == null) {
@@ -250,6 +253,7 @@ class RemoteApi {
         last = ApiException(0, offlineWords(base, e));
       } on TimeoutException catch (e) {
         last = ApiException(0, offlineWords(base, e));
+        if (method != 'GET') break; // the PC may have done it already: a POST is never sent twice (review 2026-11-30: typed twice)
       } on HandshakeException catch (e) {
         last = ApiException(0, _changedCert(base, e));
       } on http.ClientException catch (e) {
@@ -309,6 +313,9 @@ class RemoteApi {
       Task.fromJson(await _call('GET', '/remote/tasks/$id'));
 
   Future<void> stop(String id) => _call('POST', '/remote/tasks/$id/stop');
+
+  /// One prompt's work stopped by its message id (2026-11-30): the answer being written for it and the tasks it started (Monday.stop_request).
+  Future<void> stopPrompt(int id) => _call('POST', '/remote/messages/$id/stop');
 
   Future<List<Approval>> approvals() async {
     final j = await _call('GET', '/remote/approvals');
@@ -417,8 +424,54 @@ class RemoteApi {
 
   /// The owner's hands on the PC from the screen view (2026-11-13): `tap` clicks at (x, y), `scroll` turns the wheel there by the finger's
   /// travel `dy` (a fraction of the picture's height, down positive). x and y are fractions of the picture: the PC's whole desktop.
-  Future<void> screenInput(String kind, double x, double y, {double dy = 0}) =>
-      _call('POST', '/remote/screen/input', body: {'kind': kind, 'x': x, 'y': y, 'dy': dy});
+  /// A tap answers whether it landed where typing writes (2026-11-29): true, false, or null when Windows couldn't say.
+  Future<bool?> screenInput(String kind, double x, double y, {double dy = 0}) async {
+    final r = await _call('POST', '/remote/screen/input', body: {'kind': kind, 'x': x, 'y': y, 'dy': dy});
+    return r['editable'] as bool?;
+  }
+
+  /// Writing to the PC (2026-11-29): `text` goes into whatever has the focus there (a long one is pasted, exactly); the PC answers "Typed"
+  /// or "Pasted". At most 4000 characters at once (core/remote.py SCREEN_TEXT_MAX). `live`: the keyboard as the owner types, a letter or a
+  /// few at a time: typed as keys there, a line break as Enter (only a long paste goes through the PC's clipboard).
+  Future<String?> screenText(String text, {bool live = false}) async {
+    final r = await _call('POST', '/remote/screen/input', body: {'kind': 'text', 'text': text, if (live) 'live': true});
+    return r['done'] as String?;
+  }
+
+  /// The PC's files (2026-11-30): no path, where to start ({roots: [{name, path}]}); a path, that folder ({path, parent, entries:
+  /// [{name, path, dir, size, modified}], more}). Read only; the PC never lists or sends a secret.
+  Future<Map<String, dynamic>> files([String? path]) =>
+      _call('GET', path == null ? '/remote/files' : '/remote/files?path=${Uri.encodeQueryComponent(path)}');
+
+  /// One file from the PC, written to `to` as it arrives (`progress`: bytes so far, and the whole when the PC says it).
+  Future<void> download(String path, File to, {void Function(int got, int? total)? progress}) =>
+      _save('/remote/files/get?path=${Uri.encodeQueryComponent(path)}', to, progress);
+
+  /// The newest phone app waiting on the PC: {version, build, size} (nulls when none).
+  Future<Map<String, dynamic>> appOnPc() => _call('GET', '/remote/app');
+
+  /// That app, written to `to`.
+  Future<void> downloadApp(File to, {void Function(int got, int? total)? progress}) => _save('/remote/app/apk', to, progress);
+
+  Future<void> _save(String path, File to, void Function(int, int?)? progress) async {
+    final r = await _open(path, const {});
+    final sink = to.openWrite();
+    var got = 0;
+    try {
+      await for (final chunk in r.stream) {
+        sink.add(chunk);
+        got += chunk.length;
+        progress?.call(got, r.contentLength);
+      }
+    } finally {
+      await sink.close();
+    }
+  }
+
+  /// One key or shortcut on the PC (2026-11-29): ['enter'], ['ctrl', 'v']… only the keys of typing and editing (core/remote.py SCREEN_KEYS),
+  /// pressed `times` times (1..200: core/remote.py KEY_TIMES_MAX).
+  Future<void> screenKey(List<String> keys, {int times = 1}) =>
+      _call('POST', '/remote/screen/input', body: {'kind': 'key', 'keys': keys, if (times > 1) 'times': times});
 
   /// The PC's screen as it is now (docs/adr/0031): one long request whose body is JPEG frames, `w` pixels wide at most, one every
   /// `every` seconds (the PC bounds both; it needs this phone's control). The caller owns the subscription; nothing is kept.

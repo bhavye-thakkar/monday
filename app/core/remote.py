@@ -16,7 +16,8 @@ streams.
   wrong codes a minute per address, then a PAIR_LOCKOUT_S lockout; PAIR_CODE_TRIES wrong codes from anywhere burn the live code. The
   phone receives, once, a device id and a secret; only sha256(secret) is stored.
 - Every other route: `Authorization: Bearer <device_id>.<secret>`, a constant-time compare; 401 "unknown" | "revoked" | "expired";
-  RATE requests a minute per device. The allow-list below is the whole surface: no settings, keys, files, engines, shutdown, pages.
+  RATE requests a minute per device. The allow-list below is the whole surface: no settings, keys, engines, shutdown, pages; the
+  PC's files only read and only since 2026-11-30 (GET /remote/files, /remote/files/get: never a secret by name or folder, `readable`).
 - A phone's decision is the owner's Approve / Deny on one pending ask (only with the device's `approve` capability); never "always":
   router.permit and the standing grants stay Monday's own (AGENTS.md rule 3).
 - Audit: every mutation writes a receipt with the device's name and the route, never a token, a secret or a code.
@@ -29,11 +30,14 @@ python -m core.remote    self-check: the sub-app driven in-process against a sta
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import hashlib
 import hmac
 import ipaddress
 import json
+import mimetypes
 import os
+import re
 import secrets
 import shutil
 import socket
@@ -45,7 +49,7 @@ from pathlib import Path
 from typing import Literal
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import Response, StreamingResponse
+from fastapi.responses import FileResponse, Response, StreamingResponse
 from pydantic import BaseModel
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -88,6 +92,98 @@ SCREEN_W, SCREEN_Q, SCREEN_EVERY_S = 720, 55, 0.7   # a phone's live view of the
 SCREEN_W_MAX, SCREEN_EVERY_MIN_S = 1280, 0.25
 SCREEN_BOUNDARY = "frame"
 INPUT_RATE = (30, 1.0)           # the screen view's taps and scroll steps per device per second (a drag sends ~12): its own budget
+# The owner writing to the PC from the phone (2026-11-29, "right now I can see it and scroll it, but I also want to write to it from there"):
+SCREEN_TEXT_MAX = 4000           # characters in one text input (a long one goes in through the clipboard: computer.Computer.insert). Named
+#                                  TEXT_MAX for a few hours on 2026-11-29, it shadowed the command's 200,000 above: 4,001+ character messages refused
+KEY_TIMES_MAX = 200              # one key pressed again and again in one input (the phone's live typing sends its Backspaces so)
+TAP_SETTLE_S = 0.15              # after a tap, the app's moment to move its focus before Windows is asked whether it is a text box
+# Downloads to the phone (2026-11-30, the owner: "if we want we can download it too from our phone"): what Monday made (its .monday folder,
+# Monday.saves) and the laptop's folders, read only, for a device with `control` (it can already click anything open on the PC); never a
+# secret, by name (keys, tokens, .env, databases) or by folder (ssh and cloud credentials, browser profiles, AppData, Windows' own)
+FILE_MAX = 200 * 1024 * 1024      # one download (ngrok's free month is 1 GB: no single file takes it)
+LIST_MAX = 500                    # one folder's entries shown
+SECRET_FILE = re.compile(r"(?i)^(?:\.env(?:\..*)?|.*\.(?:key|pem|pfx|p12|kdbx|keystore|jks|ppk|db|db-wal|db-shm|sqlite3?)|"
+                         r"id_(?:rsa|dsa|ecdsa|ed25519)(?:\.pub)?|window\.token|.*\.token|credentials(?:\..*)?|secrets?(?:\..*)?|"
+                         r"login data|cookies|web data|known_hosts|authorized_keys|\.npmrc|\.pypirc|\.netrc|\.git-credentials)$")
+SECRET_DIR = {".ssh", ".gnupg", ".aws", ".azure", ".kube", ".docker", ".git", "appdata", "user data"}  # anywhere in the path
+SYSTEM_DIR = {"windows", "program files", "program files (x86)", "programdata", "recovery", "$recycle.bin", "system volume information"}
+# the phone app's new versions, from the PC (no cable, no adb): Android installs one only when it's signed with the installed app's key
+PHONE_RELEASES = Path(os.environ.get("MONDAY_PHONE_RELEASES") or Path(__file__).resolve().parents[2] / "releases" / "phone")
+APK_NAME = re.compile(r"monday-companion-(\d+\.\d+\.\d+)\+(\d+)\.apk")
+
+
+def readable(path):
+    """`path` as the phone may have it, read only -> (Path, None) or (None, why). A link is followed to where it really is first; never a
+    secret by name or by folder, never Windows' own folders at a drive's root."""
+    try:
+        p = Path(path).resolve(strict=True)
+    except (OSError, RuntimeError, ValueError, TypeError):
+        return None, "That isn't on this PC (any more)."
+    dirs = [x.lower() for x in (p.parts[1:] if p.is_dir() else p.parts[1:-1])]
+    if any(x in SECRET_DIR or x.startswith("chrome-profile") for x in dirs) or (dirs and dirs[0] in SYSTEM_DIR) or \
+            (p.is_file() and SECRET_FILE.match(p.name)):
+        return None, "Monday doesn't send keys, tokens, databases, credentials or Windows' own folders to the phone."
+    return p, None
+
+
+def listing(p):
+    """A folder for the phone: its folders first, then its files (name, size, when changed), the secrets left out."""
+    rows = []
+    try:
+        kids = list(p.iterdir())
+    except OSError as e:
+        raise HTTPException(403, f"Windows won't open {p.name or p}: {e.strerror or e}.")
+    for k in kids:
+        try:
+            is_dir = k.is_dir()
+            if readable(k)[0] is None:
+                continue
+            st = k.stat()
+        except OSError:
+            continue
+        rows.append({"name": k.name, "path": str(k), "dir": is_dir, "size": None if is_dir else st.st_size, "modified": st.st_mtime})
+    rows.sort(key=lambda r: (not r["dir"], r["name"].lower()))
+    parent = p.parent if p.parent != p else None
+    return {"path": str(p), "parent": str(parent) if parent and readable(parent)[0] else None, "entries": rows[:LIST_MAX],
+            "more": max(0, len(rows) - LIST_MAX)}
+
+
+def roots(core):
+    """Where the phone starts: what Monday made first, then the owner's own folders, then this PC's drives."""
+    from . import files as _files
+    out = [{"name": "Monday's files", "path": str(core.saves())}]
+    for name in ("desktop", "documents", "downloads", "pictures", "videos", "music"):
+        f = _files.known_folder(name)
+        if f and f.is_dir():
+            out.append({"name": name.capitalize(), "path": str(f)})
+    if sys.platform == "win32":
+        import ctypes
+        mask = ctypes.windll.kernel32.GetLogicalDrives()
+        for i in range(26):
+            d = f"{chr(65 + i)}:\\"
+            if mask >> i & 1 and ctypes.windll.kernel32.GetDriveTypeW(d) == 3:  # (3: a fixed drive)
+                out.append({"name": f"{chr(65 + i)}:", "path": d})
+    else:
+        out.append({"name": "/", "path": "/"})
+    return out
+
+
+def latest_apk(folder=None):
+    """The newest phone app waiting on the PC: (path, version, build), or None."""
+    best = None
+    for f in Path(folder or PHONE_RELEASES).glob("monday-companion-*.apk"):
+        m = APK_NAME.fullmatch(f.name)
+        if m and (best is None or int(m[2]) > best[2]):
+            best = (f, m[1], int(m[2]))
+    return best
+
+
+# the text-box question's own thread: a hung app keeps it, never the shared pool every asyncio.to_thread in Core needs (review 2026-11-30)
+FOCUS_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="focus")
+SCREEN_KEYS = {(k,) for k in ("enter", "backspace", "delete", "tab", "esc", "space", "up", "down", "left", "right", "home", "end",
+                              "pageup", "pagedown", "f5")} | {
+    ("ctrl", k) for k in ("a", "c", "v", "x", "z", "y", "s", "f", "l", "t", "w", "enter", "backspace")} | {
+    ("shift", "enter"), ("shift", "tab"), ("alt", "tab"), ("ctrl", "shift", "t")}  # the keys and shortcuts of typing and editing: no Win key, no Alt+F4
 INPUT_RECEIPT_S = 10.0           # the owner's input from the phone: one receipt per device per this many seconds, with its counts
 SCROLL_PER_HEIGHT = 15.0         # wheel notches for a drag across the picture's whole height (the finger down: up the page)
 
@@ -257,10 +353,15 @@ class CommandIn(BaseModel):
 
 
 class ScreenInputIn(BaseModel):
-    kind: Literal["tap", "scroll"]
-    x: float                 # where, as fractions of the picture the phone shows (0..1, left to right, top to bottom)
-    y: float
+    kind: Literal["tap", "scroll", "text", "key"]
+    x: float = 0.5           # where, as fractions of the picture the phone shows (0..1, left to right, top to bottom): a tap's and a scroll's
+    y: float = 0.5
     dy: float = 0.0          # scroll: the finger's travel as a fraction of the picture's height, down positive
+    text: str = ""           # text: the owner's words, into whatever has the focus on the PC (2026-11-29)
+    keys: list[str] = []     # key: one key or a combination of SCREEN_KEYS ("enter", ["ctrl", "v"])
+    times: int = 1           # key: pressed this many times in one input (1..KEY_TIMES_MAX: the phone's live typing, its Backspaces)
+    live: bool = False       # text: the phone's keyboard as the owner types (a letter or a few): typed as keys, a line break as Enter;
+    #                          only a long paste goes in through the clipboard
 
 
 class McpEnabledIn(BaseModel):
@@ -315,6 +416,8 @@ class Remote:
         self._pair_fails, self._pair_lock = {}, {}   # address -> recent wrong tries; address -> locked until
         self._rate, self._seen = {}, {}              # device id -> recent request times; device id -> last_seen written at
         self._inputs, self._input_log = {}, {}       # device id -> recent input times (INPUT_RATE); -> its receipt's counts (_input_receipt)
+        self._acting = {}            # device id -> asyncio.Lock: one phone's inputs land one at a time, in order (a key never mid-word: review)
+        self._focus_q = None         # the text-box question under way (computer.focus_editable on FOCUS_POOL): never a second one beside it
         self._streams = {}                           # device id -> its open event streams' queues
         self._refused = {}                           # address -> {"since", "counts"}: refusals, one receipt a minute
         self.grab = None                             # the screen as a PIL image (computer.grab); a self-check sets a stand-in
@@ -525,9 +628,13 @@ class Remote:
             self.public = j["url"]
             self.tunnel = ("online", f"From any network through ngrok: {self.public}. The phone tries it when the Wi-Fi fails; ngrok's free plan "
                                      "carries 1 GB a month, and ngrok's servers can read what passes through them.")
-        elif j.get("err") or j.get("lvl") in ("eror", "crit"):
+        elif j.get("lvl") in ("eror", "crit"):
             self._ngrok_err = str(j.get("err") or j.get("msg"))[:300]
-        _log(f"ngrok: {text[:400]}")
+        if self.public and j.get("url") == self.public:  # (its own address, said once in Monday's words: core.log keeps no info line of ngrok's beside it)
+            _log(f"ngrok: the tunnel is up: {self.public}")
+        elif not j or j.get("lvl") in ("warn", "eror", "crit") and "check for update" not in str(j.get("msg") or ""):
+            _log(f"ngrok: {text[:400]}")  # (ngrok's info lines were 8 a start in core.log, "err": "…ngrok.yml: The system cannot find the path…" among them: its
+            #                                config file, which Monday never uses (the token comes from .env); a warning or an error still shows)
 
     async def _tunnel_stop(self):
         if self._token_wait:
@@ -1094,6 +1201,66 @@ class Remote:
             self._receipt(tid, "remote.stop", "requested", d, "POST /remote/tasks/{id}/stop")
             return {"ok": True}
 
+        @app.post("/remote/messages/{mid}/stop")
+        async def stop_prompt(mid: int, request: Request):
+            """One prompt's work stopped by its message id (2026-11-30): the answer being written for it and the tasks it started; the phone's
+            prompt page sent a bare "stop" until then, which Monday had to guess about (Monday.stop_request)."""
+            d = await dev(request)
+            if not d["capabilities"]["control"]:
+                self._refuse(request, "control", 403, "this phone may not stop tasks")
+            n = await core.stop_request(mid, by=f"phone:{d['name']}")
+            if not n:
+                raise HTTPException(409, "Nothing of that prompt is running.")
+            self._receipt(None, "remote.stop", "requested", d, "POST /remote/messages/{id}/stop")
+            return {"ok": True, "stopped": n}
+
+        @app.get("/remote/files")
+        async def files_list(request: Request, path: str | None = None):
+            """The PC's files for the phone (2026-11-30): no path, where to start; a path, that folder. Read only, never a secret."""
+            d = await dev(request)
+            if not d["capabilities"]["control"]:
+                self._refuse(request, "control", 403, "this phone may not read the PC's files")
+            if not path:
+                return {"roots": await asyncio.to_thread(roots, core)}
+            where, why = await asyncio.to_thread(readable, path)
+            if not where:
+                raise HTTPException(403 if "doesn't send" in why else 404, why)
+            if not where.is_dir():
+                raise HTTPException(400, "That's a file: download it instead.")
+            return await asyncio.to_thread(listing, where)
+
+        @app.get("/remote/files/get")
+        async def files_get(path: str, request: Request):
+            d = await dev(request)
+            if not d["capabilities"]["control"]:
+                self._refuse(request, "control", 403, "this phone may not read the PC's files")
+            where, why = await asyncio.to_thread(readable, path)
+            if not where:
+                raise HTTPException(403 if "doesn't send" in why else 404, why)
+            if not where.is_file():
+                raise HTTPException(400, "That's a folder: open it instead.")
+            size = where.stat().st_size
+            if size > FILE_MAX:
+                raise HTTPException(413, f"{where.name} is {size // 1048576} MB; the phone takes up to {FILE_MAX // 1048576} MB at once.")
+            self._receipt(None, "remote.download", "sent", d, "GET /remote/files/get", name=where.name, size=size)
+            return FileResponse(where, filename=where.name, media_type=mimetypes.guess_type(where.name)[0] or "application/octet-stream")
+
+        @app.get("/remote/app")
+        async def app_latest(request: Request):
+            """The newest phone app waiting on the PC (2026-11-30): the phone updates itself from here, no cable."""
+            await dev(request)
+            a = await asyncio.to_thread(latest_apk)
+            return {"version": a[1], "build": a[2], "size": a[0].stat().st_size} if a else {"version": None, "build": None, "size": None}
+
+        @app.get("/remote/app/apk")
+        async def app_apk(request: Request):
+            d = await dev(request)
+            a = await asyncio.to_thread(latest_apk)
+            if not a:
+                raise HTTPException(404, "No phone app is waiting on the PC.")
+            self._receipt(None, "remote.app", "sent", d, "GET /remote/app/apk", version=f"{a[1]}+{a[2]}")
+            return FileResponse(a[0], filename=a[0].name, media_type="application/vnd.android.package-archive")
+
         @app.get("/remote/approvals")
         async def approvals(request: Request):
             await dev(request)
@@ -1188,21 +1355,50 @@ class Remote:
             q.append(now)
             if not (0.0 <= body.x <= 1.0 and 0.0 <= body.y <= 1.0):
                 raise HTTPException(400, "That point is outside the picture.")
+            keys = tuple(re.sub(r"\s+", "", k.lower()) for k in body.keys)
+            if body.kind == "text" and not 0 < len(body.text) <= SCREEN_TEXT_MAX:
+                raise HTTPException(400, f"Nothing to type, or more than {SCREEN_TEXT_MAX} characters at once.")
+            if body.kind == "key" and keys not in SCREEN_KEYS:
+                raise HTTPException(400, f"That key isn't one the phone can press: {'+'.join(keys) or 'none'}.")
+            if body.kind == "key" and not 1 <= body.times <= KEY_TIMES_MAX:
+                raise HTTPException(400, f"A key can be pressed 1 to {KEY_TIMES_MAX} times at once.")
             from . import computer
             if await asyncio.to_thread(computer.locked):
                 raise HTTPException(409, "The PC is locked: nothing can click on its lock screen.")
             clicks = max(-40.0, min(40.0, body.dy * SCROLL_PER_HEIGHT)) if body.kind == "scroll" else 0.0
             if body.kind == "scroll" and not clicks:
                 return {"ok": True, "done": "nothing to scroll"}
-            await asyncio.to_thread(computer.at_fraction, body.x, body.y, "left" if body.kind == "tap" else None, clicks)
+            how, editable = None, None
+            text = body.text.replace("\r\n", "\n")
+            async with self._acting.setdefault(d["id"], asyncio.Lock()):  # one phone's inputs one at a time, in order (FIFO): Enter never lands
+                if body.kind == "text" and body.live and len(text) < computer.PASTE_MIN_CHARS:  # mid-word (review 2026-11-30). Each letter as the
+                    await asyncio.to_thread(computer.type_unicode, text)                           # owner types it, Enter as Enter
+                    how = "Typed"
+                elif body.kind == "text":  # (what has the focus takes it, as from the PC's own keyboard: a tap on a field first puts it there)
+                    how = await self.core.computer.insert(text)
+                elif body.kind == "key":
+                    await asyncio.to_thread(lambda: [computer.press(list(keys)) for _ in range(body.times)])
+                else:
+                    await asyncio.to_thread(computer.at_fraction, body.x, body.y, "left" if body.kind == "tap" else None, clicks)
+                if body.kind == "tap":  # did it land where typing writes? The phone's own keyboard comes up when it did (2026-11-29, the owner:
+                    await asyncio.sleep(TAP_SETTLE_S)  # "when I click on something … from which we can write … the physical keyboard in the phone")
+                    if self._focus_q is None or self._focus_q.done():  # (a question stuck on a hung app: none asked beside it, review 11-30)
+                        self._focus_q = asyncio.get_running_loop().run_in_executor(FOCUS_POOL, computer.focus_editable)
+                        try:
+                            editable = await asyncio.wait_for(asyncio.shield(self._focus_q), 1.0)
+                        except asyncio.TimeoutError:
+                            editable = None  # (an app too busy to answer Windows: the phone doesn't guess)
             log = self._input_log.setdefault(d["id"], {"since": 0.0, "counts": {}, "later": None})
             log["device"] = d
-            log["counts"][body.kind] = log["counts"].get(body.kind, 0) + 1
+            log["counts"][body.kind] = log["counts"].get(body.kind, 0) + (body.times if body.kind == "key" else 1)
+            if body.kind == "text":  # (how much, never what: the receipt keeps no word of it)
+                log["counts"]["characters"] = log["counts"].get("characters", 0) + len(body.text)
             if now - log["since"] >= INPUT_RECEIPT_S:
                 self._input_receipt(d["id"])  # a burst's first input shows at once...
             elif log["later"] is None:  # ...what follows within INPUT_RECEIPT_S of it, in one receipt when that time is up
                 log["later"] = asyncio.get_running_loop().call_later(log["since"] + INPUT_RECEIPT_S - now, self._input_receipt, d["id"])
-            return {"ok": True}
+            return {"ok": True, **({"done": how} if how else {}), **({"editable": editable} if body.kind == "tap" else {})}  # (done: "Typed" |
+            #                                                                                   "Pasted"; editable: True | False | None, unknown)
 
         @app.get("/remote/events")
         async def events(request: Request, since: int | None = None):
@@ -1230,6 +1426,7 @@ def _selfcheck():
     (folder / "remote-check.db").unlink(missing_ok=True)
     db = DB(folder / "remote-check.db")
 
+    tmp_saves = str(Path(__file__).resolve().parents[1] / "data" / "test" / f"remote-saves-{secrets.token_hex(3)}")  # (not under AppData: denied)
     class Bus:
         def __init__(self):
             self.subs = set()
@@ -1259,6 +1456,9 @@ def _selfcheck():
 
         name = "Monday"
 
+        def saves(self, kind=None):
+            return Path(tmp_saves) / ".monday" / (kind or "")
+
         def spawn(self, coro):
             return asyncio.ensure_future(coro)
 
@@ -1281,6 +1481,10 @@ def _selfcheck():
         async def stop_task(self, tid, by):
             self.stops.append((tid, by))
             return tid in self.runs
+
+        async def stop_request(self, mid, by):
+            self.stops.append((f"message {mid}", by))
+            return 1 if mid == 77 else 0
 
         def decide_permission(self, pid, approve, by, expired=False):
             p = db.one("SELECT * FROM permissions WHERE id=?", pid)
@@ -1395,7 +1599,7 @@ def _selfcheck():
     assert db.one("SELECT last_address FROM devices WHERE id=1")["last_address"] == "testclient"
     # the allow-list: nothing else answers
     for path in ("/", "/docs", "/openapi.json", "/api/settings", "/api/keys", "/api/shutdown", "/remote/settings", "/remote/keys",
-                 "/remote/shutdown", "/remote/devices", "/remote/files", "/monday.html"):
+                 "/remote/shutdown", "/remote/devices", "/remote/files/put", "/remote/files/delete", "/monday.html"):
         assert c.get(path, headers=bearer1).status_code in (404, 405), path
         assert c.post(path, headers=bearer1).status_code in (404, 405), path
     assert c.get("/remote/hello", headers={"host": "192.168.1.9:8790", **bearer1}).status_code == 200, "the Host header isn't restricted"
@@ -1426,6 +1630,8 @@ def _selfcheck():
     assert db.one("SELECT source FROM messages WHERE id=?", a["message_id"])["source"] == "phone:Bhavy's Pixel"
     assert c.post("/remote/command", json={"text": "   "}, headers=bearer1).status_code == 400
     assert c.post("/remote/command", json={"text": "x" * (TEXT_MAX + 1)}, headers=bearer1).status_code == 413
+    assert TEXT_MAX == 200_000 and SCREEN_TEXT_MAX == 4000, ("a command takes the owner's 43,741-character brief (2026-11-12); the screen's "
+                                                              "typing limit is its own name (it shadowed TEXT_MAX for a few hours, 2026-11-29)")
 
     # messages: roles mapped, the rest skipped
     now = time.time()
@@ -1471,6 +1677,41 @@ def _selfcheck():
     assert c.post("/remote/tasks/TASK-2/stop", headers=bearer1).status_code == 409, "not running"
     core.runs["TASK-1"] = types.SimpleNamespace(agent="hermes", status="RUNNING", route={}, background=False, task_id="TASK-1")
     assert c.post("/remote/tasks/TASK-1/stop", headers=bearer1).json() == {"ok": True} and core.stops[-1] == ("TASK-1", "phone:Bhavy's Pixel")
+    # one prompt's work by its message id (2026-11-30): the phone's Stop on a prompt it hasn't tied to a task
+    assert c.post("/remote/messages/77/stop", headers=bearer1).json() == {"ok": True, "stopped": 1} and core.stops[-1] == ("message 77", "phone:Bhavy's Pixel")
+    assert c.post("/remote/messages/78/stop", headers=bearer1).status_code == 409, "nothing of that prompt running"
+    # downloads to the phone (2026-11-30): where to start, a folder (folders first, no secret listed), a file, never a secret; the app's update
+    tree = Path(tmp_saves)
+    for rel, body in (("docs/report.docx", b"WORD"), (".env", b"KEY=1"), ("sub/sign.key", b"k"), (".ssh/id_rsa", b"k"), ("sub/monday.db", b"d"),
+                      ("AppData/Local/x.txt", b"x"), ("notes.txt", b"hello")):
+        (tree / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tree / rel).write_bytes(body)
+    got = c.get("/remote/files", headers=bearer1).json()["roots"]
+    assert got[0]["name"] == "Monday's files" and got[0]["path"].endswith(".monday") and len(got) > 1, got
+    ls = c.get("/remote/files", params={"path": str(tree)}, headers=bearer1).json()
+    names = [e["name"] for e in ls["entries"]]
+    assert names[:2] == ["docs", "sub"] and "notes.txt" in names and not {".env", ".ssh", "AppData"} & set(names), names
+    assert [e["name"] for e in c.get("/remote/files", params={"path": str(tree / "sub")}, headers=bearer1).json()["entries"]] == [], "keys, databases: never listed"
+    f = c.get("/remote/files/get", params={"path": str(tree / "docs" / "report.docx")}, headers=bearer1)
+    assert f.status_code == 200 and f.content == b"WORD", f.status_code
+    for secret in (".env", "sub/sign.key", ".ssh/id_rsa", "sub/monday.db", "AppData/Local/x.txt"):
+        assert c.get("/remote/files/get", params={"path": str(tree / secret)}, headers=bearer1).status_code == 403, secret
+    assert c.get("/remote/files/get", params={"path": str(tree / "nope.txt")}, headers=bearer1).status_code == 404
+    assert c.get("/remote/files/get", params={"path": str(tree / "docs")}, headers=bearer1).status_code == 400, "a folder isn't a download"
+    last = db.all("SELECT detail FROM receipts WHERE tool='remote.download' ORDER BY id DESC LIMIT 1")[0]["detail"]
+    assert last["name"] == "report.docx" and last["size"] == 4, last
+    rel = tree / "releases"
+    rel.mkdir()
+    (rel / "monday-companion-0.3.5+6011.apk").write_bytes(b"old")
+    (rel / "monday-companion-0.3.6+6012.apk").write_bytes(b"newer")
+    global PHONE_RELEASES
+    keep_rel, PHONE_RELEASES = PHONE_RELEASES, rel
+    try:
+        assert c.get("/remote/app", headers=bearer1).json() == {"version": "0.3.6", "build": 6012, "size": 5}
+        assert c.get("/remote/app/apk", headers=bearer1).content == b"newer"
+    finally:
+        PHONE_RELEASES = keep_rel
+        shutil.rmtree(tree, ignore_errors=True)
     assert c.get("/remote/hello", headers=bearer1).json()["tasks_running"] == 1
 
     # approvals: one answer, with the capability only, never "always"
@@ -1764,12 +2005,19 @@ def _selfcheck():
     # screen; its own rate; one receipt per INPUT_RECEIPT_S with counts. A stand-in mouse: this check never clicks the PC it runs on
     from . import computer as _computer
     hands, real_hands, real_locked, lock = [], _computer.at_fraction, _computer.locked, [False]
+    real_editable, editable = _computer.focus_editable, [None]
     _computer.at_fraction = lambda u, v, button=None, wheel_clicks=0.0: hands.append((round(u, 3), round(v, 3), button, round(wheel_clicks, 2)))
     _computer.locked = lambda: lock[0]
+    _computer.focus_editable = lambda: editable[0]
     try:
         tap = lambda **b: c.post("/remote/screen/input", json=b, headers=bearer3)  # noqa: E731
         before = db.one("SELECT MAX(id) AS m FROM receipts")["m"]
-        assert tap(kind="tap", x=0.25, y=0.5).json() == {"ok": True} and hands[-1] == (0.25, 0.5, "left", 0.0), hands
+        assert tap(kind="tap", x=0.25, y=0.5).json() == {"ok": True, "editable": None} and hands[-1] == (0.25, 0.5, "left", 0.0), hands
+        editable[0] = True  # (a tap that lands in a text box says so: the phone's keyboard comes up; one that doesn't, says that)
+        assert tap(kind="tap", x=0.25, y=0.5).json()["editable"] is True
+        editable[0] = False
+        assert tap(kind="tap", x=0.25, y=0.5).json()["editable"] is False and len(hands) == 3
+        del hands[1:]
         assert tap(kind="scroll", x=0.5, y=0.5, dy=0.2).status_code == 200 and hands[-1] == (0.5, 0.5, None, 3.0), "finger down a fifth: 3 notches up"
         assert tap(kind="scroll", x=0.5, y=0.5, dy=-9).status_code == 200 and hands[-1][3] == -40.0, "one step is bounded"
         assert tap(kind="scroll", x=0.5, y=0.5, dy=0).json()["done"] == "nothing to scroll" and len(hands) == 3
@@ -1789,9 +2037,46 @@ def _selfcheck():
             ("a burst's first input shows at once, the rest wait for the window (2026-11-13: 37 receipts for one scroll)", got)
         r._input_receipt(int(p3["device_id"]))  # the window's end: a timer on the running Core's loop (none outlives a TestClient call)
         got = db.all("SELECT tool, detail FROM receipts WHERE id > ? AND tool='remote.input'", before)
-        assert len(got) == 2 and got[1]["detail"]["counts"] == {"scroll": 2}, ("the rest of the burst in one receipt", got)
+        assert len(got) == 2 and got[1]["detail"]["counts"] == {"tap": 2, "scroll": 2}, ("the rest of the burst in one receipt", got)
+        # writing from the phone (2026-11-29, "I also want to write to it from there"): words into what has the focus, through Monday's own
+        # insert; keys only from SCREEN_KEYS (no Win key, no Alt+F4); never on the lock screen; the receipt counts characters, never words
+        typed, pressed, real_press, keep_hands = [], [], _computer.press, getattr(core, "computer", None)
+
+        async def _insert(text):
+            typed.append(text)
+            return "Pasted" if len(text) > 50 else "Typed"
+        core.computer = type("Hands", (), {"insert": staticmethod(_insert)})()
+        _computer.press = lambda keys: pressed.append(tuple(keys))
+        try:
+            r._input_receipt(int(p3["device_id"]))
+            assert tap(kind="text", text="hello from the phone").json() == {"ok": True, "done": "Typed"} and typed == ["hello from the phone"]
+            assert tap(kind="key", keys=["Enter"]).status_code == 200 and tap(kind="key", keys=["ctrl", "V"]).status_code == 200 \
+                and pressed == [("enter",), ("ctrl", "v")], pressed
+            assert tap(kind="key", keys=["win", "r"]).status_code == 400 and tap(kind="key", keys=["alt", "f4"]).status_code == 400 \
+                and tap(kind="key", keys=[]).status_code == 400 and len(pressed) == 2, "only the keys of typing and editing"
+            assert tap(kind="text", text="").status_code == 400 and tap(kind="text", text="x" * (SCREEN_TEXT_MAX + 1)).status_code == 400 and len(typed) == 1
+            live, real_type = [], _computer.type_unicode
+            _computer.type_unicode = live.append
+            try:  # the phone's keyboard as the owner types: letters and Enter as keys (never the clipboard), Backspaces several in one input
+                assert tap(kind="text", text="hi\n", live=True).json() == {"ok": True, "done": "Typed"} and live == ["hi\n"] and len(typed) == 1
+                assert tap(kind="text", text="y" * 150, live=True).status_code == 200 and len(typed) == 2 and len(live) == 1, "a long paste: pasted"
+                assert tap(kind="key", keys=["backspace"], times=3).status_code == 200 and pressed[-3:] == [("backspace",)] * 3
+                assert tap(kind="key", keys=["backspace"], times=0).status_code == 400 and \
+                    tap(kind="key", keys=["backspace"], times=KEY_TIMES_MAX + 1).status_code == 400 and len(pressed) == 5
+            finally:
+                _computer.type_unicode = real_type
+            del typed[1:], pressed[2:]
+            lock[0] = True
+            assert tap(kind="text", text="a secret").status_code == 409 and tap(kind="key", keys=["enter"]).status_code == 409 \
+                and len(typed) == 1 and len(pressed) == 2, "never on the lock screen"
+            lock[0] = False
+            r._input_receipt(int(p3["device_id"]))
+            last = db.all("SELECT detail FROM receipts WHERE tool='remote.input' ORDER BY id DESC LIMIT 1")[0]["detail"]
+            assert last["counts"] == {"text": 3, "characters": 173, "key": 5} and "hello" not in json.dumps(last), ("how much, never what", last)
+        finally:
+            _computer.press, core.computer = real_press, keep_hands
     finally:
-        _computer.at_fraction, _computer.locked = real_hands, real_locked
+        _computer.at_fraction, _computer.locked, _computer.focus_editable = real_hands, real_locked, real_editable
 
     # receipts: names and routes, never a secret or a code
     rows = db.all("SELECT tool, status, detail FROM receipts ORDER BY id")

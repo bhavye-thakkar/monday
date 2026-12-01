@@ -70,7 +70,8 @@ CLOSED_PET_X = 22           # its pet's box from the bar's left (the recording's
 SWIPE_PX = 40               # a drag on Home's card this far sideways moves to the next or previous chat (2026-10-21)
 FOLD_UP_PX = 10             # a drag up on the closed bar this far folds it: it hangs from the screen's top edge, so the pointer can't go 40
 GREET_S = 1.1              # the start's greeting: the eyes' happy ^ ^ this long, once Core's handshake says it is ready (the recordings')
-BOOT_POLL_MS, BOOT_MAX_S = 1000, 120  # Core answering but still starting: its /api/hello asked again this often, at most this long
+BOOT_POLL_MS, BOOT_MAX_S = 1000, 180  # Core answering but still starting: its /api/hello asked again this often, at most this long (Core waits up to 120 s for
+#                                       Ollama to come up, monday.OLLAMA_START_WAIT_S: at 120 s here, two cold starts of 11-25/26 ended with no word at all)
 ISLAND_FADE_MS = 360       # the floating island's start: it fades in where it floats as its pill grows from the eyes to its width
 SWITCH_FADE_MS = 220       # a new look: the notch comes in again over this long
 ARRIVE_MS, ARRIVE_FROM = 650, 24  # the start: the closed bar comes down from above the screen's edge (this far above it) and settles with a bounce
@@ -958,7 +959,9 @@ MODEL_ROWS = 5            # models listed at once under the chips (the rest scro
 
 
 def provider_of(m):
-    return PROVIDERS.get(str((m or {}).get("provider") or ""), (str((m or {}).get("provider") or "Other").capitalize(), ICON))
+    """A model's provider: its name and dot; one this table doesn't name by Core's own name for it ("Kilo (free)", not "Kilo_free")."""
+    p = str((m or {}).get("provider") or "")
+    return PROVIDERS.get(p, ((m or {}).get("provider_label") or p.capitalize() or "Other", ICON))
 
 
 def is_local(m):
@@ -1021,6 +1024,39 @@ class ModelRow(K._Keyed, K.QAbstractButton):
         p.end()
 
 
+class ChipFlow(QWidget):
+    """Chips side by side, those that don't fit on the next row (the owner, 2026-11-30: ten provider chips squeezed into one row cut every
+    name short, "Goo", "Ope", "Kilo" twice). Each chip as wide as its name; as tall as its rows."""
+    GAP = 6
+
+    def __init__(self):
+        super().__init__()
+        self.items = []
+
+    def set(self, chips, width):
+        for c in self.items:
+            c.hide()
+            c.deleteLater()
+        self.items = chips
+        for c in chips:
+            c.setParent(self)
+            c.show()  # (made while the menu may be put by: shown now, not on Qt's next turn)
+        self._place(width)
+
+    def resizeEvent(self, e):
+        self._place(e.size().width())
+
+    def _place(self, w):
+        x = y = h = 0
+        for c in self.items:
+            s = c.sizeHint()
+            if x and x + s.width() > w:
+                x, y = 0, y + h + self.GAP
+            c.setGeometry(x, y, s.width(), s.height())
+            x, h = x + s.width() + self.GAP, s.height()
+        self.setFixedHeight(y + h)
+
+
 class ModelPanel(QWidget):
     """The chat's model menu as the 2026-10-26 recording draws it (opened by the model pill, in the thread's place until a pick or the pill
     again): a chip per provider Core lists, its own dot, the chosen one tinted; under them its models, the one in use lit with its check, a
@@ -1034,9 +1070,8 @@ class ModelPanel(QWidget):
         v = QVBoxLayout(self)
         v.setContentsMargins(0, 0, 0, 0)
         v.setSpacing(6)
-        self.chips = QHBoxLayout()
-        self.chips.setSpacing(6)
-        v.addLayout(self.chips)
+        self.chips = ChipFlow()
+        v.addWidget(self.chips)
         self.rows_box = QWidget()
         self.rows = QVBoxLayout(self.rows_box)
         self.rows.setContentsMargins(0, 0, 0, 0)
@@ -1070,21 +1105,18 @@ class ModelPanel(QWidget):
         unset = [k for k in known if k not in ready]  # no key in Monday: one chip says which (nine chips didn't fit the recording's row)
         if self.provider not in ready + (["_unset"] if unset else []):
             self.provider = (sel or {}).get("provider") if (sel or {}).get("provider") in ready else (ready[0] if ready else "_unset" if unset else None)
-        while self.chips.count():
-            w = self.chips.takeAt(0).widget()
-            if w:
-                w.hide()
-                w.deleteLater()
+        by = {m.get("provider"): m for m in models}  # (one model of each provider: its name as Core says it)
+        unset_names = ", ".join(provider_of(by[u])[0] for u in unset)
+        chips = []
         for k in ready + (["_unset"] if unset else []):
-            name, color = (f"{len(unset)} not set up", "#6b6f75") if k == "_unset" else PROVIDERS.get(k, (str(k).capitalize(), ICON))
+            name, color = (f"{len(unset)} not set up", "#6b6f75") if k == "_unset" else provider_of(by[k])
             c = Chip(name, "lit" if k == self.provider else "dark", dot=color)
             c.setCursor(Qt.CursorShape.PointingHandCursor)
-            c.setAccessibleName((f"Providers with no key in Monday: {', '.join(provider_of({'provider': u})[0] for u in unset)}" if k == "_unset"
+            c.setAccessibleName((f"Providers with no key in Monday: {unset_names}" if k == "_unset"
                                  else f"{name}'s models") + (" (shown)" if k == self.provider else ""))
             c.mousePressEvent = lambda e, k=k: self.pick_provider(k)
-            self.chips.addWidget(c)
-            c.show()  # (made while the menu may be put by: shown now, not on Qt's next turn)
-        self.chips.addStretch(1)
+            chips.append(c)
+        self.chips.set(chips, self.chips.width() if self.chips.width() > 100 else CHAT_W)
         while self.rows.count():
             w = self.rows.takeAt(0).widget()
             if w:
@@ -1098,7 +1130,7 @@ class ModelPanel(QWidget):
         elif not models:
             self.note.setText("No chat model answers right now.")
         elif self.provider == "_unset":
-            self.note.setText(f"No key for these in Monday yet: {', '.join(provider_of({'provider': u})[0] for u in unset)}. Add one in "
+            self.note.setText(f"No key for these in Monday yet: {unset_names}. Add one in "
                               "Integrations, and its models show here.")
         else:
             self.note.setText("")
@@ -1995,6 +2027,9 @@ class Notch(QWidget):
             return self.refresh()
         if time.monotonic() - self._boot_t0 > BOOT_MAX_S:
             self.booting = False  # (Core never said ready: the bar shows what State says, offline or not, never a greeting)
+            info = d if isinstance(d, dict) else {}
+            print(f"notch: Core still {info.get('state') or 'not answering'} after {BOOT_MAX_S} s ({', '.join(info.get('missing') or []) or err or 'nothing said'}):"
+                  " no greeting", flush=True)
             return self.refresh()
         QTimer.singleShot(BOOT_POLL_MS, self._hello)
 
@@ -2811,6 +2846,9 @@ class Notch(QWidget):
             self.win.toggle_mic()
         elif action == "circle":
             self.circle()
+        elif action == "mom":  # start or stop MOM from any app, its page open so the owner sees it record (2026-11-26)
+            self.open("minutes")
+            self.minutes_toggle()
 
     def navigate(self, page, d=None):
         """The pet asked for: the notch shown (kept on) with Monday's window put away; hidden (while the desk pet stays); or home: the window;
@@ -2833,6 +2871,10 @@ class Notch(QWidget):
             self.set_pref("visible", False)  # (kept on when the desk pet is off: one of the two always shows)
         elif page == "minutes" and (d or {}).get("upload"):  # "upload a meeting recording": the MOM page with its file chooser open
             self.minutes_upload()
+        elif page == "whiteboard" and "whiteboard" in getattr(self.win, "screens", {}):  # a board Monday drew (core/board.py): the window's
+            self.open_window(page)                                                       # Whiteboard page, open on it
+            if (d or {}).get("id"):
+                self.win.screens["whiteboard"].open_board(d["id"])
         elif page in getattr(self.win, "screens", {}):  # home, or one of the window's pages ("open your Statistics page")
             self.open_window(page)
 
@@ -6662,6 +6704,25 @@ def _check_new_widgets(check, n, bridge, core):
     bridge.settle()
     check("a pick: Core switches (it checks the model answers), the thread back", ("POST", "/api/models/select", {"id": "gemini/flash"})
           in core.calls and not mp.isVisible() and not n.thread_scroll.isHidden())
+    # the owner's 2026-11-30 picture: ten providers' chips squeezed into one row cut every name ("Goo", "Ope", "Kilo" twice)
+    core.answers["/api/models"] = {"selected": "kilo/kilo/kilo-auto/free", "models": [
+        {"id": "auto", "provider": "monday", "provider_label": "Monday", "name": "Automatic", "available": True}] + [
+        {"id": f"{p}/m", "provider": p, "provider_label": lab, "name": "m", "available": ok, "selected": p == "kilo"} for p, lab, ok in (
+            ("gemini", "Gemini", True), ("openrouter", "OpenRouter", True), ("ollama", "Ollama", True), ("xai", "Grok", True), ("codex", "Codex", True),
+            ("freellmapi", "FreeLLMAPI", True), ("kilo", "Kilo", True), ("kilo_free", "Kilo (free)", True), ("anthropic", "Claude", False),
+            ("gemini_api", "Gemini API", False))]}
+    n._model_menu()
+    bridge.settle()
+    app.processEvents()
+    shown = mp.chips.items
+    check("…ten providers: each chip as wide as its whole name, all inside the menu, on the rows they need; a provider the notch doesn't "
+          "name by Core's name for it", [c.text() for c in shown] == ["Google", "OpenRouter", "Ollama", "xAI", "Auto", "Codex", "FreeLLMAPI", "Kilo",
+                                                                      "Kilo (free)", "2 not set up"]
+          and mp.chips.width() > 100 and all(c.width() >= c.sizeHint().width() and c.geometry().right() < mp.chips.width() for c in shown)
+          and len({c.y() for c in shown}) > 1 and mp.chips.height() > max(c.geometry().bottom() for c in shown)
+          and "Anthropic, Gemini API" in shown[-1].accessibleName(),
+          f"{mp.chips.width()} {[(c.text(), c.geometry().getRect()) for c in shown]} {shown[-1].accessibleName()}")
+    n._model_panel(False)
     # the wardrobe (the 2026-10-26 recording's "Dress Mochi up"): Ctrl+Alt+G, the outfits on the owner's own pet, kept with it
     keep_pet = dict(n.p)
     n.set_prefs({**n.p, "kind": "blu", "wear": "none"})

@@ -226,12 +226,18 @@ class PromptScreen extends StatelessWidget {
                 style: t.bodySmall),
           ],
           if (task == null && (st.word == 'WORKING' || st.word == 'ANSWERING')) ...[
-            // an answer being written has no task: the PC's own "stop" ends it (Monday.cmd_stop, the answers being written)
+            // its answer being written and any task it started, stopped by this prompt's own id (Monday.stop_request, 2026-11-30: a bare
+            // "stop" sent from here left the prompt's task running when the PC was writing another answer)
             const SizedBox(height: 12),
             Align(
               alignment: Alignment.centerRight,
               child: OutlinedButton.icon(
-                onPressed: () => s.send('stop'),
+                onPressed: () async {
+                  final err = await s.stopPrompt(p.id);
+                  if (context.mounted) {
+                    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(err == null ? 'Stopped on the PC' : 'Not stopped: $err')));
+                  }
+                },
                 style: OutlinedButton.styleFrom(foregroundColor: Tokens.redText, minimumSize: const Size(44, 36)),
                 icon: const Icon(Icons.stop_rounded, size: 18),
                 label: const Text('Stop'),

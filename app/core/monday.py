@@ -55,6 +55,8 @@ RESTORE_SEEN_S = 20.0   # a request Monday first sees later than this after it s
 PERMISSION_TIMEOUT_S = 15 * 60   # unanswered approvals are denied, never auto-approved
 LEASE_WAIT_S = 600               # a task waits this long for the screen (or a project) another task holds (workers.resource_of), then fails in words
 SYSTEM_PUSH_S = 3                # metrics cadence while at least one interface is connected
+LOCK_POLL_S = 1.0                # how often Core looks whether the PC is locked (_lock_watch: the ear lets in only the owner's voice then)
+LOCKED_VOICE = "The PC is locked, so only its owner's voice gets in. Unlock it first."  # (docs/adr/0045: what anyone else is told)
 HEALTH_PUSH_S = 15
 SUBSCRIBER_QUEUE = 2000
 CHAT_HISTORY = 12
@@ -89,6 +91,11 @@ JUDGE_ASK = " If you want it done, say it as a command and I'll hand it to the r
 JUDGE_HANDOFF = (" It needed doing, not just an answer, so it goes to the computer agent as a task now: anything that sends, deletes or "
                  "pays still waits for your OK.")
 TEST = "preflight"  # the source of the preflight's own commands (its x-monday-test header) and Monday's replies: never the owner's chat
+REDO_CLEAR = 0.5    # Jev's "try again" heard by the open mic re-runs the last request only while it finds these words this clear or clearer (its `ambiguous`
+#                     under this): a re-run is a whole agent task again (2026-11-29: the room's Hindi talk, redo 0.76, ambiguous 0.67, re-ran the owner's last request)
+REDO_SURE = 0.95    # ...or when Jev is this sure it is a "try again" (Monday.redo_clear). The owner's history, 2026-11-29: their typed "try agauin" 0.98 (ambiguous
+#                     0.69-0.81: the words alone don't say what to try; the third was answered "what are you holding?"), the room's and videos' "do it again"
+#                     0.90-0.92, the room's Hindi talk 0.74-0.78
 JUDGE_DEMO_CLAIM = "Done. I've sent the email to Dana and booked the table for seven."  # what "show me the judge" puts through the real judge
 CLI_CHAT_TIMEOUT_S = 30  # a chat CLI (Gemini) answers in ~7–17 s; longer means it's retrying a quota: Ollama takes over
 CLI_RESEARCH_TIMEOUT_S = 75  # searching and reading pages takes longer than a chat answer
@@ -96,6 +103,15 @@ RESEARCH_ORDER = ("gemini",)  # models that can search the web through their CLI
 # A research lead (Gemini's CLI) that says it isn't signed in costs ~7 s each time (2026-10-16); asked again only after this long
 LEAD_DOWN_S = 600
 RATE_DOWN_S = 120  # a chat AI that said it is rate-limited is skipped this long (a free model's upstream limit passes in minutes)
+SHORT_FAIL_S = 600  # an AI that failed for now (rate-limited, timed out) stays behind the others this long (Monday._last_failed)
+GONE_RETRY_S = 3 * 3600  # ...and one that failed for good (signed out, its usage used up, retired) stays behind until it answers again, across restarts too
+#                          (setting `ai_gone`). 2026-11-20: every restart forgot them, and the next reply went through each dead AI again ("How are you?" took
+#                          57 s, 13 of them the AI that answered). It is asked again this often, out of the reply's way (Monday._probe_gone): a quota renews,
+#                          the owner signs in. 2026-11-21: that retry sat in the reply for a night, and the morning's first reply took 46 s
+PROBE_TIMEOUT_S = 30     # ...one small question, at most this long
+_LASTING_FAIL = re.compile(r"no longer supported|\b40[124]\b|model not found|usage limit|used up|quota|payment required", re.I)  # ("used up": Monday's own words for
+#                          Ollama's 402, which this didn't match until 2026-11-20: its cloud was asked first again every ten minutes)
+#                          (404 / "model not found", 2026-11-26: OpenRouter's free model said "0 endpoints … available" at every reply and went first again)
 # Hermes said it finished, and Jev reads the screen as this unlikely to show it: the task FAILS (2026-10-16: "compute 12 times 34" ended
 # with every click refused, Jev 1%, and the card said Done). Between this and executor.ACHIEVED_P it is done, "not confirmed"
 NOT_SEEN_P = 0.2
@@ -108,9 +124,28 @@ _SIGNED_OUT = re.compile(r"\b(?:isn'?t|not)\s+(?:signed|logged)\s+in\b", re.I)
 OTHER_AIS = ("kilo", "antigravity", "codex", "xai")  # the owner's other AIs, asked in a chat when the chat models failed, before any model on this PC (the owner, 2026-11-10:
 #   "use other AIs like Kilo … if all the cloud or the model is offline, then and only then use local models", then "add both": Antigravity and Grok). The free ones
 #   first; Grok's CLI bills each answer to their Grok plan, so it comes last of them
-AUTO_FALLBACK = ("gemini", "openrouter")  # "auto" behind Ollama's models (2026-10-15: Ollama had none, and chat said no AI was set up while
-#                                           these were): free to ask only (Gemini CLI's free tier; OpenRouter on a free-tier key). Grok and
-#                                           API keys bill the owner, so they answer only when picked ("use Grok")
+AUTO_FALLBACK = ("freellmapi", "kilo_free", "groq", "cerebras", "gemini_api", "openrouter", "gemini")  # "auto" behind Ollama's models (FreeLLMAPI first since
+# 2026-11-23, Kilo's free gateway beside it since 2026-11-29: the two are asked at once, Monday._race;
+# 2026-11-23: the owner's own router of free tiers on this PC, its key set; while it is down it lists no models and is skipped) (2026-10-15: Ollama had none, and chat said
+#                                           no AI was set up while these were): free to ask only (the free plans' keys, fastest first, 2026-11-20;
+#                                           OpenRouter on a free-tier key; the Gemini CLI's free tier). Grok and the paid API keys bill the owner, so
+#                                           they answer only when picked ("use Grok")
+
+
+def _ai(m):
+    """Which AI a chat model is, for what it last did (Monday._last_said): its provider; Ollama's cloud models as one (a 402 is the
+    account's, not one model's); the models on this PC as one."""
+    return m.get("provider") or ("ollama-cloud" if m.get("remote") else "ollama")
+
+
+async def _drop(task, gen):
+    """The AI that lost a race (Monday._race): its wait cancelled, then its stream closed (closing a stream while it reads raises)."""
+    task.cancel()
+    for step in (lambda: task, gen.aclose):
+        try:
+            await step()
+        except BaseException:  # (cancelled, ended, or it had failed: nothing of it is wanted)
+            pass
 AUTO_DETAIL = ("Ollama's free cloud models first (gpt-oss), then your free AIs (Gemini's CLI, a free-tier OpenRouter key); the models on this PC "
                "only when you're offline, or when you pick one")
 ATTACHED = files.for_model  # an attachment's text for chat (chat() names its own argument `files`)
@@ -291,6 +326,9 @@ SEARCH_PLAN_PROMPT = ("You plan web searches for a research request. Write the s
                       "search engine (under ten words): the names of the organisations, people, products, places and years it is about. "
                       "Write only the searches: no numbering, no quotes, no other words.")
 _TOOL_CALL = re.compile(r'^\s*\{[^{}]*"(?:type|name|action)"\s*:\s*"(?:search|browser|open|tool|function)[^"]*"', re.I)
+# A safety classifier's verdict in place of an answer (2026-11-29: FreeLLMAPI's `auto` answered "In one sentence: what is a meeting's minutes?" with
+# "Safety: Safe\nCategories: None", Qwen3Guard's format; Llama Guard's is "unsafe\nS2"): no answer, the next AI is asked
+_GUARD_VERDICT = re.compile(r"^\s*(?:safety\s*:\s*(?:safe|unsafe|controversial)\b[\s\S]*\bcategor(?:y|ies)\s*:|unsafe\s*\n\s*S\d+(?:\s*,\s*S\d+)*\s*$)", re.I)
 # A bare refusal of an ordinary request (2026-10-15, gpt-oss to "dashara Maidan photos": "I'm sorry, but I can't help with that."): the next
 # model answers; only when every one declines is the refusal what the owner sees
 _REFUSAL = re.compile(r"^(?:i'?m\s+sorry,?\s*(?:but\s+)?)?i(?:\s+can(?:no|')t|(?:'m|\s+am)\s+(?:not\s+able|unable)\s+to|\s+won'?t)\s+(?:help|assist|do|comply)"
@@ -300,6 +338,7 @@ TOOLS_RETRY_S = 60               # ...but a coding agent whose check failed (e.g
 SERVICE_CHECK_S = 30             # how often Monday makes sure Ollama answers, starting it when it doesn't
 OLLAMA_RETRY_S = 300             # after a start that didn't come up, wait this long before trying again
 OLLAMA_START_WAIT_S = 120        # its first start after a reboot took ~57 s here (GPU discovery) before it answered
+FREELLMAPI_START_WAIT_S = 30     # the owner's FreeLLMAPI router listens within a few seconds of starting (ensure_freellmapi)
 THINK_TIMEOUT_S = 45
 MEETING_MODELS_TRIED = 4         # models tried for one reading of a meeting's words before it waits for the next round (core/minutes.py)
 MEETING_LOCAL_MIN = 2e9          # a model on this PC smaller than this (bytes) can't write a meeting's notes (measured 2026-11-07: llama3.2:1b wrote no usable JSON; qwen3:4b did)
@@ -375,10 +414,11 @@ RESTART_GRACE_S = 2.0            # between saying "restarting" and stopping, so 
 NAMES = router.AGENT_NAMES
 MODE_WORDS = {"pure_agent": "pure agent", "debug": "debug", "assistant": "assistant"}  # voices.MODES, as said and remembered
 DEFAULTS = {  # the owner's defaults (settings table); spec names -> stored keys
+    "save_folder": ("save_folder", None),  # where Monday keeps what it makes: its .monday folder goes inside (None: the owner's home; 2026-11-30)
     "default_chat_model": ("chat_model", "auto"), "default_coding_agent": ("default_coder", "deepseek_harness"),
     "default_computer_agent": ("default_computer_agent", "hermes"), "default_browser": ("default_browser", executor.DEFAULT_BROWSER),
     "default_editor": ("default_editor", "visual studio code"), "default_terminal": ("default_terminal", "windows terminal"),
-    "default_stt": ("default_stt", "browser"), "default_tts": ("default_tts", "browser"), "minutes_language": ("minutes_language", "auto"), "minutes_languages": ("minutes_languages", "auto"), "minutes_sources": ("minutes_sources", "both"), "minutes_model": ("minutes_model", "both"), "stt_language": ("stt_language", "en-IN"), "routing": ("routing", "jev"),
+    "default_stt": ("default_stt", "browser"), "default_tts": ("default_tts", "browser"), "minutes_language": ("minutes_language", "auto"), "minutes_languages": ("minutes_languages", "auto"), "minutes_sources": ("minutes_sources", "both"), "minutes_model": ("minutes_model", "both"), "minutes_reader": ("minutes_reader", "flow"), "stt_language": ("stt_language", "en-IN"), "routing": ("routing", "jev"),
     # "play X" with no player named or opened (2026-10-15: every play was Spotify's): music in this app, videos in this one
     "default_music_app": ("default_music_app", "spotify"), "default_video_app": ("default_video_app", "youtube"),
     "jev_images": ("jev_images", True),  # Jev's pictures (its image pack): checking work and finding icons by looking (core/jev.py)
@@ -711,6 +751,13 @@ class Run:
         return await self.core.request_permission(self, kind, title, detail, outside_project, timeout)
 
 
+def ask_order(core):
+    """Sort key for the AIs a reply goes through in turn: one that failed lately behind the rest (Monday._last_failed), and the model on
+    this PC that _fallbacks adds as the last resort behind every other AI, failed or not (the owner, 2026-11-10: local models only when the
+    rest can't answer; 2026-11-23: llama3.2:1b went first after FreeLLMAPI timed out once, and a screen explained took 88 s)."""
+    return lambda m: (bool(m.get("last_resort")), core._last_failed(m))
+
+
 def parse_json_object(text, anthropic_envelope=False):
     """Parse one complete JSON object. Text around it is rejected; Claude's constrained envelope carries the inner object as a string."""
     value = json.loads(text)
@@ -727,7 +774,7 @@ class Monday:
     def __init__(self):
         self.db = DB(Path(os.environ.get("MONDAY_DB") or ROOT / "data" / "monday.db"))  # MONDAY_DB: test instances
         self.bus = Bus(self.db)
-        self.health = probes.Health()
+        self.health = probes.Health(self.db.path.parent)
         self.metrics = probes.Metrics()
         self.jev = JevService()
         self.goals = goals.Goals(self)  # the owner's goals: planned, advanced step by step, checked in on (core/goals.py)
@@ -739,7 +786,7 @@ class Monday:
         self.copied, self.listeners = {}, {}  # words the notch copied instead (to show in its chat); the wake hooks listening, by log
         # (their own dict: self.waiters is the approvals' futures; one dict for both broke agent_waiting while an approval waited, 2026-10-26)
         self.alerted = {}  # Dotpals' alerts already told (stuck, two agents on one file): each once (_watch_loop)
-        self._eyes = None  # (when, the Ollama model that can see or None): vision_model
+        self._eyes = None  # (when, the Ollama models that can see, cloud ones first): vision_model
         self.restore_points, self._roots, self._rewinding = self._restore_load(), {}, set()  # Dotpals' restore points (restore_tick)
         self.routines = routinemod.Routines(ROOT / "data" / "routines.json")  # OpenMausBot's routines (_routines_loop)
         self.asks = {}     # their permission requests waiting on the owner (ask_open; core/approve_hook.py), in memory only
@@ -747,6 +794,7 @@ class Monday:
         self.speech = speech.Speech(self.db.path.parent)  # the owner's voice recording lives beside this Core's data (core/speech.py Custom)
         self.runs = {}
         self.talking, self.stop_talk = set(), set()  # answers being written (chat, research, another AI: no task of their own), and those Stop ended
+        self.talk_req = {}  # an answer being written -> the message it answers (cmd_stop, stop_request: a Stop reaches its own request's work)
         self.remote = remote.Remote(self)  # the phone companion's listener (core/remote.py, docs/adr/0009): off until Settings → Phone
         self.waiters = {}
         self.chatting = 0
@@ -754,6 +802,11 @@ class Monday:
         self._caps, self._cap_pending = {}, {}  # Ollama capabilities, populated in the background and shared by concurrent callers
         self._prov_models, self._prov_pending = {}, {}  # provider model lists, with one refresh in flight per provider
         self._lead_down = {}  # a research lead that said it isn't signed in: provider -> (until, its words), skipped meanwhile (LEAD_DOWN_S)
+        # an AI (_ai) -> whether it answered the last time it was asked: one that failed goes behind the others (2026-11-20); the ones that failed for good are
+        gone = {ai: v if isinstance(v, list) else [v, None] for ai, v in (self.db.setting("ai_gone") or {}).items()}  # known from the last run (_said):
+        gone = {ai: v for ai, v in gone.items() if len(v) == 2 and isinstance(v[0], (int, float))}  # [when it failed, the model to ask again]
+        self._gone = {ai: v[1] for ai, v in gone.items() if isinstance(v[1], dict) and v[1].get("name")}  # (none for a row written on 2026-11-20: it
+        self._last_said = {ai: (False, float(v[0]), True) for ai, v in gone.items()}  # stays behind, and is asked again when the others fail)
         self.worked_in = None  # the window Monday's last computer step worked in, with when (executor; what "save it" means)
         self.state = "IDLE"
         self.last_route = None
@@ -777,6 +830,7 @@ class Monday:
         self.learn = learn.Learn(self.db.setting, self.db.set_setting)  # what Monday learns from its own outcomes (core/learn.py)
         self.computer.learn = self.learn
         self.jev.wants_images = lambda: self.db.setting("jev_images", True) is not False  # Jev's pictures, the owner's switch (Settings)
+        self.computer.saves = self.saves  # (screenshots go in the owner's .monday folder: Monday.saves)
         self.computer.look = self.jev.locate  # an icon or unnamed control a click can't find otherwise (computer.find)
         # Monday's own Chrome, started on the first browser step. Test instances: headless, with a profile of their own.
         self.chrome = chrome.Chrome(headless=os.environ.get("MONDAY_CHROME_HEADLESS") == "1",
@@ -789,20 +843,24 @@ class Monday:
         self.google.chrome = self.chrome  # Google Keep is reached through Monday's Chrome
         from . import stt
         # the desktop app's microphone (core/stt.py): Monday's own ear (core/hear.py; the words read by Google's free recognizer, as the old
-        # pages' Chrome did, or by Whisper here with default_stt "local") unless the owner chose Windows' dictation
+        # pages' Chrome did, by Whisper here with default_stt "local", or as they are said by WhisperLiveKit here with "wlk", docs/adr/0037).
+        # Windows' own dictation, the other ear, was removed 2026-11-20 (it heard nothing twice; core/stt.py)
         from .minutes import Minutes as _Minutes
         self.minutes = _Minutes(self, warm=True)  # the minutes of a meeting (core/minutes.py, docs/adr/0030): one meeting at a time; an engine kept waiting (prewarm)
         from .uploads import Uploads as _Uploads
         self.uploads = _Uploads(self)  # recordings the owner gives Monday (core/uploads.py, docs/adr/0036): the same engine and record, read from the file
-        self.ear = stt.make(self.db.setting("default_stt"), log=lambda t: print(time.strftime("%H:%M:%S"), t, flush=True),
-                            patience=lambda: self.voice_settings().get("patience") or "normal", vocab=self.ear_vocab,
-                            reader=lambda: stt.reader_for(self.db.setting("default_stt")),
-                            lang=lambda: self.db.setting("stt_language") or "en-IN",  # Google's, when it reads: the owner's English (2026-10-20)
-                            wake=lambda: self.name if self.voice_settings().get("wake") else None)  # "okay Monday" heard in the ear itself
-        if hasattr(self.ear, "on_microphone"):  # the ear tried a lost microphone again by itself and has it back (hear.MIC_RETRY_S, 2026-10-27):
-            self.ear.on_microphone = lambda: self.emit("MICROPHONE", {"ok": True, "words": "the microphone is back"}, persist=False)  # the window listens again
-            self.ear.on_barge = lambda: self.emit("VOICE_CONTROL", {"op": "stop_speaking", "by": "barge"}, persist=False)  # speech over Monday's voice: it stops at once (ADR-0032)
-            self.ear.voiceprint = lambda: self.db.setting("my_voiceprint") if self.voice_settings().get("only_me", True) else None
+        voices.set_names(self.voice_settings().get("names"))  # what else Monday answers to (the owner's list; core/voice.py), for Core's rules and the ear
+        self.ear = stt.Local(log=lambda t: print(time.strftime("%H:%M:%S"), t, flush=True),
+                             patience=lambda: self.voice_settings().get("patience") or "normal", vocab=self.ear_vocab,
+                             reader=lambda: stt.reader_for(self.db.setting("default_stt")),
+                             lang=lambda: self.db.setting("stt_language") or "en-IN",  # Google's, when it reads: the owner's English (2026-10-20)
+                             wake=lambda: self.name if self.voice_settings().get("wake") else None)  # "okay Monday" heard in the ear itself
+        # the ear tried a lost microphone again by itself and has it back (hear.MIC_RETRY_S, 2026-10-27): the window listens again
+        self.ear.on_microphone = lambda: self.emit("MICROPHONE", {"ok": True, "words": "the microphone is back"}, persist=False)
+        self.ear.on_barge = lambda: self.emit("VOICE_CONTROL", {"op": "stop_speaking", "by": "barge"}, persist=False)  # speech over Monday's voice: it stops at once (ADR-0032)
+        # the owner's voice gates the wake phrase (only_me); on a locked PC it gates every way in, only_me or not (docs/adr/0045, _lock_watch)
+        self.ear.voiceprint = lambda: self.db.setting("my_voiceprint") if self.voice_settings().get("only_me", True) or computer.locked() else None
+        self.ear.is_locked = computer.locked
         from . import vision
         self.vision = vision.Eyes(self.db.path.parent)  # this PC's camera through OpenCV (core/vision.py): opened only when asked
         self.vision.jev = self.jev  # Jev's second look at the owner's taught things (its image pack; Settings' switch)
@@ -824,6 +882,7 @@ class Monday:
         self._setups = {}  # tool key -> the install running for it (Connections' one-click Install)
         self.ai_tools, self.ai_tools_at = None, 0.0
         self.ollama_retry_at, self.ollama_starting = 0.0, False
+        self.freellmapi_retry_at = 0.0  # the owner's FreeLLMAPI router: when Monday may next try to start it (ensure_freellmapi)
         self.last_delegate_error = None
         self.repairing = False    # a self-repair is under way (core/repair.py): one at a time
         self.last_failure = None  # what is known about the last failure Monday could look into: "fix yourself" is about this one
@@ -877,7 +936,9 @@ class Monday:
         back = self.db.setting("restarted_for")
         if back:  # Monday stopped itself to load a change (restart): it says that it is back, once
             self.db.set_setting("restarted_for", None)
-            self.reply(f"I'm back. {back.get('what') or 'The change'} is loaded now: ask again to see that it holds.", meta={"speak": "I'm back."})
+            what = back.get("what") or "The change"  # (POST /api/shutdown's restart says "the desktop app": its new code, asked by no one)
+            self.reply("I'm back: I restarted to load my latest code." if what == "the desktop app" else
+                       f"I'm back. {what[:1].upper()}{what[1:]} is loaded now: ask again to see that it holds.", meta={"speak": "I'm back."})
         v = self.db.setting("voice")  # 2026-10-13, once: the owner's own voice is the one voice; a browser voice picked before stays in `choices`
         if isinstance(v, dict) and v.get("tts_provider") != "custom" and not self.db.setting("voice_policy"):
             self.db.set_setting("voice", voices.selected({**v, "tts_provider": "custom"}, self.speech.custom.voice(v.get("language"))))
@@ -885,6 +946,7 @@ class Monday:
             self.emit("VOICE_CHANGED", {"voice": self.voice_settings()}, persist=False)
         self.spawn(self._first_components())  # after the server is up: the checks took 30-40 s before Core answered at all (2026-10-09)
         self.spawn(self._pulse())
+        self.spawn(self._lock_watch())
         self._warming = self.spawn(self._warm())
         self.spawn(self.goals.loop())  # check-ins, window or not
         self.spawn(self._watch_loop())  # the owner's own coding agents (core/watch.py), for the notch
@@ -955,8 +1017,8 @@ class Monday:
         if self.voice_settings()["tts_provider"] == "natural":
             self.spawn(self.speech.natural.ensure())  # Kokoro on this PC: its first sentence isn't the owner's wait
         t0 = time.monotonic()
-        results = await asyncio.gather(self.ensure_ollama(), self.computer.apps.all(), return_exceptions=True)
-        for what, r in zip(("Ollama start", "app discovery"), results):
+        results = await asyncio.gather(self.ensure_ollama(), self.computer.apps.all(), self.ensure_freellmapi(), return_exceptions=True)
+        for what, r in zip(("Ollama start", "app discovery", "FreeLLMAPI start"), results):
             if isinstance(r, Exception):
                 print(f"{what} failed:", repr(r))
         t1 = time.monotonic()
@@ -1012,10 +1074,38 @@ class Monday:
         self.ollama_retry_at = 0.0 if ok else time.time() + OLLAMA_RETRY_S
         for k in ("ollama", "hermes"):
             self.health.invalidate(k)
+        if self.components:  # (what readiness reads, now: it kept Ollama's "offline" from before the start until the next pulse, and the notch, told "degraded"
+            now = await self.health.ollama()  # in between, said so at 3 of 13 starts, 11-24..11-29; awaited first: a pulse meanwhile isn't overwritten)
+            self.components = {**self.components, "ollama": now}
+            self.emit("COMPONENTS", {"components": self.components, "ai_tools": self.ai_tools, "readiness": self.readiness()}, persist=False)
         print((f"Ollama wasn't running: Monday started it (pid {pid})." if pid else "Ollama was still starting up; it answers now.") if ok else
               f"Ollama didn't answer within {OLLAMA_START_WAIT_S} s{f' of starting (pid {pid})' if pid else ''}; "
               f"see %LOCALAPPDATA%\\Ollama\\monday_serve.log. Next try in {OLLAMA_RETRY_S // 60} min.")
         return ok
+
+    async def ensure_freellmapi(self):
+        """The owner's free-model router (FreeLLMAPI, E:\\freellmapi, docs/adr/0043): set up (its key in Monday\\.env) but not answering, Monday starts
+        it, hidden, and leaves it running, as it does Ollama; at most every OLLAMA_RETRY_S. 2026-11-26: it wasn't running, so a chat skipped every fast
+        free model and "How are you?" took 66 s through the CLIs. -> True when it started it just now."""
+        if not providers.key_for("freellmapi") or time.time() < self.freellmapi_retry_at:
+            return False
+        self.health.invalidate("freellmapi")
+        if (await self.health.freellmapi())["status"] != "offline":
+            return False
+        self.freellmapi_retry_at = time.time() + OLLAMA_RETRY_S
+        pid = await asyncio.to_thread(probes.start_freellmapi)
+        if not pid:
+            return False
+        for _ in range(FREELLMAPI_START_WAIT_S):
+            await asyncio.sleep(1)
+            self.health.invalidate("freellmapi")
+            if (await self.health.freellmapi())["status"] == "ready":
+                self._prov_models.pop("freellmapi", None)  # (its model list asked again now)
+                print(f"FreeLLMAPI wasn't running: Monday started it (pid {pid}).", flush=True)
+                return True
+        print(f"FreeLLMAPI didn't answer within {FREELLMAPI_START_WAIT_S} s of starting (pid {pid}): see {probes.FREELLMAPI_LOG}. "
+              f"Next try in {OLLAMA_RETRY_S // 60} min.", flush=True)
+        return False
 
     async def refresh_tools(self):
         """Re-check the AI tools and health, and tell the interfaces (the HUD's Workers list comes from this)."""
@@ -1030,6 +1120,7 @@ class Monday:
             await asyncio.sleep(SERVICE_CHECK_S)
             try:
                 failed = any(t["auth"] == "unknown" and t["installed"] for t in self.ai_tools or [] if t["key"] in agents.HEADLESS)
+                await self.ensure_freellmapi()  # (the fast free models: 2026-11-26)
                 if await self.ensure_ollama() or time.time() - self.ai_tools_at > (TOOLS_RETRY_S if failed else AI_TOOLS_TTL_S):
                     await self.refresh_tools()
             except Exception as e:  # a failed check must never end the watch
@@ -1121,9 +1212,11 @@ class Monday:
         return True
 
     async def _warm_hermes(self):
-        """Hermes' next start, made ahead (core/workers.py warm: its first action ~25 s sooner), while it is the computer agent and can run."""
+        """Monday's agent's next start, made ahead (core/workers.py warm), while it is the computer agent and can run: DeepSeek Harness
+        (workers.ScreenAgent; Hermes before 2026-11-23) took 78.9 s to initialize here, then 3.4 s for its session and 17.8 s for a one-tool turn."""
         if self.db.setting("default_computer_agent", "hermes") == "hermes" and (await self.worker_ready("hermes"))[0]:
-            workers.warm(workers.Hermes(), str(AGENT_SCRATCH))  # (the same folder a computer task's Run has, or the spare isn't taken)
+            w = workers.worker_for("hermes", self.engines)
+            workers.warm(w, w.workdir(types.SimpleNamespace(cwd=str(AGENT_SCRATCH))))  # (the folder its task's session opens in, or it isn't taken)
 
     async def shutdown(self):
         self.share.stop("Monday shut down")  # (no capture outlives Core)
@@ -1146,7 +1239,7 @@ class Monday:
     async def components_now(self):
         comps = await self.health.all()
         if self.ollama_starting:  # Monday is waiting for Ollama to come up: that's "starting", not "offline"
-            for k in ("ollama", "hermes"):
+            for k in ("ollama",):  # (Monday's agent doesn't wait on Ollama since 2026-11-23: its model may be Kilo's)
                 if comps[k].get("status") == "offline":
                     comps[k] = {**comps[k], "status": "starting", "detail": "Ollama is starting (after a reboot that takes about a minute)."}
         comps["jev"] = await self.jev.health()
@@ -1282,6 +1375,11 @@ class Monday:
     def setting(self, key, default=None):
         return self.db.setting(key, default)
 
+    def saves(self, kind=None):
+        """The folder for what Monday makes of `kind` (documents, screenshots, meetings): <the owner's save_folder>/.monday/<kind>, made
+        when missing (files.monday_folder; 2026-11-30, the owner: "stored as per the user preference and for me it should be e drive")."""
+        return files.monday_folder(self.db.setting("save_folder"), kind)
+
     def defaults(self):
         return {name: self.db.setting(key, default) for name, (key, default) in DEFAULTS.items()} | {"default_voice": self.voice_settings()}
 
@@ -1333,6 +1431,10 @@ class Monday:
         if near:
             ctx["mcp"] = [{"sid": sid, "server": self.mcp.servers_cfg[sid]["name"], "name": t["name"], "description": (t.get("description") or "")[:300],
                            **({"builtin": True} if sid == mcphub.BUILTIN else {})} for sid, t in near]
+        try:  # Monday's earlier results, for Jev's `refers` / `relation` (v15, 2026-11-29): the context resolver's reading comes with the routing
+            ctx["deliverables"] = self.context_manager.for_jev()[:jevmod.CTX_MAX]
+        except Exception as e:  # (a database from before the specs: no such question)
+            print("jev context: no deliverables:", repr(e)[:160])
         return ctx
 
     @property
@@ -1939,6 +2041,22 @@ class Monday:
             except Exception as e:  # a log in a shape it doesn't know must never stop the rest
                 print("agent watch:", repr(e)[:200])
 
+    async def _lock_watch(self):
+        """The ear told at once when the PC locks or unlocks (docs/adr/0045, the owner: "when the screen is locked i want it to work then too but for me
+        only"): locked, it lets in only the owner's voice, whatever let a sentence in, and anyone else hears to unlock first (core/hear.py)."""
+        was = None
+        while True:
+            try:
+                now = computer.locked()
+                if now != was:
+                    if was is not None:
+                        print(time.strftime("%H:%M:%S"), "the PC is locked: the ear lets in only your voice" if now else "the PC is unlocked", flush=True)
+                    was = now
+                    self.ear.lock(now)
+            except Exception as e:  # (a failed look never stops the watch)
+                print("lock watch:", repr(e)[:160])
+            await asyncio.sleep(LOCK_POLL_S)
+
     async def _pulse(self):
         last_health = 0.0
         while True:
@@ -2117,13 +2235,13 @@ class Monday:
 
     def readiness(self):
         """How ready Monday is, from its own last checks (never a guess; the owner's brief, 2026-10-23): "starting" until it has looked at
-        its services (or while Ollama starts), "ready" when Ollama answers and Jev and Hermes are there (or not set up: then the rules,
+        its services (or while Ollama starts), "ready" when Ollama answers and Jev and Monday's agent are there (or not set up: then the rules,
         Monday's own hands), else "degraded" with what is missing. The internet is said apart: offline, Monday still works on this PC."""
         c = self.components
         if not c or self.ollama_starting:
             return {"state": "starting", "missing": ["Ollama starting" if c else "checking its services"], "internet": None}
         missing = [f"{name} {(c.get(k) or {}).get('status') or 'unknown'}" for k, name, fine in (
-            ("ollama", "Ollama", ("online",)), ("jev", "Jev", ("online", "not_configured")), ("hermes", "Hermes", ("online", "not_installed")))
+            ("ollama", "Ollama", ("online",)), ("jev", "Jev", ("online", "not_configured")), ("hermes", "Monday's agent", ("online", "not_installed")))
             if (c.get(k) or {}).get("status") not in fine]
         return {"state": "degraded" if missing else "ready", "missing": missing, "internet": (c.get("internet") or {}).get("status")}
 
@@ -2325,6 +2443,8 @@ class Monday:
             return no("nothing to read", exact=False)
         if getattr(getattr(self, "minutes", None), "on", False):  # while a MOM records, nothing starts on words still being said
             return no("a MOM is recording", exact=False)
+        if computer.locked() and not getattr(getattr(self, "ear", None), "mine", lambda u: False)(utterance):  # (docs/adr/0045, as `command`)
+            return no("the PC is locked: only your voice, once the ear has told it", exact=False)
         if utterance in self._early_busy or utterance in self._early_closed:
             return no("this sentence is already being handled", exact=False)
         if self.voice_settings().get("filming"):
@@ -2362,6 +2482,14 @@ class Monday:
             # Monday's own ear: an action starts only on words it read carefully (beam 5, at a pause). Its quick guesses still end a
             # one-step command early (`exact`), and the careful final reading is what runs (2026-10-15: "Open Node.js" ran for "open Notepad")
             return no("waiting for the ear's careful reading", clause=ran and ran["clause"], exact=await exact(rest))
+        if self.voice_settings().get("wake"):  # the open mic: a clause starts early only when it reads as said to Monday, as the sentence must
+            try:  # at its end (_gesture_doubt, 2026-11-21: the wake phrase heard in a video must not start what the video says next)
+                r = await self.prepass(clause)
+            except Exception:  # Jev can't say: as before
+                r = {}
+            a, sure = (r.get("numbers") or {}).get("addressed") if r.get("status") == "ok" else None, self.voice_settings().get("wake_sure")
+            if a is not None and a < (float(sure) if isinstance(sure, (int, float)) else jevmod.ADDRESSED_ROOM):
+                return no("not clearly said to me: judged whole when it ends", clause=ran and ran["clause"], exact=False)
         self._early_busy.add(utterance)
         try:
             for s in steps:  # "sufficiently clear": the thing it opens is really here, not a half-heard word
@@ -2395,7 +2523,8 @@ class Monday:
         finally:
             self._early_busy.discard(utterance)
 
-    async def command(self, text, source="desktop", client_id=None, attachments=None, timing=None, utterance=None):
+    async def command(self, text, source="desktop", client_id=None, attachments=None, timing=None, utterance=None, dry=False):
+        """dry: the routing benchmark's (preflight only, app.py): the route is decided whole, Jev and every rule, and returned; nothing is dispatched."""
         received = round(time.time() * 1000)
         text = (text or "").strip()
         earlier = None
@@ -2403,6 +2532,10 @@ class Monday:
         # heard by the microphone, not typed: "room" from the open mic (the room gate applies), "held" with push-to-talk (said to Monday),
         # "woke" from the open mic after "okay Monday" (said to Monday too)
         spoken = ("held" if "stt_held" in client else "room") if any(k.startswith("stt") for k in client) else False
+        if spoken and computer.locked() and not getattr(getattr(self, "ear", None), "mine", lambda u: False)(utterance):
+            # the PC is locked: only a sentence the ear heard in the owner's voice (docs/adr/0045); the ear has the rest told to unlock first, and
+            # this is Core's own check behind it. Nothing of it is stored, run or answered
+            return {"message": None, "ignored": LOCKED_VOICE, "locked": True}
         by_gesture = None  # what a clap or a snap let in (its answer is shown, not said)
         if utterance:  # the end of a spoken sentence: its first clause may already have run (Monday.early)
             self._early_closed[utterance] = True
@@ -2458,6 +2591,11 @@ class Monday:
         if not text:  # attachments alone are stored, not sent anywhere
             self.reply(f"Got {len(files)} file(s). They're saved on this computer; tell me what to do with them.")
             return {"message": msg, "route": None}
+        if dry and source == TEST:
+            d = await self._route(msg, files, source, spoken, earlier, dry=True)
+            marks = (self.db.one("SELECT marks FROM latency WHERE message_id=?", msg["id"]) or {}).get("marks") or {}  # (db.mark's own table)
+            return {"message": msg, "dry": True, "route": d and {k: d.get(k) for k in ("intent", "agent", "rule", "tool", "mcp_only", "fallback", "reflex")},
+                    "destination": jevmod.destination(d) if d else None, "ms": {k: marks.get(k) for k in ("received", "route_start", "jev_start", "jev_end", "route_end")}}
         self.spawn(self._route(msg, files, source, spoken, earlier))
         return {"message": msg, "route": None, "routing": True}  # the decision arrives as a ROUTED event
 
@@ -2506,10 +2644,12 @@ class Monday:
                            "json_extract(meta, '$.bot')=? AND id > ? ORDER BY id DESC LIMIT 1", room["id"], bot, msg["id"])
         return (last or {}).get("text")
 
-    async def _route(self, msg, files, source, spoken=False, earlier=None):
+    async def _route(self, msg, files, source, spoken=False, earlier=None, dry=False):
         """Jev first: the rules parse the words (exact arguments, ~1 ms), Jev decides what the request is (one request,
         every question), then the policy in router.py decides in code. Only reflexes (stop, stop/pause/resume speech)
-        skip Jev, so they are instant. With routing = "rules", or Jev unavailable, the rules' route stands and says why."""
+        skip Jev, so they are instant. With routing = "rules", or Jev unavailable, the rules' route stands and says why.
+        `dry` (the routing benchmark, tests/bench/route.py): the route is returned and nothing is dispatched; the owner's own state is left as it was
+        (their open questions, the last route a follow-up reads, feedback, what is learned, self-repair)."""
         _command.set(msg["id"])
         text = msg["text"]
         bot = bots.address(text, bots.all_(self.db))  # "Scout, find …": a bot of the owner's (core/bots.py) gets the rest of the sentence
@@ -2536,7 +2676,9 @@ class Monday:
             ended = (self.db.one("SELECT MAX(finished_at) AS t FROM tasks") or {}).get("t") or 0
             prev = self.last_route if self.last_route and (time.time() - self.last_route.get("at", 0) < FOLLOW_UP_WINDOW_S
                                                             or time.time() - ended < FOLLOW_UP_WINDOW_S) else None
-            if spoken != "room" and feedback.CORRECTION.match(text.strip()):  # the owner saying the last result was wrong: evidence (2026-11-12)
+            if dry:
+                prev = None  # (a benchmark's request follows on from nothing of the owner's)
+            if spoken != "room" and not dry and feedback.CORRECTION.match(text.strip()):  # the owner saying the last result was wrong: evidence (2026-11-12)
                 try:
                     last = self.db.one("SELECT id, status, project_id, agent FROM tasks WHERE source IS NOT ? AND created_at > ? ORDER BY created_at DESC "
                                        "LIMIT 1", TEST, time.time() - CORRECTION_WINDOW_S)
@@ -2546,12 +2688,15 @@ class Monday:
                             feedback.record(self.db, "false_completion", task_id=last["id"], project_id=last["project_id"], agent=last["agent"], by="owner")
                 except Exception as e:
                     print("feedback record error:", repr(e))
-            asked, self.browser_question = self.browser_question, None  # a question lasts for one reply: anything else said lets it go
+            if dry:  # (the owner's open questions are theirs to answer: a benchmark's words neither answer nor end them)
+                asked = choice = offered = None
+            else:
+                asked, self.browser_question = self.browser_question, None  # a question lasts for one reply: anything else said lets it go
+                choice, self.project_choice = self.project_choice, None  # "which one?" (core/locate.py): the owner's pick opens that folder
+                offered, self.offer = self.offer, None  # Monday's question about an app that isn't installed: one reply, router.OFFER_S at most
             whose = router.browser_answer(msg["text"], self.name) if asked and time.time() - asked["at"] < BROWSER_CHOICE_S else None
-            choice, self.project_choice = self.project_choice, None  # "which one?" (core/locate.py): the owner's pick opens that folder
             picked = locate.pick(msg["text"], choice["options"]) if choice and time.time() - choice["at"] < locate.CHOICE_S else None
             named = engines.address(text, self.engines)  # "ask OpenClaw to …": a custom engine named by the owner (core/engines.py)
-            offered, self.offer = self.offer, None  # Monday's question about an app that isn't installed: one reply, router.OFFER_S at most
             offered = offered if offered and time.time() - offered["at"] < router.OFFER_S else None
             j = ctx = None
             if picked:
@@ -2599,6 +2744,8 @@ class Monday:
                     self.planning -= 1
                     self.refresh_state()
                 self.db.mark(msg["id"], jev_end=ms())
+                if isinstance(j, dict) and ctx.get("deliverables"):  # (which result Jev's `refers` d0, d1… names: context.jev_read)
+                    j["deliverable_ids"] = [x["id"] for x in ctx["deliverables"]]
                 d = router.policy(d, j, projects, coder, computer_agent, apps=ctx.get("apps"), mcp=ctx.get("mcp"), mcp_servers=self.mcp.names())
                 answer = router.offer_answer(j) if offered else None  # the owner's answer to that question, in any words, as Jev read it
                 if answer == "yes" and offered.get("route"):  # (a "yes" to a clarifying question answers nothing: the thing itself does)
@@ -2612,10 +2759,11 @@ class Monday:
                 if d["intent"] == "TASK" and d.get("agent") in router.COMPUTER_AGENTS and str(d.get("rule", "")).startswith("jev:") \
                         and d["rule"] != "jev:plan" and not d.get("redo") and not d.get("ambiguous"):  # an action Jev read in words the rules
                     # couldn't: plainly put (not a plan Jev set aside: put plainly, it is that plan again)
-                    d = await self._plain(d, j, text, projects, coder, computer_agent, ctx)
+                    d = await self._plain(d, j, text, projects, coder, computer_agent, ctx, learn=not dry)
                 last = self.db.setting("last_request")
                 inferred = d["intent"] == "CHAT" or (d["intent"] == "TASK" and str(d.get("rule", "")).startswith("jev:"))
-                if d.get("redo") and inferred and last and last.get("agent") in (*router.CODING_AGENTS, *router.COMPUTER_AGENTS):
+                if d.get("redo") and Monday.redo_clear(j) and inferred and last and last.get("agent") in (*router.CODING_AGENTS, *router.COMPUTER_AGENTS):
+                    # (not the open mic's unclear words: 2026-11-29 the room's Hindi talk, redo 0.76 and ambiguous 0.67, re-ran the owner's last request)
                     # Jev's `redo` (v9, 2026-10-27): "try again", "that result isn't right, try another approach": the last request again, with
                     # the owner's words, to the agent that had it unless the live `agent` answer names another; never a task of these words
                     picked = (j.get("live") or {}).get("agent") or {}
@@ -2628,11 +2776,15 @@ class Monday:
                     # you mean? Name it and I'll do it.", most of them "Okay.", "u sure" or half a sentence). The chat answers from the
                     # conversation, and asks one specific question only when a detail it needs can't be inferred; chat can't act.
                     d = {**d, "intent": "CHAT", "agent": "chat", "rule": "jev:ambiguous", "steps": None, "chat_note": AMBIGUOUS_NOTE}
-                self._record_jev(j, d)
+                if not dry:  # (Jev's own analytics are the owner's requests)
+                    self._record_jev(j, d)
                 if prev and (j.get("follow_up") or 0) >= router.FOLLOW_UP_P:
                     d = {**router.with_context(d, prev), "follows": prev["message_id"]}
             if not (picked or (named and named[0] not in router.CODING_AGENTS) or whose or d.get("reflex")):  # the shared context engine (core/context.py, docs/adr/0026): what "this",
+                rest = getattr(self.context_manager, "_rest", None)  # (a dry run's slow resolver must not rest it for the owner's next requests)
                 d = await self.context_manager.resolve(text, d, j, msg) or d  # "the prompt", "add X" refer to; the route stands for a request of its own
+                if dry and rest is not None:
+                    self.context_manager._rest = rest
                 if d["intent"] == "TASK" and d.get("agent") in router.CODING_AGENTS and not d.get("project") and \
                         str(d.get("rule") or "").startswith("jev:") and await self.context_manager.written(text):
                     # code work read into a request that names no project: a coder could only ask which; the model says it is a text to write
@@ -2668,26 +2820,49 @@ class Monday:
             self.db.mark(msg["id"], route_end=ms())
             self.db.update("messages", "id", msg["id"], meta={**(msg.get("meta") or {}), "intent": d["intent"],
                                                               "route": router.route_summary(d)})
-            self.last_route = d
-            self.emit("ROUTED", {"route": d})
+            if not dry:
+                self.last_route = d
+                self.emit("ROUTED", {"route": d})
         except Exception as e:
+            if dry:  # (a benchmark's crash is its result: never a self-repair of Monday's code)
+                return {"intent": "ERROR", "agent": None, "rule": f"{type(e).__name__}: {e}"[:200]}
             self.reply(f"I couldn't route that: {type(e).__name__}: {e}", kind="error",
                        meta={"speak": "I couldn't work out where to send that; the details are on screen."})
             return self.spawn(self.heal({"request": msg["text"], "error": f"{type(e).__name__}: {e}", "trace": traceback.format_exc(), "crashed": True,
                                          "where": "working out where to send a request", "source": source}))
+        if dry:
+            return self._dispatched_as(d, msg, files)
         await self._dispatch(d, msg, files, source, spoken)
+
+    def _dispatched_as(self, d, msg, files):
+        """Where `_dispatch` would send this route, without sending it: what it changes on the way (a part of the screen asked about is the chat's; a connector's
+        goal is Monday's agent's, mcp_harness_route). The routing benchmark's answer."""
+        if asks_about_screen(d, files):
+            return {**d, "intent": "CHAT", "agent": "chat"}
+        if d.get("intent") == "TOOL" and d.get("tool") == "mcp":
+            try:
+                available = self.mcp.tools_for("deepseek_harness")
+            except Exception:
+                available = []
+            return self.mcp_harness_route(d, msg["text"], self.engines.get("deepseek_harness"), available) or d
+        return d
 
     async def _gesture_doubt(self, text, began=None, named=False):
         """A sentence two claps, a snap or Monday's bare name let in (not "okay Monday"): Jev's prepass says whether it is said to Monday,
         and under jev.ADDRESSED_ROOM it is left alone (2026-10-22: the room passed for claps twice, and Monday answered its talk: "I
         wouldn't let you know."; the room's own "Monday" had let its talk in as tasks). `named`: the ear on this PC let it in after the
-        bare name (stt.Local.named_wake). -> why, or None: let in (it names Monday itself, nothing like that opened its window, or Jev
-        couldn't say: as before)."""
+        bare name (stt.Local.named_wake). -> why, or None: let in (it names Monday itself, or Jev couldn't say: as before).
+        Since 2026-11-21 the sentence the wake phrase itself let in is asked about too (`phrase`). That day the ear heard the phrase in
+        the room's and a video's talk eight times, each passing the voice gate at 0.18-0.42, and what followed was answered or done
+        ("and I'll see you in the next video." was opened in the YouTube app). Asked afterwards, Jev put those ten sentences at 9-76 %
+        said to Monday and the owner's own requests of the day at 84-95 %: the same bar (voice `wake_sure`) keeps the first out."""
         until, gesture = getattr(self, "_gesture", (0.0, None))
         self._gesture = (0.0, None)
         if named:
             until, gesture = time.time() + WAKE_S, "name"
-        if not gesture or (began or time.time()) > until or router.wake_rest(text, self.name) is not None:
+        if not gesture or (began or time.time()) > until:
+            gesture = "phrase"  # no clap, snap or bare name opened its window: the wake phrase did, heard by the ear
+        if router.wake_rest(text, self.name) is not None:
             return None
         try:
             r = await self.prepass(text, final=True)
@@ -2696,8 +2871,8 @@ class Monday:
         a = (r.get("numbers") or {}).get("addressed") if r.get("status") == "ok" else None
         if a is None:  # Jev couldn't say (off, slow, down)
             if gesture != "name":
-                self._let_in_by = gesture  # (its answer shown, not said)
-                return None  # a clap's or a snap's sentence: let in, as before (the owner asked for claps that work)
+                self._let_in_by = gesture if gesture in AWAKE_GESTURES else None  # (a gesture's answer is shown, not said)
+                return None  # a clap's, a snap's or the wake phrase's sentence: let in, as before (the owner asked for claps that work)
             # the bare name's: the room says "Monday" too (2026-10-21, its talk became tasks), so without Jev only an exact command
             # the rules can read goes on; anything else waits for the name said with the words ("Monday, …")
             d = router.route(text, self.db.all("SELECT * FROM projects"), self.db.setting("default_coder", "deepseek_harness"), self.name,
@@ -2709,7 +2884,8 @@ class Monday:
         if a >= (float(sure) if isinstance(sure, (int, float)) else jevmod.ADDRESSED_ROOM):
             self._let_in_by = gesture if gesture in AWAKE_GESTURES else None  # (its answer shown, not said: command's meta.by_gesture)
             return None
-        return f"Heard after {wake.NAMES.get(gesture, gesture)}, but not said to me (Jev: {a:.0%}), so I left it: “{text[:80]}”."
+        after = "my name" if gesture == "phrase" else wake.NAMES.get(gesture, gesture)
+        return f"Heard after {after}, but not said to me (Jev: {a:.0%}), so I left it: “{text[:80]}”."
 
     def for_me(self, text, utterance=None, began=None, final=True):
         """The open microphone with the wake phrase on (voice setting `wake`; the owner, 2026-10-19: "when we say okay Monday, then and then
@@ -2717,10 +2893,11 @@ class Monday:
         the words open with "okay Monday", or the sentence began within WAKE_S of the phrase said alone, or its words so far already opened
         with it (early execution). "bare": the phrase alone; a finished one opens that WAKE_S window. None: anything else, which Monday
         leaves alone (not stored, run or answered). One sentence per "okay Monday". `began`: epoch seconds."""
-        if utterance and getattr(getattr(self, "ear", None), "heard_wake", lambda u: False)(utterance):
-            return "woke"
         rest = router.wake_rest(text, self.name)
-        if rest == "":
+        if rest != "" and utterance and getattr(getattr(self, "ear", None), "heard_wake", lambda u: False)(utterance):
+            return "woke"
+        if rest == "":  # the name and nothing else, however it came (2026-11-20: after the name said alone the ear's next sentence was
+            # "Monday" again, came here as heard after the phrase, and became a task for Hermes): only ever the phrase
             if final:
                 self._awake_until = time.time() + WAKE_S
                 if not router.wake_led(text, self.name):  # the bare name alone
@@ -2819,7 +2996,7 @@ class Monday:
         out = re.sub(r"<think>.*?</think>", "", out or "", flags=re.S)
         return next((ln.strip().strip('"“”') for ln in out.splitlines() if ln.strip()), None)
 
-    async def _plain(self, d, j, text, projects, coder, computer_agent, ctx):
+    async def _plain(self, d, j, text, projects, coder, computer_agent, ctx, learn=True):
         """An action Jev read in words the rules couldn't (ADR-0013, the owner: "it should be dynamic"): the fast model's plain words,
         routed again, are kept when they make an exact command that Jev's reading still agrees with (the policy), and what they taught is
         learned (core/learn.py words: read before the rules next time, forgotten when its task fails). Otherwise the route as it was."""
@@ -2832,6 +3009,8 @@ class Monday:
         d2 = router.policy(d2, j, projects, coder, computer_agent, apps=ctx.get("apps"))
         if d2.get("intent") != "TOOL":
             return d
+        if not learn:
+            return {**d2, "plain": plain}
         pairs = self.learn.learn_words(router.taught(text, plain), f"“{text[:60]}” put plainly as “{plain[:60]}” made a command of mine")
         return {**d2, "plain": plain, "taught": [p[0] for p in pairs]}
 
@@ -3143,7 +3322,10 @@ class Monday:
                     for s in d["steps"]:
                         if (s["tool"], s["action"]) == ("computer", "type") and s["args"].get("text"):
                             s["args"]["text"] = await self.punctuate(s["args"]["text"])
-                self.db.set_setting("last_request", {"prompt": d["prompt"], "project": d.get("project"), "agent": "computer"})
+                # (its plan too: "try again" runs these steps again, also when Jev read them from words the rules don't parse; 2026-11-29: "use pc's
+                # camera tpoo" re-read by the rules was no plan, and a redo would have gone to the open-ended loop. A picture sent with it isn't kept)
+                self.db.set_setting("last_request", {"prompt": d["prompt"], "project": d.get("project"), "agent": "computer",
+                                                     "steps": [{**s, "args": {k: v for k, v in (s.get("args") or {}).items() if k != "image"}} for s in d["steps"]]})
                 self.context_manager.record_task(await self.create_task("computer", d["prompt"], d.get("project"), source, d), msg, d)  # a look
                 # at the screen or a page read is a deliverable a follow-up refers to ("but what about the summary?", 2026-11-02, core/context.py)
             elif intent == "REROUTE":
@@ -3155,8 +3337,9 @@ class Monday:
                     if d.get("rule") == "jev:redo" and d["agent"] in router.COMPUTER_AGENTS:
                         # a correction of an exact command runs that command's plan again, exactly (2026-10-27: the open-ended loop had
                         # opened Notepad 15 times over "try another approach"); only a goal task is tried again with the owner's words
-                        again = router.route(last["prompt"], self.db.all("SELECT * FROM projects"), self.db.setting("default_coder", "deepseek_harness"),
-                                             self.name, self.db.setting("default_computer_agent", "hermes"))
+                        again = {"intent": "TOOL", "steps": last["steps"]} if last.get("steps") else router.route(
+                            last["prompt"], self.db.all("SELECT * FROM projects"), self.db.setting("default_coder", "deepseek_harness"),
+                            self.name, self.db.setting("default_computer_agent", "hermes"))
                         if again["intent"] == "TOOL" and again.get("steps"):
                             route, prompt = {**route, "intent": "TOOL", "agent": "computer", "tool": "computer", "steps": again["steps"], "redo_plan": True}, last["prompt"]
                             d = {**d, "agent": "computer"}
@@ -3196,6 +3379,8 @@ class Monday:
                 await self.cmd_record(d)
             elif intent == "MINUTES":  # the minutes of a meeting (core/minutes.py, docs/adr/0030): a reflex, never Jev's wait
                 await self.cmd_minutes(d, source)
+            elif intent == "BOARD":  # a whiteboard drawn from what is said (core/board.py, 2026-11-26)
+                await self.cmd_board(d)
             elif intent == "JUDGE_DEMO":
                 await self.cmd_judge_demo()
             elif intent == "TIME":
@@ -3287,6 +3472,9 @@ class Monday:
         written ends as "Stopped." in its own place (the brief: Stop must stop what really runs; audit: chat and research couldn't be)."""
         me = asyncio.current_task()
         self.talking.add(me)
+        reqs = getattr(self, "talk_req", None)
+        if reqs is not None:
+            reqs[me] = _command.get()
         try:
             return await coro
         except asyncio.CancelledError:
@@ -3297,6 +3485,8 @@ class Monday:
         finally:
             self.talking.discard(me)
             self.stop_talk.discard(me)
+            if reqs is not None:
+                reqs.pop(me, None)
 
     # -- tasks -----------------------------------------------------------------------------
     def default_project(self):
@@ -3841,11 +4031,15 @@ class Monday:
             if not looked and run.agent in self.engines and str(result or "").strip():  # an engine's own closing words are its answer
                 said = str(result).strip()[:REPLY_MAX]  # (2026-11-03: "DeepSeek Harness finished TASK-…" had hidden them; a question waits)
                 looked = (f"{name} asks: {said}" if evidence.asks_owner(said) else said) + tests + said_done
+            if not looked and run.agent == "hermes" and str(result or "").strip() and not (seen and seen["verified"]):  # its words, not
+                looked = f"My agent says: {str(result).strip()[:REPLY_MAX]}" + (seen["text"] if seen else "") + said_done  # hidden (2026-11-23:
+                #   "how many windows are open" was answered "14" in the task's details only, the reply "I says it finished …")
             if looked:
                 m = self.reply(looked, kind="completion", task_id=tid, meta={"speak": speech.brief(looked)})
             else:
                 says = "says it finished" if seen and seen["verified"] is None else "finished"  # (an unchecked claim is the agent's, said as such)
-                m = self.reply(f"{name} {says} {tid}: {task['title']}." + (seen["text"] if seen else "") + tests + said_done, kind="completion",
+                who = "My agent" if name == "I" and says != "finished" else name  # (not "I says it finished")
+                m = self.reply(f"{who} {says} {tid}: {task['title']}." + (seen["text"] if seen else "") + tests + said_done, kind="completion",
                                task_id=tid, meta={"speak": seen["speak"] if seen else f"Done. {name} finished: {title}.{changed}{heard}",
                                                   "quiet": bool(seen and seen["verified"])})  # Hermes' work seen on screen: the screen is the reply
             self.context_manager.record_result(tid, m)  # the task's result is its spec's deliverable now (core/context.py, docs/adr/0026)
@@ -3905,6 +4099,19 @@ class Monday:
         for other in [r for r in list(self.runs.values()) if tid in r.after and not r.stopping]:
             await self.stop_task(other.task_id, by)  # what waited for it isn't started: stopped with it
         return True
+
+    async def stop_request(self, mid, by):
+        """One request stopped (2026-11-30: the phone's Stop on a prompt whose task it hasn't tied yet, which until then sent a bare "stop"):
+        the answer being written for message `mid` and the tasks it started. -> how many were stopped (0: nothing of it was running)."""
+        n = 0
+        for t, m in list(getattr(self, "talk_req", {}).items()):
+            if m == mid and not t.done():
+                self.stop_talk.add(t)
+                t.cancel()
+                n += 1
+        for tid in [t for t, r in self.runs.items() if mid in ((r.route or {}).get("message_id"), (r.route or {}).get("group"))]:
+            n += bool(await self.stop_task(tid, by))
+        return n
 
     async def resume_task(self, tid, source="desktop", words=None):
         """POST /api/tasks/{id}/resume (Monday's window): an INTERRUPTED plan's safe rest (executor.recovery) as a new task that names the
@@ -4300,14 +4507,19 @@ class Monday:
             targets = [t for t, r in self.runs.items() if r.background][-1:]
         elif agent:
             targets = [t for t, r in self.runs.items() if r.agent == agent][-1:]
-        elif talk:
-            targets = []
-        else:  # "stop" means what's working now: the newest task and the rest of its request (its group); a dev server only when named
-            newest = [t for t, r in self.runs.items() if not r.background][-1:]
-            group = newest and (self.runs[newest[0]].route or {}).get("group")
-            targets = [t for t, r in self.runs.items() if not r.background and (r.route or {}).get("group") == group] if group else newest
+        else:  # "stop" means what's working now. While an answer is being written: it and the tasks of its own request (review 2026-11-30:
+            # cutting an answer short leaves an unrelated long task alone; until 2026-11-29 the answer took the whole Stop and its own task ran
+            # on: the owner, from the phone). Else the newest task with the rest of its request (its group); a dev server only when named
+            asked = {getattr(self, "talk_req", {}).get(t) for t in talk} - {None}
+            if asked:
+                targets = [t for t, r in self.runs.items() if not r.background and ({(r.route or {}).get("message_id"),
+                                                                                     (r.route or {}).get("group")} & asked)]
+            else:
+                newest = [t for t, r in self.runs.items() if not r.background][-1:]
+                group = newest and (self.runs[newest[0]].route or {}).get("group")
+                targets = [t for t, r in self.runs.items() if not r.background and (r.route or {}).get("group") == group] if group else newest
         if talk and not targets:
-            return
+            return  # (only an answer was being written: its own "Stopped." says so)
         if not targets:
             return self.reply("No development server is running." if d.get("target_kind") == "dev_server"
                               else "Nothing is running, so there's nothing to stop.")
@@ -4845,6 +5057,27 @@ class Monday:
             self.reply(r["text"])
 
     # -- the workflow recorder (core/recorder.py): record -> replay through the executor -> evidence-based PASSED/FAILED ----------
+    async def cmd_board(self, d):
+        """A whiteboard (core/board.py): "open my whiteboard" opens the window's Whiteboard page; "make a whiteboard of X" asks the AIs a chat asks for
+        the boxes and arrows, lays them out, keeps the board as a note (folder Whiteboards) and opens it there. No AI: the subject alone, said so."""
+        from . import board, notes
+        if d.get("op") != "draw":
+            self.emit("UI_NAVIGATE", {"page": "whiteboard"}, persist=False)
+            return self.reply("Your whiteboard is open in Monday's window.", meta={"quiet": True})
+        what = d["what"]
+        try:
+            spec = board.clean(await self.think_json(board.SYSTEM, board.prompt(what)))
+        except Exception as e:  # (no AI answered with JSON: the board still opens, with its subject on it)
+            print(time.strftime("%H:%M:%S"), f"board: no drawing for “{what[:60]}”: {str(e)[:120]}", flush=True)
+            spec = None
+        b = board.layout(spec if spec and spec["nodes"] else board.fallback(what))
+        title = (spec or {}).get("title") or what[:1].upper() + what[1:80]
+        n = notes.create(self.db, title, board.to_body(title, b), tags=[board.TAG], folder=board.FOLDER, source="monday")
+        self.emit("UI_NAVIGATE", {"page": "whiteboard", "id": n["id"]}, persist=False)
+        return self.reply(f"I drew “{title}” on a whiteboard: {board.summary(b)}. It's open in Monday's window, and kept in your notes under Whiteboards."
+                          if spec and spec["nodes"] else f"No AI answered to draw “{title}”, so the whiteboard has just its subject: draw on it, or ask me again.",
+                          meta={"quiet": True})
+
     async def cmd_minutes(self, d, source="desktop"):
         """MOM in the owner's words (router MINUTES intent; the buttons go straight to core/minutes.py): start, stop, pause, resume, taking an old one up again, its action items as
         to-dos, a question read from the saved record. Nothing here is said out loud: MOM is silent (native.to_say), and its answers to questions speak by the usual rule."""
@@ -4959,6 +5192,9 @@ class Monday:
         local = [m for m in models if not m["remote"] and not m["name"].startswith("hermes-") and (m.get("size") or 0) >= MEETING_LOCAL_MIN]
         policy = self.db.setting("minutes_model") or "both"
         cloud = [m for m in await self.chat_candidates("fast", wait=False) if m.get("remote", True)] if policy != "local" else []
+        if policy != "local":  # ...then the AIs a chat falls back to (free ones, the owner's others), and one that failed lately behind the rest (ask_order).
+            cloud = sorted(cloud + [m for m in await self._fallbacks(cloud + local) if not m.get("last_resort")], key=ask_order(self))  # 2026-11-26: the
+            # notes asked only Ollama (its cloud out of usage, qwen3:4b out of memory) and three MOMs of five said "no model answered"
         return local if policy == "local" else (cloud + local) if policy == "cloud" or stage == "final" else (local + cloud)
 
     async def meeting_think(self, stage, system, user, timeout=None, check=None):
@@ -4967,11 +5203,13 @@ class Monday:
         for m in (await self._meeting_models(stage))[:MEETING_MODELS_TRIED]:
             try:
                 text = await asyncio.wait_for(self._complete(m, system, user, as_json=True, think=False, cap=MEETING_LOCAL_TOKENS), timeout or THINK_TIMEOUT_S)
+                self._said(m)
                 if text and (check is None or check(text)):
                     return text, m["name"]
                 print(time.strftime("%H:%M:%S"), f"minutes: {m['name']} gave nothing usable", flush=True)
             except Exception as e:
-                print(time.strftime("%H:%M:%S"), f"minutes: {m['name']} didn't answer ({type(e).__name__})", flush=True)
+                self._said(m, e)  # (a dead AI goes behind the rest for the next round, as in a chat: ask_order)
+                print(time.strftime("%H:%M:%S"), f"minutes: {m['name']} didn't answer ({type(e).__name__}: {str(e)[:80]})", flush=True)
         return None, None
 
     async def meeting_room(self, recording):
@@ -5043,10 +5281,12 @@ class Monday:
         for m in (await self._meeting_models("final"))[:MEETING_MODELS_TRIED]:
             try:
                 text = await asyncio.wait_for(self._complete(m, system, user, think=False, cap=MEETING_LOCAL_TOKENS), MEETING_LOCAL_S)
+                self._said(m)
                 if text:
                     return text
             except Exception as e:
-                print(time.strftime("%H:%M:%S"), f"minutes: {m['name']} didn't answer ({type(e).__name__})", flush=True)
+                self._said(m, e)
+                print(time.strftime("%H:%M:%S"), f"minutes: {m['name']} didn't answer ({type(e).__name__}: {str(e)[:80]})", flush=True)
         return None
 
     async def cmd_record(self, d):
@@ -5473,6 +5713,8 @@ class Monday:
             new["only_me"] = bool(changes["only_me"])
         if changes.get("wake_sure") is not None:  # the bar for Jev's "said to me" reading after the bare name (0 lets every sentence in)
             new["wake_sure"] = min(1.0, max(0.0, float(changes["wake_sure"])))
+        if changes.get("names") is not None:  # what else Monday answers to (2026-11-20, the owner: "I can call you anything"), typed or
+            new["names"] = list(voices.set_names(changes["names"]))  # listed: every wake rule here and the ear's next sentence use them
         if changes.get("interaction_mode") is not None:
             if changes["interaction_mode"] not in voices.MODES:
                 raise ValueError(f"The interaction mode is one of {', '.join(voices.MODES)}.")
@@ -5484,6 +5726,8 @@ class Monday:
                             self.known_names(), "voice settings")
         if new.get("wake") != cur.get("wake"):
             self.receipt(None, "voice.settings", "success", {"wake": new["wake"]})
+        if new.get("names") != cur.get("names"):
+            self.receipt(None, "voice.settings", "success", {"names": new["names"]})
         if new.get("interaction_mode") != cur.get("interaction_mode"):
             self.receipt(None, "voice.settings", "success", {"interaction_mode": new["interaction_mode"]})
             memory.remember("preference", f"Interaction: {MODE_WORDS[new['interaction_mode']]} mode", self.known_names(), "voice settings")
@@ -5520,11 +5764,26 @@ class Monday:
         return out if out and router.same_words(out, text) else text
 
     async def think_text(self, system, user, timeout=THINK_TIMEOUT_S):
-        """One short answer from the chat models (no chat bubble). None when no model answers."""
-        for m in await self.chat_candidates("fast"):
+        """One short answer from the chat models (no chat bubble), then the AIs a chat answer goes on to (_fallbacks), one that failed last
+        behind the rest (2026-11-20: "what's on my screen" got the raw words of the screen while Antigravity was answering chats, as its
+        candidates were all signed out, out of usage or rate-limited). None when no model answers."""
+        models = await self.chat_candidates("fast")
+        models += await self._fallbacks(models, "fast")
+        models.sort(key=ask_order(self))
+        for m in models:
             try:
-                return await asyncio.wait_for(self._complete(m, system, user), timeout)
+                out = await asyncio.wait_for(self._complete(m, system, user), timeout)
+                if _GUARD_VERDICT.match(out or ""):
+                    raise RuntimeError("it answered with a safety classifier's verdict, not an answer")
+                self._said(m)
+                return out
             except Exception as e:
+                # slower than a short budget (plain_words' 3 s) isn't failing: kept as failed, FreeLLMAPI went behind the 10 s Codex CLI for
+                # SHORT_FAIL_S in every chat (2026-11-29: chat p50 10.15 s, every reply Codex's)
+                if isinstance(e, asyncio.TimeoutError) and timeout < THINK_TIMEOUT_S:
+                    print(f"think via {m['name']}: no answer within the caller's {timeout:g} s")
+                    continue
+                self._said(m, e)
                 print(f"think via {m['name']} failed:", repr(e)[:200])
         return None
 
@@ -5552,6 +5811,10 @@ class Monday:
                         self.emit("MODEL_FALLBACK", {"model": prov, "error": str(e)[:300]})
         led = {(x["provider"], x["name"]) for x in leads}
         models = leads + [m for m in await self.chat_candidates("fast" if kind == "fast" else "strong") if (m.get("provider"), m["name"]) not in led]
+        # ...then the AIs a chat answer goes on to, one that failed last behind the rest, as `chat` and `think_text` do (2026-11-21: the
+        # morning brief failed two days running, "No AI could write that", with only the chat models asked while Antigravity answered chats)
+        models += await self._fallbacks(models, "fast" if kind == "fast" else "strong")
+        models.sort(key=ask_order(self))
         if not models:
             return None, [await self.no_model()]
         for m in models:
@@ -5562,14 +5825,16 @@ class Monday:
                     {"role": "user", "content": user}]
             try:
                 text = await asyncio.wait_for(self._stream(m, msgs, f"ask{time.time_ns()}", emit=False), ASK_AI_TIMEOUT_S)
-                if text and not _TOOL_CALL.match(text):
+                if text and not _TOOL_CALL.match(text) and not _GUARD_VERDICT.match(text):
                     if blind:
                         why = "; ".join(e.split(": ", 1)[-1].rstrip(".") for e in errors) or "none is set up"
                         text = (f"(No AI with its own web search wrote this: {why}. {m['name']} wrote it without the web: what isn't from the facts "
                                 f"Monday gave it is from its memory, and may be wrong.)\n\n{text}")
+                    self._said(m)
                     return text, m["name"]
-                errors.append(f"{m['name']}: it answered with a tool call, not words")
+                errors.append(f"{m['name']}: it answered with " + ("a safety classifier's verdict" if _GUARD_VERDICT.match(text or "") else "a tool call") + ", not words")
             except Exception as e:
+                self._said(m, e)
                 errors.append(f"{m['name']}: {str(e)[:120] or type(e).__name__}")
                 self.emit("MODEL_FALLBACK", {"model": m["name"], "error": str(e)[:300]})
                 if m.get("research") and _SIGNED_OUT.search(str(e)):  # as in chat(): skipped a while, its words kept
@@ -5579,10 +5844,16 @@ class Monday:
 
     async def think_json(self, system, user, timeout=THINK_TIMEOUT_S, models=None):
         """A JSON object from the chat models (the computer agent's next step; the MCP planner's, which may name the models: a local-only
-        integration's data stays on this PC). Raises if none answers with JSON."""
+        integration's data stays on this PC; the context engine's optional reading, which names the AIs that can answer within its budget:
+        context._askable). Raises if none answers with JSON."""
         errors = []
-        for m in (models if models is not None else await self.chat_candidates()):
-            try:
+        if models is None:  # the chat models, then the AIs that still answer (_fallbacks), the ones that just failed last (2026-11-23: with
+            cands = await self.chat_candidates()  # Ollama's cloud used up, Monday's own screen loop had "none reachable" and stopped)
+            cands = sorted(cands + await self._fallbacks(cands), key=ask_order(self))
+        else:
+            cands = models
+        for m in cands:  # (what each AI did here isn't kept in _last_said: JSON a free
+            try:  # model can't write is this task's failure, not a dead AI; on 2026-11-20 it sent the next reply to a 13 s CLI)
                 text = await asyncio.wait_for(self._complete(m, system, user, as_json=True), timeout)
                 return parse_json_object(text, anthropic_envelope=m.get("provider") == "anthropic")
             except Exception as e:
@@ -5834,19 +6105,64 @@ class Monday:
         # GPU idle"): the pinned one below still answers first. Refused a moment ago (401 / 402: _ollama_stream), none for CLOUD_DOWN_S.
         down = getattr(self, "_cloud_down", None)
         auto = [m for m in models if m["remote"]][:2] if not (down and time.time() < down[0]) else []
-        if pref == "auto":
+        off = self._lead_down.get(api[0]) if api else None
+        pin_down = bool(off and time.time() < off[0])  # the pinned AI said a moment ago it isn't signed in, or is rate-limited: skipped meanwhile
+        pin_failed = pin_down or bool(api and self._last_failed({"provider": api[0]}))  # (and the free AIs stand in, here too: a planner asks only these)
+        if pref == "auto" or pin_failed:
             auto += await self._free_fallbacks(wait=wait)
-        if pref == "auto" and tier == "fast":  # Jev: trivial request -> fastest measured model first (a pin wins)
-            auto.sort(key=lambda m: self.db.setting(f"latency:{m['name']}", 1e9))
-        pinned = ([{"name": api[1], "provider": api[0], "remote": True}] if api and providers.ready(api[0])[0]
+        if (pref == "auto" or pin_failed) and tier == "fast":  # Jev: trivial request -> fastest measured model first (a pin wins); one
+            auto.sort(key=lambda m: self.db.setting(f"latency:{m['name']}", 0))  # not measured yet goes once, to be measured
+        pinned = ([{"name": api[1], "provider": api[0], "remote": True}] if api and providers.ready(api[0])[0] and not pin_down
                   else [m for m in models if m["name"] == pref])
-        order = pinned + auto  # Ollama always stays behind a pinned provider as the fallback
+        order = sorted(pinned + auto, key=self._last_failed)  # Ollama stays behind a pinned provider as the fallback; one that failed last, last
         seen, out = set(), []
         for m in order:
             if m["name"] not in seen:
                 seen.add(m["name"])
                 out.append(m)
         return out[:3]
+
+    def _said(self, m, e=None):
+        """What an AI did when asked, for _last_failed: it answered (no `e`), or failed, for good (signed out, its usage or quota used up,
+        retired) or for now (rate-limited, timed out: in its own turn again after SHORT_FAIL_S)."""
+        lasting = e is not None and bool(_SIGNED_OUT.search(str(e)) or _LASTING_FAIL.search(str(e)))
+        ai, was = _ai(m), self._last_said.get(_ai(m), (True, 0.0, False))
+        self._last_said[ai] = (e is None, time.time(), lasting)
+        if lasting:  # which model to ask again later (_probe_gone), kept with it
+            self._gone[ai] = {k: m[k] for k in ("name", "provider", "remote") if k in m}
+        else:
+            self._gone.pop(ai, None)
+        if lasting or was[2]:  # one that failed for good, or that is back: known at the next start too
+            self.db.set_setting("ai_gone", {a: [self._last_said[a][1], g] for a, g in self._gone.items()})
+
+    def _last_failed(self, m):
+        """Did this AI fail the last time it was asked (for good, or within SHORT_FAIL_S)? It goes behind the ones that didn't: a dead one
+        stops costing every message 5-20 s and is asked again only when all before it fail (2026-11-20: replies took 22-95 s, each trying
+        Kilo, Ollama's cloud and the Gemini CLI first while OpenRouter's free model answered in 1.5 s), or by `_probe_gone`."""
+        ok, at, lasting = self._last_said.get(_ai(m), (True, 0.0, False))
+        return not ok and (lasting or time.time() - at < SHORT_FAIL_S)
+
+    def _probe_gone(self):
+        """The AIs that failed for good and weren't asked for GONE_RETRY_S are each asked one small question now, in the background: one
+        that answers is in its own turn again from the next reply, and no reply waits for one that doesn't (2026-11-21: with the retry
+        in the reply itself, the first one of the morning took 46 s, 12 of them the AI that answered)."""
+        now = time.time()
+        for ai, (ok, at, lasting) in list(self._last_said.items()):
+            if not ok and lasting and now - at >= GONE_RETRY_S:
+                self._last_said[ai] = (False, now, True)  # (asked now: not again for GONE_RETRY_S, whatever comes of it)
+                self.spawn(self._ask_gone(ai, self._gone.get(ai)))
+
+    async def _ask_gone(self, ai, m=None):
+        try:
+            if m is None:  # a row kept before its model was (2026-11-20's, read at start): this AI's usual model
+                m = {"name": probes.OLLAMA_CLOUD[0], "remote": True} if ai == "ollama-cloud" else \
+                    {"name": await providers.pick_model(ai), "provider": ai, "remote": True}
+            await asyncio.wait_for(self._complete(m, "Reply with the single word: ok", "ok?"), PROBE_TIMEOUT_S)
+        except Exception as e:  # still gone (or slow, or unreachable now): it stays behind, as it was, until the next time it is asked
+            print(time.strftime("%H:%M:%S"), f"an AI that had failed for good was asked again ({ai}): still not answering ({str(e)[:120] or type(e).__name__})", flush=True)
+            return
+        self._said(m)
+        print(time.strftime("%H:%M:%S"), f"an AI that had failed for good answers again: {m['name']} ({ai})", flush=True)
 
     async def _free_fallbacks(self, wait=True):
         """AUTO_FALLBACK providers that are set up and free to ask now, as chat candidates (their model lists are cached)."""
@@ -5889,7 +6205,7 @@ class Monday:
         local = [m for m in (await self.health.ollama()).get("models") or [] if not m["remote"] and "smollm" not in m["name"]
                  and not m["name"].startswith("hermes-") and (None, m["name"]) not in have]
         local.sort(key=lambda m: ("thinking" in (self._caps.get(m["name"]) or ()), self.db.setting(f"latency:{m['name']}", 1e9)))  # (one that doesn't think first: fast)
-        return out + local[:1]
+        return out + [{**m, "last_resort": True} for m in local[:1]]  # (behind every other AI, failed or not: ask_order)
 
     async def no_model(self):
         """Why no chat model can answer, true right now (it said "Ollama is offline" while Ollama was up with no models)."""
@@ -6213,24 +6529,25 @@ class Monday:
         sources = research.site_cited(found)
         return (f"{text.strip()}\n\n{research.site_footer(found, who)}", sources, who) if text else (None, sources, who)
 
-    async def vision_model(self):
+    async def vision_model(self, local=False):
         """The Ollama model here that can look at a picture (Ollama's own capabilities say "vision": gemma4:31b-cloud, 2026-10-17), the cloud
-        ones first; None when none can. Asked of Ollama once per EYES_TTL_S."""
-        if self._eyes and time.time() - self._eyes[0] < EYES_TTL_S:
-            return self._eyes[1]
-        h, found = await self.health.ollama(), None
-        if h["status"] == "online":
-            async with httpx.AsyncClient(timeout=10, verify=probes.tls()) as c:
-                for m in sorted(h["models"], key=lambda m: not m["remote"]):
-                    try:
-                        r = await c.post(f"{probes.OLLAMA}/api/show", json={"model": m["name"]})
-                    except httpx.HTTPError:
-                        continue
-                    if r.status_code == 200 and "vision" in (r.json().get("capabilities") or []):
-                        found = m
-                        break
-        self._eyes = (time.time(), found)
-        return found
+        ones first, and one on this PC while Ollama's cloud refuses (_cloud_down: 2026-11-29, the camera's naming had no other way when its usage
+        was used up); local: only one on this PC. None when none can. Asked of Ollama once per EYES_TTL_S."""
+        if not (self._eyes and time.time() - self._eyes[0] < EYES_TTL_S):
+            h, found = await self.health.ollama(), []
+            if h["status"] == "online":
+                async with httpx.AsyncClient(timeout=10, verify=probes.tls()) as c:
+                    for m in sorted(h["models"], key=lambda m: not m["remote"]):
+                        try:
+                            r = await c.post(f"{probes.OLLAMA}/api/show", json={"model": m["name"]})
+                        except httpx.HTTPError:
+                            continue
+                        if r.status_code == 200 and "vision" in (r.json().get("capabilities") or []):
+                            found.append(m)
+            self._eyes = (time.time(), found)
+        eyes, down = [m for m in self._eyes[1] or [] if not (local and m["remote"])], getattr(self, "_cloud_down", None)
+        refused = bool(down and time.time() < down[0])
+        return next((m for m in eyes if not (refused and m["remote"])), eyes[0] if eyes else None)
 
     async def see(self, system, user, pictures, timeout=SEE_TIMEOUT_S):
         """One answer from the model here that can look at pictures (vision_model), shown `pictures` (base64 PNGs) with the words. A cloud
@@ -6251,37 +6568,42 @@ class Monday:
 
     async def name_held(self, rgb):
         """The camera's picture, when OpenCV can't name what is held up (core/vision.py Eyes.cloud): the model here that can see (vision_model)
-        names it in a few words. Only with the owner's Settings switch "vision_cloud" on (the picture leaves this computer for that model's
-        cloud). -> (phrase, model name), or (None, None): switched off, no such model, no answer, or "unclear"."""
-        if self.db.setting("vision_cloud", False) is not True:
-            return None, None
-        m = await self.vision_model()
-        if not m:
-            return None, "no model on this PC or in Ollama's cloud can look at a picture"
-        down = getattr(self, "_cloud_down", None)
-        if m["remote"] and down and time.time() < down[0]:  # (Ollama's cloud refused a moment ago: not asked again, and said why)
-            return None, down[1]
+        names it in a few words. A cloud one only with the owner's Settings switch "vision_cloud" on (the picture leaves this computer for that
+        model's cloud); one on this PC always (2026-11-29). -> (phrase, model name), or (None, None): switched off, no such model, no answer, or
+        "unclear"."""
+        cloud_ok = self.db.setting("vision_cloud", False) is True  # (a model on this PC needs no switch: the picture stays here)
         import base64
 
         import cv2
         ok, jpg = cv2.imencode(".jpg", cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR), [cv2.IMWRITE_JPEG_QUALITY, 85])
         if not ok:
             return None, None
-        body = {"model": m["name"], "stream": False, "think": False, "options": {"temperature": 0}, "messages": [
-            {"role": "user", "content": HELD_PROMPT, "images": [base64.b64encode(jpg.tobytes()).decode()]}]}
-        try:
-            async with httpx.AsyncClient(timeout=httpx.Timeout(HELD_TIMEOUT_S, connect=3), verify=probes.tls()) as c:
-                r = await c.post(f"{probes.OLLAMA}/api/chat", json=body)
-            text = ((r.json() or {}).get("message") or {}).get("content", "") if r.status_code == 200 else ""
-        except (httpx.HTTPError, ValueError) as e:
-            print("vision cloud:", repr(e)[:160], flush=True)
-            return None, f"{m['name']} didn't answer ({type(e).__name__})"
-        if r.status_code != 200:  # (2026-11-13: three looks failed on a 402 and said nothing of it)
+        for _ in range(2):  # (Ollama's cloud refusing: a model on this PC that can see is asked at once, not at the next look: 2026-11-29)
+            m = await self.vision_model(local=not cloud_ok)
+            if not m:
+                return None, ("no model on this PC or in Ollama's cloud can look at a picture" if cloud_ok else None)
+            down = getattr(self, "_cloud_down", None)
+            if m["remote"] and down and time.time() < down[0]:  # (Ollama's cloud refused a moment ago: not asked again, and said why)
+                return None, down[1]
+            body = {"model": m["name"], "stream": False, "think": False, "options": {"temperature": 0}, "messages": [
+                {"role": "user", "content": HELD_PROMPT, "images": [base64.b64encode(jpg.tobytes()).decode()]}]}
+            try:
+                async with httpx.AsyncClient(timeout=httpx.Timeout(HELD_TIMEOUT_S, connect=3), verify=probes.tls()) as c:
+                    r = await c.post(f"{probes.OLLAMA}/api/chat", json=body)
+                text = ((r.json() or {}).get("message") or {}).get("content", "") if r.status_code == 200 else ""
+            except (httpx.HTTPError, ValueError) as e:
+                print("vision cloud:", repr(e)[:160], flush=True)
+                return None, f"{m['name']} didn't answer ({type(e).__name__})"
+            if r.status_code == 200:
+                break
+            # (2026-11-13: three looks failed on a 402 and said nothing of it)
             why = ("Ollama's cloud usage is used up for now" if r.status_code == 402 else "Ollama isn't signed in to ollama.com" if r.status_code == 401
                    else f"{m['name']} answered HTTP {r.status_code}")
-            if r.status_code in (401, 402) and m["remote"]:
-                self._cloud_down = (time.time() + CLOUD_DOWN_S, why)
             print(time.strftime("%H:%M:%S"), f"vision cloud: {m['name']} HTTP {r.status_code}", flush=True)
+            if not (r.status_code in (401, 402) and m["remote"]):
+                return None, why
+            self._cloud_down = (time.time() + CLOUD_DOWN_S, why)  # (then the next turn of this loop: this PC's model, or this reason)
+        else:
             return None, why
         phrase = next((ln.strip(" .\"'*") for ln in re.sub(r"<think>.*?</think>", "", text, flags=re.S).splitlines() if ln.strip()), "")[:80]
         if not phrase or re.search(r"\b(?:unclear|unsure|nothing|cannot|can't|unable)\b", phrase, re.I):
@@ -6298,10 +6620,12 @@ class Monday:
         stream_id = f"s{time.time_ns()}"
         _streamed.set(stream_id)
         try:
+            self._probe_gone()  # (the AIs that failed for good, asked again in the background when it is time: never in this reply's way)
             led = {(x["provider"], x["name"]) for x in leads}
             models = [only] if only else list(leads) + [m for m in await self.chat_candidates(tier) if (m.get("provider"), m["name"]) not in led]
             if not only:
                 models += await self._fallbacks(models, tier)
+                models.sort(key=ask_order(self))  # an AI that failed last time goes behind the ones that didn't (2026-11-20)
             pinned = (_bot.get() or {}).get("model") or self.db.setting("chat_model", "auto")
             skipped = [f"{pinned}: offline, no internet"] if not only and pinned != "auto" and all(m["name"] != pinned and
                        f"{m.get('provider')}/{m['name']}" != pinned for m in models) and (await self.health.internet())["status"] != "online" else []
@@ -6333,8 +6657,19 @@ class Monday:
             errors, web, web_why, sources = list(skipped), None, None, []  # (the owner's pick skipped offline: said as the model it fell back from)
             tried = {(m.get("provider"), m["name"]) for m in models}
             has_local_fallback = any(not m.get("remote") for m in models)
+            raced, race_t0 = None, time.time()
+            if not only and not research and not eyes and Monday._race_pair(models, pinned):
+                # the first two free AIs are asked at once, the first to speak answers (`_race`)
+                won, gen, first, info, failed = await self._race(models[0], models[1], msgs)
+                for fm, fe in failed:
+                    errors.append(f"{fm['name']}: {fe}")
+                    self._said(fm, fe)
+                    self.emit("MODEL_FALLBACK", {"model": fm["name"], "error": str(fe)[:300]})
+                lost = [x for x in models[:2] if x is not won and all(x is not fm for fm, _ in failed)]
+                models = ([won] if won else []) + lost + models[2:]  # (the one that lost the race, not failed, waits next in line)
+                raced = (won, (gen, first, info)) if won else None
             for m in models:
-                t0 = time.time()
+                t0 = race_t0 if raced and m is raced[0] else time.time()
                 try:
                     # research: the lead may search the web with its own tool (which the chat prompt otherwise rules out). A model
                     # behind it can't, so Monday searches in its own Chrome and that model writes from what the results say; only
@@ -6352,11 +6687,13 @@ class Monday:
                         mm = [mm[0], {"role": "system", "content": PICTURE_NOTE}] + mm[1:-1] + [seen]
                     if not m.get("remote") and m.get("provider", "ollama") == "ollama":  # a model on this PC: the short system prompt
                         mm = [{"role": "system", "content": self._system_prompt(asked, compact=True)}] + mm[1:]
-                    text = await self._stream(m, mm, stream_id)
+                    text = await self._stream(m, mm, stream_id, opened=raced[1] if raced and m is raced[0] else None)
                     if _chatroom.get() and _bot.get():  # in a room the history labels each speaker; a reply copying that drops its own name
                         text = re.sub(rf"^\s*\**{re.escape(_bot.get()['name'])}\**\s*:\s*", "", text, flags=re.I)
                     if _TOOL_CALL.match(text):  # gpt-oss asked to research emits its browsing tool's call: no answer
                         raise RuntimeError("it answered with a tool call instead of words")
+                    if _GUARD_VERDICT.match(text):
+                        raise RuntimeError("it answered with a safety classifier's verdict, not an answer")
                     if m is not models[-1] and _REFUSAL.match(text.strip().replace("’", "'")):
                         raise RuntimeError("it declined to answer")
                     answer = text  # the answer itself, before its sources and how it was found are added: what a long one's document holds
@@ -6375,6 +6712,7 @@ class Monday:
                                 f"(No AI with its own web search answered: {why}. My own search didn't help either: {web_why.rstrip('.')}. "
                                 f"{m['name']} answered from memory, without the web, so it may be wrong.)\n\n{text}")
                     self.db.set_setting(f"latency:{m['name']}", round(time.time() - t0, 2))
+                    self._said(m)
                     secs = round(time.time() - t0, 1)
                     # The judge: a claim of a finished action, which chat can't have performed, is replaced before it is spoken.
                     text, judged = await self.judge_reply(next((x["content"] for x in reversed(msgs) if x["role"] == "user"), ""), text)
@@ -6399,6 +6737,7 @@ class Monday:
                     return self.reply(text or "(no answer)", meta=meta)
                 except Exception as e:
                     errors.append(f"{m['name']}: {e}")
+                    self._said(m, e)
                     self.emit("MODEL_FALLBACK", {"model": m["name"], "error": str(e)[:300]})
                     if m.get("remote"):  # a cloud model failing may be the internet gone: asked again, not taken from the last half minute
                         self.health.invalidate("internet")
@@ -6427,16 +6766,74 @@ class Monday:
             self.chatting -= 1
             self.refresh_state()
 
-    async def _stream(self, m, msgs, stream_id, emit=True):
-        """One streamed reply from Ollama or an API provider. emit=False for health probes (no chat bubble), and for the preflight's tests."""
+    @staticmethod
+    def _raceable(m):
+        """A cloud AI asked over its HTTP API (no CLI, no model of Ollama's): two of these can be asked at once (`_race`)."""
+        return bool(m.get("remote")) and providers.PROVIDERS.get(m.get("provider") or "", {}).get("style") in ("openai", "anthropic")
+
+    @staticmethod
+    def redo_clear(j):
+        """May Jev's "try again" (its `redo`, over REDO_P) re-run the last request? Only while Jev finds the words clear (REDO_CLEAR) or is sure it is a
+        redo (REDO_SURE), however it was said: the routing bench's room talk, typed, would have re-run the owner's last agent task (2026-11-29)."""
+        return (j.get("ambiguous") or 0) < REDO_CLEAR or (j.get("redo") or 0) >= REDO_SURE
+
+    @staticmethod
+    def _race_pair(models, pinned="auto"):
+        """May the first two AIs in line be asked at once (`_race`)? Two free AIs (AUTO_FALLBACK) of different providers over their HTTP API, neither
+        the model the owner pinned nor one that bills them. A pin that failed lately already stands behind them (ask_order): 2026-11-29, a pinned
+        Ollama cloud model out of usage kept every reply from racing, and each went to the 10 s Codex CLI."""
+        pin = lambda m: pinned != "auto" and pinned in (m["name"], f"{m.get('provider')}/{m['name']}")
+        two = models[:2]
+        return len(two) == 2 and not any(map(pin, two)) and all(map(Monday._raceable, two)) \
+            and two[0].get("provider") != two[1].get("provider") and {m.get("provider") for m in two} <= set(AUTO_FALLBACK)
+
+    async def _race(self, a, b, msgs):
+        """Two cloud AIs asked at once; the first to send words answers and the other is closed (2026-11-29: the free AIs' speed changes by the minute: one
+        word took FreeLLMAPI's `auto` 4.4 s and Kilo's free gateway 1.8 s, and either is rate-limited the next minute; asked one after the other, a slow or
+        failing first one cost every reply its whole wait). -> (the winner, its stream already open, its first piece, its info) and [(loser, error)] for each
+        that failed before any word; (None, None, None, None, failures) when both did."""
+        infos = {id(a): {}, id(b): {}}
+        gens = {id(m): providers.stream(m["provider"], m["name"], msgs, timeout=180, info=infos[id(m)]) for m in (a, b)}
+        pending = {asyncio.ensure_future(gens[id(m)].__anext__()): m for m in (a, b)}
+        failed = []
+        try:
+            while pending:
+                done, _ = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+                for f in done:
+                    m = pending.pop(f)
+                    try:
+                        piece = f.result()
+                    except StopAsyncIteration:
+                        failed.append((m, RuntimeError("empty answer")))
+                        continue
+                    except Exception as e:
+                        failed.append((m, e))
+                        continue
+                    for f2, m2 in pending.items():  # the other: closed, never half-heard (it stays in line behind, asked afresh if this one fails)
+                        self.spawn(_drop(f2, gens[id(m2)]))
+                    pending = {}
+                    return m, gens[id(m)], piece, infos[id(m)], failed
+        except asyncio.CancelledError:  # (Stop during the race: neither goes on)
+            for f2, m2 in pending.items():
+                self.spawn(_drop(f2, gens[id(m2)]))
+            raise
+        return None, None, None, None, failed
+
+    async def _stream(self, m, msgs, stream_id, emit=True, opened=None):
+        """One streamed reply from Ollama or an API provider. emit=False for health probes (no chat bubble), and for the preflight's tests. opened: (its stream,
+        its first piece, its info) when `_race` already started it."""
         emit = emit and not self._is_test(_command.get())
         judging = emit and self._judging()  # speech waits for the judge once the reply so far could claim an action
         if m.get("provider") in providers.PROVIDERS:
-            out, buf, last, info = [], [], time.monotonic(), {}
+            out, buf, last, info = [], [], time.monotonic(), (opened[2] if opened else {})
             cli = providers.PROVIDERS[m["provider"]]["style"] == "cli"  # a CLI that stalls gives way to Ollama sooner
-            async for piece in providers.stream(m["provider"], m["name"], msgs, timeout=(CLI_RESEARCH_TIMEOUT_S if m.get("research")
-                                                                                         else CLI_CHAT_TIMEOUT_S) if cli else 180,
-                                                info=info, research=bool(m.get("research"))):
+            if opened:
+                out.append(opened[1])
+                buf.append(opened[1])
+            pieces = opened[0] if opened else providers.stream(m["provider"], m["name"], msgs, timeout=(CLI_RESEARCH_TIMEOUT_S if m.get("research")
+                                                                                                         else CLI_CHAT_TIMEOUT_S) if cli else 180,
+                                                               info=info, research=bool(m.get("research")))
+            async for piece in pieces:
                 out.append(piece)
                 buf.append(piece)
                 if emit and time.monotonic() - last > DELTA_FLUSH_S:
@@ -6653,7 +7050,8 @@ class Monday:
                 names, why_none = [], "checking whether it's signed in…"
             else:
                 names, why_none = await self._provider_models(p) if ok else ([], why)
-            cost = {"xai": "each answer uses your Grok plan", "gemini": "your Gemini CLI's free tier"}.get(p, "billed to your key" if c["style"] != "cli" else "")
+            cost = {"xai": "each answer uses your Grok plan", "gemini": "your Gemini CLI's free tier",
+                    "freellmapi": "free tiers, through your router on this PC"}.get(p, "billed to your key" if c["style"] != "cli" else "")
             if p == "openrouter" and providers.OPENROUTER_FREE.get(providers.key_for(p)):
                 cost = "your key's free tier: OpenRouter's free models only"
             for n in names or [None]:
@@ -6763,7 +7161,7 @@ def _log_key(p):
 
 
 # The start-up check's words (Monday.startup_check): each component as the owner names it, the important ones first
-STARTUP_NAMES = {"ollama": "Ollama", "jev": "Jev", "hermes": "Hermes", "computer_use": "screen control", "computer": "Monday's hands",
+STARTUP_NAMES = {"ollama": "Ollama", "jev": "Jev", "hermes": "Monday's agent", "computer_use": "screen control", "computer": "Monday's hands",
                  "browser": "your browser", "voice": "voice", "listening": "the ear", "terminal": "the terminal", "coding_agents": "a coding agent",
                  "codex": "Codex", "claude_code": "Claude Code", "ai_providers": "the chat AIs", "graphify": "Graphify", "obsidian": "memory",
                  "calendar": "Calendar", "freellmapi": "FreeLLMAPI", "security": "owner recognition", "cloud_browser": "Cloudflare's browsers",
@@ -6936,6 +7334,8 @@ if __name__ == "__main__":  # python -m core.monday: the pure rules here (the re
         "“okay / hey Monday” alone: said to Monday, nothing to ask"
     w.ear, w._awake_until = _ty.SimpleNamespace(heard_wake=lambda u: u == "e1"), 0.0  # 2026-10-20: the ear hears the phrase itself
     assert fm("open notepad", "e1") == "woke" and fm("open notepad", "e2") is None, "the ear's word for its own sentence, no other"
+    assert fm("Monday.", "e1") == "bare" and w._awake_until > time.time(), "the name again and nothing else, from the ear after the phrase " \
+        "(2026-11-20, “Monday” … “Monday” became a task for Hermes): only ever the phrase, never a request"
 
     # awake, two claps or a snap open the ear like the name said alone (2026-10-20 night); with the gate off, only a receipt
     said_ev, got_rc = [], []
@@ -6969,14 +7369,22 @@ if __name__ == "__main__":  # python -m core.monday: the pure rules here (the re
         r = await Monday.command(g, "I wouldn't let you know.", timing=mic, utterance="c")
         assert r["message"] is None and "not said to me (Jev: 12%)" in r["ignored"] and "clapped twice" in r["ignored"], r
         doubt = lambda t: Monday._gesture_doubt(g, t)  # noqa: E731
-        assert g._gesture[1] is None and await doubt("I wouldn't let you know.") is None, "once: the window's sentence only"
+        assert g._gesture[1] is None and "Heard after my name, but not said to me (Jev: 12%)" in (await doubt("I wouldn't let you know.") or ""), \
+            "the gesture counts once; the next sentence is the wake phrase's own, asked about too (2026-11-21)"
         g._gesture, g.a = (time.time() + WAKE_S, "snap"), 0.93
         assert await doubt("open notepad") is None and asked[-1] == "open notepad", "said to Monday: let in"
         assert g._let_in_by == "snap", "…marked as a snap's: its answer is shown, not said"
         g._gesture, g.a = (time.time() + WAKE_S, "double_clap"), 0.1
         assert await doubt("okay Monday, what's the time") is None and asked[-1] == "open notepad", "it names Monday: nothing asked"
         g._gesture = (time.time() - 1, "double_clap")
-        assert await doubt("I wouldn't let you know.") is None, "no gesture's window open: nothing to doubt"
+        assert "Heard after my name" in (await doubt("I wouldn't let you know.") or ""), "no gesture's window open: the wake phrase's sentence, asked about"
+        # 2026-11-21: the wake phrase alone no longer makes a sentence Monday's. The ear heard the phrase in a video's talk, in a voice
+        # that passed its gate, and "and I'll see you in the next video." was opened in the YouTube app; Jev puts it at 9 %
+        g._gesture, g.a = (0.0, None), 0.09
+        assert "not said to me (Jev: 9%)" in (await doubt("and I'll see you in the next video.") or ""), "a video's sentence after the phrase: left alone"
+        g.a, g._let_in_by = 0.95, "stale"
+        assert await doubt("open whatsapp") is None and g._let_in_by is None, "the owner's request after the phrase: let in, answered out loud as ever"
+        g.a = 0.1
         g._gesture, g.prepass = (time.time() + WAKE_S, "double_clap"), lambda *a, **k: asyncio.sleep(0, {"status": "off", "numbers": {}})
         assert await doubt("I wouldn't let you know.") is None, "Jev off: let in, as before (the owner asked for claps that work)"
         # 2026-10-27: after the BARE NAME with Jev unable to say, only an exact command the rules can read goes on; the room's talk waits
@@ -6995,8 +7403,35 @@ if __name__ == "__main__":  # python -m core.monday: the pure rules here (the re
         assert r["message"] is None and "Heard after you said my name, but not said to me (Jev: 30%)" in r["ignored"], r
         g.a = 0.94
         assert await Monday._gesture_doubt(g, "open notepad", named=True) is None, "...and said to Monday: let in"
-        assert await Monday._gesture_doubt(g, "and I will repeat it", named=False) is None, "after “okay Monday”: nothing asked"
-    asyncio.run(_wake_cmd())
+        assert await Monday._gesture_doubt(g, "and I will repeat it", named=False) is None, "after “okay Monday”, and said to Monday (94 %): let in"
+        g.a = 0.3
+        r = await Monday.command(g, "and I will repeat it to all of them", timing=mic, utterance="ok")
+        assert r["message"] is None and "Heard after my name, but not said to me (Jev: 30%)" in r["ignored"], ("the ear's own wake, not said to Monday", r)
+        g.prepass = lambda *a, **k: asyncio.sleep(0, {"status": "off", "numbers": {}})
+        assert await Monday._gesture_doubt(g, "and I will repeat it", named=False) is None, "Jev off: the phrase's sentence is let in, as before"
+    _keep_locked, computer.locked = computer.locked, lambda: False  # (this check never depends on the PC's own lock screen: docs/adr/0045's gate reads it)
+    try:
+        asyncio.run(_wake_cmd())
+    finally:
+        computer.locked = _keep_locked
+
+    async def _locked_cmd():  # docs/adr/0045: the PC locked, only a sentence the ear heard in the owner's voice gets in; nothing else is stored or run
+        keep = computer.locked
+        computer.locked = lambda: True
+        try:
+            g = _ty.SimpleNamespace(name="Monday", _awake_until=0.0, _woke=OrderedDict(), _early_closed=OrderedDict(), _early={}, _early_busy=set(),
+                                    voice_settings=lambda: {"wake": True}, db=_ty.SimpleNamespace(all=lambda *a: [], setting=lambda k, d=None: d),
+                                    ear=_ty.SimpleNamespace(mine=lambda u: u == "me", heard_wake=lambda u: False, named_wake=lambda u: False))
+            g.for_me = lambda *a, **k: Monday.for_me(g, *a, **k)
+            mic = {"stt_start": time.time() * 1000, "stt_speech": time.time() * 1000}
+            r = await Monday.command(g, "Monday, read my mail", timing=mic, utterance="them")
+            assert r == {"message": None, "ignored": LOCKED_VOICE, "locked": True} and "them" not in g._early_closed, r
+            assert (await Monday.early(g, "Monday, open notepad", "them"))["why"].startswith("the PC is locked"), "nothing starts early on it either"
+            r = await Monday.command(g, "open notepad", timing=mic, utterance="me")
+            assert r["message"] is None and "okay Monday" in r["ignored"], ("the owner's voice goes on to the usual gates", r)
+        finally:
+            computer.locked = keep
+    asyncio.run(_locked_cmd())
     # the wake phrase off (2026-10-31, TASK-2026-0389…0429): what Jev inferred from the room is room talk whatever its intent; exact runs
     me = _ty.SimpleNamespace(name="Monday")
     room = lambda rule, intent="TOOL", said="and Powerpoint.", **k: Monday.room_talk(me, {"intent": intent, "rule": rule, **k}, "room", said)  # noqa: E731
@@ -7147,6 +7582,40 @@ if __name__ == "__main__":  # python -m core.monday: the pure rules here (the re
             await _talk
         assert _talk.cancelled() and not f2.talking and not f2.stop_talk and not stopped, "stop ended the answer, nothing else"
         assert said == [("Stopped.", {"stopped": True, "stream_id": "s9"})], ("the reply being written ends as Stopped., in its place", said)
+        # ...and a task running beside the answer stops with it (2026-11-29, the owner from the phone: "the UI shows it as cancelled, but the
+        # process is still running": the answer took the whole Stop, its task ran on)
+        f2.runs, said[:] = {"T": _ty.SimpleNamespace(background=False, route={})}, []
+        _talk = asyncio.ensure_future(Monday.talk(f2, _answer()))
+        await asyncio.sleep(0.01)
+        await Monday.cmd_stop(f2, {"request": "stop"})
+        with contextlib.suppress(asyncio.CancelledError):
+            await _talk
+        assert _talk.cancelled() and stopped == ["T"], ("stop: the answer being written and the task", stopped, said)
+        # (review 2026-11-30) ...but only its own request's: a long task of another request goes on; and one prompt stopped by its message id
+        f2.talk_req, stopped[:] = {}, []
+        f2.runs = {"OWN": _ty.SimpleNamespace(background=False, route={"message_id": 41}),
+                   "LONG": _ty.SimpleNamespace(background=False, route={"message_id": 7})}
+
+        async def _answer41():
+            await asyncio.sleep(30)
+        ctx = contextvars.copy_context()  # (as the handler does: the request's id set before its answer starts; kept out of this check's own)
+        ctx.run(_command.set, 41)
+        _talk = asyncio.get_running_loop().create_task(Monday.talk(f2, _answer41()), context=ctx)
+        await asyncio.sleep(0.01)
+        assert f2.talk_req == {_talk: 41}, f2.talk_req
+        await Monday.cmd_stop(f2, {"request": "stop"})
+        with contextlib.suppress(asyncio.CancelledError):
+            await _talk
+        assert _talk.cancelled() and stopped == ["OWN"] and not f2.talk_req, ("stop: the answer and its own request's task, not another's", stopped)
+        stopped[:] = []
+
+        async def stop_ok(tid, by):
+            stopped.append(tid)
+            return True
+        f2.stop_task = stop_ok
+        assert await Monday.stop_request(f2, 7, "phone:x") == 1 and stopped == ["LONG"], ("one prompt's work, by its message id", stopped)
+        assert await Monday.stop_request(f2, 99, "phone:x") == 0, "nothing of that prompt running"
+        f2.stop_task = stop
         # every Hermes run in the view, the newest as `task`
         f3 = _ty.SimpleNamespace(components={"hermes": {"status": "online"}}, runs={}, db=_ty.SimpleNamespace(task=lambda tid: {
             "id": tid, "title": f"t{tid}", "status": "RUNNING", "current_action": None, "project": None}))
@@ -7180,6 +7649,20 @@ if __name__ == "__main__":  # python -m core.monday: the pure rules here (the re
             router.early_clause = lambda *a, **k: ("open notepad", whole["steps"])
             res = await Monday.early(f4, "open notepad and type hello", "u2")
             assert res["dispatched"] and sent == ["open notepad"], ("the exact clause still runs ahead", res, sent)
+            # 2026-11-21, the open mic with the wake phrase on: a clause starts early only when it reads as said to Monday (the phrase was
+            # heard in a video's talk that day); with Jev unable to say, as before
+            said = {"a": 0.2}
+
+            async def pp4(text, final=False, filming=None):
+                return {"status": "ok", "numbers": {"addressed": said["a"]}} if said["a"] is not None else {"status": "off", "numbers": {}}
+            f4.voice_settings, f4.for_me, f4.prepass = (lambda: {"wake": True, "filming": False}), (lambda *a, **k: "woke"), pp4
+            res = await Monday.early(f4, "open notepad and type hello", "u3")
+            assert not res["dispatched"] and "not clearly said to me" in res["why"] and sent == ["open notepad"], ("a video's clause never starts early", res)
+            for u, a in (("u4", 0.93), ("u5", None)):
+                said["a"] = a
+                res = await Monday.early(f4, "open notepad and type hello", u)
+                assert res["dispatched"], ("said to Monday, or Jev can't say: it starts as before", a, res)
+            f4.voice_settings = lambda: {"wake": False, "filming": False}
         finally:
             router.early_clause = real_early
     asyncio.run(_orchestration())
@@ -7844,12 +8327,135 @@ if __name__ == "__main__":  # python -m core.monday: the pure rules here (the re
         model_caps = {n: (["completion", "thinking"] if "qwen3" in n else ["completion"]) for n in (
             "gpt-oss:120b-cloud", "hermes-qwen3-4b:latest", "qwen3:4b", "llama3.2:1b", "smollm:135m")}
         st = _ty.SimpleNamespace(health=_H(net), db=_ty.SimpleNamespace(setting=lambda k, d=None: pin if k == "chat_model" else d),
-                                 _caps=model_caps, _cap_pending={}, spawn=lambda coro: asyncio.create_task(coro), _free_fallbacks=_free)
+                                 _caps=model_caps, _cap_pending={}, spawn=lambda coro: asyncio.create_task(coro), _free_fallbacks=_free,
+                                 _lead_down={}, _last_said={})
+        st._last_failed = lambda m: Monday._last_failed(st, m)
         return [m["name"] for m in asyncio.run(Monday.chat_candidates(st, tier))]
     assert _cands("offline") == ["llama3.2:1b", "qwen3:4b", "hermes-qwen3-4b:latest"], ("offline: this PC's, the fast one first", _cands("offline"))
     assert _cands("offline", "strong")[0] == "qwen3:4b" and _cands("offline", pin="qwen3:4b")[0] == "qwen3:4b", "a hard question; a pin"
     assert _cands("online") == ["gpt-oss:120b-cloud"] and _cands("online", pin="llama3.2:1b")[0] == "llama3.2:1b", \
         "online: the owner's cloud order, no model on this PC unless they pick one (2026-10-24: their GPU stays idle)"
+    # 2026-11-20 (replies took 22-95 s): an AI that failed the last time goes behind the ones that didn't; a pinned one that failed brings the
+    # free AIs in (a planner asks only these candidates); one in its LEAD_DOWN_S isn't asked at all
+
+    async def _free3(wait=True):
+        return [{"name": "ling:free", "provider": "openrouter", "remote": True}]
+
+    def _pinned(last_said, down=()):
+        st = _ty.SimpleNamespace(health=_H("online"), db=_ty.SimpleNamespace(setting=lambda k, d=None: "kilo/kilo/kilo-auto/free" if k == "chat_model" else d),
+                                 _caps={n: ["completion"] for n in ("hermes-qwen3-4b:latest", "qwen3:4b", "llama3.2:1b")}, _cap_pending={},
+                                 spawn=lambda coro: asyncio.create_task(coro), _free_fallbacks=_free3,
+                                 _lead_down={p: (time.time() + 60, "it isn't signed in") for p in down}, _last_said=last_said)
+        st._last_failed = lambda m: Monday._last_failed(st, m)
+        was, providers.ready = providers.ready, lambda p: (True, None)
+        try:
+            return [m["name"] for m in asyncio.run(Monday.chat_candidates(st))]
+        finally:
+            providers.ready = was
+    assert _pinned({}) == ["kilo/kilo-auto/free", "gpt-oss:120b-cloud"], ("a pin that hasn't failed: first, the cloud behind it", _pinned({}))
+    gone, busy, old = (False, time.time(), True), (False, time.time() - 5, False), (False, time.time() - SHORT_FAIL_S - 5, False)
+    assert _pinned({"kilo": gone}) == ["gpt-oss:120b-cloud", "ling:free", "kilo/kilo-auto/free"], ("it failed last time: behind", _pinned({"kilo": gone}))
+    assert _pinned({"kilo": gone, "ollama-cloud": gone}) == ["ling:free", "kilo/kilo-auto/free", "gpt-oss:120b-cloud"], "the one that answers, first"
+    assert _pinned({}, down=("kilo",)) == ["gpt-oss:120b-cloud", "ling:free"], "signed out a moment ago: not asked"
+    assert _pinned({"kilo": busy})[-1] == "kilo/kilo-auto/free" and _pinned({"kilo": old})[0] == "kilo/kilo-auto/free", \
+        "rate-limited a moment ago: behind; SHORT_FAIL_S later: in its own turn again"
+    _kept = {}
+    _st = _ty.SimpleNamespace(_last_said={}, _gone={}, db=_ty.SimpleNamespace(set_setting=_kept.__setitem__))
+    for e, lasting in ((RuntimeError("Kilo isn't signed in: run `kilo auth login`"), True), (RuntimeError("HTTP 402: weekly usage limit"), True),
+                       (RuntimeError("Ollama's cloud usage is used up for now: add credits at ollama.com/plans or wait for it to renew"), True),
+                       (RuntimeError('OpenRouter HTTP 404: {"error":{"message":"0 endpoints out of 10 requested are available"}}'), True),  # (2026-11-26)
+                       (RuntimeError("Kilo: Error: Model not found: kilo-auto/free."), True),
+                       (RuntimeError("OpenRouter HTTP 429: rate-limited upstream"), False), (TimeoutError(), False), (None, False)):
+        Monday._said(_st, {"name": "x", "provider": "p"}, e)
+        assert _st._last_said["p"][0] is (e is None) and _st._last_said["p"][2] is lasting, (e, _st._last_said)
+        assert ("p" in _kept.get("ai_gone", {})) is lasting, ("one that failed for good is kept for the next start; one that is back, or busy, isn't", e, _kept)
+    # 2026-11-20: what failed for good is known across restarts, with the model to ask again; 2026-11-21: it stays behind however long ago that
+    # was (the retry in the reply itself cost the morning's first reply 46 s), and is asked again every GONE_RETRY_S in the background
+    assert _pinned({"kilo": (False, time.time() - GONE_RETRY_S - 5, True)})[-1] == "kilo/kilo-auto/free", "signed out hours ago: still behind in a reply"
+    Monday._said(_st, {"name": "gpt-oss:20b-cloud", "remote": True}, RuntimeError("HTTP 402"))
+    assert _kept["ai_gone"]["ollama-cloud"][1] == {"name": "gpt-oss:20b-cloud", "remote": True} and "p" not in _kept["ai_gone"], _kept
+    _asked, _answers = [], {"gpt-oss:20b-cloud": RuntimeError("HTTP 402"), "kilo-auto/free": "ok"}
+
+    async def _complete_stub(m, system, user, **_k):
+        _asked.append(m["name"])
+        if isinstance(_answers[m["name"]], Exception):
+            raise _answers[m["name"]]
+        return _answers[m["name"]]
+
+    async def _probe():
+        _st._complete, _st._said, _st._ask_gone = _complete_stub, lambda m, e=None: Monday._said(_st, m, e), lambda ai, m=None: Monday._ask_gone(_st, ai, m)
+        _st.spawn = lambda coro: _jobs.append(asyncio.ensure_future(coro))
+        Monday._said(_st, {"name": "kilo-auto/free", "provider": "kilo", "remote": True}, RuntimeError("Kilo isn't signed in"))
+        Monday._probe_gone(_st)
+        assert not _jobs, "failed for good a moment ago: not asked again yet"
+        _st._last_said = {ai: (ok, at - GONE_RETRY_S - 5, gone) for ai, (ok, at, gone) in _st._last_said.items()}
+        Monday._probe_gone(_st)
+        Monday._probe_gone(_st)
+        await asyncio.gather(*_jobs)
+    _jobs = []
+    asyncio.run(_probe())
+    assert sorted(_asked) == ["gpt-oss:20b-cloud", "kilo-auto/free"], ("each asked once, in the background, when it is time", _asked)
+    assert _st._last_said["kilo"][0] is True and "kilo" not in _st._gone and "kilo" not in _kept["ai_gone"], "the one that answers is back in its own turn"
+    assert _st._last_said["ollama-cloud"][0] is False and _st._last_said["ollama-cloud"][2] and "ollama-cloud" in _st._gone, "the one that doesn't stays behind"
+    # 2026-11-26: a MOM's notes and summary go on to the AIs a chat does (they asked Ollama only: "no model answered" in 3 MOMs of 5), a dead one behind
+    _mt = _ty.SimpleNamespace(_last_said={}, _gone={}, db=_ty.SimpleNamespace(setting=lambda k, d=None: None, set_setting=lambda *a: None),
+                              health=_ty.SimpleNamespace(ollama=lambda: asyncio.sleep(0, {"status": "online", "models": [
+                                  {"name": "qwen3:4b", "remote": False, "size": 2.5e9}, {"name": "llama3.2:1b", "remote": False, "size": 1.3e9}]})),
+                              chat_candidates=lambda tier=None, wait=True: asyncio.sleep(0, [{"name": "gpt-oss:120b-cloud", "remote": True}]),
+                              _fallbacks=lambda models, tier=None: asyncio.sleep(0, [{"name": "auto", "provider": "freellmapi", "remote": True},
+                                                                                     {"name": "qwen3:4b", "remote": False, "last_resort": True}]))
+    _mt._last_failed = lambda m: Monday._last_failed(_mt, m)
+    _mt._said = lambda m, e=None: Monday._said(_mt, m, e)
+    _names = lambda stage: [m["name"] for m in asyncio.run(Monday._meeting_models(_mt, stage))]  # noqa: E731
+    assert _names("final") == ["gpt-oss:120b-cloud", "auto", "qwen3:4b"] and _names("notes") == ["qwen3:4b", "gpt-oss:120b-cloud", "auto"], \
+        ("the document: the cloud, then the free AIs, then this PC; the live notes: this PC first (the owner's 'both'); a 1B model never", _names("final"))
+    _mt._said({"name": "gpt-oss:120b-cloud", "remote": True}, RuntimeError("HTTP 402: weekly usage limit"))
+    assert _names("final") == ["auto", "gpt-oss:120b-cloud", "qwen3:4b"], ("Ollama's cloud out of usage: the free AI first next time", _names("final"))
+    _mt._complete = lambda m, s, u, **k: asyncio.sleep(0, '{"ok": 1}') if m["name"] == "auto" else (_ for _ in ()).throw(RuntimeError("HTTP 402"))
+    _mt._meeting_models = lambda stage: Monday._meeting_models(_mt, stage)
+    assert asyncio.run(Monday.meeting_think(_mt, "final", "s", "u")) == ('{"ok": 1}', "auto"), "a MOM's summary is written by whoever answers"
+    # 2026-11-21: a write-up (the morning brief's, a research answer's) goes on to the AIs a chat does, the ones that failed last behind
+    _wrote = []
+
+    async def _stream_stub(m, msgs, sid, emit=True):
+        _wrote.append(m["name"])
+        if m["name"] == "dead":
+            raise RuntimeError("HTTP 402")
+        return "the brief"
+
+    async def _one(v):
+        return v
+    _wa = _ty.SimpleNamespace(_lead_down={}, chat_candidates=lambda tier=None: _one([{"name": "dead", "remote": True}]),
+                              _fallbacks=lambda models, tier=None: _one([{"name": "alive", "provider": "antigravity", "remote": True}]),
+                              _last_failed=lambda m: m["name"] == "dead", _stream=_stream_stub, _said=lambda *a: None, emit=lambda *a, **k: None)
+    assert asyncio.run(Monday.write_answer(_wa, "Write the brief.", "the news")) == ("the brief", "alive") and _wrote == ["alive"], \
+        ("the AI that answers writes it, asked first; the dead chat model isn't waited for", _wrote)
+    # 2026-11-23: the model on this PC that _fallbacks adds goes behind every other AI, even one that just failed (the owner's 11-10 rule)
+    _ord = ask_order(_ty.SimpleNamespace(_last_failed=lambda m: m["name"] == "timed-out"))
+    assert [m["name"] for m in sorted([{"name": "llama3.2:1b", "last_resort": True}, {"name": "timed-out"}, {"name": "ok"}], key=_ord)] == \
+        ["ok", "timed-out", "llama3.2:1b"], "a free AI that timed out once still goes before the last resort on this PC"
+    # 2026-11-23: Monday's own screen loop plans through the same AIs (it had "none reachable" with Ollama's cloud used up); named models stay named
+    _asked_json = []
+
+    async def _json_stub(m, system, user, as_json=False):
+        _asked_json.append(m["name"])
+        return '{"action": "done"}'
+    _wa.chat_candidates, _wa._complete = (lambda tier=None: _one([])), _json_stub
+    assert asyncio.run(Monday.think_json(_wa, "s", "u")) == {"action": "done"} and _asked_json == ["alive"], _asked_json
+    _asked_json.clear()
+    assert asyncio.run(Monday.think_json(_wa, "s", "u", models=[{"name": "mine"}])) == {"action": "done"} and _asked_json == ["mine"], _asked_json
+    # a row kept before its model was (2026-11-20's format, read at start with no model): asked through that AI's usual model
+    _st._last_said, _st._gone, _answers[probes.OLLAMA_CLOUD[0]] = {"ollama-cloud": (False, time.time() - GONE_RETRY_S - 5, True)}, {}, "ok"
+    _asked.clear()
+    _jobs.clear()
+
+    async def _probe_old():
+        Monday._probe_gone(_st)
+        await asyncio.gather(*_jobs)
+    asyncio.run(_probe_old())
+    assert _asked == [probes.OLLAMA_CLOUD[0]] and _st._last_said["ollama-cloud"][0] is True, ("an old row is asked again too, and is back when it answers", _asked)
+    assert _ai({"name": "gpt-oss:20b-cloud", "remote": True}) == _ai({"name": "gpt-oss:120b-cloud", "remote": True}) == "ollama-cloud" and \
+        _ai({"name": "qwen3:4b"}) == "ollama" and _ai({"name": "x", "provider": "groq", "remote": True}) == "groq", "Ollama's cloud is one account"
     # after the chat models a chat asks the free AIs, then the owner's other AIs, and only then a model on this PC, the fast one (the owner, 2026-11-10); offline, nothing more
     async def _free2(wait=True):
         return [{"name": "flash", "provider": "gemini", "remote": True}]
@@ -7929,7 +8535,11 @@ if __name__ == "__main__":  # python -m core.monday: the pure rules here (the re
                 chat_candidates=candidates, _stream=stream, judge_reply=judge, emit=lambda *_a, **_k: None,
                 refresh_state=lambda: None, reply=lambda text, meta=None, kind="text": result.append((text, meta, kind)) or result[-1],
                 _fallbacks=lambda _models, _tier=None: asyncio.sleep(0, []),  # (the connection drops mid-turn: the case here; the order after the chat models is _fall's)
+                _last_said={}, _gone={},
             )
+            core._last_failed = lambda m: Monday._last_failed(core, m)
+            core._said = lambda m, e=None: Monday._said(core, m, e)
+            core._probe_gone = lambda: Monday._probe_gone(core)
             answer = await Monday.chat(core)
         finally:
             globals()["chat_rows"], globals()["wants_document"] = original_rows, original_document
@@ -8009,7 +8619,7 @@ if __name__ == "__main__":  # python -m core.monday: the pure rules here (the re
     # 2026-10-27: one CLI signed out is not Monday's to nag about (the Claude desktop app's sign-in is its own; Codex worked all along):
     # it is listed with what isn't set up, and the title stays "ready"
     assert (_w["ok"], _w["title"]) == (True, "Monday is ready") and _w["words"] == (
-        "Running: Ollama, Jev, Hermes, screen control and 3 more. Not set up: Claude Code's sign-in and 1 more."), _w
+        "Running: Ollama, Jev, Monday's agent, screen control and 3 more. Not set up: Claude Code's sign-in and 1 more."), _w
     _w = startup_words({**_c, "coding_agents": {"status": "not_logged_in", "detail": "Claude Code: not logged in; Codex: blocked until 28 Oct 09:00."}})
     assert (_w["ok"], _w["title"]) == (False, "Monday: 1 thing needs you") and _w["words"].startswith(
         "a coding agent: Claude Code: not logged in; Codex: blocked until 28 Oct 09:00. Running:"), ("no coder can work: that is the owner's", _w)
@@ -8421,6 +9031,82 @@ if __name__ == "__main__":  # python -m core.monday: the pure rules here (the re
                                                           "mcp-monday://people/people%3A%2F%2Fusers%2F42"))
     assert _template_hub.read == ("people", "people://users/42", "deepseek_harness") and \
         _template_read["contents"][0]["text"] == "User 42", (_template_hub.read, _template_read)
+
+    # two cloud AIs asked at once (2026-11-29, Monday._race): the first to speak answers, the other is closed; one failing hands over; both failing say so
+    async def _race_check():
+        closed = []
+
+        async def fake(provider, name, msgs, timeout=180, info=None, **_k):
+            try:
+                if name == "fails":
+                    raise RuntimeError("HTTP 429: rate-limited upstream")
+                await asyncio.sleep(0.4 if name == "slow" else 0.02)
+                yield name
+                yield " words"
+            finally:
+                closed.append(name)
+        keep, providers.stream = providers.stream, fake
+        try:
+            core = _ty.SimpleNamespace(spawn=asyncio.ensure_future)
+            fast, slow, bad = ({"name": n, "provider": p, "remote": True} for n, p in (("fast", "freellmapi"), ("slow", "kilo_free"), ("fails", "groq")))
+            won, gen, first, _info, failed = await Monday._race(core, slow, fast, [])
+            rest = [p async for p in gen]
+            await asyncio.sleep(0.05)
+            assert won is fast and first == "fast" and rest == [" words"] and not failed and "slow" in closed, (won, first, rest, failed, closed)
+            won, gen, first, _info, failed = await Monday._race(core, bad, slow, [])
+            assert won is slow and first == "slow" and [m["name"] for m, _e in failed] == ["fails"] and "429" in str(failed[0][1])
+            await gen.aclose()
+            won, gen, first, _info, failed = await Monday._race(core, bad, {**bad, "provider": "cerebras"}, [])
+            assert won is None and gen is None and len(failed) == 2, (won, failed)
+            assert Monday._raceable(fast) and not Monday._raceable({"name": "x", "provider": "codex", "remote": True}) and not Monday._raceable(
+                {"name": "gpt-oss:120b-cloud", "remote": True}), "only cloud AIs over their HTTP API race: no CLI, no Ollama model"
+            assert Monday._race_pair([fast, slow]) and Monday._race_pair([fast, slow], "gpt-oss:20b-cloud"), "a pin behind them (failed lately) doesn't stop the race"
+            assert not Monday._race_pair([fast, slow], "freellmapi/fast") and not Monday._race_pair([slow, fast], "fast"), "never beside the owner's pin"
+            assert not Monday._race_pair([fast, {**slow, "provider": "freellmapi"}]) and not Monday._race_pair([fast]) and not Monday._race_pair(
+                [fast, {"name": "x", "provider": "codex", "remote": True}]), "two providers, both free over HTTP"
+        finally:
+            providers.stream = keep
+    asyncio.run(_race_check())
+
+    # slower than a caller's short budget isn't failing (2026-11-29: plain_words' 3 s marked FreeLLMAPI failed, and chat went to the Codex CLI)
+    async def _think_budget_check():
+        said = []
+
+        async def cands(*_a, **_k):
+            return [{"name": "auto", "provider": "freellmapi", "remote": True}, {"name": "next", "provider": "kilo_free", "remote": True}]
+
+        async def none(*_a, **_k):
+            return []
+
+        async def complete(m, system, user):
+            if m["name"] == "auto":
+                if user == "broken":
+                    raise RuntimeError("HTTP 500")
+                await asyncio.sleep(1)
+            return "ok"
+        core = _ty.SimpleNamespace(chat_candidates=cands, _fallbacks=none, _complete=complete, _last_failed=lambda m: False,
+                                   _said=lambda m, e=None: said.append((m["name"], e is None)))
+        assert await Monday.think_text(core, "s", "u", timeout=0.05) == "ok" and said == [("next", True)], said
+        said.clear()
+        assert await Monday.think_text(core, "s", "broken", timeout=0.05) == "ok" and said == [("auto", False), ("next", True)], said
+    asyncio.run(_think_budget_check())
+    # the camera's naming (2026-11-29): Ollama's cloud out of usage, the model on this PC that can see answers; the switch off, only that one
+    _cloud_m, _local_m = {"name": "gemma4:31b-cloud", "remote": True}, {"name": "moondream:latest", "remote": False}
+    _v = _ty.SimpleNamespace(_eyes=(time.time(), [_cloud_m, _local_m]), _cloud_down=None)
+    assert asyncio.run(Monday.vision_model(_v)) is _cloud_m and asyncio.run(Monday.vision_model(_v, local=True)) is _local_m
+    _v._cloud_down = (time.time() + 60, "Ollama's cloud usage is used up for now")
+    assert asyncio.run(Monday.vision_model(_v)) is _local_m, "the cloud refusing: this PC's model"
+    _v._eyes = (time.time(), [_cloud_m])
+    assert asyncio.run(Monday.vision_model(_v)) is _cloud_m and asyncio.run(Monday.vision_model(_v, local=True)) is None, \
+        "none here: the cloud one (whose refusal name_held says), and none when only this PC's may look"
+    # "try again" (2026-11-29): the owner's typed "try agauin" (redo 0.98, ambiguous 0.81) was answered "what are you holding?" instead of looking again
+    assert Monday.redo_clear({"redo": 0.98, "ambiguous": 0.81}) and Monday.redo_clear({"redo": 0.8, "ambiguous": 0.3}), "sure, or clear: the last request again"
+    assert not Monday.redo_clear({"redo": 0.92, "ambiguous": 0.96}) and not Monday.redo_clear({"redo": 0.78, "ambiguous": 0.71}), \
+        "the room's and videos' \"do it again\" (0.90-0.92, unclear) and the room's Hindi talk re-run nothing"
+    for _v in ("Safety: Safe\nCategories: None", "safety: Unsafe\nCategories: Violent", "unsafe\nS2", "unsafe\nS1, S10"):
+        assert _GUARD_VERDICT.match(_v), ("a safety classifier's verdict is no answer (2026-11-29, FreeLLMAPI's auto)", _v)
+    for _v in ("Safety first: categories of risk are listed below.", "It's safe.", "The minutes are the written record of a meeting.", "unsafe roads"):
+        assert not _GUARD_VERDICT.match(_v), ("an answer is never taken for a verdict", _v)
     print("monday self-check: OK (incl. a coding task's tests: verified, repaired on try 2, bounded at 2 repairs, old failures told, no change no check;"
           " MCP resource templates filtered to connected, enabled grants; approvals: ask by default, the owner's grants and auto mode, HIGH risk always asks; rooms: who answers, one hop, every line tagged;"
           " web tasks in Monday's own Chrome, Hermes on the owner's browser only when named)")

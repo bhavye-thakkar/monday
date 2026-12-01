@@ -20,6 +20,7 @@ agent's prompt and nothing else of the conversation (`agent_block`); an interrup
 becomes one question naming the candidates. Nothing is made up: every text the model sees is a stored message, quoted by its id.
 Secrets never enter a spec (evidence.redact). Self-check: python -m core.context
 """
+import asyncio
 import json
 import time
 
@@ -33,12 +34,48 @@ NOTE_CANDIDATES = 4            # ...and the owner's notes lately touched (core/n
 PREVIEW_CHARS = 400
 TURNS_SHOWN, TURN_CHARS = 8, 300
 RESOLVE_P = 0.6                # the resolver's confidence from which code acts on its reading; below it, its question is asked
+RESOLVE_S = 8                  # the most the resolver may hold a request up: past it the route stands, as when no model answers (2026-11-20: it
+#                                failed on every message for days, after 13-33 s of AIs signed out or out of usage, before each reply)
+RESOLVE_REST_S = 1800          # ...and after no answer in time, the same AIs aren't asked again this long (2026-11-20, later that day: with the
+#                                budget it still failed 31 times in 34 hours, 8 s before each reply, "Nothing is running." included: the one AI
+#                                alive was a CLI that takes 13 s). Another AI to ask (a key the owner adds) is asked at once (`_askable`)
 WEAK_TOOL_P = 0.6              # a tool route Jev inferred below this tool confidence (or with a follow-up reading at or above it) may be a follow-up
 # in disguise ("now do the same for MCP" → the MCP connector at 0.32); a confident one ("explain my screen" → a look at 0.86) runs at once
 RESOLVABLE = ("CHAT", "MEMORY", "CLARIFY", "RESEARCH", "TASK", "GRAPHIFY_QUERY", "STATUS")  # routes a follow-up lands on ("the architecture
 # we discussed earlier" read as a question about a project's code, Jev's project_knowledge; "continue where you stopped" as a task-control
 # status question, "Nothing is running.", 2026-11-02); exact commands and reflexes never wait for it
 RELATIONS = ("new", "revise", "retarget", "continue", "use", "question")
+
+
+def jev_read(jev):
+    """The resolver's reading from Jev's own `refers` and `relation` (jev.live_questions v15, asked with the routing; Monday puts the candidates' ids
+    on the reading as `deliverable_ids`) -> {"relation", "target", "confidence", "by": "jev"}, or None when Jev wasn't asked them. A target Jev
+    isn't sure of (under RESOLVE_P) leaves the route as it is: never a "which one do you mean?" from Jev's doubt (2026-11-12, the owner's brief:
+    "Monday asks too many questions")."""
+    j = jev or {}
+    live, ids = j.get("live") or {}, j.get("deliverable_ids") or []
+    ref, how = live.get("refers"), live.get("relation") or {}
+    if not ref or not ids:
+        return None
+    c = str(ref.get("choice") or "none")
+    target = ids[int(c[1:])] if c.startswith("d") and c[1:].isdigit() and int(c[1:]) < len(ids) else None
+    conf = min(float(ref.get("confidence") or 0), float(how.get("confidence") or 0)) if target is not None else float(ref.get("confidence") or 0)
+    rel = how.get("choice") if target is not None and how.get("choice") in RELATIONS and conf >= RESOLVE_P else "new"
+    return {"relation": rel, "target": target if rel != "new" else None, "confidence": round(conf, 3), "by": "jev"}
+
+
+def jev_follows(jev):
+    """Does Jev's reading put the request in an agent's kept session (2026-11-29)? It follows on from the last request (`follow_up`, router.FOLLOW_UP_P), or
+    redoes it (`redo`, router.REDO_P); asked no `follow_up` (Jev is shown the last request only within FOLLOW_UP_WINDOW_S), Jev reads it as an agent's work
+    (router.WORKER_INTENTS: "now also add tests", minutes later). A chat question Jev reads as one never goes into the session. No reading from Jev: no."""
+    j = jev or {}
+    if j.get("status") not in ("ok", "cached"):
+        return False
+    if (j.get("redo") or 0) >= router.REDO_P:
+        return True
+    if j.get("follow_up") is not None:
+        return j["follow_up"] >= router.FOLLOW_UP_P
+    return j.get("intent") in router.WORKER_INTENTS
 LONG_CHAT_TURNS = 12           # a chat with more turns than the model is shown gets the specs' summary too (monday.CHAT_HISTORY)
 BLOCK_CHARS = 12000            # the most of a deliverable's text put in an agent's prompt
 
@@ -78,6 +115,13 @@ WRITTEN_P_MODEL = 0.6  # the model's confidence from which a project-less coding
 class ContextManager:
     def __init__(self, monday):
         self.monday = monday
+        self._rest = (None, 0.0)  # the AIs the resolver last got no answer from in time, and until when they aren't asked again (RESOLVE_REST_S)
+
+    async def _askable(self):
+        """The chat AIs worth asking what a request refers to: not one that failed lately, nor one whose last answer took RESOLVE_S or
+        longer (it can't answer in time, and waiting for it is all it would add to the reply)."""
+        return [m for m in await self.monday.chat_candidates() if not self.monday._last_failed(m)
+                and float(self.db.setting(f"latency:{m['name']}", 0) or 0) < RESOLVE_S]
 
     async def written(self, text):
         """Jev read code work in a request that names no project (2026-11-02: "create a detailed implementation prompt for the pet system"
@@ -213,6 +257,12 @@ class ContextManager:
                         "minutes_ago": round((time.time() - n["updated_at"]) / 60)})
         return out
 
+    def for_jev(self):
+        """The candidates as Jev's `refers` question shows them (jev.live_questions, v15): [{"id", "label"}], newest first. Cheap reads only: it runs
+        before every decision, beside the window list."""
+        return [{"id": c["id"], "label": f"{'a note' if c['kind'] == 'note' else 'a task' if c['kind'] == 'task' else 'a text'}: “{c['title']}”"
+                                         f" ({c['minutes_ago']} min ago)"} for c in self.candidates(None, self.active(None)) if c["id"] is not None]
+
     def notes_recent(self, limit=NOTE_CANDIDATES):
         """The notes edited lately (never a deleted one), newest first: candidates a follow-up may mean."""
         try:
@@ -251,21 +301,38 @@ class ContextManager:
         cands = self.candidates(project_id, spec)
         if not cands:
             return None
-        last_task = self.db.one("SELECT id, title, status, error FROM tasks WHERE source IS NOT 'preflight' ORDER BY created_at DESC LIMIT 1")
-        user = json.dumps({"request": text[:2000], "recent_turns": self.turns(), "deliverables": cands, "active_specification": self.spec_view(spec),
-                           "last_task": last_task, "jev": {k: jev.get(k) for k in ("intent", "follow_up", "ambiguous", "redo") if jev.get(k) is not None} if jev else None},
-                          ensure_ascii=False, default=str)
-        try:
-            res = await self.monday.think_json(RESOLVER, user)
-        except Exception as e:  # no model answered: the route stands as it was, and the trace says so; nothing is guessed
-            self.monday.receipt(None, "context.resolve", "failed", {"error": f"{type(e).__name__}: {e}"[:200], "request": text[:120]})
-            return None
+        res = jev_read(jev)  # Jev's reading, asked with the routing (v15, 2026-11-29): no model waited for; the model below only when Jev wasn't asked
+        if res is None:
+            last_task = self.db.one("SELECT id, title, status, error FROM tasks WHERE source IS NOT 'preflight' ORDER BY created_at DESC LIMIT 1")
+            user = json.dumps({"request": text[:2000], "recent_turns": self.turns(), "deliverables": cands, "active_specification": self.spec_view(spec),
+                               "last_task": last_task, "jev": {k: jev.get(k) for k in ("intent", "follow_up", "ambiguous", "redo") if jev.get(k) is not None} if jev else None},
+                              ensure_ascii=False, default=str)
+            names = []
+
+            async def ask():  # which AIs are worth asking, then their answer: both within the one budget
+                asked = await self._askable()
+                names.extend(m["name"] for m in asked)
+                if not asked or (self._rest[0] == names and time.time() < self._rest[1]):
+                    return None  # no AI that can answer in time, or the same ones that just couldn't (the trace said why then)
+                return await self.monday.think_json(RESOLVER, user, models=asked)
+            try:
+                res = await asyncio.wait_for(ask(), RESOLVE_S)
+            except Exception as e:  # no model answered (or not within RESOLVE_S): the route stands as it was, and the trace says so; nothing is guessed
+                self._rest = (names, time.time() + RESOLVE_REST_S)
+                self.monday.receipt(None, "context.resolve", "failed", {"error": f"{type(e).__name__}: {e}"[:200], "request": text[:120],
+                                                                        "asked": names, "rest_s": RESOLVE_REST_S})
+                return None
+            if res is None:
+                return None  # not asked: the route stands, at once
+            self._rest = (None, 0.0)
         rel = res.get("relation") if res.get("relation") in RELATIONS else "new"
         ids = {c["id"] for c in cands if c["id"] is not None} | {v for c in cands for v in c.get("versions") or []}  # a version is a target too
         target = res.get("target")
         note_id = str(target)[5:] if isinstance(target, str) and target.startswith("note:") and target in ids else None
         target = int(target) if str(target).isdigit() and int(target) in ids else None
         conf = float(res.get("confidence") or 0) if isinstance(res.get("confidence"), (int, float, str)) else 0.0
+        if res.get("by") == "jev" and rel != "new" and target is None and note_id is None:
+            return None  # (Jev's pick isn't among this project's candidates: the route stands, never a question from it)
         of = next((c["spec"] for c in cands if c["id"] == target or target in (c.get("versions") or [])), None) if target is not None else None
         ctx = {"relation": rel, "target": target, "spec": of or (spec["id"] if spec else None), "operation": res.get("operation"),
                "requirements_added": [str(x)[:300] for x in (res.get("requirements_added") or []) if x][:12],
@@ -274,7 +341,8 @@ class ContextManager:
                "confidence": round(conf, 2)}
         if note_id:
             ctx["note"] = note_id
-        self.monday.receipt(None, "context.resolve", "success", {**{k: v for k, v in ctx.items() if k != "note"}, "request": text[:120]})
+        self.monday.receipt(None, "context.resolve", "success", {**{k: v for k, v in ctx.items() if k != "note"}, "request": text[:120],
+                                                                 "by": res.get("by") or "model"})
         if note_id and conf >= RESOLVE_P and rel != "new":  # one of the owner's notes: a notes step takes it; any other route carries it
             return {**d, "note": note_id, "context": ctx}  # (the executor's _notes reads route.note; a chat answer gets nothing more)
         if note_plan:
@@ -298,7 +366,9 @@ class ContextManager:
                 if t and t["status"] == "INTERRUPTED" and rel == "continue":
                     return {**d, "intent": "RESUME", "agent": None, "rule": "context:resume", "steps": None, "task_id": tid, "context": ctx}
                 if t and s.get("kind") == "task" and t["status"] in ("COMPLETED", "CANCELLED") and (t.get("route") or {}).get("acp_session") \
-                        and t.get("agent") in engines and (not named or not t.get("project_id") or t["project_id"] == named):
+                        and t.get("agent") in engines and (not named or not t.get("project_id") or t["project_id"] == named) and jev_follows(jev):
+                    # (Jev decides, 2026-11-29: the owner, "it should not go directly to the harness … the prompt goes to Jev first, which decides". The
+                    # resolver's own "continue" put a chat question back into the agent's session; now Jev's reading must say it follows on too)
                     # (DeepSeek Harness, 2026-11-03: its answer, a pause, "now also…" go back into the session)
                     return {**d, "intent": "RESUME", "agent": None, "rule": "context:session", "steps": None, "task_id": tid, "context": ctx,
                             "words": router.plain_words(text, [e.get("name") for e in (getattr(self.monday, "engines", None) or {}).values() if isinstance(e, dict)])}
@@ -470,15 +540,25 @@ if __name__ == "__main__":  # python -m core.context: the engine on a temporary 
 
     from .db import DB
 
+    # an agent's kept session takes the owner's words only when Jev reads them as following on (2026-11-29)
+    assert not jev_follows(None) and not jev_follows({"status": "timeout", "follow_up": 0.9}) and not jev_follows({"status": "ok", "follow_up": 0.3, "redo": 0.1})
+    assert jev_follows({"status": "ok", "follow_up": 0.7}) and jev_follows({"status": "ok", "follow_up": 0.1, "redo": 0.8}) and jev_follows({"status": "cached", "follow_up": 0.7})
+    assert jev_follows({"status": "ok", "intent": "coding", "confidence": 0.8}), "minutes later (no follow_up asked): agent work goes into the session"
+    assert not jev_follows({"status": "ok", "intent": "conversation", "confidence": 0.9}), "...a chat question never does"
     tmp = Path(tempfile.mkdtemp(prefix="monday-context-"))
     db = DB(tmp / "m.db")
     answers, calls = [], []
 
-    async def think_json(system, user):
+    async def think_json(system, user, **_k):
         calls.append(json.loads(user))
         return answers.pop(0)
+    ais = [{"name": "m"}]  # the chat AIs there are to ask (Monday.chat_candidates' stand-in)
+
+    async def chat_candidates():
+        return list(ais)
     core = types.SimpleNamespace(db=db, name="Monday", chat_since=lambda: 0, think_json=think_json, receipt=lambda *a, **k: None,
-                                 _session_memories=lambda: [], chrome=types.SimpleNamespace(page=None))
+                                 _session_memories=lambda: [], chrome=types.SimpleNamespace(page=None), chat_candidates=chat_candidates,
+                                 _last_failed=lambda m: m["name"] == "dead")
     eng = ContextManager(core)
 
     def say(role, text, **meta):
@@ -617,11 +697,30 @@ if __name__ == "__main__":  # python -m core.context: the engine on a temporary 
                                                                                "source": "jev", "rule": "jev:project_knowledge"}, None, amb))  # really a reference
     assert d is not None and d["intent"] == "GRAPHIFY_QUERY" and d["artifact"] == rep2["id"], d
 
-    async def broken(system, user):
+    async def broken(system, user, **_k):
         raise RuntimeError("no model")
     core.think_json = broken
-    assert asyncio.run(eng.resolve("make it shorter", {"intent": "CHAT", "request": "make it shorter", "source": "jev"}, None, amb)) is None
-    core.think_json = think_json
+    shorter = ("make it shorter", {"intent": "CHAT", "request": "make it shorter", "source": "jev"}, None, amb)
+    assert asyncio.run(eng.resolve(*shorter)) is None
+    # 2026-11-20: ...and the same AIs aren't asked again for RESOLVE_REST_S (it had failed before every reply for days, 8 s each); another
+    # AI to ask is asked at once; one that failed lately, or whose last answer took longer than the budget, never is
+    core.think_json, n = think_json, len(calls)
+    assert asyncio.run(eng.resolve(*shorter)) is None and len(calls) == n and eng._rest[1] > time.time(), "the AIs that just couldn't: not asked again"
+    ais[:] = [{"name": "dead"}, {"name": "new"}]
+    answers.append({"relation": "new", "target": None, "confidence": 0.9, "note": "A new question."})
+    assert asyncio.run(eng.resolve(*shorter)) is None and len(calls) == n + 1 and eng._rest == (None, 0.0), "an AI that wasn't there (a key added): asked at once"
+    db.set_setting("latency:new", 13.2)
+    assert asyncio.run(eng.resolve(*shorter)) is None and len(calls) == n + 1, "an AI whose last answer took longer than the budget: not waited for"
+    db.set_setting("latency:new", 0)
+    ais[:] = [{"name": "m"}]
+
+    async def stuck(system, user, **_k):  # 2026-11-20: AIs signed out one after another held each reply 13-33 s here; past RESOLVE_S the route stands
+        await asyncio.sleep(3600)
+    core.think_json, budget, RESOLVE_S = stuck, RESOLVE_S, 0.05
+    t0 = time.monotonic()
+    assert asyncio.run(eng.resolve(*shorter)) is None \
+        and time.monotonic() - t0 < 1, "a resolver that can't answer in time holds nothing up"
+    core.think_json, RESOLVE_S, eng._rest = think_json, budget, (None, 0.0)
     # a task that was interrupted goes on where it stopped (never started over), when the owner says continue
     db.insert("tasks", id="TASK-2026-0002", title="Build the runtime", prompt="build the agent runtime", agent="claude_code", status="INTERRUPTED",
               created_at=time.time(), route={}, source="desktop")
@@ -656,5 +755,23 @@ if __name__ == "__main__":  # python -m core.context: the engine on a temporary 
     core.think_json = broken
     assert asyncio.run(eng.written("write a plan")) is False, "no model: the route stands"
     core.think_json = think_json
+    # Jev's reading (v15, 2026-11-29): its `refers` / `relation`, asked with the routing, decide; no model is asked (96 of 131 had failed), an unsure
+    # pick leaves the route as it is (never "which one do you mean?" from Jev's doubt), "none" is a request of its own
+    cands = eng.for_jev()
+    assert cands and all(set(x) == {"id", "label"} and "min ago" in x["label"] for x in cands), cands
+    ids = [x["id"] for x in cands]
+    jr = lambda c1, p1, c2="revise", p2=0.9: {"status": "ok", "deliverable_ids": ids, "live": {"refers": {"choice": c1, "confidence": p1},  # noqa: E731
+                                                                                             "relation": {"choice": c2, "confidence": p2}}}
+    assert jev_read(jr("d0", 0.9)) == {"relation": "revise", "target": ids[0], "confidence": 0.9, "by": "jev"}
+    assert jev_read(jr("d0", 0.5))["relation"] == "new" and jev_read(jr("none", 0.95))["relation"] == "new" and jev_read({"live": {}}) is None
+    assert jev_read(jr("d0", 0.9, "new"))["relation"] == "new" and jev_read(jr("d9", 0.9))["relation"] == "new", "an answer that names nothing: new"
+    before = len(calls)
+    fu2 = say("user", "Make it shorter.")
+    chat = {"intent": "CHAT", "request": "Make it shorter.", "source": "jev"}
+    d = asyncio.run(eng.resolve("Make it shorter.", chat, jr("d0", 0.88), fu2))
+    assert d and d["rule"] == "context:revise" and d["context"]["target"] == ids[0] and len(calls) == before, ("Jev's pick, no model asked", d)
+    assert asyncio.run(eng.resolve("what's the weather", {**chat, "request": "what's the weather"}, jr("none", 0.97), fu2)) is None and len(calls) == before
+    assert asyncio.run(eng.resolve("Make it shorter.", chat, jr("d0", 0.45), fu2)) is None and len(calls) == before, "Jev unsure: the route stands"
     print("context self-check: OK (specs: a deliverable, its revision, a retarget, use by an agent, a task joining, its result; the resolver's "
-          "reading applied in code, its question asked when unsure, the route kept for a new request or no model; the long chat's summary)")
+          "reading applied in code, its question asked when unsure, the route kept for a new request or no model; the long chat's summary; "
+          "Jev's own reading first, no model waited for)")

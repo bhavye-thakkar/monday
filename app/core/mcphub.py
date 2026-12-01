@@ -87,7 +87,7 @@ CATEGORIES = {  # category -> (the owner's words, its level: what asks and how)
     "system": ("Sensitive system operations", 5)}
 DEFAULT_GRANTS = ("read", "db_read")
 REMOTE_GRANTS = ("read", "db_read", "network")  # a server reached by its address may read the web too: it runs elsewhere (docs/adr/0018)
-ROLES = {"monday": "Jev's planner (Monday itself)", "hermes": "Monday's agent (Hermes)", "research": "Research",
+ROLES = {"monday": "Jev's planner (Monday itself)", "hermes": "Monday's agent (DeepSeek Harness)","research": "Research",
          "coding": "Coding agents (Claude Code, Codex, Kilo, Gemini CLI, Grok Build)", "engines": "Your own engines"}
 CODERS = ("claude_code", "codex", "gemini_cli", "kilo", "grok_build")
 STATES = ("disabled", "connecting", "connected", "auth_required", "invalid", "error", "disconnected")

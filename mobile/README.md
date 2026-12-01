@@ -6,6 +6,8 @@ storage, and shows the PC's conversation, prompts, tasks, agents, approvals and 
 shows the PC's screen live (the bar's screen button; a small window over the pages while a task runs: touch and hold to move it, tap to
 open the page, Stop Monday from the picture) and follows the PC to a new address without a sweep. Across networks it goes through the
 PC's ngrok address (typed once in Settings → Across networks, or heard from the PC on its Wi-Fi), with less of the screen to save data.
+Since 2026-11-30 (docs/adr/0048) it downloads the PC's files, read only (`files_page.dart`, kept in Downloads/Monday), and updates itself
+from the PC (Settings → Files and updates: the newest APK in `E:\monday\releases\phone`, Android's installer asking the owner).
 
 - `lib/core/`: `credentials.dart` (what the phone keeps), `api.dart` (the pinned-HTTPS client of `core/remote.py`), `session.dart`
   (the connection state machine, the event stream), `models.dart`, `mjpeg.dart` (the screen's frames).
@@ -17,6 +19,11 @@ Build (this PC: `E:\flutter`; Gradle needs IPv4 and its home on E:):
 
     set JAVA_TOOL_OPTIONS=-Djava.net.preferIPv4Stack=true
     set GRADLE_USER_HOME=E:\gradle-home
-    E:\flutter\bin\flutter build apk --release --split-per-abi --target-platform android-arm64 --build-name=0.2.1 --build-number=2003
+    E:\flutter\bin\flutter build apk --release --split-per-abi --target-platform android-arm64 --build-name=0.3.6 --build-number=6014 --dart-define=APP_VERSION=0.3.6 --dart-define=APP_BUILD=6014
 
-The APK lands in `build/app/outputs/flutter-apk/app-arm64-v8a-release.apk`; `adb install -r` puts it on a phone attached with adb.
+`flutter analyze` and Gradle's lint come first, every build. The two `--dart-define`s repeat the name and number: they are what the app
+compares with the PC's channel. Release builds are signed with `E:\monday\keys\phone-release.jks` (`android/app/build.gradle` reads
+`phone-release.properties` beside it; never print or copy either, never make another key: Android installs an update only from the same
+one); without that file, the debug key. The APK lands in `build/app/outputs/flutter-apk/app-arm64-v8a-release.apk`; `adb install -r` puts
+it on a phone attached with adb. Publishing to the owner's phone is copying it into `E:\monday\releases\phone` as
+`monday-companion-<version>+<build>.apk`: their word first.

@@ -3,9 +3,15 @@
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
+import 'dart:io';
+
+import 'package:flutter/services.dart';
+
 import '../core/api.dart';
+import '../core/device.dart';
 import '../core/session.dart';
 import '../theme.dart';
+import 'files_page.dart';
 import 'mcp_page.dart';
 
 class SettingsPage extends StatelessWidget {
@@ -60,12 +66,25 @@ class SettingsPage extends StatelessWidget {
           ),
         ),
         const SizedBox(height: 18),
+        Text('FILES AND UPDATES', style: t.labelSmall),
+        const SizedBox(height: 8),
+        Card(
+          child: ListTile(
+            title: const Text('Files on the PC'),
+            subtitle: const Text('What Monday made, and your folders: tap one to keep it in Downloads/Monday'),
+            trailing: const Icon(Icons.chevron_right),
+            onTap: s.online ? () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const FilesPage())) : null,
+          ),
+        ),
+        const SizedBox(height: 8),
+        const _AppUpdate(),
+        const SizedBox(height: 18),
         Text('CREDENTIAL', style: t.labelSmall),
         const SizedBox(height: 8),
         Card(
           child: Column(children: [
             _row('Device id', c?.deviceId ?? 'N/A'),
-            _row('App', kAppVersion, last: true),
+            _row('App', '$kAppVersion ($kAppBuild)', last: true),
           ]),
         ),
         const SizedBox(height: 10),
@@ -159,3 +178,107 @@ class SettingsPage extends StatelessWidget {
     if (yes == true && context.mounted) await context.read<Session>().forget();
   }
 }
+
+/// The phone app's new version from the PC (2026-11-30, the owner: "update the phone app itself"): no cable or adb; Android's installer asks
+/// the owner, and installs only an app signed like this one.
+class _AppUpdate extends StatefulWidget {
+  const _AppUpdate();
+  @override
+  State<_AppUpdate> createState() => _AppUpdateState();
+}
+
+class _AppUpdateState extends State<_AppUpdate> {
+  String _words = 'This app is $kAppVersion ($kAppBuild).';
+  Map<String, dynamic>? _newer;
+  bool _busy = false;
+  double? _progress;
+
+  Future<void> _check() async {
+    final api = context.read<Session>().api;
+    if (api == null) return;
+    setState(() {
+      _busy = true;
+      _words = 'Asking the PC…';
+    });
+    try {
+      final a = await api.appOnPc();
+      final build = (a['build'] as num?)?.toInt();
+      if (!mounted) return;
+      setState(() {
+        _newer = build != null && build > kAppBuild ? a : null;
+        _words = build == null
+            ? 'The PC has no phone app waiting.'
+            : build > kAppBuild
+                ? 'The PC has ${a['version']} ($build).'
+                : 'This is the newest the PC has (${a['version']}).';
+      });
+    } on ApiException catch (e) {
+      if (mounted) setState(() => _words = e.reason);
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _update() async {
+    final api = context.read<Session>().api;
+    final a = _newer;
+    if (api == null || a == null) return;
+    setState(() => _busy = true);
+    try {
+      if (!await Device.mayInstall()) {
+        // (asked before the download, not after it: the emulator run, 2026-11-30, downloaded 17 MB twice)
+        if (mounted) setState(() => _words = 'Allow Monday to install apps on the page Android opened, then tap Update again.');
+        return;
+      }
+      if (mounted) {
+        setState(() {
+          _progress = 0;
+          _words = 'Downloading ${a['version']}…';
+        });
+      }
+      final f = File('${await Device.cacheDir()}/monday-companion-${a['version']}+${a['build']}.apk');
+      await api.downloadApp(f, progress: (got, total) {
+        if (mounted && total != null && total > 0) setState(() => _progress = got / total);
+      });
+      final how = await Device.install(f.path);
+      if (mounted) {
+        setState(() => _words = how == 'asked'
+            ? 'Allow Monday to install apps on the page Android opened, then tap Update again.'
+            : 'Android is installing ${a['version']}: confirm it there.');
+      }
+    } on ApiException catch (e) {
+      if (mounted) setState(() => _words = e.reason);
+    } on PlatformException catch (e) {
+      if (mounted) setState(() => _words = e.message ?? '$e');
+    } finally {
+      if (mounted) {
+        setState(() {
+          _busy = false;
+          _progress = null;
+        });
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(14),
+        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Text(_words),
+          if (_progress != null) ...[const SizedBox(height: 8), LinearProgressIndicator(value: _progress)],
+          const SizedBox(height: 10),
+          Row(children: [
+            OutlinedButton(onPressed: _busy ? null : _check, child: const Text('Check the PC')),
+            if (_newer != null) ...[
+              const SizedBox(width: 10),
+              FilledButton(onPressed: _busy ? null : _update, child: Text('Update to ${_newer!['version']} (${_newer!['build']})')),
+            ],
+          ]),
+        ]),
+      ),
+    );
+  }
+}
+

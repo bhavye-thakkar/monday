@@ -12,6 +12,7 @@ for an engine or bypasses its approvals: ACP's session/request_permission reache
 Self-check: python -m core.engines
 """
 import json
+import os
 import re
 import shlex
 import shutil
@@ -30,6 +31,58 @@ BUILTIN = {"openclaw": ("OpenClaw", "openclaw acp")}  # engines whose ACP comman
 
 def path_for(data_dir):
     return Path(data_dir) / FILE
+
+
+# The owner's Claude skills for Monday's agent (2026-11-26, the owner: "all the things that claude can do now … except the meeting one";
+# Monday has MOM). DeepSeek Harness reads Claude's own SKILL.md format from DSH_HOME/skills, one folder deep, with no way to leave one
+# out, so that folder is made one link per skill (a junction: nothing copied, a plugin's update seen at the next start).
+SKILL_SKIP = re.compile(r"meeting", re.I)
+
+
+def claude_skill_roots(home=None):
+    """Where the owner's Claude skills are on this PC, theirs first: ~/.claude/skills, what Claude syncs into it, each synced plugin's
+    skills, each installed plugin's (the version Claude's installed_plugins.json says it uses)."""
+    c = Path(home or Path.home()) / ".claude"
+    roots = [c / "skills", *sorted((c / "skills" / "synced").glob("*")), *sorted((c / "plugins" / "synced").glob("*/*/skills"))]
+    try:
+        installed = json.loads((c / "plugins" / "installed_plugins.json").read_text(encoding="utf-8")).get("plugins") or {}
+        roots += [Path(e["installPath"]) / "skills" for es in installed.values() for e in es[:1] if e.get("installPath")]
+    except (OSError, ValueError, AttributeError, KeyError, TypeError):
+        pass
+    return roots
+
+
+def _target(p):
+    return os.path.normcase(os.readlink(p)).removeprefix("\\\\?\\")
+
+
+def link_skills(folder, roots):
+    """`folder` made one link per skill found in `roots` (a folder holding SKILL.md; the first root with a name wins; meeting skills stay
+    out) -> the names linked. Only links are ever removed (one whose skill is gone or moved); a real folder put there is left alone."""
+    if os.name != "nt":  # ponytail: junctions are Windows'; the harness runs on this PC only. Symlinks when it runs elsewhere
+        return []
+    import _winapi
+    want = {}
+    for root in roots:
+        try:
+            for d in sorted(Path(root).iterdir()):
+                if d.name not in want and not SKILL_SKIP.search(d.name) and (d / "SKILL.md").is_file():
+                    want[d.name] = d
+        except OSError:
+            continue
+    folder = Path(folder)
+    folder.mkdir(parents=True, exist_ok=True)
+    for p in folder.iterdir():
+        if p.is_junction() and (p.name not in want or _target(p) != os.path.normcase(str(want[p.name]))):
+            os.rmdir(p)  # (removes the link, never what it points to)
+    for name, src in want.items():
+        p = folder / name
+        if not os.path.lexists(p):
+            try:
+                _winapi.CreateJunction(str(src), str(p))
+            except OSError:
+                want.pop(name, None)
+    return sorted(n for n in want if (folder / n).is_junction())
 
 
 def argv_of(cli):
@@ -208,5 +261,26 @@ if __name__ == "__main__":  # python -m core.engines
         assert address("fix the tests with OpenClaw", eng) == ("openclaw", "fix the tests") and address("open Notepad", eng) is None
         register({})
         assert list(router.CODING_AGENTS) == before and "py" not in router.AGENT_NAMES, "gone from the config: gone as an agent"
+        # the owner's Claude skills linked into the harness's skills folder (2026-11-26): meeting ones out, theirs first, links only
+        h = Path(d) / "h"
+        for p in ("skills/graphify", "skills/synced/acct/pptx", "plugins/synced/acct/engineering/skills/debug",
+                  "plugins/synced/acct/legal/skills/meeting-briefing", "plugins/synced/acct/dup/skills/graphify", "plugins/cache/m/pony/1.0/skills/ponytail"):
+            (h / ".claude" / p).mkdir(parents=True)
+            (h / ".claude" / p / "SKILL.md").write_text("---\nname: x\ndescription: y\n---\n", encoding="utf-8")
+        (h / ".claude" / "plugins" / "installed_plugins.json").write_text(json.dumps({"plugins": {"pony@m": [
+            {"installPath": str(h / ".claude/plugins/cache/m/pony/1.0")}]}}), encoding="utf-8")
+        roots, out = claude_skill_roots(h), Path(d) / "dsh" / "skills"
+        if os.name == "nt":
+            (out / "mine").mkdir(parents=True)  # a real folder of the owner's: never touched
+            _gone = Path(d) / "gone"
+            _gone.mkdir()
+            __import__("_winapi").CreateJunction(str(_gone), str(out / "old"))  # a link to a skill no longer found: removed
+            got = link_skills(out, roots)
+            assert got == ["debug", "graphify", "ponytail", "pptx"], ("every skill but the meeting one, once", got)
+            assert _target(out / "graphify") == os.path.normcase(str(h / ".claude/skills/graphify")), "the owner's own skill wins a name"
+            assert (out / "mine").is_dir() and not (out / "mine").is_junction() and not os.path.lexists(out / "old") and _gone.is_dir()
+            assert link_skills(out, roots) == got and (out / "debug" / "SKILL.md").is_file(), "run again: the same, read through the link"
+            assert link_skills(out, roots[:1]) == ["graphify"] and (h / ".claude/plugins/synced/acct/engineering/skills/debug").is_dir(), \
+                "a skill gone from the roots: its link goes, the skill itself stays"
     print("engines self-check: OK", f"(built in: {', '.join(BUILTIN)})")
     sys.exit(0)

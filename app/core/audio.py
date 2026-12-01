@@ -363,6 +363,11 @@ MAX_GAIN_DB = 40.0           # never more than this
 PEAK_DB = -1.5               # ...and never past this
 SPEAKER_MODEL = os.environ.get("MONDAY_SPEAKER_MODEL", r"E:\monday\models\speaker\embedding.onnx")  # CAM++ (3D-Speaker), an ONNX speaker embedding
 VOICE_MIN_S = 1.0            # a clip shorter than this carries too little voice to compare
+WIN_S, HOP_S = 1.5, 0.5      # inside one turn, a voice read over this long every this often (3D-Speaker's own diarization reads 1.5 s windows)
+CHANGE_SAME = 0.45           # two windows of one turn this alike or more are one person (measured 2026-11-29 on the bench meetings, tests/bench: windows inside one
+#                              person's line 0.53-0.86, either side of a change of speaker -0.10-0.32; the owner's own MOM put people 0.40 alike)
+PART_MIN_S = 1.0             # a part of a turn shorter than this isn't split off as another person's (a breath, a cough, a word in between)
+CUT_SEEK_S = 0.5             # ...and a cut between two people moves to the quietest moment this close to where the windows put it (their step: HOP_S)
 
 
 class Cleaner:
@@ -456,9 +461,9 @@ def loud(audio, np):
     return (audio * g).astype(np.float32)
 
 
-def fbank(audio, np):
-    """Kaldi-style log mel energies (what the speaker model was trained on): 25 ms frames every 10 ms, Povey window, 80 bins, mean-normalized. numpy only, so the ear's memory
-    isn't spent on torch."""
+def fbank(audio, np, norm=True):
+    """Kaldi-style log mel energies (what the speaker model was trained on): 25 ms frames every 10 ms, Povey window, 80 bins, mean-normalized (`norm`: a window's own mean is
+    taken out by its caller). numpy only, so the ear's memory isn't spent on torch."""
     fl, fs, nfft, nmel = 400, 160, 512, 80
     n = 1 + (len(audio) - fl) // fs
     if n < 1:
@@ -479,7 +484,7 @@ def fbank(audio, np):
         down = (pts[m + 2] - fm) / (pts[m + 2] - pts[m + 1])
         bank[m, :nfft // 2] = np.maximum(0.0, np.minimum(up, down))
     out = np.log(np.maximum(p @ bank.T, np.finfo(float).eps))
-    return (out - out.mean(axis=0, keepdims=True)).astype(np.float32)
+    return ((out - out.mean(axis=0, keepdims=True)) if norm else out).astype(np.float32)
 
 
 class Voices:
@@ -503,6 +508,73 @@ class Voices:
         v = self.sess.run(None, {"x": f[None, :, :]})[0].reshape(-1)
         n = float(self.np.linalg.norm(v)) or 1.0
         return [round(float(x) / n, 4) for x in v]
+
+    def windows(self, audio, size=WIN_S, step=HOP_S):
+        """The voice every `step` seconds, each over `size` seconds of the clip -> [(start s, end s, unit vector)], in one batch; [] without the model or under
+        VOICE_MIN_S. What `changes` reads to find a second person inside one turn."""
+        np = self.np
+        if self.sess is None or len(audio) < VOICE_MIN_S * RATE:
+            return []
+        f = fbank(audio, np, norm=False)
+        if f is None:
+            return []
+        w, h = min(int(size * 100), len(f)), int(step * 100)
+        starts = list(range(0, len(f) - w + 1, h))
+        if starts[-1] + w < len(f):
+            starts.append(len(f) - w)  # (the last window ends with the clip: its end is read too)
+        x = np.stack([f[s:s + w] - f[s:s + w].mean(axis=0, keepdims=True) for s in starts]).astype(np.float32)
+        v = self.sess.run(None, {"x": x})[0].reshape(len(starts), -1)
+        v = v / (np.linalg.norm(v, axis=1, keepdims=True) + 1e-9)
+        return [(s / 100, (s + w) / 100, v[i]) for i, s in enumerate(starts)]
+
+
+def quietest(audio, t, np, span=CUT_SEEK_S, frame=0.03):
+    """The quietest moment within `span` seconds of `t` (seconds into `audio`), by 30 ms frames half overlapped: where a cut between two people takes no
+    word with it (the voice windows only say where to within half a second; Google, given a part cut through a word, read "how many US" for "How many users?")."""
+    n, h = int(frame * RATE), int(frame * RATE) // 2
+    a, b = max(0, int((t - span) * RATE)), min(len(audio), int((t + span) * RATE))
+    if b - a < 2 * n:
+        return t
+    x = audio[a:b].astype(np.float64)
+    e = [float(np.mean(x[i:i + n] ** 2)) for i in range(0, len(x) - n + 1, h)]
+    return round((a + int(np.argmin(e)) * h + n / 2) / RATE, 3)
+
+
+def changes(wins, dur, np, same=CHANGE_SAME, least=PART_MIN_S):
+    """Inside one turn (no pause between them), where another person's voice takes over -> [seconds into the turn], from its windows' voices ([(start, end, unit
+    vector)]: Voices.windows). The windows are grouped while they stay alike to `same` (average linkage, cosine), each tenth of a second goes to the group most
+    of the windows over it belong to, and a part shorter than `least` joins the part before it. [] when it is one voice."""
+    if len(wins) < 3:
+        return []
+    from scipy.cluster.hierarchy import fcluster, linkage
+    lab = fcluster(linkage(np.array([w[2] for w in wins]), "average", metric="cosine"), 1.0 - same, "distance")
+    if len(set(lab.tolist())) < 2:
+        return []
+    n = max(1, int(round(dur * 10)))
+    votes = np.zeros((n, int(lab.max()) + 1))
+    for (a, b, _v), g in zip(wins, lab):
+        votes[min(int(a * 10), n - 1):max(min(int(b * 10), n), min(int(a * 10), n - 1) + 1), g] += 1.0
+    runs = []  # [start tenth, end tenth, group]
+    for i, g in enumerate(votes.argmax(axis=1).tolist()):
+        if runs and runs[-1][2] == g:
+            runs[-1][1] = i + 1
+        else:
+            runs.append([i, i + 1, g])
+    k = 0
+    while k < len(runs):  # (a part too short to be a person's: the one before it takes it; the first goes to the one after)
+        if runs[k][1] - runs[k][0] < least * 10 and len(runs) > 1:
+            if k > 0:
+                runs[k - 1][1] = runs[k][1]
+            else:
+                runs[1][0] = runs[0][0]
+            runs.pop(k)
+            k = max(0, k - 1)
+            while k + 1 < len(runs) and runs[k][2] == runs[k + 1][2]:  # (two parts of one voice that the short one stood between: one again)
+                runs[k][1] = runs[k + 1][1]
+                runs.pop(k + 1)
+            continue
+        k += 1
+    return [r[0] / 10 for r in runs[1:]]
 
 
 def similar(a, b):
@@ -552,6 +624,24 @@ if __name__ == "__main__":
         f = fbank((0.1 * np.sin(2 * np.pi * 440 * t[:RATE])).astype(np.float32), np)
         assert f.shape == (98, 80) and abs(float(f.mean())) < 1e-3 and np.isfinite(f).all(), f.shape
         assert fbank(np.zeros(100, np.float32), np) is None and similar([1.0, 0.0], [1.0, 0.0]) == 1.0 and similar([1.0, 0.0], [0.0, 1.0]) == 0.0 and similar([], [1.0]) == -1.0
+        # a second person inside one turn (docs/adr/0044): made-up voices, each window as alike to its own person as two real windows of one person are (~0.65)
+        unit = lambda x: x / np.linalg.norm(x)  # noqa: E731
+        vA, vB, vC = (unit(rng.standard_normal(512)) for _ in range(3))
+
+        def wins(segs, dur):
+            starts = list(np.arange(0, dur - WIN_S + 1e-9, HOP_S))
+            starts += [dur - WIN_S] if starts[-1] + WIN_S < dur else []
+            return [(s, s + WIN_S, unit(unit(sum(max(0.0, min(s + WIN_S, e) - max(s, a)) * v for a, e, v in segs)) + 0.73 * rng.standard_normal(512) / np.sqrt(512)))
+                    for s in starts]
+        assert changes(wins([(0, 3, vA), (3, 6, vB)], 6), 6, np) == [3.0], "two people: one cut where the second begins"
+        assert changes(wins([(0, 15, vA)], 15), 15, np) == [], "one person, fifteen seconds: no cut"
+        assert changes(wins([(0, 2.5, vA), (2.5, 5, vB), (5, 8, vC)], 8), 8, np) == [2.5, 5.0], "three people"
+        assert changes(wins([(0, 2.5, vA), (2.5, 5, vB), (5, 7.5, vA)], 7.5), 7.5, np) == [2.5, 5.0], "an answer and back"
+        assert changes(wins([(0, 5, vA), (5, 5.6, vB)], 5.6), 5.6, np) == [], "a part under PART_MIN_S isn't a person"
+        assert changes([], 4.0, np) == [] and changes(wins([(0, 2, vA)], 2), 2, np) == [], "too little to tell"
+        talk = (0.1 * np.sin(2 * np.pi * 220 * t[:RATE * 4])).astype(np.float32)
+        talk[int(2.00 * RATE):int(2.12 * RATE)] = 0.0  # a breath between two people
+        assert 2.0 <= quietest(talk, 2.4, np) <= 2.12 and quietest(talk[:100], 0.003, np) == 0.003, "a cut moves to the breath near it, never through a word"
         if available():
             d = devices()
             assert isinstance(d.get("mic"), list) and isinstance(d.get("system"), list), d

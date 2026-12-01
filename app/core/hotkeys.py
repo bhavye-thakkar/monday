@@ -35,6 +35,7 @@ ACTIONS = (
     ("window", "Open Monday's window", "Ctrl+Alt+O", False, False, "Ctrl+Alt+W"),
     ("pets", "Show and focus your pet", "Ctrl+Alt+G", False, False, "Ctrl+Alt+P"),  # (2026-11-02: the pet on the desktop, as the Mini & Pets
     #                                                                                 recording; the wardrobe is the notch's Settings → Dress…)
+    ("mom", "Start or stop MOM", "Ctrl+Alt+R", True, False, "Ctrl+Alt+Z"),  # (2026-11-26, the owner: MOM "hard to start, find or use": one key from any app)
 )
 NAMES = {a[0]: a[1] for a in ACTIONS}
 HELD = {a[0] for a in ACTIONS if a[4]}

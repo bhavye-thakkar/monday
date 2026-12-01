@@ -546,6 +546,7 @@ class Session extends ChangeNotifier {
 
   // -- actions on the PC ----------------------------------------------------------------------------------------------
   Future<String?> stop(String taskId) => _guard(() => _api!.stop(taskId));
+  Future<String?> stopPrompt(int messageId) => _guard(() => _api!.stopPrompt(messageId));
 
   Future<String?> decide(Approval a, bool allow) async {
     final err = await _guard(() => _api!.decide(a.id, allow));

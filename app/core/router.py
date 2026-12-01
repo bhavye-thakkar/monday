@@ -94,6 +94,23 @@ _POLITE = r"(?:(?:please|pls|can\s+you|could\s+you|would\s+you|will\s+you|go\s+a
 _ADDRESS = re.compile(rf"^{_POLITE}(?:ask|tell|have|get|use|start|let)\s+"
                       rf"{_AGENT_WORD}\s+(?:to\s+|on\s+|for\s+|and\s+|then\s+)?|^{_AGENT_WORD}\s*[,:]\s*", re.I)
 _VIA_AGENT = re.compile(rf"\s(?:with|using|via|through)\s+(?:the\s+)?{_AGENT_WORD}\s*[.!?]*$", re.I)
+# An agent's name as a place, not an order (2026-11-29, the owner: "…copy the output, and then paste it into the Claude code field in the UI"; "…paste
+# it into claude code" went to the Claude Code worker as code work): "into Claude Code", "in the Claude Code field", "Claude Code's window"
+_AGENT_PLACE = re.compile(rf"\b(?:in|into|inside|onto)\s+(?:the\s+|my\s+)?{_AGENT_WORD}\b|\b{_AGENT_WORD}(?:'s)?\s+(?:app|field|window|chat|box|tab|"
+                          r"input|prompt|ui|text\s+box|message\s+box)\b", re.I)
+# Work inside one of the AI apps, done through its own window (2026-11-29, the owner: "'Go for the Claude', meaning search for something in Claude
+# and perform the specified actions, or 'Go to ChatGPT, paste this prompt'"): Monday's screen agent, never a web search of Monday's own
+# Also "in ChatGPT, paste …", "paste this prompt into ChatGPT: …" and "ask / tell / use ChatGPT to …" (a dry run, 2026-11-29: "in chatgpt paste this
+# prompt: write an add function …" went to the coding agent on the prompt's own words); "ask Claude to …" stays the Claude Code worker's, "ask Gemini /
+# Grok …" _ASK_AI's, "into Claude Code" is a place (_AGENT_PLACE), not the Claude app's message box, and "type / write … in the Claude app" is _TYPE's
+# exact typing (nothing sent)
+_AI_NAME = r"chat\s*gpt|claude(?:\.ai)?|gemini|perplexity|copilot|grok|deepseek(?!\s+harness)"
+_AI_APP = re.compile(rf"^(?:(?:go\s+(?:to|for)|open|switch\s+to|head\s+to|in|inside|on|within)\s+(?:the\s+)?(?P<ai>{_AI_NAME})"
+                     r"(?:'s)?(?:\s+(?:app|website|site|window|chat|tab))?\s*[,:]?\s*(?:and\s+|then\s+|&\s+)?(?P<rest>(?:search|ask|paste|type|write|tell|prompt|"
+                     r"put|send|enter|give|find|look\s+up)\b.+)|(?:ask|tell|use|have|get)\s+(?P<ai2>chat\s*gpt|perplexity)\b(?!\s+for\s+(?:this|that|it)\b)"
+                     r"(?!\s+(?:installed|updated|uninstalled|removed|downloaded|reinstalled)\b)(?P<rest2>.+)|"
+                     rf"(?:paste|put|send|enter)\b[^:]*?\b(?:into|in|to)\s+(?:the\s+)?(?P<ai3>{_AI_NAME})(?!\s+(?:code|cli|build)\b)(?!\s+(?:on|in|via|over|through)\s+\w)(?:'s)?\b"
+                     r"(?P<rest3>.*))$", re.I | re.S)  # (re.S: a prompt pasted in several lines; review 2026-11-30)
 
 
 def plain_words(text, names=()):
@@ -158,6 +175,7 @@ def find_project(ref, projects):
     if p:
         return p["name"]
     q = re.sub(r"^(?:my|the|our)\s+|\s+(?:project|repo|repository|codebase|code|app|folder)$", "", ref.strip().lower()).strip()
+    q = re.sub(r"[’']s$", "", q)  # ("monday's code": the project Monday Core. 2026-11-24 it stayed an unnamed reference, and Jev sent the request to the agent, 110 s)
     if not q:
         return None
     hits = [p for p in projects if q in re.split(r"[\s_-]+", p["name"].lower())
@@ -345,7 +363,7 @@ _READ_PAGE = re.compile(r"^(?:read|summari[sz]e|describe)\s+(?:me\s+)?(?:this|th
 _SCREENSHOT = re.compile(r"^(?:take|grab|capture|get|make)\s+(?:a\s+|me\s+a\s+)?(?:screenshot|screen\s*shot|screen\s+capture)(?:\s+of\s+(?:my|the)\s+(?:screen|desktop|whole\s+screen))?$|"
                          r"^screenshot(?:\s+(?:my|the)\s+screen)?$|^capture\s+(?:my|the)\s+screen$", re.I)
 _READ_SCREEN = re.compile(r"^(?:read|describe|summari[sz]e|explain)\s+(?:me\s+)?(?:what(?:'s|\s+is)\s+on\s+)?(?:my|the|this)\s+screen(?:\s+(?:to|for)\s+me)?$|"
-                          r"^what(?:'s|\s+is)\s+on\s+(?:my|the)\s+screen$|^what\s+(?:do|can)\s+you\s+see(?:\s+on\s+(?:my|the)\s+screen)?$|"
+                          r"^what(?:'s|\s+is)\s+on\s+(?:my|the)\s+screen$|^what\s+(?:do|can)\s+you\s+see\s+on\s+(?:my|the)\s+screen$|"  # (bare "see": the camera, 2026-11-29)
                           # the owner's own (2026-10-29): "tell me whats on my screen and explain it to me", "explain me whats in my scren rn"
                           # ...and (2026-11-02): "analyze what im doing in my screen rn and give me the summarie for it" (it fell to the chat when
                           # Jev timed out, and the chat answered as if it had looked)
@@ -484,6 +502,26 @@ _PATHLIKE = re.compile(r"^(?:[A-Za-z]:[\\/]|[\\/~.]|\S*[\\/])|\.[A-Za-z][A-Za-z0
 _NOTE_ANY = ("summary", "question", "questions", "risk", "risks")  # (a web page has a summary too: these go to a meeting only when one is named)
 _MINUTES_PENDING = re.compile(r"\b(?:pending|open|outstanding|unfinished)\s+action\s+items?\b.*\b(?:(?:from|of|in|across)\s+(?:all\s+)?(?:my|our|the|every|all)\s+(?:meetings|moms|recordings)|across\s+meetings)\b|"
                               r"\baction\s+items?\s+(?:from|of|across)\s+(?:all\s+)?(?:my|our|all|every)\s+(?:the\s+)?(?:meetings|moms|recordings)\b", re.I)
+
+
+_BOARD = re.compile(rf"^{_POLITE}(?P<verb>make|draw|create|start|open|show|bring\s+up|sketch)\s+(?:me\s+)?(?:(?:a|an|the|my|new)\s+)*"
+                    r"(?:(?P<board>white\s*-?\s*board)|(?P<kind>mind\s*-?\s*map|flow\s*-?\s*chart))"
+                    r"(?:\s+(?:of|for|about|on|showing|with|to\s+explain)\s+(?P<what>.+?))?\s*[.!?]?$", re.I)
+_BOARD_ON = re.compile(rf"^{_POLITE}(?:draw|sketch|put|map\s+out|lay\s+out)\s+(?P<what>.+?)\s+on\s+(?:a|the|my)\s+(?:new\s+)?white\s*-?\s*board\s*[.!?]?$", re.I)
+_ELSEWHERE = re.compile(r"\b(?:in|on|using|with)\s+(?:power\s*point|ppt|word|excel|canva|figma|miro|excalidraw|google\s+\w+|paint|notepad)\b", re.I)
+
+
+def board_cmd(c):
+    """'make a whiteboard of our launch plan' / 'draw a mind map of my week' / 'draw the login flow on the whiteboard' -> {"rule": "board:draw",
+    "op": "draw", "what"}; 'open my whiteboard' -> {"rule": "board:open", "op": "open"} (core/board.py, 2026-11-26); one for another app
+    ('a flowchart in PowerPoint') -> None."""
+    m = _BOARD.match(c) or _BOARD_ON.match(c)
+    if not m or _ELSEWHERE.search(c):
+        return None
+    what, kind = (m["what"] or "").strip(), (m.groupdict().get("kind") or "").strip()
+    if not what:
+        return {"rule": "board:open", "op": "open"} if m.groupdict().get("board") else None  # ("make a flowchart": of what? not ours to guess)
+    return {"rule": "board:draw", "op": "draw", "what": f"a {kind.lower()} of {what}" if kind else what}
 
 
 def minutes_cmd(c):
@@ -657,7 +695,12 @@ def power_step(c):
 _WAIT = re.compile(r"^wait\s+(?:for\s+)?(?P<n>\d{1,2}|a|one|two|three|five)?\s*(?:seconds?|secs?|s)?$", re.I)
 _KEYS = r"(?:ctrl|control|alt|shift|win|windows|enter|return|escape|esc|tab|space|backspace|delete|del|home|end|page\s*up|page\s*down|up|down|left|right|f\d{1,2}|[a-z0-9])"
 _KEY = re.compile(rf"^(?:press|hit|push)\s+(?:the\s+)?(?P<k>{_KEYS}(?:\s*(?:\+|-|plus)\s*{_KEYS})*)(?:\s+key)?$", re.I)
-_TYPE = re.compile(r"^(?:type|write|enter)\s*:?\s+(?:out\s+)?(?:[\"'“‘](?P<q>.+?)[\"'”’]|(?P<text>.+?))(?:\s+(?:in|into|inside)\s+(?:the\s+)?(?P<field>.+?))?(?P<enter>\s+and\s+(?:press|hit)\s+enter)?$", re.I)
+# (2026-11-29, from the owner's phone: 'Now in the screen where we can write write this sentence " now i want that … "' went to the coding agent as
+#  code work, the quoted words read as the request; and "write this sentence "…"" typed "this sentence" too. A place said first is the box in
+#  front; "this sentence", "the text", "the message" before quoted words name them, and only the quoted words are typed)
+_TYPE = re.compile(r"^(?:(?:now|so|okay|ok)\s+)?(?:(?:in|on|into)\s+the\s+(?:screen|box|window|place|field)\s+where\s+(?:we|i|you)\s+(?:can\s+)?(?:write|type)\s*,?\s+)?"
+                   r"(?:type|write|enter)\s*:?\s+(?:out\s+)?(?:(?:(?:this|the\s+following|these|the)\s+)?(?:(?:sentence|text|lines?|message|words|phrase)\s*:?\s*)?"
+                   r"[\"'“‘](?P<q>.+?)[\"'”’]|(?P<text>.+?))(?:\s+(?:in|into|inside)\s+(?:the\s+)?(?P<field>.+?))?(?P<enter>\s+and\s+(?:press|hit)\s+enter)?$", re.I)
 # "…inside it", "…in there", "…in the document": the place the plan is already working in, not a field to look for
 _HERE = re.compile(r"^(?:it|there|that|this|here|(?:the\s+)?(?:document|file|note|page|window|editor|app)|(?:a\s+|the\s+)?new\s+(?:tab|document|file|note))$", re.I)
 _CODE_THING = re.compile(r"(?:\w+\s+)?(?:project|repo|repository|codebase|code)", re.I)
@@ -721,7 +764,8 @@ _CLAUSE_START = (r"(?:open|launch|start|bring|pull|run|execute|rerun|close|quit|
                  r"save|copy|cut|paste|undo|redo|select\s+all|drag|move|kill|force|list|rename|delete|remove|create|make|inspect|"
                  r"(?:give|get|send)\s+me|let\s+me\s+know|generate|prepare|draft|compile|produce|describe|analy[sz]e|audit|review|evaluate|assess|compare|"
                  r"recommend|suggest|rank|rate|research|report|work\s+out|" + "|".join(_VERB_FORMS) + ")")
-_SPLIT = re.compile(rf"\s*(?:,\s*(?:and\s+)?(?:then\s+)?|\s+and\s+then\s+|\s+then\s+|\s+and\s+|;\s*|\.\s+)(?={_CLAUSE_START}\b)", re.I)
+_SPLIT = re.compile(rf"\s*(?:,\s*(?:and\s+)?(?:then\s+)?|\s+and\s+then\s+|\s+then\s+|\s+and\s+|;\s*|\.\s+)(?={_CLAUSE_START}\b)"
+                    r"(?!(?:youtube|google)\s*(?:[,.!?]|\s+and\b|$))", re.I)  # (a site's name alone is a name in a list, not "youtube <query>": _expand)
 _LEAD = re.compile(rf"^(?:(?:and|then|also|please|pls|plz|kindly|now|next(?!\s+(?:song|track|one|video|episode|{_MEDIA_APPS})\b)|after\s+that|finally|ok(?:ay)?|so|"
                    rf"uh+|um+|uhm+|hmm+|er+|well|alright)[\s,]+)+", re.I)
 # What follows the command and isn't its target ("notepad pls", "open Notepad for me real quick", 2026-10-27)
@@ -983,7 +1027,7 @@ def parse_step(c, projects=(), first=True):
         return step("computer", "key", "Press " + "+".join(keys), keys=keys)
     m = _TYPE.match(c)
     if m:
-        text = m["q"] or m["text"]
+        text = (m["q"] or "").strip() or m["text"]
         field = None if m["field"] and _HERE.match(m["field"]) else m["field"]  # "…inside it": where the plan already is, not a field
         return step("computer", "type", f"Type “{text[:60]}”" + (f" into {field}" if field else ""),
                     text=text, field=field, enter=bool(m["enter"]) or None)
@@ -1133,8 +1177,9 @@ def _expand(c):
     its own (it starts with a verb in any form, or points at something: "…and hello there") is never taken for a name."""
     m = _MULTI.match(_clause(c))
     parts = re.split(r"\s*,\s*(?:and\s+)?|\s+and\s+", m["rest"]) if m else []
-    if len(parts) > 1 and all(p and len(p.split()) <= 3 and not re.match(rf"{_CLAUSE_START}\b", p, re.I) and not _DEICTIC.search(p)
-                              for p in parts):
+    if len(parts) > 1 and all(p and len(p.split()) <= 3 and (not re.match(rf"{_CLAUSE_START}\b", p, re.I) or p.lower() in _SITES)
+                              and not _DEICTIC.search(p) for p in parts):  # (a site's name alone is a name: "youtube" and "google" are
+        #                                                   verbs too, so "Close yt and edge" from the owner's phone, 2026-11-17, went to an agent)
         return [f"{m['verb']} {p}" for p in parts]
     return [c]
 
@@ -1429,7 +1474,16 @@ def _named(rest):
 _LOOK = re.compile(r"^(?:(?:hey|ok|okay)\s+)?(?:(?:can|could)\s+you\s+(?:tell\s+me\s+|see\s+)?|tell\s+me\s+|do\s+you\s+know\s+)?"
                    r"(?:what(?:'s|s|\s+is)\s+(?:this|that|it)(?:\s+(?:thing|one|object|item))?(?:\s+called)?|what\s+(?:thing|object|item)\s+is\s+(?:this|that)"
                    r"|what\s+(?:am\s+i|i'?m|i\s+am)\s+holding(?:\s+up)?(?:\s+in\s+my\s+hands?)?|what\s+(?:object|thing)\s+am\s+i\s+holding"
-                   r"|what(?:'s|s|\s+is)\s+(?:this(?:\s+thing)?\s+)?in\s+my\s+hands?|what\s+do\s+i\s+have\s+in\s+my\s+hands?"
+                   r"|what(?:'s|s|\s+is)\s+(?:this(?:\s+thing)?\s+)?(?:in|on)\s+my\s+hands?|what\s+do\s+i\s+have\s+(?:in|on)\s+my\s+hands?"
+                   # "see" is the camera (the owner, 2026-11-29: "when I say something like see then it should use the camera module and check";
+                   # "whats on my hand rn ?" fell to the chat, which said it couldn't see): the screen keeps its own words ("…on my screen")
+                   r"|see(?:\s+(?:this|that|it|me|my\s+hands?))?|(?:do\s+you\s+)?see\s+(?:this|that|it|me|my\s+hands?)"
+                   r"|see\s+what(?:\s+(?:i'?m|i\s+am)\s+holding|\s+i\s+have(?:\s+(?:in|on)\s+my\s+hands?)?|(?:'s|s|\s+is)\s+(?:in|on)\s+my\s+hands?)"
+                   r"|what\s+(?:do|can)\s+you\s+see|what\s+(?:am\s+i|i'?m|i\s+am)\s+showing(?:\s+you)?"
+                   # (not "open the camera": that opens Windows' Camera app, as ever)
+                   r"|(?:use|check(?:\s+with)?|look\s+(?:through|with))\s+(?:the\s+|my\s+|your\s+|this\s+)?(?:pc'?s\s+|computer'?s\s+|laptop'?s\s+)?(?:camera|webcam)"
+                   r"(?:\s+(?:and\s+(?:see|look|check)(?:\s+(?:this|that|it))?|(?!apps?\b)[a-z]{1,6}))?"  # (one short word after it, "tpoo" too: the owner's own,
+                   #                                                                          2026-11-29; "…camera app" is Windows' Camera app)
                    r"|what(?:'s|s|\s+is)\s+in\s+front\s+of\s+(?:you|the\s+camera|me|my\s+camera)|(?:have\s+a\s+|take\s+a\s+)?look\s+at\s+(?:this|that|me)"
                    r"|identify\s+(?:this|that|it)|what\s+(?:can|do)\s+you\s+see\s+(?:through|on|in|with|from)\s+(?:the|my|your)\s+(?:camera|webcam)"
                    r"|what\s+this\s+is|what\s+that\s+is"
@@ -1437,7 +1491,7 @@ _LOOK = re.compile(r"^(?:(?:hey|ok|okay)\s+)?(?:(?:can|could)\s+you\s+(?:tell\s+
                    r"|read\s+(?:this|that|it|the\s+(?:book|letter|label|card|note|sign|cover|title|text)|what(?:'s|\s+is)\s+(?:written|printed)\s+(?:here|on\s+(?:this|that|it)))"
                    r"|what\s+does\s+(?:this|that|it|the\s+(?:book|letter|label|sign|note|card|page))\s+say|what(?:'s|\s+is)\s+written\s+(?:here|on\s+(?:this|that|it))"
                    r"|what\s+(?:book|letter)\s+is\s+(?:this|that)"
-                   r")(?:\s+(?:right\s+now|now|here|please))?$", re.I)
+                   r")(?:\s+(?:right\s+now|rn|now|here|please))?$", re.I)
 _REMEMBER_SEEN = re.compile(r"^(?:please\s+)?(?:remember|learn|memori[sz]e)\s+(?:that\s+)?(?:(?:this|this\s+one|this\s+thing)\s+(?:is|as)|it\s+as)\s+(?P<label>.+)$"
                             r"|^(?:this|this\s+one|this\s+thing)\s+is\s+(?P<label2>.+?)[,.;]?\s+(?:please\s+)?(?:remember|learn|memori[sz]e)\s+(?:it|this|that)$", re.I)
 _NOT_A_THING = re.compile(r"^(?:how|what|why|when|where|who|that|because|so|the\s+way|important|true|false|not)\b", re.I)
@@ -2001,6 +2055,9 @@ def route_words(text, projects, default_coder="deepseek_harness", name="Monday",
     mins = minutes_cmd(_clause(t))  # the minutes of a meeting (core/minutes.py): before the recorder ("stop recording the meeting") and _STOP
     if mins:
         return {**d, "intent": "MINUTES", "agent": None, **mins}
+    wb = board_cmd(_clause(t))  # a whiteboard Monday draws on (core/board.py, 2026-11-26)
+    if wb:
+        return {**d, "intent": "BOARD", "agent": None, **wb}
     rec = record_cmd(_clause(t))  # the workflow recorder: start / stop+save / run / list / result / stop the test (before _STOP: "stop recording")
     if rec:
         return {**d, "intent": "RECORD", "agent": None, **rec}
@@ -2051,6 +2108,9 @@ def route_words(text, projects, default_coder="deepseek_harness", name="Monday",
     m = _REROUTE.match(t)
     if m:
         return {**d, "intent": "REROUTE", "agent": _agent_key(m.group(1)), "rule": "reroute-last-request"}
+    m = _AI_APP.match(_clause(t))
+    if m:  # in that AI's own window: its message box, its answer, then what the owner said next (copy it, paste it elsewhere) (_AI_APP)
+        return {**d, "intent": "TASK", "agent": computer_agent, "rule": "ai-app", "tool": "computer", "ai_app": re.sub(r"\s+", "", (m["ai"] or m["ai2"] or m["ai3"]).lower())}
     g = None if re.search(_AGENT_WORD, t, re.I) else google_steps(t)
     if g:
         return {**d, "intent": "TOOL", "agent": "computer", "rule": f"{g[0]['tool']}:{g[0]['action']}", "steps": g, "tool": g[0]["tool"]}
@@ -2069,6 +2129,8 @@ def route_words(text, projects, default_coder="deepseek_harness", name="Monday",
         return {**d, "agent": None, **f}
 
     a = re.search(rf"\b{_AGENT_WORD}\b", t, re.I)
+    if a and _AGENT_PLACE.search(t) and not _ADDRESS.match(t):
+        a = None  # its name as a place ("paste it into Claude Code"), not an order to it: the request routes as one for the computer
     # "Ask Claude to …" / "Hermes, …" is an order to that agent.
     if a and _ADDRESS.match(t):
         agent = _agent_key(a.group(1))
@@ -2173,7 +2235,7 @@ def reflex(d):
     The owner's brief: "Monday, stop" is immediate and deterministic."""
     # (the screen's sharing too, 2026-10-30: the owner's own start and stop of what Monday watches never wait for a model)
     # (and UNLOCK, 2026-11-12: a refusal in code, never re-read by a model into a step that types a password)
-    return d["intent"] in ("STOP", "SLEEP", "WAKE", "SHARE", "MINUTES", "UNLOCK", "APPLY_FIX") or (d["intent"] == "VOICE" and d.get("op") in ("stop_speaking", "pause", "resume", "filming_on", "filming_off",
+    return d["intent"] in ("STOP", "SLEEP", "WAKE", "SHARE", "MINUTES", "BOARD", "UNLOCK", "APPLY_FIX") or (d["intent"] == "VOICE" and d.get("op") in ("stop_speaking", "pause", "resume", "filming_on", "filming_off",
                                                                                  "mode_pure", "mode_debug", "mode_assistant"))
 
 
@@ -2342,7 +2404,9 @@ def policy(d, jev, projects, default_coder="deepseek_harness", computer_agent="c
     mp = mcp_pick(jev, mcp) if d["intent"] not in ("STOP", "STOP_CONFIRM") else None
     mcp_requested = bool(mcp) and jev.get("tool") == "mcp" and (jev.get("tool_confidence") or 0) >= MIN_ACTION_CONFIDENCE
     mp_sure = (((jev.get("live") or {}).get("mcp_tool") or {}).get("confidence") or 0) >= MCP_ALONE  # (over an exact command: surer still)
-    if (mp or mcp_requested) and (not exact(d) or mp and yields(d, mp) and mp_sure):
+    unclear = (jev.get("ambiguous") or 0) >= ASK_P  # Jev itself says the request is unclear: no connector task starts on its guess (2026-11-26, TASK-2026-0632:
+    #                                                the room's Hindi talk, ambiguous 0.79, intent 0.30, went to Monday's agent as a connector task)
+    if (mp or mcp_requested) and not unclear and (not exact(d) or mp and yields(d, mp) and mp_sure):
         # Jev read the request as one for a connector the owner added (docs/adr/0016), among all of theirs (0018): Monday's planner works
         # it through with that tool first when Jev picked one confidently; otherwise the dynamic planner chooses from the offered tools.
         # Each call is ruled on as it comes (router.permit), arguments checked against its schema. Over
@@ -2522,7 +2586,27 @@ def _unfit(d, jev, default_coder, computer_agent):
         return {**j, "intent": "RESEARCH", "agent": "chat", "tier": "strong"}
     if mc in ("fast", "strong") and intent in ("conversation", "unknown"):  # words that only looked like commands
         return {**j, "intent": "CHAT", "agent": "chat", "tier": mc}
-    return {**j, "intent": "TASK", "agent": computer_agent}  # computer_agent, none, the rest: the agent that works on the real screen
+    if mc != "computer_agent" and not agent_wanted(jev):  # Jev names no agent with any certainty: words (2026-11-29: "write a short birthday message for
+        # my sister" became a "type it into the window in front" plan, unfit 0.08-0.38, and then the agent, with Jev's own agent pick at 0.18 or "none")
+        return {**j, "intent": "CHAT", "agent": "chat", "tier": mc if mc in ("fast", "strong") else None, "rule": "jev:no-agent"}
+    return {**j, "intent": "TASK", "agent": computer_agent}  # computer_agent, or an agent Jev picked: the agent that works on the real screen
+
+
+def agent_wanted(jev):
+    """Does Jev's own reading call for an agent: its live `agent` answer names one at MIN_ACTION_CONFIDENCE or more? When the question wasn't asked (no
+    agents ready to name), yes, as before."""
+    a = ((jev or {}).get("live") or {}).get("agent")
+    if not a:
+        return True
+    return a.get("choice") not in (None, "none") and (a.get("confidence") or 0) >= MIN_ACTION_CONFIDENCE
+
+
+def agent_declined(jev):
+    """Jev's own `agent` answer (its live question: which ready agent should carry this out, "none": Monday's own tools or a reply in words) is "none", at
+    MIN_ACTION_CONFIDENCE or more: no agent task is started on a reading of Jev's that Jev itself says needs none (the owner, 2026-11-29: "it should not go
+    directly to the harness … Jev decides where to route it")."""
+    a = ((jev or {}).get("live") or {}).get("agent") or {}
+    return a.get("choice") == "none" and (a.get("confidence") or 0) >= MIN_ACTION_CONFIDENCE
 
 
 def names_inside(target, app):
@@ -2742,6 +2826,10 @@ def _jev_action(d, jev, default_coder, computer_agent="computer"):
         # Starting a worker is routing, not permission: every risky step inside it still asks the owner. Until the
         # browser tool exists, web and file work goes to the computer agent; terminal work to a coding agent.
         agent = default_coder if intent in ("coding", "terminal") else computer_agent
+        if intent not in ("coding", "terminal") and (agent_declined(jev) or not agent_wanted(jev) and jev.get("model_class") in ("fast", "strong")):
+            # Jev's own answer: no agent, or none it is sure of while it names a chat model for the work: words (2026-11-29: "translate good morning
+            # into Gujarati", agent "none" 0.54, went to Monday's agent)
+            return {**j, "intent": "CHAT", "agent": "chat", "prompt": d["request"], "tier": _tier(jev), "rule": "jev:no-agent"}
         return {**j, "intent": "TASK", "agent": agent, "prompt": d["request"],
                 **({"needs_approval": True} if conf < AUTO_LAUNCH_CONFIDENCE else {})}
     if intent in ("calendar", "memory", "security", "analytics"):
@@ -3209,7 +3297,40 @@ if __name__ == "__main__":  # python -m core.router  -> self-check of the routin
     assert sees("remember it as my lucky pen") == [("remember", "my lucky pen")]
     for fact in ("remember that it is raining", "remember this is how we deploy", "remember that staging runs on port 8080"):
         assert sees(fact) == "REMEMBER", (fact, sees(fact))
-    assert route("what do you see", [])["steps"][0]["action"] == "read_screen", "the screen, as before the camera"
+    # work inside an AI app is the screen agent's, in that app (2026-11-29, the owner: "Go for the Claude … Go to ChatGPT, paste this prompt … paste
+    # it into the Claude code field"); Claude Code named as a place is no order to the Claude Code worker; an order still is
+    H = lambda x: route(x, [], "deepseek_harness", "Monday", "hermes")  # noqa: E731
+    for x, ai in (("go to claude and search for the latest Monday release notes", "claude"), ("Go for the Claude and search for the best pizza in Ahmedabad", "claude"),
+                  ("go to chatgpt, paste this prompt: say hi in one word, then copy the answer and paste it into claude code", "chatgpt"),
+                  ("open chatgpt, ask it to write a haiku about rain, copy its answer and paste it into the claude code field", "chatgpt"),
+                  ("go to ChatGPT and paste this prompt: write a haiku about rain", "chatgpt"),
+                  ("in chatgpt paste this prompt: write an add function, then copy its answer and paste it into claude code", "chatgpt"),
+                  ("in the chatgpt app type: write an add function and send it", "chatgpt"),
+                  ("paste this prompt into chatgpt: write a sorting function, then copy the reply into claude code", "chatgpt"),
+                  ("ask chatgpt to write an add function and paste its answer into claude code", "chatgpt"),
+                  ("use chatgpt to write an add function and paste the answer into the claude code field", "chatgpt"),
+                  ("tell chatgpt to write a poem about rain", "chatgpt"), ("ask perplexity what the best budget phone is", "perplexity"),
+                  ("on claude.ai, search for the monsoon forecast", "claude.ai"), ("send this to gemini: summarise the news", "gemini"),
+                  ("in chatgpt paste this prompt:\ndef add(a, b):\n    pass\nfinish it", "chatgpt")):
+        assert (H(x)["intent"], H(x)["agent"], H(x)["rule"], H(x).get("ai_app")) == ("TASK", "hermes", "ai-app", ai), (x, H(x))
+    for x in ("open claude code and write a test for the router", "in claude code, fix the failing test", "paste it into claude code",
+              "write a function to add two numbers in python", "ask chatgpt", "ask claude to explain recursion", "send this to deepseek harness",
+              "ask grok to fix the navbar", "in gemini cli, write a test", 'write this sentence "hello world" in the claude app',
+              "use chatgpt for this", "paste the answer into gemini cli", "send it to grok build",
+              "send hi to Claude on WhatsApp", "get chatgpt installed"):
+        assert H(x)["rule"] != "ai-app", (x, H(x))  # Claude Code, Gemini CLI, Grok and the Harness are agents of Monday's; a bare "ask chatgpt" asks nothing
+    assert H("copy this text and paste it into the claude code field")["agent"] != "claude_code" and H("open chatgpt")["intent"] == "TOOL"
+    assert H("ask claude code to fix the failing test in monday core")["rule"] == "named-agent:claude_code" and \
+        H("claude code, refactor the login module")["rule"] == "named-agent:claude_code", "an order to it is still its"
+    # "see" is the camera (the owner, 2026-11-29): "whats on my hand rn ?" had fallen to the chat; the screen keeps its own words
+    for x in ("whats on my hand rn ?", "what's on my hand", "what do i have on my hand", "what do you see", "see", "see this", "can you see this",
+              "do you see it", "see what I'm holding", "see what's in my hand", "what am I showing you", "use pc's camera", "use the camera too",
+              "use pc's camera tpoo", "use the webcam pls",
+              "check with the camera", "look through the webcam", "Monday, what can you see right now"):
+        assert sees(x) == [("look", None)], (x, sees(x))
+    assert route("what do you see on my screen", [])["steps"][0]["action"] == "read_screen" and sees("see you later") != [("look", None)] \
+        and sees("open the camera") != [("look", None)] and sees("use the camera app") != [("look", None)], \
+        "the screen's words, a goodbye and Windows' Camera app stay as they were"
     for x in ("go to sleep", "Monday, good night", "goodnight", "sleep now", "time for bed"):
         assert route(x, [])["intent"] == "SLEEP" and reflex(route(x, [])), x
     assert route("wake up", [])["intent"] == "WAKE" and reflex(route("wake up", [])) and route("sleep mode for the laptop", [])["intent"] != "SLEEP"
@@ -3265,7 +3386,8 @@ if __name__ == "__main__":  # python -m core.router  -> self-check of the routin
         "use automatic": ("MODEL", None),
         "Monday, go back to Ollama.": ("MODEL", None),
         "use the strongest available model": ("MODEL", None),
-        "fix the navbar bug in portfolio": ("TASK", "claude_code"),
+        "fix the navbar bug in portfolio": ("TASK", "deepseek_harness"),  # (route's default coder since 2026-11-19; this still said claude_code,
+        #                                                                     and the self-check had failed here since)
         "add project E:\\portfolio_bhavye as Portfolio": ("PROJECT_ADD", None),
         "What is the capital of France?": ("CHAT", "chat"),
         "analyze portfolio": ("GRAPHIFY_UPDATE", None),
@@ -3359,13 +3481,13 @@ if __name__ == "__main__":  # python -m core.router  -> self-check of the routin
         return policy(route(text, P), jev, P)
 
     r = pol("the CSS on the portfolio site looks broken, tidy it up", J(intent="coding", project="Portfolio", project_confidence=0.8))
-    assert (r["intent"], r["agent"], r["project"], r["source"]) == ("TASK", "claude_code", "Portfolio", "jev"), r
+    assert (r["intent"], r["agent"], r["project"], r["source"]) == ("TASK", "deepseek_harness", "Portfolio", "jev"), r  # (policy's default coder since 2026-11-19)
     assert "needs_approval" not in r, "a confident inference starts the worker; its risky steps still ask"
     # a text about code to write, not code to change (2026-11-02, docs/adr/0026): Jev says coding but names a chat model, no project in play
     r = pol("create a detailed implementation prompt for the Fable pet system", J(intent="coding", confidence=0.63, model_class="strong", model_class_confidence=0.62))
     assert (r["intent"], r["agent"], r["rule"], r["tier"]) == ("CHAT", "chat", "jev:written", "strong"), ("a prompt to write goes to the chat model", r)
     r = pol("fix the failing tests in the api", J(intent="coding", confidence=0.9, model_class="coding_agent", model_class_confidence=0.9))
-    assert (r["intent"], r["agent"]) == ("TASK", "claude_code"), ("code to change goes to the coder", r)
+    assert (r["intent"], r["agent"]) == ("TASK", "deepseek_harness"), ("code to change goes to the coder", r)
     r = pol("improve the documentation of the portfolio", J(intent="coding", project="Portfolio", project_confidence=0.8, model_class="strong", model_class_confidence=0.9))
     assert r["intent"] == "TASK" and r["project"] == "Portfolio", ("a project named: the coder works there, whatever model class Jev reads", r)
     r = pol("the CSS on the portfolio site looks broken, tidy it up", J(intent="coding", confidence=0.7, project="Portfolio", project_confidence=0.8))
@@ -3391,11 +3513,12 @@ if __name__ == "__main__":  # python -m core.router  -> self-check of the routin
     r = pol("hmm the thing from before", J(intent="coding", confidence=0.4))
     assert (r["intent"], r["fallback"], r["source"]) == ("CHAT", "low_confidence", "deterministic"), r
     # the camera, however it's asked: Jev reads words the rules don't know; the code decides whether the camera turns on
-    assert route("can you see what I'm holding", P)["intent"] == "CHAT", "words the rules don't know (else this tests nothing)"
-    r = pol("can you see what I'm holding", J(intent="vision", confidence=0.9))
+    unknown = "any idea what this gadget I got is"  # ("can you see what I'm holding" is the rules' own since 2026-11-29: "see" is the camera)
+    assert route(unknown, P)["intent"] == "CHAT", "words the rules don't know (else this tests nothing)"
+    r = pol(unknown, J(intent="vision", confidence=0.9))
     assert (r["intent"], r["tool"], [(s["tool"], s["action"]) for s in r["steps"]], r["source"]) == ("TOOL", "vision", [("vision", "look")], "jev"), r
     assert all(permit(s)["decision"] == "SAFE" for s in r["steps"]), "a look keeps nothing: it runs without asking"
-    r = pol("can you see what I'm holding", J(intent="vision", confidence=CAMERA_CONFIDENCE - 0.05))
+    r = pol(unknown, J(intent="vision", confidence=CAMERA_CONFIDENCE - 0.05))
     assert (r["intent"], r.get("steps")) == ("CHAT", None), "unsure: words, never the camera"
     assert pol("what is this", J(intent="vision"))["jev_agrees"] and pol("what is this", J(intent="vision"))["steps"][0]["tool"] == "vision"
     r = pol("how do I fix a flat tire", J(intent="conversation", confidence=0.93, complexity=0.2))
@@ -3481,7 +3604,7 @@ if __name__ == "__main__":  # python -m core.router  -> self-check of the routin
     assert policy(route("hello there", []), {"status": "timeout"}, [])["tier"] == "fast"
     assert "tier" not in policy(route("open notepad", []), {"status": "timeout"}, []), "a tool step has no chat tier"
     # v14 (docs/adr/0024): Jev reads the rules' own plan; one that doesn't do what was asked goes whole to the agent Jev names
-    said = "Now open chatgpt and search for Monday's chat"
+    said = "Now open whatsapp and search for Monday's chat"  # (ChatGPT's own was this example until 2026-11-29: an AI app is the agent's now, _AI_APP)
     words = plan_words(route(said, P)["steps"])
     assert words[-1].startswith("a web search for “Monday's chat”") and words[-1].endswith("not inside any app"), words
     unfit = lambda p, **kw: J(**{"intent": "computer", "model_class": "computer_agent", "live": {"plan_fits": {"noul": p}}, **kw})  # noqa: E731
@@ -3547,7 +3670,7 @@ if __name__ == "__main__":  # python -m core.router  -> self-check of the routin
     r = pol("find the TypeSafe JEV page", J(intent="browser", confidence=0.95))
     assert (r["intent"], r["agent"], r.get("needs_approval")) == ("TASK", "computer", None), r
     r = pol("investigate the build", J(intent="terminal", confidence=0.7))
-    assert (r["intent"], r["agent"], r["needs_approval"]) == ("TASK", "claude_code", True), r
+    assert (r["intent"], r["agent"], r["needs_approval"]) == ("TASK", "deepseek_harness", True), r
     r = pol("flarp", J(intent="unknown", confidence=0.9))
     assert r["intent"] == "CHAT", "unknown goes to the chat model, which can ask"
     r = pol("explain quantum tunnelling in depth", J(intent="conversation", model_class="strong", model_class_confidence=0.8, complexity=0.5))
@@ -3674,6 +3797,8 @@ if __name__ == "__main__":  # python -m core.router  -> self-check of the routin
     assert tool("open my portfolio project in cursor") == [("applications", "open_project", {"project": "Portfolio", "editor": "cursor"})]
     assert tool("Open the Quokka code in VS Code") == [("applications", "open_project", {"ref": "Quokka code", "editor": "VS Code"})], "a project named by its code: found, not an app"
     assert tool("open quokka's code in vs code") == [("applications", "open_project", {"ref": "quokka's code", "editor": "vs code"})]
+    assert tool("open monday's code in kiro") == [("applications", "open_project", {"project": "Monday Core", "editor": "kiro"})], \
+        "a registered project named with a possessive is that project (2026-11-24: it went to the agent, 110 s)"
     assert tool("open main.py in vs code") == [("computer", "open", {"target": "main.py", "app": "vs code"})], "a file opens in the editor"
     assert tool("open Spotify in VS Code")[0][1] == "open", "no project word: an app, as before"
     assert tool("show me the latest git changes") == [("terminal", "git", {"what": "status"})]
@@ -3682,6 +3807,12 @@ if __name__ == "__main__":  # python -m core.router  -> self-check of the routin
     assert tool("run npm install") == [("terminal", "run", {"command": "npm install"})]
     assert tool("run `python -m core.router`") == [("terminal", "run", {"command": "python -m core.router"})]
     assert tool("type 'hello world' into the search box and press enter")[0][2] == {"text": "hello world", "field": "search box"}
+    # the owner's phone, 2026-11-29: the words to type are the quoted ones, wherever they are said to go; a place said first is the box in front
+    said = 'Now in the screen where we can write write this sentence " now i want that when I say something like see then it should use the camera module "'
+    assert tool(said)[0][:2] == ("computer", "type") and tool(said)[0][2]["text"].startswith("now i want that") and not tool(said)[0][2].get("field"), tool(said)
+    assert tool('write this sentence "hello world" in the claude app')[0][2] == {"text": "hello world", "field": "claude app"}
+    assert tool('write the message “see you at 5” into WhatsApp')[0][2] == {"text": "see you at 5", "field": "WhatsApp"}
+    assert tool("write this sentence hello")[0][2]["text"] == "this sentence hello", "unquoted words are typed as said, as before"
     assert tool("click the login button") == [("computer", "click", {"target": "login", "button": "left", "count": 1})]
     assert tool("click Statistics in Monday's own window") == [("computer", "click", {"target": "Statistics", "app": "Monday", "button": "left",
                                                                                       "count": 1})], "Monday's own window named: refused there"
@@ -3921,8 +4052,9 @@ if __name__ == "__main__":  # python -m core.router  -> self-check of the routin
     assert app_over_name(site_plan, J, False) is site_plan, "no such app here: the website stands"
     assert app_over_name(site_plan, {**J, "intent": "browser"}, True) is site_plan and app_over_name(site_plan, {**J, "confidence": 0.7}, True) is site_plan
     assert app_over_name(site_plan, None, True) is site_plan, "without Jev the rules stand"
-    claude = route("open claude and ask it to write a poem about monsoon", P)
+    claude = route("open claude and have it write a poem about monsoon", P)  # ("…and ask it to…" is the AI app's own since 2026-11-29: _AI_APP)
     assert claude["rule"] == "mentioned-agent:claude_code" and app_named(claude) == "claude"
+    assert route("open claude and ask it to write a poem about monsoon", P)["rule"] == "ai-app", "in Claude's own window, at once"
     assert app_over_name(claude, {**J, "confidence": 0.86}, True)["agent"] == "computer" and app_over_name(claude, {**J, "intent": "coding"}, True) is claude
     assert app_named(route("open claude code and fix the navbar bug in portfolio", P)) is None, "a plan the rules parsed exactly (open the app, hand the code to an agent)"
     assert app_named(route("open spotify", P)) is None and app_named(route("fix the navbar bug in portfolio", P)) is None
@@ -3955,6 +4087,12 @@ if __name__ == "__main__":  # python -m core.router  -> self-check of the routin
                      ("upload a meeting recording", "upload"), ("transcribe my meeting video", "upload"), ("What did Rahul agree to do in the meeting?", "ask")):
         r = route(said, P)
         assert (r["intent"], r["op"]) == ("MINUTES", op) and reflex(r), (said, r)
+    # a whiteboard (core/board.py, 2026-11-26): drawn from what is said, opened by name; a diagram for another app isn't ours
+    assert board_cmd("make a whiteboard of our launch plan") == {"rule": "board:draw", "op": "draw", "what": "our launch plan"}
+    assert board_cmd("please draw a mind map of my week.")["what"] == "a mind map of my week" and board_cmd("open my whiteboard")["op"] == "open"
+    assert board_cmd("draw the login flow on the whiteboard")["what"] == "the login flow" and board_cmd("make a flowchart") is None
+    assert board_cmd("make a flowchart of the sales process in PowerPoint") is None and board_cmd("open WhatsApp") is None
+    assert route("Monday, make a whiteboard of the app's architecture", [])["intent"] == "BOARD" and reflex({"intent": "BOARD"})
     r = minutes_cmd("add the action items from yesterday's meeting to my sprint notes")
     assert (r["what"], r["where"], r["when"]) == ("action items", "sprint notes", "yesterday's meeting"), r
     assert minutes_cmd("find the meeting where we discussed the mobile app")["q"] == "the mobile app" and minutes_cmd("create tasks from this meeting")["when"] == "this meeting"
@@ -4118,6 +4256,9 @@ if __name__ == "__main__":  # python -m core.router  -> self-check of the routin
     # 2026-11-12, the owner's own words from the phone: every target a step; "too" and "we have to" aren't part of a name
     assert tool("Now we have to close edge and file manager") == [("computer", "close", {"target": "edge"}), ("computer", "close", {"target": "file manager"})]
     assert tool("Close file manager too") == [("computer", "close", {"target": "file manager"})] and tool("we need to open notepad and calculator")[1][2] == {"target": "calculator"}
+    assert [s[2]["target"].lower() for s in tool("Close yt and edge")] == ["youtube", "edge"], "2026-11-17 from the phone: a site's name in the list is a name"
+    assert [s[2]["target"].lower() for s in tool("close spotify and youtube")] == ["spotify", "youtube"] and _expand("open notepad and google cats") == \
+        ["open notepad and google cats"], "a site's name with words after it is still its own clause"
     assert several_targets("Now we have to close edge and file manager") and several_targets("open the notes app, the calculator") \
         and not several_targets("I need Spotify on my screen") and not several_targets("close that")
     _one_app = {"status": "ok", "intent": "computer", "confidence": 0.95, "action": "close", "action_confidence": 0.95, "tool": "computer",
@@ -4202,6 +4343,24 @@ if __name__ == "__main__":  # python -m core.router  -> self-check of the routin
     d1 = route("what issues are open on my repo", [])
     r1 = policy(d1, {**live("m1", 0.9), "intent": "question", "confidence": 0.8}, [], mcp=cands)
     assert r1["tool"] == "mcp" and r1["steps"][0]["args"]["first"] == "gh/create_issue", r1
+    talk = "Ultra plan, अब 24,000. हाँ ये Ultra plan है, नहीं मेरा मतलब था कि 24, 8X, एक चीज. अरे 8 था"  # (2026-11-26, the room: TASK-2026-0632, Jev's own reading below)
+    r_talk = policy(route(talk, []), {**live("m0", 0.63), "tool_confidence": 0.81, "intent": "analytics", "confidence": 0.3, "ambiguous": 0.79,
+                                      "action": "other", "action_confidence": 0.73}, [], mcp=cands)
+    assert r_talk["intent"] == "CHAT" and not r_talk.get("steps"), ("Jev unsure what it is: no connector task on its guess", r_talk)
+    # Jev's own `agent` answer "none" (Monday's own tools or words) starts no agent (2026-11-29, the dry routing benchmark through the owner's Core)
+    no_agent = {"status": "ok", "intent": "computer", "confidence": 0.61, "model_class": "none", "needs_llm": 0.76, "action": "other", "action_confidence": 0.7,
+                "ambiguous": 0.05, "live": {"agent": {"choice": "none", "confidence": 0.54}}}
+    r_tr = policy(route("translate good morning into Gujarati", P), no_agent, P, computer_agent="hermes")
+    assert r_tr["intent"] == "CHAT" and r_tr["rule"] == "jev:no-agent", r_tr
+    unfit = {**no_agent, "confidence": 0.7, "model_class": "fast", "needs_llm": 0.85, "plan_fits": 0.38,
+             "live": {"agent": {"choice": "none", "confidence": 0.68}, "plan_fits": {"noul": 0.38}}}
+    r_bd = policy(route("write a short birthday message for my sister", P), unfit, P, computer_agent="hermes")
+    assert r_bd["intent"] == "CHAT" and r_bd["rule"] == "jev:no-agent", r_bd
+    weak = {**unfit, "confidence": 0.78, "live": {"agent": {"choice": "computer", "confidence": 0.18}, "plan_fits": {"noul": 0.08}}}  # (its next reading)
+    assert policy(route("write a short birthday message for my sister", P), weak, P, computer_agent="hermes")["intent"] == "CHAT", "an agent Jev isn't sure of: words"
+    wants = {**no_agent, "confidence": 0.9, "live": {"agent": {"choice": "hermes", "confidence": 0.8}}}
+    assert policy(route("go to my Gmail and archive this week's newsletters", P), wants, P, computer_agent="hermes")["intent"] in ("TASK", "TOOL"), \
+        "an agent Jev picks still starts"
     # docs/adr/0018: a connector is used without being named, over Monday's own web search; never over its hands on this PC (the owner's
     # words of 2026-10-31, TASK-2026-0390: Jev picked their Firecrawl at 1.0, the fast path ran Bing for "web for firebolt wathc…")
     fire = [{"sid": "firecrawler", "name": "firecrawl_search", "server": "firecrawler"},

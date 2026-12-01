@@ -183,6 +183,9 @@ def add_segment(db, mid, ev, speaker_id=None, status="final"):
         if "UNIQUE" in str(e).upper():
             return None
         raise
+    if ev.get("voice"):  # (its voice, apart from the line: who said what is read again over all of them at the end, `recluster`)
+        db.c.execute("INSERT OR REPLACE INTO meeting_voices (meeting_id, seq, voice) VALUES (?, ?, ?)",
+                     (mid, int(ev["seq"]), json.dumps([round(float(x), 4) for x in ev["voice"]])))
     return db.one("SELECT * FROM meeting_segments WHERE id=?", sid)
 
 
@@ -210,10 +213,12 @@ def gaps(db, mid):
     return db.all("SELECT * FROM meeting_segments WHERE meeting_id=? AND status IN ('failed','unclear') ORDER BY t0", mid)
 
 
-def covered(db, mid, t0, t1, share=0.6):
-    """Is this stretch already a line of the meeting (a re-read after a stop: no line twice)? -> the row that covers `share` of it, or None."""
+def covered(db, mid, t0, t1, share=0.6, source=None):
+    """Is this stretch already a line of the meeting (a re-read after a stop: no line twice)? -> the row that covers `share` of it, or None. `source`: that
+    source's lines only (one source never says two lines over one stretch; the microphone and the computer's sound may)."""
     span = max(float(t1) - float(t0), 0.01)
-    for r in db.all("SELECT id, t0, t1 FROM meeting_segments WHERE meeting_id=? AND status='final' AND t1>? AND t0<?", mid, float(t0), float(t1)):
+    for r in db.all("SELECT id, t0, t1 FROM meeting_segments WHERE meeting_id=? AND status='final' AND t1>? AND t0<?" + (" AND source=?" if source else ""),
+                    mid, float(t0), float(t1), *([source] if source else [])):
         if (min(r["t1"], t1) - max(r["t0"], t0)) / span >= share:
             return r
     return None
@@ -298,6 +303,213 @@ def settle_speakers(db, mid):
     db.c.execute("DELETE FROM meeting_speakers WHERE meeting_id=? AND basis='none' AND id NOT IN (SELECT speaker_id FROM meeting_segments WHERE meeting_id=? AND speaker_id IS NOT NULL)",
                  (mid, mid))
     return moved
+
+
+# Who said what, read again once the whole meeting is in (2026-11-26, docs/adr/0043). Live, each line joins the nearest speaker at SPEAKER_SAME: on this laptop's
+# microphone every voice carries the same room and driver, and the owner's MOM put every person but one under "Speaker 1" (two people 0.40 alike, the bar 0.42).
+# No fixed bar holds on both a clean recording and that microphone, so at the end the voices are compared to this meeting's own average voice (what the room and the
+# microphone put into all of them, taken out), grouped (average linkage), and split into as many people as keeps the groups clearly apart (silhouette at SPLIT_CLEAR or
+# over); none that clear: one voice, and the live labels stand. Measured on Indian-English voices (Piper L2-ARCTIC) with that shared signature added: the live rule
+# found 1 speaker where there were 4 (33 % of speech right), this 4 (100 %); 2 and 3 people in 10-15 lines, one far quieter than the other, right; one person alone
+# stayed one (a bar of 0.10 split them in two). NME-SC was tried first: right from 28 lines, but 6-8 "speakers" out of 10.
+RECLUSTER_MIN = 4       # voiced lines it takes to read the speakers again (fewer: the live labels stand)
+SPEAKERS_MAX = 8        # people one meeting is read as at most
+SPLIT_CLEAR = 0.20      # how clearly apart the groups must be (mean silhouette, cosine) for a meeting to be read as more than one voice
+MERGE_GUARD = 0.20      # two speakers the live pass kept apart become one at the end only when their own voices (each the average of its lines) are this alike or
+#                         more (2026-11-29, tests/bench: the end's grouping put five people into two, 96 % right live and 48 % after). Tuned on the bench's kept
+#                         lines (tests/bench/rescore.py): 0.20 lifted five-mixed 51 -> 58 % and moved no other meeting more than 2 points; 0.30 and up kept a
+#                         hard room's over-split speakers apart (0.50: four people stayed ten, 93 -> 66 %). ADR-0043 meant "never a merge of people the live rule
+#                         kept apart"; this keeps it for voices that differ
+
+
+def guard(rows, vectors, labels, same=MERGE_GUARD):
+    """`who_is_who`'s groups with no two people the live pass told apart put together unless their voices are alike: in each group, a live speaker whose voice
+    (the average of its lines) is less than `same` like the group's main one (the most speech) keeps a group of its own. Splits the live pass missed stand."""
+    import numpy as np
+    if len(rows) != len(labels) or len(set(labels)) < 2 or len(set(r["speaker_id"] for r in rows)) < 2:
+        return list(labels)  # (one voice read at the end: the live labels stand, as relabel leaves them; one live speaker: nothing to keep apart)
+    X = np.asarray(vectors, float)
+    X = X / (np.linalg.norm(X, axis=1, keepdims=True) + 1e-9)
+
+    def voice(idx):
+        v = X[idx].mean(axis=0)
+        return v / (np.linalg.norm(v) + 1e-9)
+    groups = {}
+    for i, lab in enumerate(labels):
+        groups.setdefault(lab, {}).setdefault(rows[i]["speaker_id"], []).append(i)
+    secs = lambda idx: sum(rows[i]["t1"] - rows[i]["t0"] for i in idx)  # noqa: E731
+    leads = {g: max(by, key=lambda s: secs(by[s])) for g, by in groups.items()}
+    led = {s: g for g, s in leads.items()}  # (a live speaker that leads a group of its own: where its rows split off elsewhere go)
+    out, new = list(labels), max(labels) + 1
+    for g, by in sorted(groups.items()):
+        lv = voice(by[leads[g]])
+        for s, idx in by.items():
+            if s != leads[g] and float(voice(idx) @ lv) < same:
+                to = led.get(s)
+                if to is None:
+                    to, new = new, new + 1
+                for i in idx:
+                    out[i] = to
+    return out
+
+
+def who_is_who(vectors, max_k=SPEAKERS_MAX):
+    """Voices -> a group number for each (0, 1, …): the meeting's average voice taken out, grouped, as many groups as stay clearly apart; all 0 when none do."""
+    import numpy as np
+    from scipy.cluster.hierarchy import fcluster, linkage
+    from scipy.spatial.distance import pdist, squareform
+    X = np.asarray(vectors, float)
+    n = len(X)
+    if n < RECLUSTER_MIN:
+        return [0] * n
+    X = X / (np.linalg.norm(X, axis=1, keepdims=True) + 1e-9)
+    C = X - X.mean(0)
+    C = C / (np.linalg.norm(C, axis=1, keepdims=True) + 1e-9)
+    tree, D = linkage(C, method="average", metric="cosine"), squareform(pdist(C, "cosine"))
+    best, clear = [0] * n, SPLIT_CLEAR
+    for k in range(2, min(max_k, n - 1) + 1):
+        lab = fcluster(tree, k, "maxclust")
+        sil = []
+        for i in range(n):
+            own = lab == lab[i]
+            if own.sum() < 2:
+                sil.append(0.0)
+                continue
+            a = D[i, own].sum() / (own.sum() - 1)
+            b = min(D[i, lab == c].mean() for c in set(lab.tolist()) if c != lab[i])
+            sil.append((b - a) / max(a, b, 1e-9))
+        if float(np.mean(sil)) > clear:
+            best, clear = [int(x) - 1 for x in lab], float(np.mean(sil))
+    return best
+
+
+def voiced_lines(db, mid):
+    """The lines long enough to carry a voice (SHORT_TURN_S), with their voices -> (rows, voices): what `who_is_who` reads."""
+    vs = {r["seq"]: r["voice"] for r in db.all("SELECT seq, voice FROM meeting_voices WHERE meeting_id=?", mid)}
+    rows = [r for r in db.all("SELECT id, seq, t0, t1, source, speaker_id, edited FROM meeting_segments WHERE meeting_id=? AND status='final' ORDER BY t0, seq", mid)
+            if r["seq"] in vs and r["speaker_id"] is not None and (r["t1"] - r["t0"]) >= SHORT_TURN_S]
+    return rows, [json.loads(vs[r["seq"]]) for r in rows]
+
+
+def relabel(db, mid, rows, labels):
+    """The speakers `who_is_who` read, given to the lines -> how many lines changed speaker. Each group keeps the speaker most of its speech already had (a name the owner
+    gave stays with it), the next group takes the next, a group left over is a new "Speaker N"; the speakers are numbered again in the order they first spoke, a
+    speaker left with no line goes, and an item whose owner was the speaker of the line it cites follows that line. A line the owner changed keeps its speaker."""
+    if len(rows) < RECLUSTER_MIN or len(set(labels)) < 2:
+        return 0  # (one voice read: the live labels stand. Merging people the live rule kept apart is the very fault this pass is for)
+    shown = lambda: {r["seq"]: r["speaker"] for r in segments(db, mid)}  # noqa: E731
+    before = shown()
+    secs = {}
+    for r, g in zip(rows, labels):
+        secs.setdefault(g, {})
+        secs[g][r["speaker_id"]] = secs[g].get(r["speaker_id"], 0.0) + r["t1"] - r["t0"]
+    taken, owner_of = set(), {}
+    for g in sorted(secs, key=lambda g: -sum(secs[g].values())):
+        sid = max((s for s in secs[g] if s not in taken), key=lambda s: secs[g][s], default=None)
+        if sid is None:
+            src = next(r["source"] for r, x in zip(rows, labels) if x == g)
+            sid = _new_speaker(db, mid, src, _numbered(db, mid), "voice", turns=0)["id"]
+        taken.add(sid)
+        owner_of[g] = sid
+    moved = 0
+    for r, g in zip(rows, labels):
+        if not r["edited"] and r["speaker_id"] != owner_of[g]:
+            db.update("meeting_segments", "id", r["id"], speaker_id=owner_of[g])
+            moved += 1
+    vs = {r["seq"]: json.loads(r["voice"]) for r in db.all("SELECT seq, voice FROM meeting_voices WHERE meeting_id=?", mid)} if moved else {}
+    for s in speakers(db, mid):
+        mine = db.all("SELECT seq FROM meeting_segments WHERE meeting_id=? AND status='final' AND speaker_id=?", mid, s["id"])
+        if not mine and not s.get("name") and s["basis"] != "none":
+            db.c.execute("DELETE FROM meeting_speakers WHERE id=?", (s["id"],))
+            continue
+        voices = [vs[m["seq"]] for m in mine if m["seq"] in vs]
+        if voices:
+            db.update("meeting_speakers", "id", s["id"], turns=len(mine), centroid=[round(sum(col) / len(voices), 5) for col in zip(*voices)])
+    first = {r["speaker_id"]: r["t0"] for r in db.all("SELECT speaker_id, t0 FROM meeting_segments WHERE meeting_id=? AND status='final' ORDER BY t0 DESC", mid)}  # (the earliest wins)
+    numbered = [s for s in speakers(db, mid) if re.fullmatch(r"Speaker \d+", str(s["label"]))]  # (a named one too: its name shows, its number stays unique)
+    for k, s in enumerate(sorted(numbered, key=lambda s: first.get(s["id"], 1e18)), start=1):
+        db.update("meeting_speakers", "id", s["id"], label=f"__{k}")  # (two steps: a label may be taken mid-way)
+    for s in speakers(db, mid):
+        if str(s["label"]).startswith("__"):
+            db.update("meeting_speakers", "id", s["id"], label=f"Speaker {s['label'][2:]}")
+    after = shown()
+    for it in items(db, mid):
+        cited = [n for n in (it.get("segments") or []) if n in before]
+        if it.get("owner") and cited and it["owner"] == before[cited[0]] and after.get(cited[0]) and after[cited[0]] != it["owner"]:
+            db.update("meeting_items", "id", it["id"], owner=after[cited[0]])
+    return moved
+
+
+FLOW_SLACK_S = 1.5      # a line counts as said inside one of Wispr Flow's stretches when its middle is this close to it (the window's clock and the meeting's differ a little)
+FLOW_CONFIDENCE = 0.9   # how sure a line Flow wrote is (its cloud reads what this PC's Whisper can't: the owner's Gujarati and Hindi)
+FLOW_WHY = "Wispr Flow"
+FLOW_SEQ_BASE = 1_000_000  # a line only Flow heard is numbered from here: the engine numbers its own lines as their turns begin, and the two never meet
+
+
+# Gujarati or Hindi, from the words Google's Gujarati recognizer wrote (2026-11-29, docs/adr/0044): asked to read Hindi, it writes the Hindi words in Gujarati
+# letters ("…કી તારીખ કરની હોગી", "…કો ફોન કરુંગા"); asked to read English, nothing. Whisper small, the other judge, called 4 of 6 Gujarati sentences Hindi.
+# Words only one of the two uses (Devanagari moved to the Gujarati letters first), and their futures. ponytail: a word list, not a model; a sentence of names
+# and English words ties, and the caller's own guess stands then. A spoken-language model with no torch is the upgrade.
+_GU_WORDS = set("છે છું છો છીએ હતું હતો હતી હતા નથી આપણે તમે તું હું અમે શું કેમ માં નો ની નું જોઈએ અને".split())
+_HI_WORDS = set("હૈ હૈં થા થે કો કી કા ઔર ભી યહ વહ યે વો મુઝે હમેં આપકો ક્યા હોગા હોગી હોગે આયા".split())
+_GU_ENDS, _HI_ENDS = ("શે", "શું", "ીશ", "ીશું", "વું"), ("ેગા", "ેગી", "ેંગે", "ુંગા", "ૂંગા", "ુંગી", "ૂંગી")
+
+
+def gu_or_hi(text):
+    """Is this Gujarati ("gu") or Hindi ("hi"), by the words only one of them uses? None: it can't tell."""
+    words = re.findall(r"[઀-૿]+", "".join(chr(ord(c) + 0x180) if "ऀ" <= c <= "ॿ" else c for c in str(text or "")))
+    gu = sum(1 for w in words if w in _GU_WORDS or w.endswith(_GU_ENDS))
+    hi = sum(1 for w in words if w in _HI_WORDS or w.endswith(_HI_ENDS))
+    return "gu" if gu > hi else "hi" if hi > gu else None
+
+
+def script_lang(text):
+    """The language a text's letters say: Gujarati or Devanagari (read as Hindi) script, else English."""
+    g = sum(1 for ch in str(text or "") if "઀" <= ch <= "૿")
+    d = sum(1 for ch in str(text or "") if "ऀ" <= ch <= "ॿ")
+    return "gu" if g and g >= d else "hi" if d else "en"
+
+
+def put_flow_words(db, mid, a, b, text, source="mic"):
+    """Wispr Flow's words for the stretch [a, b] (seconds of the meeting) of the microphone, in place of this PC's reading of its lines there (docs/adr/0043; the
+    owner: "for the mom … I wanna use the wisperflow only"). Flow writes no times and no speakers, so its words are shared out over those lines in proportion to
+    how long each was said: who said them stays what the voices say. A line Flow gave no words to goes (this PC's guess at noise); a line the owner corrected
+    stays theirs; no line there (this PC heard none): one new line holds them, with whoever spoke last before it. -> how many lines it changed."""
+    words = str(text or "").split()
+    if not words:
+        return 0
+    lang = script_lang(text)
+    rows = [r for r in db.all("SELECT id, seq, t0, t1, speaker_id, edited FROM meeting_segments WHERE meeting_id=? AND source=? AND status='final' ORDER BY t0, seq",
+                              mid, source) if a - FLOW_SLACK_S <= (r["t0"] + r["t1"]) / 2 <= b + FLOW_SLACK_S]
+    free = [r for r in rows if not r["edited"]]
+    if not free:
+        before = db.one("SELECT speaker_id FROM meeting_segments WHERE meeting_id=? AND source=? AND status='final' AND t0<? ORDER BY t0 DESC LIMIT 1", mid, source, a)
+        row = add_segment(db, mid, {"seq": max(next_seq(db, mid), FLOW_SEQ_BASE) + 1, "t0": a, "t1": max(a, b), "source": source, "text": " ".join(words),
+                                    "lang": lang, "confidence": FLOW_CONFIDENCE}, (before or {}).get("speaker_id"))
+        if row:
+            db.update("meeting_segments", "id", row["id"], why=FLOW_WHY)
+        return 1 if row else 0
+    dur = [max(r["t1"] - r["t0"], 0.1) for r in free]
+    edges, acc = [], 0.0
+    for d in dur:
+        acc += d
+        edges.append(acc / sum(dur))
+    share = [[] for _ in free]
+    for i, w in enumerate(words):  # (ponytail: by time alone, a word may land a line early or late at a change of speaker; align on this PC's words if that shows)
+        pos = (i + 0.5) / len(words)
+        share[next(k for k, e in enumerate(edges) if pos <= e + 1e-9)].append(w)
+    for r, ws in zip(free, share):
+        if ws:
+            db.update("meeting_segments", "id", r["id"], text=" ".join(ws), lang=lang, confidence=FLOW_CONFIDENCE, why=FLOW_WHY)
+        else:
+            db.update("meeting_segments", "id", r["id"], status="removed", why=FLOW_WHY)
+    return len(free)
+
+
+def recluster(db, mid):
+    """Who said what, read again over the whole meeting (`who_is_who`, then `relabel`) -> how many lines changed speaker. Core runs `who_is_who` off its loop."""
+    rows, voices = voiced_lines(db, mid)
+    return relabel(db, mid, rows, guard(rows, voices, who_is_who(voices))) if len(rows) >= RECLUSTER_MIN else 0
 
 
 def is_echo(text, source, t0, recent):
@@ -490,6 +702,8 @@ def ground(raw, window):
         return None
     lines, showed = " ".join(window[n]["text"] for n in cited), " ".join(shown[n]["text"] for n in seen)
     mine = _content(text)
+    if raw["kind"] in ("action", "decision", "deadline") and len(mine) < 2:
+        return None  # too vague to act on, the bar `propose` sets its own: "Stop it", from "I will just stop it." as the owner ended a MOM (2026-11-26)
     if mine:
         a = len(mine & _content(lines)) / len(mine) if cited else 0.0
         b = len(mine & _content(showed)) / len(mine) if seen else 0.0
@@ -860,7 +1074,7 @@ def to_todos(db, mid):
 
 def delete(db, mid):
     """A MOM gone for good: its lines, voices, items and what its pictures showed; the caller removes its note, its spool and its pictures' files."""
-    for t in ("meeting_items", "meeting_segments", "meeting_speakers", "meeting_visuals"):
+    for t in ("meeting_items", "meeting_segments", "meeting_speakers", "meeting_visuals", "meeting_voices"):
         db.c.execute(f"DELETE FROM {t} WHERE meeting_id=?", (mid,))
     db.c.execute("DELETE FROM meetings WHERE id=?", (mid,))
 
@@ -1640,6 +1854,8 @@ if __name__ == "__main__":
     assert not notes_usable('{"add": [{"kind": "Speaker 1: Good morning", "segments": [1]}]}', many) and not notes_usable("no json", many), "nothing a window of lines could keep: the next model reads it"
     assert ground({"kind": "action", "text": "Handle the backend", "due": "Tuesday", "segments": [1]}, w)["due"] is None, "a date nobody said"
     assert ground({"kind": "decision", "text": "Website redesign completion target: Friday", "segments": [9]}, w) is None, "a line it wasn't given"
+    assert ground({"kind": "action", "text": "Stop it", "owner": "Speaker 1", "segments": [1]}, {1: {"text": "I will just stop it.", "speaker": "Speaker 1"}}) is None, \
+        "too vague to act on (the owner's MOM of 2026-11-26: 'I will just stop it.' as they ended it)"
     assert ground({"kind": "decision", "text": "Website redesign completion target: Friday", "segments": []}, w) is None, "no line at all"
     assert ground({"kind": "decision", "text": "Hire three designers for marketing campaign", "segments": [1]}, w) is None, "words that aren't there"
     assert ground({"kind": "nonsense", "text": "Website redesign", "segments": [1]}, w) is None
@@ -1755,6 +1971,62 @@ if __name__ == "__main__":
     assert {r["seq"]: r["speaker_id"] for r in db.all("SELECT seq, speaker_id FROM meeting_segments WHERE meeting_id=?", S)} == \
         {1: p1["id"], 2: p1["id"], 3: p1["id"], 4: p2["id"], 5: p2["id"], 6: p1["id"]}, "the opening words and the 'thanks' before the next speaker are theirs; what the owner said stays"
     assert not db.one("SELECT id FROM meeting_speakers WHERE id=?", q0["id"]), "a 'Speaker ?' with no line left is gone"
+    # who said what read again over the whole meeting (2026-11-26, the owner: "it isn't able to sense that this is the new user"): three people whose voices all carry
+    # one microphone's signature (each 0.5+ alike, over SPEAKER_SAME) all land on "Speaker 1" live; once the meeting is in they are three, the name the owner gave
+    # stays with the voice it was given to, an action follows the line it cites, a line the owner changed keeps its speaker, and one voice alone is left as it is
+    import numpy as _np
+    _r = _np.random.default_rng(11)
+    _mic = _r.standard_normal(512)
+    _who = {w: _r.standard_normal(512) for w in "ABC"}
+    _voice = lambda w: list(_who[w] / _np.linalg.norm(_who[w]) * 0.55 + _mic / _np.linalg.norm(_mic) * 1.0 + _r.standard_normal(512) * 0.012)  # noqa: E731
+    R = create(db, "Three people", [FILE])["id"]
+    said, last = [("A", 0), ("B", 4), ("A", 8), ("C", 12), ("B", 16), ("C", 20), ("A", 24), ("B", 28), ("C", 32), ("A", 36)], {}
+    for seq, (w, t0) in enumerate(said, start=1):
+        v = _voice(w)
+        sp = assign_speaker(db, R, FILE, v, t0, t0 + 3, [FILE], None, last)
+        last[FILE] = (sp["id"], t0 + 3)
+        add_segment(db, R, {"seq": seq, "t0": t0, "t1": t0 + 3, "source": FILE, "text": f"{w} speaks", "confidence": .9, "voice": v}, sp["id"])
+    assert len(speakers(db, R)) == 1, ("live, one microphone's signature: everyone under one speaker (the fault)", public_speakers(db, R))
+    one = speakers(db, R)[0]
+    db.update("meeting_speakers", "id", one["id"], name="Asha")  # (the owner named who they heard first)
+    db.insert("meeting_items", meeting_id=R, kind="action", text="Send the report", owner="Asha", segments=[2], created_at=0, updated_at=0)
+    set_segment(db, R, db.one("SELECT id FROM meeting_segments WHERE meeting_id=? AND seq=9", R)["id"], {"speaker_id": one["id"]})  # (the owner's own change)
+    assert recluster(db, R) > 0 and recluster(db, R) == 0, "read again once; a second time changes nothing"
+    by = {r["seq"]: r["speaker"] for r in segments(db, R)}
+    assert by[1] == by[3] == by[7] == by[10] == "Asha" and by[2] == by[5] == by[8] != "Asha" and by[4] == by[6] != by[2] and by[9] == "Asha", \
+        ("three voices, three speakers; the name stays with the voice it was given to; the owner's own change kept", by)
+    assert sorted(s.get("name") or s["label"] for s in speakers(db, R)) == ["Asha", "Speaker 2", "Speaker 3"], public_speakers(db, R)
+    assert items(db, R)[0]["owner"] == by[2], ("the action follows the line it cites", items(db, R)[0]["owner"], by[2])
+    O = create(db, "One voice", [FILE])["id"]
+    for seq in range(1, 9):
+        v = _voice("A")
+        sp = assign_speaker(db, O, FILE, v, seq * 4, seq * 4 + 3, [FILE], None, {})
+        add_segment(db, O, {"seq": seq, "t0": seq * 4, "t1": seq * 4 + 3, "source": FILE, "text": "A", "confidence": .9, "voice": v}, sp["id"])
+    assert recluster(db, O) == 0 and len(speakers(db, O)) == 1, "one voice alone stays one"
+    delete(db, R)
+    assert not db.one("SELECT seq FROM meeting_voices WHERE meeting_id=?", R), "a deleted MOM's voices go with it"
+    # Wispr Flow's words in place of this PC's reading of the microphone (2026-11-26, the owner: "for the mom … I wanna use the wisperflow only"): shared out over
+    # the lines it covers by how long each was said, so who said what stays the voices'; a line it gave nothing goes; the owner's correction stays; a stretch this
+    # PC heard nothing in becomes a line of its own (numbered apart from the engine's); the language read from the letters
+    F = create(db, "Flow", ["mic"])["id"]
+    fa, fb = _new_speaker(db, F, "mic", "Speaker 1", "voice"), _new_speaker(db, F, "mic", "Speaker 2", "voice")
+    for seq, t0, t1, sp, txt in ((1, 0.0, 4.0, fa, "ok ki aaj ham"), (2, 4.5, 6.5, fb, "huh"), (3, 7.0, 8.0, fb, "mm"), (4, 30.0, 33.0, fa, "outside the stretch")):
+        add_segment(db, F, {"seq": seq, "t0": t0, "t1": t1, "source": "mic", "text": txt, "confidence": .3}, fa["id"] if sp is fa else fb["id"])
+    set_segment(db, F, db.one("SELECT id FROM meeting_segments WHERE meeting_id=? AND seq=3", F)["id"], {"text": "my own fix"})
+    assert put_flow_words(db, F, 0.0, 8.0, "आज हम launch की तारीख तय करेंगे और OTP का fix देखेंगे") == 2
+    by = {r["seq"]: r for r in segments(db, F)}
+    assert by[1]["text"].startswith("आज हम") and by[2]["text"].endswith("देखेंगे") and by[1]["speaker"] == "Speaker 1" and by[2]["speaker"] == "Speaker 2", \
+        ("Flow's words over the lines by time, each line's speaker kept", by[1]["text"], by[2]["text"])
+    assert by[3]["text"] == "my own fix" and by[4]["text"] == "outside the stretch" and by[1]["lang"] == "hi" and by[1]["why"] == FLOW_WHY and by[1]["confidence"] == FLOW_CONFIDENCE
+    assert put_flow_words(db, F, 40.0, 44.0, "હું કાલે સવારે બેંકને ફોન કરીશ") == 1 and put_flow_words(db, F, 50.0, 52.0, "  ") == 0
+    new = max(segments(db, F), key=lambda r: r["t0"])
+    assert new["seq"] > FLOW_SEQ_BASE and new["lang"] == "gu" and new["speaker"] == "Speaker 1", ("this PC heard nothing there: a line of Flow's own", dict(new))
+    # Gujarati or Hindi from what Google's Gujarati recognizer wrote (docs/adr/0044): its own readings of the bench's sentences, 2026-11-29
+    for said, want in (("આપણે આ અઠવાડિયે લોન્ચની તારીખ નક્કી કરવી પડશે", "gu"), ("ગ્રાહક અને નવો ડિઝાઇન ગમ્યું નથી", "gu"), ("હું કાલે સવારે બેકરી ફોન કરીશ", "gu"),
+                       ("બજેટ 12000 ડોલર રહેશે", "gu"), ("મીટીંગ સોમવારે સવારે 10 વાગ્યે છે", "gu"), ("અમે એસ હપ્તે લંચ કી તારીખ કરની હોગી", "hi"),
+                       ("ગ્રાહક કોને ડિઝાઇન પસંદ નહિ આયા", "hi"), ("મેં કલ સુભાબેન કો ફોન કરુંગા", "hi"), ("મીટીંગ સોમવાર 10 પછી હૈ", "hi"),
+                       ("मैं कल सुबह बैंक को फोन करूंगा", "hi"), ("ઓટીપી", None), ("launch Friday", None)):
+        assert gu_or_hi(said) == want, (said, gu_or_hi(said), want)
     delete(db, S)
     # what code itself proposes from the plainest sentences, through the same grounding: the owner's own example needs no model
     said12 = ("We need to finish the website redesign by Friday.", "Rahul will handle the frontend and I'll take care of the backend.",
@@ -1907,5 +2179,24 @@ if __name__ == "__main__":
     assert not get(db, room["id"]) and not db.one("SELECT id FROM meeting_speakers WHERE meeting_id=?", room["id"])
     db.c.close()
     shutil.rmtree(tmp, ignore_errors=True)
+    # who said what at the end (docs/adr/0043, 0044): made-up voices, each line as alike to its own person as two real lines of one person are (~0.65)
+    import numpy as np
+    rng = np.random.default_rng(29)
+    unit = lambda x: x / np.linalg.norm(x)  # noqa: E731
+    people = [unit(rng.standard_normal(512)) for _ in range(3)]
+    said = [p for p in people for _ in range(4)]
+    voices = [unit(p + 0.73 * rng.standard_normal(512) / np.sqrt(512)).tolist() for p in said]
+    assert len(set(who_is_who(voices))) == 3, "three people, four lines each: three"
+    assert len(set(who_is_who([unit(people[0] + 0.73 * rng.standard_normal(512) / np.sqrt(512)).tolist() for _ in range(10)]))) == 1, "one person: one"
+    rows6 = [{"speaker_id": s, "t0": 0.0, "t1": 2.0} for s in (1, 1, 2, 2, 3, 3)]
+    v6 = [voices[i] for i in (0, 1, 4, 5, 8, 9)]
+    assert len(set(guard(rows6, v6, [0, 0, 1, 1, 1, 1]))) == 3, "two people the live pass told apart aren't merged at the end when their voices differ"
+    same4 = [{"speaker_id": s, "t0": 0.0, "t1": 2.0} for s in (1, 1, 2, 2)]
+    assert guard(same4, [voices[i] for i in (0, 1, 2, 3)], [0, 0, 0, 0]) == [0, 0, 0, 0], "one person the live pass split in two is one again"
+    assert guard(rows6, v6, [0, 0, 1, 1, 2, 2]) == [0, 0, 1, 1, 2, 2], "a split stands"
+    assert guard(rows6, v6, [0, 0, 0, 0, 0, 0]) == [0] * 6, "one voice read at the end: the live labels stand (relabel changes nothing)"
+    rows7 = [{"speaker_id": s, "t0": 0.0, "t1": 2.0} for s in (1, 1, 2, 2, 2, 3, 3)]
+    v7 = [voices[i] for i in (0, 1, 4, 5, 6, 8, 9)]
+    assert guard(rows7, v7, [0, 0, 0, 1, 1, 2, 2]) == [0, 0, 1, 1, 1, 2, 2], "a speaker split off another's group goes back to the group it leads"
     print("meeting self-check: OK (lines once each, stable speakers, grounding, merging, to-dos, questions, the document; a recording: gaps, shown apart from said, "
-          "the summary checked, every output, questions across meetings)")
+          "the summary checked, every output, questions across meetings; who said what at the end, no merge of people kept apart)")

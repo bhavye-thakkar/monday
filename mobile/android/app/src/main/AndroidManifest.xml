@@ -2,6 +2,8 @@
     <!-- The PC is reached over the network. Flutter's template grants this to debug and profile builds only, so the release build
          on the owner's phone failed every connection with "Operation not permitted" (2026-10-31). -->
     <uses-permission android:name="android.permission.INTERNET"/>
+    <!-- the phone app's new version from the PC, through Android's installer (the owner confirms it there; 2026-11-30) -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES"/>
     <application
         android:label="Monday"
         android:name="${applicationName}"

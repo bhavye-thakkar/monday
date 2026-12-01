@@ -31,6 +31,7 @@ A name only ever comes from the owner. Two people at once come out as one line o
     python -m core.minutes --check          self-check: the turns, the driver with a stand-in engine, crash recovery
 """
 import asyncio
+import contextlib
 import glob
 import json
 import os
@@ -103,6 +104,17 @@ LANG_DOUBT, LANG_TIE = 0.5, 0.7     # English the detector doubts (below LANG_DO
 LANG_SURE = 0.6                     # a language Whisper is this sure of is taken, expected here or not (every language, 2026-11-10); a short turn's doubt stays with the expected ones
 #                                     (0.8 flipped the fixture's Gujarati to English in one run of three, 2026-11-05: 0.16 against 0.19 sits on the edge)
 DEBUG = os.environ.get("MONDAY_MINUTES_DEBUG") == "1"   # a log line per turn with the detection's top languages
+# Google's recognizer for MOM's words (2026-11-29, docs/adr/0044; the owner: "the voice fetching is unclear, unlike Wispr Flow", "language detection is poor"): the
+# owner's reader "flow" or "google" sends each part of a turn there in its language, the Indian form of it; "pc" keeps every word on this PC (Whisper)
+GOOGLE_CODES = {"en": "en-IN", "hi": "hi-IN", "gu": "gu-IN", "mr": "mr-IN", "ta": "ta-IN", "te": "te-IN", "kn": "kn-IN", "ml": "ml-IN", "bn": "bn-IN", "pa": "pa-Guru-IN",
+                "ur": "ur-IN", "ne": "ne-NP"}
+CLOUD_TIMEOUT_S = 12.0              # one part's reading (a part is at most TURN_MAX_S): measured from this PC 1.0-1.4 s for a sentence, one in 54 over 8 s
+CLOUD_FAILS, CLOUD_REST_S = 3, 300  # that many unanswered in a row: this PC reads for this long, then Google is asked again
+GOOGLE_SURE = 0.85                  # a reading Google gives no confidence for (its other alternatives): as sure as its own run 0.77-0.91 here
+EN_SURE = 0.8                       # Whisper's "English" below this, while Google's Gujarati reading of the same part holds Gujarati or Hindi words: the words win
+GUESS_SURE = 0.5                    # Google heard no words in Gujarati or Hindi: Whisper's reading stands from this sure. Bench 2026-11-29: 0.54-0.72 right or near
+#                                     ("सोंबार को रेमो हो जाएगा कोई दिक्कत नहीं" 0.72), 0.26-0.46 invented ("पिनिए पिच तायाचे"); none at all lost 1-3 real lines a meeting
+#                                     (the bench's bare room: Gujarati parts read as English, "han khana logon", "pahla logon")
 NOTE_TAG = "minutes"
 
 
@@ -161,6 +173,14 @@ def candidates_of(setting, pc):
     if v in ("any", "all", "every"):
         return []
     return [c.strip() for c in v.replace(";", ",").split(",") if c.strip()]
+
+
+READERS = ("flow", "google", "pc")  # who reads what MOM hears (setting minutes_reader): Wispr Flow's words over Google's, Google's alone, or this PC's Whisper alone
+
+
+def cloud_words(reader):
+    """Does MOM send its words to Google's recognizer for this reader? Every reader but "pc", which keeps them on this PC (docs/adr/0044)."""
+    return (reader or "flow") != "pc"
 
 
 def free_commit_gb():
@@ -785,6 +805,10 @@ class Engine:
         self.running, self.paused, self.sources, self.spool, self.seq, self.t_base = False, False, {}, None, 0, 0.0
         self.t_start, self.paused_at, self.paused_total, self.lines = None, None, 0.0, 0
         self.language, self.candidates, self.done_sources, self.ending = None, [], 0, False
+        self.cloud, self.cloud_rest, self.cloud_fails = False, 0.0, 0  # Google reads MOM's words (start's "cloud"); resting until; unanswered in a row
+        self.lang_p = None  # Whisper's own probability of the language it last detected (_detect)
+        from concurrent.futures import ThreadPoolExecutor
+        self.pool = ThreadPoolExecutor(2, thread_name_prefix="minutes-cloud")  # (Google's reading beside Whisper's detection)
         self.ranges, self.start_at, self.mark_t, self.looking = None, 0.0, 0.0, False  # a recording: the stretches asked for, where its reading began, its checkpoint
         self.seq_lock = threading.Lock()
         # The devices open the moment "start" comes, before anything heavy: the VAD and the filter (onnxruntime, scipy: 120 MB, 1.2 s warm, far longer cold) are built
@@ -832,6 +856,7 @@ class Engine:
         self.lines, self.t_base = 0, float(cmd.get("t_base") or 0.0)
         self.language = str(cmd.get("language") or "").strip().lower() or None
         self.candidates = [str(c).lower() for c in (cmd.get("languages") or [])]
+        self.cloud = bool(cmd.get("cloud"))
         self.seq = int(cmd.get("seq") or 0)
         self.t_start, self.paused, self.paused_at, self.paused_total, self.done_sources, self.ending = time.monotonic(), False, None, 0.0, 0, False
         self.ranges = [[float(a), float(b)] for a, b in (cmd.get("ranges") or [])] or None
@@ -1005,32 +1030,155 @@ class Engine:
             emit(type="partial", source=source.kind, seq=seq, t0=round(t0, 2), text=text[-300:])
 
     def _read(self, job):
-        np, hear = self.np, self.hear
+        np = self.np
         source = job["source"]
         raw = np.concatenate(job["chunks"])
         if getattr(source, "timed", False):
             return self._read_timed(job, raw)
         if self.model is None:
             return
+        parts = self._parts(raw)
+        if len(parts) > 1 and not self._cloud_on():  # this PC alone: Whisper reads the whole turn once, with its word times, and each part takes its own words (a reading a
+            return self._read_split(job, source, raw, parts)  # part cost 2-4 s each, and the bench read 33 s of a meeting in 119 s)
+        for k, (a, b) in enumerate(parts):  # one line a voice (2026-11-29): people who answer each other without the pause that ends a turn were one line, one voice
+            last = k == len(parts) - 1      # (the turn's own number goes to its last part: Core lets its spool file go once every part is stored)
+            self._read_part(source, raw[int(a * RATE):int(b * RATE)], job["t0"] + a, job["t0"] + b, job["seq"] if last else self.next_seq(), job["path"] if last else None)
+
+    def _cloud_on(self):
+        return self.cloud and bool(self.hear.GOOGLE_KEY) and time.monotonic() >= self.cloud_rest
+
+    def _read_split(self, job, source, raw, parts):
+        """A turn of several voices read by Whisper alone: one careful reading with word times (its language checked as `_read_part` checks it), each word to the part
+        its middle falls in, one line a part with that part's voice and confidence."""
+        np = self.np
         audio = self.audio.loud(raw, np)
-        known = self.language or source.last_lang  # a detection costs as much as a reading: the turn is read in the language this source was last speaking, and detected only when that doesn't fit
+        known = self.language or source.last_lang
         lang = known or self._detect(audio, job["t0"])
-        text, conf, why, info = self._reading(audio, lang, source)
-        if known and not self.language and self.multilingual and conf < LANG_RECHECK:
+        words, info = self._words(audio, lang, source)
+        sure = lambda ws: sum(len(w[0]) * w[3] for w in ws) / max(1, sum(len(w[0]) for w in ws)) if ws else 0.0  # noqa: E731
+        if known and not self.language and self.multilingual and sure(words) < LANG_RECHECK:
             other = self._detect(audio, job["t0"])
             if other and other != known:
-                alt = self._reading(audio, other, source)
-                if alt[1] > conf:
-                    text, conf, why, info, lang = *alt, other
-        if not text:
-            self.discard(job["seq"], job["path"], why or "no words")
-            return
+                alt, alt_info = self._words(audio, other, source)
+                if sure(alt) > sure(words):
+                    words, info, lang = alt, alt_info, other
         lang = (getattr(info, "language", None) or lang or "en") if self.multilingual else "en"
+        lang_p = float(getattr(info, "language_probability", 0) or 0)
+        said = []
+        for k, (a, b) in enumerate(parts):
+            last = k == len(parts) - 1
+            mine = [w for w in words if a <= (w[1] + w[2]) / 2 < b or (last and (w[1] + w[2]) / 2 >= b)]
+            text, conf = "".join(w[0] for w in mine).strip(), sure(mine)
+            seq, path = (job["seq"], job["path"]) if last else (self.next_seq(), None)
+            if not text or conf < self.hear.DROP_CONFIDENCE:
+                if path:
+                    self.discard(seq, path, "too unsure" if text else "no words")
+                continue
+            said.append(text)
+            self.lines += 1
+            emit(type="line", seq=seq, source=source.kind, t0=round(job["t0"] + a, 2), t1=round(job["t0"] + b, 2), text=self.hear.tidy(text), lang=lang,
+                 lang_p=round(lang_p, 2), confidence=round(conf, 3), voice=self.voices.of(raw[int(a * RATE):int(b * RATE)]) if self.voices else None)
+        source.last_lang, source.last_text = lang, " ".join(said)[-200:] if said and sure(words) >= 0.6 else ""
+
+    def _parts(self, raw):
+        """Where the voice changes inside one turn -> [(start, end)] seconds into it, one a person (audio.changes over Voices.windows); the whole turn when it is one
+        voice, too short to tell, or there is no speaker model. Measured 2026-11-29 (tests/bench): four people answering each other within 0.2-0.5 s came out as one
+        speaker, 36 % of the speech right."""
+        dur = len(raw) / RATE
+        if self.voices is None or self.voices.sess is None or dur < 2 * self.audio.PART_MIN_S:
+            return [(0.0, dur)]
+        edges = [0.0]
+        for c in self.audio.changes(self.voices.windows(raw), dur, self.np):
+            c = self.audio.quietest(raw, c, self.np)  # (at a breath between the two, not through a word)
+            if c - edges[-1] >= self.audio.PART_MIN_S / 2 and dur - c >= self.audio.PART_MIN_S / 2:
+                edges.append(c)
+        edges.append(dur)
+        return list(zip(edges, edges[1:]))
+
+    def _read_part(self, source, raw, t0, t1, seq, path):
+        np, hear = self.np, self.hear
+        audio = self.audio.loud(raw, np)
+        heard = self._cloud(audio, t0, source)  # Google's recognizer first, when the owner's reader sends MOM's words off this PC (docs/adr/0044)
+        least, said_in = 0.0, None
+        if heard is not None and not heard[0]:  # Google heard no words in Gujarati or Hindi: Whisper reads it in the language found, and only a sure reading stands
+            least, said_in, heard = GUESS_SURE, heard[1], None
+        if heard is not None:
+            text, lang, conf, lang_p = heard
+            why = None
+        else:
+            known = self.language or said_in or source.last_lang  # a detection costs as much as a reading: the turn is read in the language this source was last speaking, and detected only when that doesn't fit
+            lang = known or self._detect(audio, t0)
+            text, conf, why, info = self._reading(audio, lang, source)
+            if known and not self.language and not said_in and self.multilingual and conf < LANG_RECHECK:  # (said_in: just detected)
+                other = self._detect(audio, t0)
+                if other and other != known:
+                    alt = self._reading(audio, other, source)
+                    if alt[1] > conf:
+                        text, conf, why, info, lang = *alt, other
+            lang = (getattr(info, "language", None) or lang or "en") if self.multilingual else "en"
+            lang_p = float(getattr(info, "language_probability", 0) or 0)
+            if text and conf < least:
+                text, why = "", "Google heard no words, and this PC's reading was too unsure"
+        if not text:
+            if path:
+                self.discard(seq, path, why or "no words")
+            return
         source.last_lang, source.last_text = lang, text if conf >= 0.6 else ""
         voice = self.voices.of(raw) if self.voices else None
         self.lines += 1
-        emit(type="line", seq=job["seq"], source=source.kind, t0=round(job["t0"], 2), t1=round(job["t1"], 2), text=hear.tidy(text), lang=lang,
-             lang_p=round(float(getattr(info, "language_probability", 0) or 0), 2), confidence=round(conf, 3), voice=voice)
+        emit(type="line", seq=seq, source=source.kind, t0=round(t0, 2), t1=round(t1, 2), text=hear.tidy(text), lang=lang,
+             lang_p=round(lang_p, 2) if lang_p is not None else None, confidence=round(conf, 3), voice=voice, **({"by": "google"} if heard else {}))
+
+    def _cloud(self, audio, t0, source):
+        """One part read by Google's recognizer (the ear's own, hear.google_read) in the language it is in -> (words, language, confidence, how sure of the language),
+        or None: the reader keeps MOM on this PC, no key, Google resting after failures, or no answer (Whisper reads it then). Measured 2026-11-29 on the bench's
+        lang-words (tests/bench): Google's error per sentence 12 % for Gujarati, 14 % Hindi, 15 % English, Whisper small's 104 %, 46 %, 40 %. Which language: Whisper's
+        detection is right for English and Hindi (100 %) but called 4 of 6 Gujarati sentences Hindi; Google's confidence can't tell them apart (it picked Gujarati for
+        none); Google asked for Gujarati writes nothing for English and Hindi's own words for Hindi (meeting.gu_or_hi). So with both expected: Gujarati first."""
+        if not self._cloud_on():
+            return None
+        both = self.language is None and {"gu", "hi"} <= set(self.candidates)
+        indic = lambda lg: "gu" if both and lg in ("gu", "hi") else lg  # noqa: E731  (with both expected, Google's Gujarati reading tells the two apart)
+        guess = indic(self.language or source.last_lang or ("gu" if both else (self.candidates[0] if self.candidates else "en")))
+        ahead = self.pool.submit(self._ask_google, audio, guess)  # Google reads in the likely language while Whisper says which it is: one wait, not two
+        self.lang_p = None
+        lang = self.language or self._detect(audio, t0)  # (Whisper's detection: right for English and Hindi, 100 % on the bench; Gujarati it calls Hindi)
+        if not lang and not self.candidates:  # no language expected ("any"): Whisper's own first choice, as its own reading would take
+            lang, self.lang_p, _all = self.model.detect_language(audio)
+        lang = lang or guess
+        sure = self.lang_p
+        asked = {guess: ahead.result()}
+        want = indic(lang)
+        gu = asked.get("gu")
+        if want == "en" and both and gu and gu[0] and M.gu_or_hi(gu[0]) and (sure or 0.0) < EN_SURE:
+            want = lang = "gu"  # (Whisper's doubtful "English" beside a Gujarati reading full of Gujarati or Hindi words: the words say which, below)
+        if want not in asked:
+            asked[want] = self._ask_google(audio, want)
+        got = asked[want]
+        if got is None:
+            return None  # (Google didn't answer: Whisper on this PC reads it, and its own doubt rules say what stands)
+        if not got[0]:  # Google answered and heard no words. English: Whisper reads it (it read the bench's English well, 13-31 % MER, where Google heard
+            # nothing in half the parts of the bare room); Gujarati or Hindi: ("", the language) and Whisper's reading stands only from GUESS_SURE (_read_part)
+            return None if lang == "en" else ("", lang, 0.0, sure)
+        if want == "gu" and both:
+            which = M.gu_or_hi(got[0]) or ("hi" if lang == "hi" else "gu")  # (no word that only one of them uses: Whisper's call between the two)
+            if which == "hi":
+                hi = self._ask_google(audio, "hi")
+                return None if hi is None else (hi[0], "hi", hi[1], sure)
+            return got[0], "gu", got[1], sure
+        return got[0], lang, got[1], sure
+
+    def _ask_google(self, audio, lang):
+        """(words, confidence) from Google in `lang` ("" when it heard none), or None when it didn't answer: after CLOUD_FAILS in a row it rests CLOUD_REST_S."""
+        text, conf, why = self.hear.google_read(audio, GOOGLE_CODES.get(lang, lang), sure=True, timeout=CLOUD_TIMEOUT_S)
+        if text is None:
+            self.cloud_fails += 1
+            if self.cloud_fails >= CLOUD_FAILS:
+                self.cloud_rest, self.cloud_fails = time.monotonic() + CLOUD_REST_S, 0
+                emit(type="log", text=f"minutes: Google's recognizer didn't answer {CLOUD_FAILS} times ({why}): this PC reads for the next {CLOUD_REST_S // 60} minutes")
+            return None
+        self.cloud_fails = 0
+        return text, float(conf) if isinstance(conf, (int, float)) else GOOGLE_SURE
 
     def _read_timed(self, job, raw):
         """A recording's turn (up to FILE_MAX_S): read once with Whisper's own times and given out a sentence at a time, each line with its place in the recording, its own
@@ -1071,20 +1219,26 @@ class Engine:
         """One careful reading with Whisper's own word times -> ([(words, confidence, why none, start, end)] in order, a sentence each, and Whisper's info). Each of
         Whisper's pieces is judged by itself first (hear.trust: a noise's "you" between two real sentences goes without taking them with it); the words of what is left
         are put back together as sentences (`sentences`), each with its own confidence. Measured 2026-11-15: word times cost a 26 s window 4.2 s, not 3.8."""
+        words, info, gone = self._words(audio, lang, source, gone=True)
+        said = [s if s[1] >= self.hear.DROP_CONFIDENCE else ("", 0.0, "too unsure", s[3], s[4]) for s in sentences(words)]
+        return sorted(gone + said, key=lambda p: p[3]), info
+
+    def _words(self, audio, lang, source, gone=False):
+        """One careful reading with Whisper's own word times -> ([(word, start, end, probability)], Whisper's info[, the pieces it wouldn't stand behind as
+        (words "", 0, why, start, end)]). Each of Whisper's pieces is judged by itself first (hear.trust)."""
         prompt = source.last_text[-200:] if source.last_text and lang and lang == source.last_lang else None
         segs, info = self.model.transcribe(audio, language=lang, beam_size=BEAM, vad_filter=False, condition_on_previous_text=False, without_timestamps=False,
                                            word_timestamps=True, initial_prompt=prompt)
-        gone, words = [], []
+        lost, words = [], []
         for g in segs:
             text, conf, why = self.hear.trust([g])
             if not text:
-                gone.append(("", 0.0, why, float(g.start), float(g.end)))
+                lost.append(("", 0.0, why, float(g.start), float(g.end)))
                 continue
             speech = 1.0 - float(g.no_speech_prob)
             ws = [(w.word, float(w.start), float(w.end), float(w.probability) * speech) for w in (g.words or []) if w.word.strip()]
             words += ws or [(" " + text, float(g.start), float(g.end), conf)]
-        said = [s if s[1] >= self.hear.DROP_CONFIDENCE else ("", 0.0, "too unsure", s[3], s[4]) for s in sentences(words)]
-        return sorted(gone + said, key=lambda p: p[3]), info
+        return (words, info, lost) if gone else (words, info)
 
     def _detect(self, audio, t0):
         """The turn's language, chosen among the ones expected here; None: Whisper's own choice."""
@@ -1094,6 +1248,7 @@ class Engine:
             return None
         _best, _p, allp = self.model.detect_language(audio)
         lang = pick_language(allp, self.candidates)
+        self.lang_p = dict(allp or []).get(lang) if lang else None  # (how sure Whisper itself is of it: what a line's lang_p says)
         if DEBUG:
             emit(type="log", text=f"minutes: {t0:.1f} s: languages {[(c, round(q, 2)) for c, q in sorted(allp or [], key=lambda x: -x[1])[:5]]} -> {lang}")
         return lang
@@ -1230,6 +1385,22 @@ async def probe_media(path, python=None, timeout=PROBE_S):
     return info
 
 
+FLOW_PASSED_S = 2.0      # Wispr Flow's words for a stretch go in once a microphone line begins this long after it (this PC's reading has passed it)
+FLOW_LAST_WAIT_S = 10.0  # at the stop, the window's last collection of Flow's words is waited for this long (its box takes up to flow.WAIT_S)
+
+
+async def reread_speakers(db, mid):
+    """Who said what, read again over the whole meeting once it is in (meeting.who_is_who, docs/adr/0043), the grouping off Core's loop; then a line too short to
+    carry a voice goes with its nearer neighbour (settle_speakers). The same for a recorded meeting and a recording. -> how many lines changed speaker."""
+    rows, voices = M.voiced_lines(db, mid)
+    moved = M.relabel(db, mid, rows, M.guard(rows, voices, await asyncio.to_thread(M.who_is_who, voices))) if len(rows) >= M.RECLUSTER_MIN else 0
+    M.settle_speakers(db, mid)
+    if moved:
+        print(time.strftime("%H:%M:%S"), f"minutes: who said what read again over {len(rows)} lines of {mid}: {moved} changed speaker, "
+                                         f"{len(M.speakers(db, mid))} speaker(s)", flush=True)
+    return moved
+
+
 async def take_notes(core, mid, stage="notes", timeout=NOTES_TIMEOUT_S):
     """One round of notes for a meeting, from what it hasn't read yet (its new lines, and what its pictures showed meanwhile): a model proposes, core/meeting.py keeps what
     stands up (`ground`). The same for a meeting being recorded and for a recording being read (docs/adr/0036: one way of understanding a meeting).
@@ -1286,6 +1457,7 @@ class Minutes:
         self.ended_ev, self.last_voice, self.seconds, self.wavs = None, {}, 0.0, None
         self.respawns, self.notes_fails, self.notes_state, self.silent_since, self.cancel_start = 0, 0, None, None, False
         self.devices = {}
+        self.clock_at, self.flow_pending, self.flow_open, self.flow_closed = None, [], False, None  # Wispr Flow reading the microphone (docs/adr/0043)
         self.wanted, self.opened, self.drops = [], set(), 0  # this recording's sources, the ones that opened, the turns that weren't words: why a MOM came out empty
 
     @property
@@ -1317,7 +1489,7 @@ class Minutes:
                 "lines": lines, "shown": shown, "partial": dict(self.partial) if self.on else {}, "level_db": max(lv.values()) if lv else None, "levels": lv,
                 "reading": bool(self.tick.get("reading")), "behind_s": self.tick.get("behind_s") or 0, "queue": self.tick.get("queue") or 0, "sources": dict(self.sources),
                 "speakers": self.speaker_model, "who": who, "notes": notes, "notes_by": (m or {}).get("notes_by"), "notes_state": self.notes_state, "model": self.model, "error": self.error,
-                "record_from": self.setting("minutes_sources") or "both", "waiting": [{k: r[k] for k in ("id", "title", "status", "error")} for r in db.all(
+                "record_from": self.setting("minutes_sources") or "both", "reader": self.setting("minutes_reader") or "flow", "waiting": [{k: r[k] for k in ("id", "title", "status", "error")} for r in db.all(
                     "SELECT id, title, status, error FROM meetings WHERE status IN ('interrupted','incomplete') AND origin='live' ORDER BY started_at DESC LIMIT 3")],
                 "every_language": self.every_language, "expected": self.expected, "languages": sorted(self.langs, key=self.langs.get, reverse=True),
                 "language": lang_name(self.rows[-1]["lang"]) if self.rows and self.rows[-1].get("lang") else None}
@@ -1327,7 +1499,8 @@ class Minutes:
         keep = "done" in extra or "started" in extra
         st = self.status()
         if keep:
-            st = {k: st.get(k) for k in ("on", "state", "paused", "meeting", "status", "note", "title", "seconds", "lines", "error")}
+            st = {k: st.get(k) for k in ("on", "state", "paused", "meeting", "status", "note", "title", "seconds", "lines", "error", "reader")}  # (reader: the
+            # window starts Wispr Flow on the start event only when the owner chose it, flow.MomReader)
         self.core.emit("MINUTES", {"state": st, **extra}, persist=keep)
 
     # -- start ----------------------------------------------------------------------------------------------------------------------------
@@ -1416,6 +1589,7 @@ class Minutes:
             mid = M.create(db, t, wanted, note=self.note["id"], devices=self.devices)["id"]
             self.seconds = 0.0
         self.meeting, self.started, self.last_voice, self.respawns, self.notes_fails = mid, time.time(), {}, 0, 0
+        self.clock_at, self.flow_pending, self.flow_open, self.flow_closed = None, [], False, asyncio.Event()
         self.wanted = list(wanted)
         self._protect(mid)
         self._clear_stored(mid)
@@ -1432,7 +1606,7 @@ class Minutes:
         """Tell the running engine to record this meeting from where it got to."""
         db = self.core.db  # (no list of names to expect: the ear's is apps and agents, and a meeting's "Good" came back "Claude" with it, 2026-11-07)
         self._send({"op": "start", "meeting": mid, "spool": str(self._spool(mid)), "seq": M.next_seq(db, mid), "t_base": self.seconds, "sources": wanted, "devices": self.devices,
-                    "language": self._language(), "languages": self.expected, "wavs": self.wavs})
+                    "language": self._language(), "languages": self.expected, "wavs": self.wavs, "cloud": cloud_words(self.setting("minutes_reader"))})
         self.reader = asyncio.ensure_future(self._read(self.proc, mid, wanted))
 
     def _protect(self, mid):
@@ -1538,6 +1712,7 @@ class Minutes:
         elif t == "state":
             self.tick = ev
             self.seconds = float(ev.get("seconds") or self.seconds)
+            self.clock_at = (time.time(), self.seconds)  # (the wall's time against the meeting's: Wispr Flow's stretches come in wall time)
             self._emit()
         elif t == "source":
             k = ev.get("source")
@@ -1588,6 +1763,9 @@ class Minutes:
         if source == "mic" and self._control(text):  # "Monday, stop the MOM": an order, not the meeting's words
             self._unspool_seq(mid, ev.get("seq"))
             return
+        if M.covered(db, mid, t0, t1, share=0.9, source=source):  # (a turn's parts read again after a crash, under new numbers: each part stored once)
+            self._unspool_seq(mid, ev.get("seq"))
+            return
         m = M.get(db, mid)
         modes = m.get("sources") or []
         voiceprint = db.setting("my_voiceprint", None)
@@ -1597,6 +1775,8 @@ class Minutes:
         self._unspool_seq(mid, ev.get("seq"))
         if row is None:
             return  # (it was stored before a crash)
+        if source == "mic" and self.flow_pending:
+            self._apply_flow(mid, upto=t0)
         name = sp.get("name") or sp["label"]
         full = {**row, "speaker": name}
         lang = row.get("lang")
@@ -1768,6 +1948,11 @@ class Minutes:
             if not (M.get(db, mid) or {}).get("notes_by") and M.next_seq(db, mid):  # no model read the live notes (none that could was up): once more, whoever writes the document
                 M.touch(db, mid, extracted_to=0)
                 await self._catch_up(mid, "final")
+            if self.flow_open and self.flow_closed is not None:  # Wispr Flow was listening at the stop: the window collects its last words, waited for a moment
+                with contextlib.suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(self.flow_closed.wait(), FLOW_LAST_WAIT_S)
+            self._apply_flow(mid, upto=None)
+            await reread_speakers(db, mid)  # (every line is in: who said what, read again over all of them; the notes' owners follow)
             rows = M.segments(db, mid)
             left = glob.glob(str(self._spool(mid) / "*.pcm"))
             doc, head_, by = await compose(self.core, mid, self.seconds)
@@ -1789,6 +1974,35 @@ class Minutes:
         self._emit(done=True, summary=(M.get(db, mid) or {}).get("status") == "complete", meeting=mid)
         self.core.meeting_done(mid)
         asyncio.ensure_future(self.prewarm())  # (the next Start records from the click too)
+
+    def flow_words(self, text=None, wall_from=None, wall_to=None, open_=False):
+        """Wispr Flow's words for a stretch of the MOM being recorded (the window collects them, core/flow.py MomReader; POST /api/minutes/flow; docs/adr/0043):
+        kept until this PC's reading of the microphone has passed that stretch, then put in place of it (meeting.put_flow_words). open_: Flow listens again after
+        these (False: it stopped, and the write-up need wait for nothing more of it). -> {"ok", "from", "to"} (seconds of the meeting)."""
+        self.flow_open = bool(open_)
+        if not open_ and self.flow_closed is not None:
+            self.flow_closed.set()
+        elif open_ and self.flow_closed is not None:
+            self.flow_closed.clear()
+        if not self.meeting or not str(text or "").strip() or wall_from is None or wall_to is None:
+            return {"ok": bool(self.meeting)}
+        at, sec = self.clock_at or (time.time(), self.seconds)
+        a, b = max(0.0, sec - (at - float(wall_from))), max(0.0, sec - (at - float(wall_to)))
+        self.flow_pending.append((a, max(a, b), str(text)))
+        return {"ok": True, "from": round(a, 1), "to": round(b, 1)}
+
+    def _apply_flow(self, mid, upto=None):
+        """Flow's stretches this PC's reading has passed (a microphone line begun FLOW_PASSED_S after one ends; None: all of them, at the write-up), each in
+        place of the lines there. The live view shows the words as they are now."""
+        due = [x for x in self.flow_pending if upto is None or x[1] + FLOW_PASSED_S <= upto]
+        if not due:
+            return 0
+        self.flow_pending = [x for x in self.flow_pending if x not in due]
+        n = sum(M.put_flow_words(self.core.db, mid, a, b, text, "mic") for a, b, text in due)
+        if n:
+            self.rows = M.segments(self.core.db, mid)[-RECENT:]
+            self._emit()
+        return n
 
     def _room(self, recording):
         """Monday's ear and voice leave memory while a MOM records, and come back after (Monday.meeting_room); a stand-in core without it: nothing."""
@@ -1839,6 +2053,12 @@ class Minutes:
             head_ = {"objective": was[1] if was and was[1] != M.NOT_IDENTIFIED else None, "summary": was[2] if was else None, "next_meeting": nxt[1] if nxt and nxt[1] != M.NOT_IDENTIFIED else None}
         doc = M.render(m, M.speakers(db, mid), M.items(db, mid), rows, head_, m.get("mom_by"), M.visuals(db, mid), M.gaps(db, mid))
         M.touch(db, mid, mom=doc)
+        if callable(getattr(self.core, "saves", None)):  # a copy as a file in the owner's .monday folder (2026-11-30: what Monday makes, where they
+            try:                                         # chose; the phone downloads it from there)
+                name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "", str(m.get("title") or mid)).strip()[:80] or str(mid)
+                (self.core.saves("meetings") / f"{name} ({mid}).md").write_text(doc, encoding="utf-8")
+            except OSError:
+                pass  # (the MOM itself is kept either way)
         n = notes.get(db, m["note_id"]) if m.get("note_id") else None
         if n and not n.get("deleted_at") and hashlib.sha1(str(n["body"]).encode("utf-8")).hexdigest() == m.get("note_hash"):
             body = doc.rstrip("\n") + "\n\n## Transcript\n\n" + M.transcript_md(rows) + "\n"
@@ -2103,6 +2323,14 @@ for line in sys.stdin:
             its = M.items(db, mid)
             assert sorted(i["kind"] for i in its) == ["action", "decision"] and not any("clown" in i["text"] for i in its), its
             assert (M.get(db, mid))["extracted_to"] >= 2 and M.get(db, mid)["notes_by"] == "test-model"
+            # Wispr Flow's words in place of this PC's reading of the microphone (2026-11-26, docs/adr/0043): placed by the meeting's clock, kept until this
+            # PC's reading has passed the stretch, then put in; Flow stopped: the write-up waits for nothing more of it
+            m.clock_at = (1000.0, 10.0)
+            assert m.flow_words("Budget से शुरू करते हैं", 990.0, 992.5, open_=True) == {"ok": True, "from": 0.0, "to": 2.5} and m.flow_open
+            assert m._apply_flow(mid, upto=3.0) == 0 and m.flow_pending, "this PC's reading hasn't passed the stretch yet: kept"
+            assert m._apply_flow(mid, upto=5.0) == 1 and not m.flow_pending and m.rows[0]["text"] == "Budget से शुरू करते हैं" and m.rows[0]["why"] == M.FLOW_WHY, m.rows[0]
+            assert m.flow_words(None, None, None, open_=False) == {"ok": True} and m.flow_closed.is_set() and not m.flow_open, "Flow stopped: nothing more to wait for"
+            assert m.status()["reader"] == "flow", "Wispr Flow reads a MOM unless the owner chose this PC (the owner, 2026-11-26)"
             r2 = await m.stop()
             assert r2["ok"] and r2["processing"] and not m.on, r2
             await asyncio.wait_for(m.finish_task, 20)
@@ -2202,7 +2430,26 @@ for line in sys.stdin:
     from . import notes as _notes
     m = M.get(db, mid)
     note = _notes.get(db, m["note_id"])
-    assert note["tags"] == ["minutes"] and "## Executive summary" in note["body"] and "## Transcript" in note["body"] and "Let's start with the budget." in note["body"], note["body"]
+    assert note["tags"] == ["minutes"] and "## Executive summary" in note["body"] and "## Transcript" in note["body"] and "Budget से शुरू करते हैं" in note["body"], \
+        note["body"]  # (the first line as Wispr Flow read it: the Flow case above put its words in place of this PC's)
     db.c.close()
     shutil.rmtree(tmp, ignore_errors=True)
-    print("minutes self-check: OK (turns, nothing lost or doubled, the driver with a stand-in engine: live lines, an order heard, notes, document, no model, crash, an engine that dies)")
+    # Google heard no words in Gujarati or Hindi: Whisper's reading stands only from GUESS_SURE (2026-11-29: dropping every one lost 1-3 real lines a meeting)
+    import io as _io
+    import types as _t
+    _eng, _dropped, _detected, _keep_out = Engine.__new__(Engine), [], [], OUT
+    _eng.np, _eng.voices, _eng.lines, _eng.language, _eng.multilingual = None, None, 0, None, True
+    _eng.audio, _eng.hear = _t.SimpleNamespace(loud=lambda raw, np: raw), _t.SimpleNamespace(tidy=lambda s: s)
+    _eng.discard = lambda seq, path, why: _dropped.append(why)
+    _eng._detect = lambda *a: _detected.append(1) or "hi"
+    for _google, _conf, _kept in ((("", "hi", 0.0, 0.9), 0.72, True), (("", "hi", 0.0, 0.9), 0.4, False), (None, 0.3, True), (("बजट वही", "hi", 0.9, 0.9), 0.1, True)):
+        OUT, _dropped[:], _detected[:] = _io.StringIO(), [], []
+        _eng._cloud = lambda audio, t0, source, g=_google: g
+        _eng._reading = lambda audio, lang, source, c=_conf: ("सोमवार को डेमो", c, None, _t.SimpleNamespace(language=lang, language_probability=0.9))
+        _eng._read_part(_t.SimpleNamespace(last_lang="hi", last_text="", kind="mic"), b"", 0.0, 1.0, 1, "p")
+        _got = [json.loads(x) for x in OUT.getvalue().splitlines()]
+        assert (len(_got) == 1 and _got[0]["lang"] == "hi") == _kept and (not _dropped) == _kept, (_google, _conf, _got, _dropped)
+        assert bool(_detected) == (_google is None), ("the language Google's path just found isn't detected again", _google, _detected)
+    OUT = _keep_out
+    print("minutes self-check: OK (turns, nothing lost or doubled, the driver with a stand-in engine: live lines, an order heard, notes, document, no model, crash, an engine that dies;"
+          " Google hearing nothing in Hindi or Gujarati: a sure reading of this PC's stands)")

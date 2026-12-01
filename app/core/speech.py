@@ -11,7 +11,7 @@ were checked on PRICES_CHECKED; they can change:
 - custom (the default since 2026-10-13): the owner's own voice, cloned on this PC from their recording by core/clone_voice.py (F5-TTS in
   its own Python environment, E:\\monday\\voice\\env; MONDAY_VOICE_PYTHON overrides), reached over 127.0.0.1:VOICE_PORT. It is the one
   voice Monday speaks with; when it is missing or fails, the reply stays on screen with the reason, and no other voice speaks in its place.
-STT: Windows' own speech recognition (core/stt.py), in Monday's window.
+STT: Monday's own ear (core/stt.py, core/hear.py), on this PC; the words read by WhisperLiveKit, Whisper or Google's free recognizer.
 Google Cloud Speech-to-Text is listed with the reason it isn't built instead of pretending.
 Keys are read server-side (Monday/.env or the environment) and go nowhere but to their provider.
 Self-check: python -m core.speech

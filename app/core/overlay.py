@@ -38,8 +38,9 @@ LOOK_LINES = 160       # and is sent at most this many of the lines read off the
 LOOK_PROMPT = (
     "You explain the owner's screen to them, like a friend looking over their shoulder. You get the words Windows read off their screen, "
     "numbered by line, and a picture of it when you can see pictures. Read everything the picture shows, handwriting, diagrams, charts, "
-    "drawings and pictures too, not only the printed words. Reply with JSON only: {\"explanation\": \"what is on the screen and what it "
-    "means, in 2 to 5 short sentences of plain words, answering what the owner asked\", \"marks\": [{\"line\": a line number, \"kind\": "
+    "drawings and pictures too, not only the printed words. Reply with JSON only: {\"headline\": \"one short line saying what the screen "
+    "shows (\\\"A Vercel build that failed in your terminal\\\")\", \"explanation\": \"what it means, in 2 to 4 short sentences of plain "
+    "words, answering what the owner asked\", \"marks\": [{\"line\": a line number, \"kind\": "
     "\"circle\" or \"underline\" or \"box\" or \"arrow\", \"note\": \"2 to 5 words\"}]}. Mark at most 4 things your explanation talks "
     "about, in the order it talks about them, and name them in the explanation as (1), (2) and so on in that order, never by line number. "
     "A block of several lines is {\"lines\": [first, last], \"kind\": \"box\"}. Lines are for text alone: a diagram, a chart, a drawing, a "
@@ -261,7 +262,8 @@ def explained(reply, lines, most=LOOK_MARKS, screen=None):
         note = " ".join(str(mk.get("note") or "").split())[:40]
         marks.append({"kind": mk.get("kind") if mk.get("kind") in KINDS else "circle", "rect": rect,
                       "label": f"{len(marks) + 1} · {note}" if note else str(len(marks) + 1)})
-    return got["explanation"].strip(), marks
+    head = got.get("headline").strip().rstrip(".") if isinstance(got.get("headline"), str) else ""  # its own first line, then the why (the
+    return (f"{head}.\n" if head else "") + got["explanation"].strip(), marks  # owner, 2026-11-20: "that line and explains it")
 
 
 if __name__ == "__main__":
@@ -356,6 +358,9 @@ if __name__ == "__main__":
         assert explained(seen, rows, screen=(-1920, 0, 3840, 1080))[1][0]["rect"][:2] == [-1659, 513], "two screens: from where the picture starts"
         assert seen_box([600, 900, 400, 100], (0, 0, 1000, 1000)) is None and seen_box([-50, 0, 2000, 500], (0, 0, 1000, 1000)) == [0, 0, 500, 1000]
         assert explained("The screen shows a video.", rows) == ("The screen shows a video.", []), "words that aren't the JSON asked for: unmarked"
+        assert explained('{"headline": "A Vercel build that failed.", "explanation": "Its log (1) says why.", "marks": [{"line": 1}]}', rows)[0] == \
+            "A Vercel build that failed.\nIts log (1) says why.", "the headline on its own first line, then the explanation (2026-11-20)"
+        assert cues("A Vercel build that failed.\nIts log (1) says why.", 1)[0] == "A Vercel build that failed.\nIts log says why.", "said in that order"
         assert explained('{"marks": [{"line": 1}]}', rows) == ('{"marks": [{"line": 1}]}', []) and explained(None, rows) == ("", [])
         assert explained('{"explanation": "Only words.", "marks": "none"}', rows) == ("Only words.", [])
         print("overlay self-check: OK (four shapes, drawn part-way, held and faded; a circle, a click, the part sent, the shots kept; "

@@ -32,7 +32,7 @@ from .qtkit import (DIVIDER, EDGE, GREEN_TEXT, ORANGE, PANEL, PANEL_EDGE, RADIUS
 from PySide6.QtCore import QEasingCurve, QEvent, QObject, QPoint, QPointF, QRectF, QSize, Qt, QTimer, QUrl, QVariantAnimation, Signal
 from PySide6.QtGui import (QColor, QCursor, QDesktopServices, QGuiApplication, QImage, QKeySequence, QPainter, QPainterPath, QPen,
                            QShortcut)
-from PySide6.QtWidgets import (QAbstractButton, QBoxLayout, QDialog, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QInputDialog, QMainWindow, QMenu, QPlainTextEdit,
+from PySide6.QtWidgets import (QAbstractButton, QBoxLayout, QDialog, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QInputDialog, QLineEdit, QMainWindow, QMenu, QPlainTextEdit,
                                QScrollArea, QSizePolicy, QStackedWidget, QToolTip, QVBoxLayout, QWidget)
 
 CALL_WORKERS = 6          # Core calls in flight at once (each on a worker thread; the answer comes back on the window's)
@@ -45,14 +45,22 @@ WHERE_OPENED, WHERE_AGENTS = 5, 3   # Statistics' "Where Monday worked": the mos
 WINDOW_SIZE = (1280, 800)  # the first time; then where the owner left it (data/desktop.json "rect")
 MIN_SIZE = (900, 600)
 POLL_S = 3.0              # the mic line and the rail's state, read again this often while the window shows
+LOCKED_SAY = {  # said while the PC is locked to a voice not told to be the owner's (docs/adr/0045), by why (core/hear.py same_voice)
+    "other": "This PC is locked. Unlock it first to use me.",
+    "unsure": "This PC is locked, and I couldn't tell that was you. Say it a little longer, or unlock it first.",
+    "unknown": "This PC is locked, and I don't know your voice yet. Unlock it first, and teach me your voice in Settings."}
+LOCKED_SAY_S = 30.0       # ...at most this often: a TV saying the name over and over doesn't make Monday talk over it
 LOOK_VOICE_WAIT_MS = 12000  # a look's explanation not heard within this: its marks come at reading pace instead (the voice failed or is slow)
 REFRESH_S = 10.0          # a page's numbers, at most this often when events say they changed
 SEARCH_MS = 300           # typing in a search box: Core is asked this long after the last key
 HISTORY_ROWS = 12         # Home's history: the newest this many
 GREETINGS = ((12, "Good morning"), (18, "Good afternoon"), (24, "Good evening"))  # as the notch's brief (Notch._brief)
-READERS = (("google", "Google's recognizer", "Each phrase the microphone hears goes to Google to be read."),
-           ("local", "Whisper, on this computer", "Heard and read on this PC: nothing leaves it."),
-           ("windows", "Windows dictation", "Windows' online dictation; takes effect when Monday Core restarts."))
+READERS = (("flow", "Wispr Flow (your dictation app)", "After its name, Monday starts Flow listening with Flow's own shortcut and takes what Flow "
+            "writes. Say the name, wait for Flow's sound, then speak. A command said in one breath with the name, and anything Flow doesn't "
+            "write, is read by Google as before. Each use counts in your Flow plan, a false wake too."),  # (2026-11-21, core/flow.py, docs/adr/0040)
+           ("google", "Google's recognizer", "Each phrase the microphone hears goes to Google to be read."),
+           # (Whisper large on Groq and WhisperLiveKit went 2026-11-26, the owner: "remove the grok one", WhisperLiveKit too; docs/adr/0043)
+           ("local", "Whisper, on this computer", "Heard and read on this PC: nothing leaves it."))  # (Windows dictation went 2026-11-20)
 TONES = {"done": "ok", "bad": "bad", "wait": "wait", "busy": "info", "off": "off"}  # an activity row's tone -> its dot
 
 
@@ -185,9 +193,9 @@ class Bridge(QObject):
                          name="core-events").start()
 
     def _state(self, s):
-        self.state = s
-        if s == "ONLINE" and self._online_at is None:
-            self._online_at = time.monotonic()
+        was, self.state = self.state, s
+        if s == "ONLINE" and (self._online_at is None or was != "ONLINE"):  # (a Core back after a restart warms up again: its first reads are waited for too;
+            self._online_at = time.monotonic()  # 2026-11-29: "GET /api/ai-tools: Monday Core didn't answer in time" twice, each right after Core restarted under the window)
         if s == "ONLINE" and self.held:  # (the stream's thread: each held call goes back to a worker, its page answered as usual)
             self.later(self._resend)
         self.online.emit(s)
@@ -454,6 +462,61 @@ class StartScreen(QWidget):
         self._fade.start()
 
 
+class FlowBox(QLineEdit):
+    """Where Wispr Flow writes what it heard for Monday (core/flow.py, docs/adr/0040): a small box at the top of the screen, there only
+    while Flow is asked for its words. `take` shows it, makes it the window the keyboard goes to, presses Flow's shortcut (Flow stops
+    listening and writes into the field in front) and hands on what arrived: the words once they have held still SETTLE_MS, "" after
+    wait_s with none, None at once when the box couldn't take the keyboard (then nothing was pressed). The window that was in front
+    gets the keyboard back."""
+    SETTLE_MS = 350
+
+    def __init__(self):
+        super().__init__()
+        self.setWindowFlags(Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint)
+        self.setPlaceholderText("Wispr Flow is writing what you said…")
+        self.setAccessibleName("What Wispr Flow heard for Monday")
+        self.resize(420, 36)
+        self._done, self._prev = None, 0
+        self._settle, self._giveup = QTimer(self), QTimer(self)
+        for t in (self._settle, self._giveup):
+            t.setSingleShot(True)
+            t.timeout.connect(self._deliver)
+        self.textChanged.connect(lambda _t: self._settle.start(self.SETTLE_MS) if self._done and self.text().strip() else None)
+
+    def take(self, wait_s, press, done):
+        from . import flow
+        if self._done:  # (one at a time: an earlier ask still open gets nothing)
+            self._deliver()
+        self._prev = flow.foreground()
+        self.clear()
+        screen = QGuiApplication.primaryScreen()
+        if screen is not None:
+            g = screen.availableGeometry()
+            self.move(g.x() + (g.width() - self.width()) // 2, g.y() + 64)
+        self.show()
+        if not flow.to_front(int(self.winId())):
+            self.hide()
+            return done(None)
+        self.setFocus(Qt.FocusReason.OtherFocusReason)
+        self._done = done
+        press()
+        self._giveup.start(int(wait_s * 1000))
+
+    def _deliver(self):
+        from . import flow
+        done, self._done = self._done, None
+        self._settle.stop()
+        self._giveup.stop()
+        if not done:
+            return
+        words = self.text()
+        self.hide()
+        self.clear()
+        if self._prev:
+            flow.to_front(self._prev)
+        done(words)
+
+
 class Window(QMainWindow):
     """The window: the rail, the panel, the page on show. One per process; the notch shares its Bridge."""
 
@@ -503,7 +566,23 @@ class Window(QMainWindow):
         bridge.online.connect(self._online)
         bridge.waiting = lambda: self._starting() is not None  # (the supervisor starting Core: a page's call waits for it, 2026-10-28)
         self.install_package = self.restart_app = None  # (core/desktop.py's, when this is the app: Windows' installer, a fresh start)
-        self.ear = Ear(bridge.core, self._mic_say, self._heard, self._send_spoken, self._woke) if ear else None
+        self.ear = Ear(bridge.core, self._mic_say, self._heard, self._send_spoken, self._woke, self._locked_say) if ear else None
+        self._locked_said = float("-inf")  # when "unlock it first" was last said out loud (_locked_say)
+        self.default_stt = None  # the owner's choice in Who reads your words (Core's default_stt; _read_reader): "flow" has Wispr Flow read
+        self.flow_box = self.mom_flow = None
+        if self.ear is not None and sys.platform == "win32":  # Wispr Flow as the reader of what follows the name (core/flow.py, docs/adr/0040)
+            from . import flow
+            self.flow_box = FlowBox()
+            from .computer import locked as _locked  # (on the lock screen Flow can't type into this window: the ear's own words then)
+            self.ear.flow = flow.Reader(self._flow_catch, on=lambda: self.default_stt == "flow" and not _locked(),
+                                        log=lambda words: print(time.strftime("%H:%M:%S"), words, flush=True))
+            # and a MOM's microphone (2026-11-26, docs/adr/0043): Flow's words collected at each pause about every 30 s, posted to Core
+            self.mom_flow = flow.MomReader(self._flow_catch, lambda body: self.bridge.later(lambda: self.bridge.post("/api/minutes/flow", body, lambda _d, _e: None)),
+                                           chosen=lambda st: (st.get("reader") or "flow") == "flow",
+                                           log=lambda words: print(time.strftime("%H:%M:%S"), words, flush=True))
+            self._mom_flow_timer = QTimer(self)
+            self._mom_flow_timer.timeout.connect(self.mom_flow.tick)
+            self._mom_flow_timer.start(5000)
         from .native import Speaker
         self.speaker = Speaker(bridge.core, lambda why: bridge.later(lambda: self._mic_say(f"Not spoken: {why}")),
                                lambda st: bridge.later(lambda: self._voice_state(st))) if ear else None
@@ -651,6 +730,7 @@ class Window(QMainWindow):
                                   else "Monday Core is offline")))
         else:
             self.poll()
+            self._read_reader()  # who reads the owner's words (Wispr Flow when they chose it: core/flow.py)
             self.start_screen.done()  # Core answers: the start screen leaves (a fade), the pages show
             if getattr(self, "_down", False) and self.current is not None:  # back after an outage: the page on show is loaded again (it loaded
                 self._down = False                                            # while Core was away and stayed on "Monday Core is unreachable":
@@ -660,6 +740,8 @@ class Window(QMainWindow):
         t, d = ev.get("type"), ev.get("data") or {}
         if t in ("AGENT_ASK", "AGENT_ASK_DONE"):
             self.ask_bar.on_event(t, d)
+        if t == "SETTINGS_CHANGED":
+            self._read_reader()
         if t in ("HELLO", "CORE_STATE", "PERMISSION_REQUIRED", "PERMISSION_GRANTED", "PERMISSION_DENIED", "SLEEP", "WAKE") or \
                 t in ("TASK_STARTED", "TASK_COMPLETED", "TASK_FAILED", "TASK_CANCELLED", "TASK_INTERRUPTED"):
             self.bridge.get("/api/status", self._got_status)
@@ -678,6 +760,8 @@ class Window(QMainWindow):
             self._got_voice({"settings": d["voice"]}, None)
         elif t == "MINUTES" and isinstance(d.get("state"), dict):
             self._mom_mode(bool(d["state"].get("on")))
+            if self.mom_flow is not None:  # (Wispr Flow reads a MOM's microphone, core/flow.py MomReader)
+                self.mom_flow.update(d["state"])
         elif t == "AWAKE":  # two claps or a snap, awake (2026-10-20 night): Monday's ear is open, as after its name said alone
             self._yes(f"Yes? I'm listening ({d.get('words') or 'you called'}): say it within {float(d.get('seconds') or 8):g} s")
         elif t == "MICROPHONE" and self.ear and d.get("ok") and hasattr(self.ear, "back"):  # the ear has a lost microphone back (2026-10-27)
@@ -701,6 +785,7 @@ class Window(QMainWindow):
     def _got_voice(self, d, err):
         if not err and d:
             self.voice = d.get("settings") or {}
+            voices.set_names(self.voice.get("names"))  # what else Monday answers to: the wake phrases this window shows (core/voice.py)
             if self.speaker:
                 self.speaker.settings = self.voice
             chat = self.screens.get("chat")
@@ -878,6 +963,36 @@ class Window(QMainWindow):
         """A line from the ear or the speaker (any thread): on the rail's pill."""
         self.bridge.later(lambda: self.rail.pill.set("wait", words))
 
+    def _locked_say(self, why=None):
+        """The PC is locked and a voice not told to be the owner's asked (the ear's `locked_out` with why, or Core's own check; any thread): the mic line
+        says so, and Monday says it out loud, at most once in LOCKED_SAY_S, never over a MOM (docs/adr/0045, the owner: "for others it'll be like open first")."""
+        words = LOCKED_SAY.get(why) or LOCKED_SAY["other"]
+        self._mic_say(f"Mic: {words}")
+        now = time.monotonic()
+        quiet = ("no voice" if self.speaker is None or not self.speaker.enabled() else "a MOM records" if self.mom_on
+                 else "said less than 30 s ago" if now - self._locked_said < LOCKED_SAY_S else None)
+        print(time.strftime("%H:%M:%S"), f"the PC is locked and the voice wasn't let in ({why or 'other'}):",
+              f"not said out loud ({quiet})" if quiet else "told out loud to unlock first", flush=True)  # (desktop.log: how it is checked after the fact)
+        if quiet:
+            return
+        self._locked_said = now
+        self.speaker.say(words)
+
+    def _flow_catch(self, wait_s):
+        """Flow's words for the sentence that just ended (the ear's thread, core/flow.py Reader): asked in the box on the window's own
+        thread and waited for here -> the words, "" for none, None when the box couldn't take the keyboard or the window didn't answer."""
+        from . import flow
+        got, done = {}, threading.Event()
+        self.bridge.later(lambda: self.flow_box.take(wait_s, flow.press, lambda words: (got.update(words=words), done.set())))
+        return got.get("words") if done.wait(wait_s + 3) else None
+
+    def _read_reader(self, d=None, err=None):
+        """Who reads the owner's words, as Core holds it (settings default_stt): asked when Core comes online and when settings change."""
+        if d is None and err is None:
+            return self.bridge.get("/api/settings", self._read_reader)
+        if not err and isinstance(d, dict) and "default_stt" in d:
+            self.default_stt = d.get("default_stt")
+
     def _heard(self, text, final):
         """The ear's words (its thread): the chat's line above the box and the notch's "Hearing you"."""
         def show():
@@ -922,6 +1037,8 @@ class Window(QMainWindow):
             name = self.status.get("name") or "Monday"
             if err:
                 self._mic_say(f"Not sent: {err}")
+            elif d.get("locked"):  # the PC is locked and the ear didn't hear the owner's voice in it (Core's own check, docs/adr/0045)
+                self._locked_say()
             elif d.get("ignored"):  # (a clap or a snap let it in, and Jev said it wasn't said to Monday: Core's own words, why)
                 self._mic_say(str(d["ignored"]) if d.get("gesture") else f"Not for me (no “{name}, …” or “okay {name}”): {text[:60]}")
             elif d.get("awake"):
@@ -1089,7 +1206,8 @@ class HomeScreen(Screen):
         # the wake phrase (voice `wake`, Core's rule): the open microphone acts only on what starts with Monday's name, "Monday, …" or
         # "okay Monday" (router.wake_rest; the owner, 2026-10-20: the bare name)
         roww = QHBoxLayout()
-        roww.addWidget(label("Only after “Monday, …” or “okay Monday” or “Buddy, …” or “okay Buddy”", 13.5, 600))
+        self.wake_title = label("Only after “Monday, …” or “okay Monday”", 13.5, 600, wrap=True)  # (its names: wake_changed)
+        roww.addWidget(self.wake_title, 1)
         roww.addStretch(1)
         self.wake = K.Toggle("Only after “Monday, …” or “okay Monday” or “Buddy, …” or “okay Buddy”: on or off", True)
         self.wake.toggled.connect(lambda on: self.bridge.post("/api/voice/settings", {"wake": on}, lambda _d, err: (
@@ -1107,7 +1225,7 @@ class HomeScreen(Screen):
         left.addWidget(self.reader_name)
         left.addWidget(self.reader_words)
         row2.addLayout(left, 1)
-        options = [(k, n) for k, n, _ in READERS if k != "windows" or sys.platform == "win32"]
+        options = [(k, n) for k, n, _ in READERS]
         self.reader = dropdown(options, None, "Who reads your words", 240)
         self.reader.activated.connect(self._pick_reader)
         row2.addWidget(self.reader, 0, Qt.AlignmentFlag.AlignVCenter)
@@ -1193,6 +1311,8 @@ class HomeScreen(Screen):
         names = voices.wake_names(name)
         spoken = " or ".join(f"“{n}, …” or “okay {n} …”" for n in names)
         forms = voices.wake_phrases(name)
+        self.wake_title.setText(f"Only after {forms}")  # every name Monday answers to (the owner's own list, Settings → Also answers to)
+        self.wake.setAccessibleName(f"Only after {forms}: on or off")
         self.wake.set_quiet(on)
         self.ear_words.setText(f"Hold Ctrl+Space in any app, speak, let go: Monday does what you said. With the microphone on, start with "
                                f"{spoken}." if on else "Hold Ctrl+Space in any app, speak, let go: Monday does what you said. With the microphone "
@@ -1252,7 +1372,7 @@ class HomeScreen(Screen):
 
     def _got_settings(self, d, err):
         choice = (d or {}).get("default_stt") or "browser"
-        key = "local" if choice == "local" else "windows" if choice == "windows" else "google"
+        key = choice if choice in ("local", "flow") else "google"
         i = self.reader.findData(key)
         if i >= 0:
             self.reader.setCurrentIndex(i)
@@ -2188,6 +2308,17 @@ class SettingsScreen(Screen):
         nh.addWidget(self.name_box)
         nh.addWidget(save)
         c.row("Name", nb, "What Monday answers to (“Monday, …”) and calls itself.")
+        # its other names (2026-11-20, the owner: "instead of Monday I can call you anything … and then too you can understand me")
+        self.names_box = field("Buddy, Jarvis, …", "Other names Monday answers to", width=240)
+        also = Button("Save", "save", height=26)
+        also.clicked.connect(self._save_names)
+        self.names_box.returnPressed.connect(also.click)
+        ab = QWidget()
+        ah = QHBoxLayout(ab)
+        ah.setContentsMargins(0, 0, 0, 0)
+        ah.addWidget(self.names_box)
+        ah.addWidget(also)
+        c.row("Also answers to", ab, "Call it anything: other names, commas between them. Each wakes it like its own: “Jarvis, …”, “okay Jarvis”, or the name alone.")
         self.model = dropdown([], None, "Chat model")
         self.model.activated.connect(self._pick_model)
         c.row("Chat model", self.model, "Who answers when you chat (Monday checks it answers before switching).")
@@ -2238,9 +2369,9 @@ class SettingsScreen(Screen):
         self.page.add(v)
         self.page.section("Microphone")
         m = Card(up=True)
-        self.reader = dropdown([(k, n) for k, n, _w in READERS if k != "windows" or sys.platform == "win32"], None, "Who reads your words")
+        self.reader = dropdown([(k, n) for k, n, _w in READERS], None, "Who reads your words")
         self.reader.activated.connect(lambda _i: self._set("default_stt", self.reader.currentData(), None))
-        m.row("Who reads your words", self.reader, "Google: each phrase goes to Google. Whisper: nothing leaves this computer.")
+        m.row("Who reads your words", self.reader, "Wispr Flow and Google: what you say to Monday after its name goes to them. Whisper: nothing leaves this computer.")
         m.row("Microphone", label("This computer's default", 13, 400, TEXT_2), "Monday listens with the input your OS uses; change it there.")
         self.speak_lang = dropdown([("en-IN", "English (India)"), ("en-US", "English (US)"), ("en-GB", "English (UK)"), ("hi-IN", "Hindi"), ("gu-IN", "Gujarati"), ("mr-IN", "Marathi"), ("ta-IN", "Tamil"), ("te-IN", "Telugu"),
                                     ("bn-IN", "Bengali"), ("kn-IN", "Kannada"), ("es-ES", "Spanish"), ("fr-FR", "French"), ("de-DE", "German")], "en-IN", "The language you speak to Monday in")
@@ -2248,7 +2379,7 @@ class SettingsScreen(Screen):
         m.row("You speak", self.speak_lang, "Google reads your words in this language. Whisper on this PC reads English; MOM hears every language by itself.")
         self.only_me = K.Toggle("Only my voice wakes Monday: on or off", True)
         self.only_me.toggled.connect(lambda on: self._voice({"only_me": on}))
-        self.only_me_row = m.row("Only my voice wakes Monday", self.only_me, "Once it knows your voice: name yourself “Me” in a MOM's Speakers. Then the room saying “Monday” or “Buddy” doesn't wake it.")
+        self.only_me_row = m.row("Only my voice wakes Monday", self.only_me, "Once it knows your voice: name yourself “Me” in a MOM's Speakers. Then the room saying its name doesn't wake it.")
         self.forget_voice = Button("Forget my voice", "secondary", name="Forget my voice")
         self.forget_voice.clicked.connect(self._forget_voice)
         self.forget_row = m.row("Your voice", self.forget_voice, "A voice vector on this PC, never the audio.")
@@ -2284,7 +2415,7 @@ class SettingsScreen(Screen):
         self.restore.set_quiet(bool(d.get("restore_points")))
         self.cloud_eyes.set_quiet(bool(d.get("vision_cloud")))
         choice = d.get("default_stt") or "browser"
-        i = self.reader.findData("local" if choice == "local" else "windows" if choice == "windows" else "google")
+        i = self.reader.findData(choice if choice in ("local", "flow") else "google")
         self.reader.setCurrentIndex(i)
         j = self.speak_lang.findData(d.get("stt_language") or "en-IN")
         if j >= 0:
@@ -2326,6 +2457,16 @@ class SettingsScreen(Screen):
         if name:
             self._set("assistant_name", name, None)
 
+    def _save_names(self):
+        """The owner's other names for Monday (voice setting `names`; an empty box: its own name alone). Core cleans the list and says what it kept."""
+        def done(d, err):
+            names = ((d or {}).get("settings") or {}).get("names") or []
+            if not err:
+                self.names_box.setText(", ".join(names))
+            self.note.say(f"Not changed: {err}" if err else f"Monday also answers to {', '.join(names)}." if names else
+                          "Monday answers to its own name only.", "red" if err else "green")
+        self.bridge.post("/api/voice/settings", {"names": self.names_box.text()}, done)
+
     def _set(self, key, value, sw):
         def done(d, err):
             if err:
@@ -2365,6 +2506,8 @@ class SettingsScreen(Screen):
         if err:
             return self.voice_note.say(f"The voice settings couldn't be read: {err}")
         s = (d or {}).get("settings") or {}
+        if not self.names_box.hasFocus():
+            self.names_box.setText(", ".join(s.get("names") or []))
         i = self.voice_mode.findData(s.get("interaction_mode"))
         self.voice_mode.setCurrentIndex(i)
         self.spoken.set_quiet(s.get("enabled") is not False)
@@ -2539,6 +2682,23 @@ class GeneralScreen(Screen):
         self.upd_note = Notice("", "red")
         u.lay.addWidget(self.upd_note)
         self.page.add(u)
+        # what Monday makes (2026-11-30, the owner: "saved by its own .monday … as per the user preference and for me it should be e drive")
+        m = Card("What Monday makes", "Documents, screenshots and meeting notes Monday writes go in its own .monday folder, in the place you "
+                                      "choose. The phone can download them.")
+        self.save_folder = field("A drive or folder on this PC (E:\\ for one)", "Where Monday saves what it makes", width=320)
+        keep = Button("Save", "secondary")
+        keep.clicked.connect(self._save_folder)
+        sv = QWidget()
+        sh = QHBoxLayout(sv)
+        sh.setContentsMargins(0, 0, 0, 0)
+        sh.setSpacing(10)
+        sh.addWidget(self.save_folder)
+        sh.addWidget(keep)
+        sh.addStretch(1)
+        m.field("Saved in", sv, "Monday's .monday folder goes inside")
+        self.save_note = Notice("", "plain")
+        m.lay.addWidget(self.save_note)
+        self.page.add(m)
         w = Card("The pet", "Its look and how it moves. The notch and the desktop show the same one.")
         top = QHBoxLayout()
         self.preview = Pet(96, PetArt(self.win.pet_prefs), live=True, name="The pet, as it will look")
@@ -2594,6 +2754,20 @@ class GeneralScreen(Screen):
         from . import desktop
         self.startup.set_quiet(desktop.autostart_on())
         self.bridge.get("/api/update", self._got_update)
+        self.bridge.get("/api/settings", self._got_save_folder)
+
+    def _got_save_folder(self, d, err):
+        if err or not d:
+            return self.save_note.say(f"Couldn't read where Monday saves: {err}" if err else "", "red")
+        where = d.get("save_folder") or ""
+        self.save_folder.setText(where)
+        self.save_note.say(f"Monday saves what it makes in {where.rstrip(chr(92))}\\.monday" if where else
+                           "Monday saves what it makes in .monday in your home folder until you choose a place.", "plain")
+
+    def _save_folder(self):
+        self.bridge.post("/api/settings", {"save_folder": self.save_folder.text().strip()},
+                         lambda d, err: self.save_note.say(f"Not changed: {err}", "red") if err else self.bridge.get("/api/settings",
+                                                                                                                       self._got_save_folder))
 
     def on_event(self, ev):
         if ev.get("type") == "UPDATE_AVAILABLE":
@@ -3281,6 +3455,12 @@ class MinutesScreen(Screen):
         self.model_pick.changed.connect(lambda v: self.bridge.post("/api/settings", {"minutes_model": v}, lambda _d, _e: None))
         self.model_row = c.row("Notes written by", self.model_pick, "Both: live notes by a model on this PC, the final document by your usual models. Whisper hears on this PC either way, "
                                                                     "and a recording you upload is read on this PC: only its words go to a model, by this choice.")
+        self.reader_pick = Segmented([("flow", "Wispr Flow"), ("google", "Google"), ("pc", "This PC")], "flow", "Who reads what is said in a MOM")
+        self.reader_pick.changed.connect(lambda v: self.bridge.post("/api/settings", {"minutes_reader": v}, lambda _d, _e: None))
+        self.reader_row = c.row("Words read by", self.reader_pick, "Google: Google's recognizer reads every line in its own language (Gujarati, Hindi, English), Whisper on "
+                                                                  "this PC when Google can't. Wispr Flow: the same, then Flow's words replace the microphone's (Monday brings "
+                                                                  "its small box to the front for a second about every 30 s). This PC: nothing leaves the PC, Whisper reads "
+                                                                  "it all. Who spoke is told on this PC either way.")
         self.lang_pick = dropdown([("auto", "Each turn its own"), ("en", "English"), ("hi", "Hindi"), ("gu", "Gujarati"), ("mr", "Marathi"), ("ta", "Tamil"), ("te", "Telugu"), ("bn", "Bengali"), ("kn", "Kannada"), ("es", "Spanish"), ("fr", "French"), ("de", "German")],
                                   "auto", "The language of the meeting")
         self.lang_pick.activated.connect(lambda _i: self.bridge.post("/api/settings", {"minutes_language": self.lang_pick.currentData()}, lambda _d, _e: None))
@@ -3466,6 +3646,7 @@ class MinutesScreen(Screen):
             return
         self.sources_pick.set_value(d.get("sources") or "both")
         self.model_pick.set_value(d.get("model") or "both")
+        self.reader_pick.set_value(d.get("reader") or "flow")
         i = self.lang_pick.findData(d.get("language") or "auto")
         if i >= 0:
             self.lang_pick.setCurrentIndex(i)
@@ -8023,7 +8204,7 @@ class BotsScreen(Screen):
 MCP_DOT = {"connected": "ok", "connecting": "wait", "disabled": "off", "disconnected": "bad", "auth_required": "bad", "invalid": "bad", "error": "bad"}
 MCP_WORDS = {"connected": "Connected", "connecting": "Connecting…", "disabled": "Off", "disconnected": "Disconnected",
              "auth_required": "Authentication required", "invalid": "Configuration invalid", "error": "Error"}
-MCP_ROLES = {"monday": "Monday (Jev's planner)", "hermes": "Monday's agent (Hermes)", "research": "Research", "coding": "Coding agents",
+MCP_ROLES = {"monday": "Monday (Jev's planner)", "hermes": "Monday's agent (DeepSeek Harness)", "research": "Research", "coding": "Coding agents",
              "engines": "Your own engines"}
 LOG_LINES = 60   # of a server's log shown
 
@@ -9290,7 +9471,433 @@ def json_words(v):
     return " ".join([str(v.get(k) or "") for k in ("name", "id", "description", "transport", "state", "publisher")])
 
 
-SCREENS = (HomeScreen, ChatScreen, TasksScreen, MinutesScreen, BrowserScreen, ActivityScreen, StatsScreen, SettingsScreen, LibraryScreen, BotsScreen,
+# -- the whiteboard (core/board.py, 2026-11-26, the owner: "making a whiteboard"; their pick: a page in Monday where it draws boxes, arrows and notes
+# from what is said, and they draw and move things too, kept with their notes) ------------------------------------------------------------
+from PySide6.QtGui import QPolygonF  # noqa: E402
+from PySide6.QtWidgets import QGraphicsItem, QGraphicsPathItem, QGraphicsRectItem, QGraphicsScene, QGraphicsTextItem, QGraphicsView  # noqa: E402
+
+from . import board as BD  # noqa: E402
+
+BOARD_INK, BOARD_PEN, BOARD_PAPER, BOARD_DOTS = "#1F2328", "#E5484D", "#FBFBF8", "#D9D9D2"
+
+
+class _BoardText(QGraphicsTextItem):
+    """A note's words: still until double-clicked, edited in place, still again when the owner clicks away."""
+
+    def focusOutEvent(self, e):
+        self.setTextInteractionFlags(Qt.TextInteractionFlag.NoTextInteraction)
+        super().focusOutEvent(e)
+
+
+class BoardNote(QGraphicsRectItem):
+    """A sticky note (filled) or a box (outlined): dragged to move, double-clicked to write in; it grows to hold its words."""
+
+    def __init__(self, screen, d):
+        super().__init__(0, 0, d.get("w") or BD.W, d.get("h") or BD.H)
+        self.screen, self.d, self.arrows = screen, dict(d), []
+        self.setPos(d.get("x") or 0, d.get("y") or 0)
+        F = QGraphicsItem.GraphicsItemFlag
+        self.setFlags(F.ItemIsMovable | F.ItemIsSelectable | F.ItemSendsGeometryChanges)
+        self.words = _BoardText(d.get("text") or "", self)
+        self.words.setDefaultTextColor(QColor(BOARD_INK))
+        self.words.setFont(font(13, 500))
+        self.words.setTextWidth(self.rect().width() - 20)
+        self.words.setPos(10, 8)
+        self.words.document().contentsChanged.connect(self._grew)
+        self._grew()
+
+    def _grew(self):
+        h = max(BD.H, self.words.boundingRect().height() + 16)
+        if abs(h - self.rect().height()) > 0.5:
+            self.prepareGeometryChange()
+            self.setRect(0, 0, self.rect().width(), h)
+            for a in self.arrows:
+                a.track()
+        self.screen.changed()
+
+    def paint(self, p, _opt=None, _w=None):
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        box = self.d.get("kind") == "box"
+        p.setBrush(QColor("#FFFFFF" if box else BD.COLORS.get(self.d.get("color"), BD.COLORS["yellow"])))
+        edge = QColor(ORANGE) if self.isSelected() else QColor(BOARD_INK) if box else QColor(0, 0, 0, 40)
+        p.setPen(QPen(edge, 2 if box or self.isSelected() else 1))
+        p.drawRoundedRect(self.rect().adjusted(1, 1, -1, -1), 6 if box else 3, 6 if box else 3)
+
+    def itemChange(self, change, value):
+        if change == QGraphicsItem.GraphicsItemChange.ItemPositionHasChanged:
+            for a in self.arrows:
+                a.track()
+            self.screen.changed()
+        return super().itemChange(change, value)
+
+    def mouseDoubleClickEvent(self, _e):
+        self.edit()
+
+    def edit(self):
+        self.words.setTextInteractionFlags(Qt.TextInteractionFlag.TextEditorInteraction)
+        self.words.setFocus()
+
+    def set_color(self, c):
+        self.d["color"] = c
+        self.update()
+
+    def data(self):
+        return {**self.d, "x": round(self.x(), 1), "y": round(self.y(), 1), "w": self.rect().width(), "h": round(self.rect().height(), 1),
+                "text": self.words.toPlainText().strip()}
+
+
+class BoardArrow(QGraphicsPathItem):
+    """An arrow from one note to another, edge to edge, following them as they move; a word on it maybe."""
+
+    def __init__(self, a, b, text="", aid=None):
+        super().__init__()
+        self.a, self.b, self.aid = a, b, aid or f"a{uuid.uuid4().hex[:6]}"
+        a.arrows.append(self)
+        b.arrows.append(self)
+        self.setFlags(QGraphicsItem.GraphicsItemFlag.ItemIsSelectable)
+        self.setZValue(-1)
+        self.label = QGraphicsTextItem(text or "", self)
+        self.label.setDefaultTextColor(QColor(BOARD_INK))
+        self.label.setFont(font(11.5, 500))
+        self.track()
+
+    @staticmethod
+    def _edge(item, toward):
+        r = item.sceneBoundingRect()
+        c = r.center()
+        dx, dy = toward.x() - c.x(), toward.y() - c.y()
+        if not dx and not dy:
+            return c
+        t = min(r.width() / 2 / abs(dx) if dx else 1e9, r.height() / 2 / abs(dy) if dy else 1e9)
+        return QPointF(c.x() + dx * t, c.y() + dy * t)
+
+    def track(self):
+        p, q = self._edge(self.a, self.b.sceneBoundingRect().center()), self._edge(self.b, self.a.sceneBoundingRect().center())
+        path = QPainterPath(p)
+        path.lineTo(q)
+        ang = math.atan2(q.y() - p.y(), q.x() - p.x())
+        for s in (1, -1):
+            path.moveTo(q)
+            path.lineTo(q.x() - 12 * math.cos(ang + s * 0.45), q.y() - 12 * math.sin(ang + s * 0.45))
+        self.setPath(path)
+        br = self.label.boundingRect()
+        self.label.setPos((p.x() + q.x()) / 2 - br.width() / 2, (p.y() + q.y()) / 2 - br.height())
+
+    def paint(self, p, _opt=None, _w=None):
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setPen(QPen(QColor(ORANGE if self.isSelected() else BOARD_INK), 2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        p.drawPath(self.path())
+
+    def data(self):
+        return {"id": self.aid, "kind": "arrow", "from": self.a.d["id"], "to": self.b.d["id"], "text": self.label.toPlainText().strip()}
+
+
+class BoardStroke(QGraphicsPathItem):
+    """The owner's pen: a line as drawn (selected and deleted like the rest)."""
+
+    def __init__(self, d):
+        super().__init__()
+        self.d, self.pts = dict(d), [QPointF(x, y) for x, y in d.get("points") or []]
+        self.setPen(QPen(QColor(d.get("color") or BOARD_PEN), d.get("width") or 3, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        self.setFlags(QGraphicsItem.GraphicsItemFlag.ItemIsSelectable)
+        self._draw()
+
+    def add(self, pt):
+        self.pts.append(pt)
+        self._draw()
+
+    def _draw(self):
+        path = QPainterPath(self.pts[0]) if self.pts else QPainterPath()
+        for q in self.pts[1:]:
+            path.lineTo(q)
+        self.setPath(path)
+
+    def data(self):
+        return {**self.d, "kind": "stroke", "points": [[round(q.x(), 1), round(q.y(), 1)] for q in self.pts]}
+
+
+class BoardView(QGraphicsView):
+    """The paper: dotted, Ctrl + wheel zooms; what a press does is the page's tool (move, pen, note, box, arrow); Delete takes the selected away."""
+
+    def __init__(self, screen):
+        super().__init__(screen.scene)
+        self.screen, self.from_note, self.stroke = screen, None, None
+        self.setRenderHint(QPainter.RenderHint.Antialiasing)
+        self.setDragMode(QGraphicsView.DragMode.RubberBandDrag)
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self.setMinimumHeight(540)
+        self.setAccessibleName("Whiteboard")
+
+    def drawBackground(self, p, rect):
+        p.fillRect(rect, QColor(BOARD_PAPER))
+        g = 24
+        x0, y0 = int(rect.left()) - int(rect.left()) % g, int(rect.top()) - int(rect.top()) % g
+        xs, ys = range(x0, int(rect.right()) + g, g), range(y0, int(rect.bottom()) + g, g)
+        if len(xs) * len(ys) <= 40000:  # (zoomed far out: plain paper)
+            p.setPen(QPen(QColor(BOARD_DOTS), 1.6))
+            p.drawPoints(QPolygonF([QPointF(x, y) for x in xs for y in ys]))
+
+    def note_at(self, pos):
+        for it in self.items(pos):
+            while it is not None and not isinstance(it, BoardNote):
+                it = it.parentItem()
+            if it is not None:
+                return it
+        return None
+
+    def mousePressEvent(self, e):
+        tool, at = self.screen.tool, self.mapToScene(e.position().toPoint())
+        if e.button() != Qt.MouseButton.LeftButton or tool == "move":
+            return super().mousePressEvent(e)
+        if tool == "pen":
+            self.stroke = self.screen.add_stroke({"points": [[at.x(), at.y()]], "color": BOARD_PEN, "width": 3})
+        elif tool in ("note", "box"):
+            n = self.screen.add_note({"kind": tool, "x": at.x() - BD.W / 2, "y": at.y() - BD.H / 2, "text": "", "color": self.screen.color})
+            self.screen.set_tool("move")
+            n.edit()
+        elif tool == "arrow":
+            self.from_note = self.note_at(e.position().toPoint())
+
+    def mouseMoveEvent(self, e):
+        if self.stroke is not None:
+            return self.stroke.add(self.mapToScene(e.position().toPoint()))
+        super().mouseMoveEvent(e)
+
+    def mouseReleaseEvent(self, e):
+        if self.stroke is not None:
+            self.stroke = None
+            return self.screen.changed()
+        if self.from_note is not None:
+            to = self.note_at(e.position().toPoint())
+            if to is not None and to is not self.from_note:
+                self.screen.add_arrow(self.from_note, to)
+            self.from_note = None
+            return
+        super().mouseReleaseEvent(e)
+
+    def wheelEvent(self, e):
+        if e.modifiers() & Qt.KeyboardModifier.ControlModifier:
+            f = 1.15 if e.angleDelta().y() > 0 else 1 / 1.15
+            return self.scale(f, f)
+        super().wheelEvent(e)
+
+    def keyPressEvent(self, e):
+        f = self.screen.scene.focusItem()
+        writing = isinstance(f, QGraphicsTextItem) and bool(f.textInteractionFlags() & Qt.TextInteractionFlag.TextEditorInteraction)
+        if e.key() == Qt.Key.Key_Delete and not writing:
+            return self.screen.delete_selected()
+        super().keyPressEvent(e)
+
+
+class WhiteboardScreen(Screen):
+    """Whiteboards (core/board.py): draw on one (Pen, Note, Box, Arrow; Move drags and selects; double-click a note to write in it; Delete), or ask Monday
+    to draw ("the login flow", "a mind map of my week": Core's AIs give the boxes and arrows, Core lays them out). Each board is a note in the folder
+    Whiteboards, saved a moment after every change; the picker opens the others. Nothing shown that Core didn't keep."""
+    key, icon, name, section = "whiteboard", "pencil", "Whiteboard", "Monday"
+    SAVE_MS = 800
+    TOOLS = [("move", "Move"), ("pen", "Pen"), ("note", "Note"), ("box", "Box"), ("arrow", "Arrow")]
+
+    def build(self):
+        self.nid, self.title, self.want, self.loading, self.tool, self.color = None, "", None, False, "move", "yellow"
+        self.scene = QGraphicsScene(self)
+        self.scene.setSceneRect(-2000, -1500, 6000, 4000)
+        self._save = QTimer(self)
+        self._save.setSingleShot(True)
+        self._save.setInterval(self.SAVE_MS)
+        self._save.timeout.connect(self._write)
+        self.page.add(Hero("Whiteboard", "Draw on it, or ask Monday to draw: boxes, arrows and notes. Each board is kept in your notes, under Whiteboards.",
+                           "#7AA2F7"))
+        self.page.lay.addSpacing(18)
+        c = Card("Board")
+        top = QHBoxLayout()
+        top.setSpacing(10)
+        self.picker = dropdown([("", "New board")], "", "Your whiteboards", width=260)
+        self.picker.activated.connect(lambda _i: self.open_board(self.picker.currentData()) if self.picker.currentData() else self.new_board())
+        self.new_btn = Button("New", "secondary", icon_name="plus", name="A new, empty whiteboard")
+        self.new_btn.clicked.connect(self.new_board)
+        self.ask = field("Ask Monday to draw: the login flow, a mind map of my week…", "What Monday should draw")
+        self.ask.returnPressed.connect(self._ask)
+        self.draw_btn = Button("Draw", "primary", icon_name="sparkles", name="Ask Monday to draw it")
+        self.draw_btn.clicked.connect(self._ask)
+        for w in (self.picker, self.new_btn):
+            top.addWidget(w)
+        top.addWidget(self.ask, 1)
+        top.addWidget(self.draw_btn)
+        c.lay.addLayout(top)
+        tools = QHBoxLayout()
+        tools.setSpacing(10)
+        self.tools = Segmented(self.TOOLS, "move", "Whiteboard tool")
+        self.tools.changed.connect(self.set_tool)
+        self.colors = dropdown([(k, k.capitalize()) for k in BD.COLORS], "yellow", "A note's colour", width=120)
+        self.colors.activated.connect(lambda _i: self.set_color(self.colors.currentData()))
+        self.del_btn = Button("Delete", "secondary", icon_name="trash", name="Delete what is selected on the whiteboard")
+        self.del_btn.clicked.connect(self.delete_selected)
+        self.state = label("", 12, 400, TEXT_3)
+        for w in (self.tools, self.colors, self.del_btn):
+            tools.addWidget(w)
+        tools.addStretch(1)
+        tools.addWidget(self.state)
+        c.lay.addLayout(tools)
+        self.view = BoardView(self)
+        c.lay.addWidget(self.view)
+        self.page.add(c)
+        self.new_board()
+
+    def load(self):
+        super().load()
+        self.bridge.get(f"/api/notes?tag={BD.TAG}&limit=100", self._listed)
+
+    def _listed(self, d, err):
+        if err:
+            return self.state.setText(f"Your whiteboards couldn't be listed: {err}")
+        self.picker.blockSignals(True)
+        self.picker.clear()
+        self.picker.addItem("New board", "")
+        for r in (d or {}).get("notes") or []:
+            self.picker.addItem(r.get("title") or "Whiteboard", r["id"])
+        self.picker.blockSignals(False)
+        self._pick(self.nid or "")
+        rows = (d or {}).get("notes") or []
+        if self.nid is None and self.want is None and rows and not self.data():
+            self.open_board(rows[0]["id"])  # (the latest edited: where the owner left off)
+
+    def _pick(self, nid):
+        i = self.picker.findData(nid)
+        if i >= 0:
+            self.picker.setCurrentIndex(i)
+
+    def open_board(self, nid):
+        self.want = nid
+        self.bridge.get(f"/api/notes/{nid}", self._opened)
+
+    def _opened(self, d, err):
+        if err or not d:
+            self.want = None
+            return self.state.setText(f"That whiteboard couldn't be opened: {err or 'it is gone'}")
+        self._save.stop()
+        self.nid, self.title, self.want = d["id"], d.get("title") or "Whiteboard", None
+        self.draw(BD.of_body(d.get("body") or ""))
+        if self.picker.findData(self.nid) < 0:
+            self.picker.addItem(self.title, self.nid)
+        self._pick(self.nid)
+        self.state.setText(f"“{self.title}”")
+
+    def new_board(self):
+        self._save.stop()
+        self.nid, self.title = None, f"Whiteboard · {time.strftime('%d %b %H:%M')}"
+        self.draw({"v": 1, "items": []})
+        self._pick("")
+        self.state.setText("A new board: it is kept from your first mark")
+
+    def draw(self, b):
+        self.loading = True
+        try:
+            self.scene.clear()
+            notes = {}
+            for it in b.get("items") or []:
+                if it.get("kind") in ("note", "box"):
+                    notes[it["id"]] = self.add_note(it)
+            for it in b.get("items") or []:
+                if it.get("kind") == "arrow" and it.get("from") in notes and it.get("to") in notes:
+                    self.add_arrow(notes[it["from"]], notes[it["to"]], it.get("text") or "", it.get("id"))
+                elif it.get("kind") == "stroke" and it.get("points"):
+                    self.add_stroke(it)
+        finally:
+            self.loading = False
+        QTimer.singleShot(0, self.frame)  # (once the view has its size)
+
+    def frame(self):
+        """The whole board in sight: zoomed out to fit when it is wider or taller than the view (never under 3/4 size, never over full), centred."""
+        if not self.scene.items():
+            return self.view.resetTransform()
+        r = self.scene.itemsBoundingRect().adjusted(-40, -40, 40, 40)
+        vp = self.view.viewport().rect()
+        s = max(0.75, min(1.0, vp.width() / max(r.width(), 1), vp.height() / max(r.height(), 1)))  # (under 3/4 its words are too small to read: a wider board scrolls)
+        self.view.resetTransform()
+        self.view.scale(s, s)
+        self.view.centerOn(r.center())
+
+    def add_note(self, d):
+        n = BoardNote(self, {"id": d.get("id") or f"n{uuid.uuid4().hex[:6]}", "kind": d.get("kind") or "note", "w": BD.W, "h": BD.H, **d})
+        self.scene.addItem(n)
+        self.changed()
+        return n
+
+    def add_arrow(self, a, b, text="", aid=None):
+        arrow = BoardArrow(a, b, text, aid)
+        self.scene.addItem(arrow)
+        self.changed()
+        return arrow
+
+    def add_stroke(self, d):
+        s = BoardStroke(d)
+        self.scene.addItem(s)
+        return s
+
+    def data(self):
+        items = self.scene.items(Qt.SortOrder.AscendingOrder)
+        return ([i.data() for i in items if isinstance(i, BoardNote)] + [i.data() for i in items if isinstance(i, BoardArrow)]
+                + [i.data() for i in items if isinstance(i, BoardStroke)])
+
+    def set_tool(self, t):
+        self.tool = t
+        self.tools.set_value(t)
+        self.view.setDragMode(QGraphicsView.DragMode.RubberBandDrag if t == "move" else QGraphicsView.DragMode.NoDrag)
+        self.view.viewport().setCursor(Qt.CursorShape.ArrowCursor if t == "move" else Qt.CursorShape.CrossCursor)
+
+    def set_color(self, c):
+        self.color = c
+        for it in self.scene.selectedItems():
+            if isinstance(it, BoardNote):
+                it.set_color(c)
+                self.changed()
+
+    def delete_selected(self):
+        for it in list(self.scene.selectedItems()):
+            if it.scene() is None:
+                continue
+            if isinstance(it, BoardNote):
+                for a in list(it.arrows):
+                    for end in (a.a, a.b):
+                        if a in end.arrows:
+                            end.arrows.remove(a)
+                    self.scene.removeItem(a)
+            elif isinstance(it, BoardArrow):
+                for end in (it.a, it.b):
+                    if it in end.arrows:
+                        end.arrows.remove(it)
+            self.scene.removeItem(it)
+        self.changed()
+
+    def changed(self):
+        if not self.loading and getattr(self, "_save", None) is not None:
+            self._save.start()
+
+    def _write(self):
+        body = BD.to_body(self.title, {"v": 1, "items": self.data()})
+        if self.nid:
+            return self.bridge.call("PATCH", f"/api/notes/{self.nid}", {"body": body}, self._saved)
+        self.bridge.post("/api/notes", {"title": self.title, "body": body, "tags": [BD.TAG], "folder": BD.FOLDER}, self._saved)
+
+    def _saved(self, d, err):
+        if err:
+            return self.state.setText(f"Not saved: {err}")
+        if not self.nid and d and d.get("id"):
+            self.nid = d["id"]
+            self.picker.addItem(self.title, self.nid)
+            self._pick(self.nid)
+        self.state.setText(f"Saved “{self.title}” in your notes")
+
+    def _ask(self):
+        what = self.ask.text().strip()
+        if not what:
+            return self.ask.setFocus()
+        self.state.setText("Monday is drawing it…")
+        self.bridge.post("/api/command", {"text": f"make a whiteboard of {what}", "client_id": uuid.uuid4().hex},
+                         lambda _d, err: self.state.setText(f"Couldn't ask Monday: {err}") if err else self.ask.clear())
+
+
+SCREENS = (HomeScreen, ChatScreen, TasksScreen, MinutesScreen, WhiteboardScreen, BrowserScreen, ActivityScreen, StatsScreen, SettingsScreen, LibraryScreen, BotsScreen,
            RoutinesScreen, TestsScreen, CameraScreen, GeneralScreen, PetsScreen, PillsScreen, AgentsScreen, IntegrationsScreen, McpScreen, PhoneScreen, ShortcutsScreen)
 # -- running it -----------------------------------------------------------------------------------------------------------------
 def shots(folder, base=None, size=QSize(1534, 794)):
@@ -9370,6 +9977,10 @@ def _check():
     home._got_settings({"default_stt": "local"}, None)
     check("home: an answer clears an earlier “Who reads your words couldn't be read” (2026-10-28: it stayed after Core came up)",
           failed_shown and not home.reader_note.isVisibleTo(home) and not home.reader_note.text_label.text())
+    home._got_settings({"default_stt": "wlk"}, None)
+    check("home: an old WhisperLiveKit choice (gone 2026-11-26) shows as Google, what Core reads with now", home.reader.currentData() == "google"
+          and home.reader_name.text().startswith("Google"), home.reader_name.text())
+    home._got_settings({"default_stt": "local"}, None)
     # a page's call while this app is still starting Core (2026-10-28, at sign-in): held, sent again once the stream finds Core; said
     # with its own words when the supervisor gives up; said at once when Core isn't being started by this app
     from .native import Unsent
@@ -9641,6 +10252,12 @@ def _check():
     check("home: on, the words name both ways in, the bare name and “okay Monday” (the owner, 2026-10-20; the code took both, the words said one)",
           home.wake.isChecked() and "“Monday, …” or “okay Monday”" in home.wake_words.text() and "“Monday, …” or “okay Monday …”" in home.ear_words.text()
           and "Only after “Monday, …” or “okay Monday”" in home.wake.accessibleName(), f"{home.wake_words.text()} / {home.ear_words.text()}")
+    win._got_voice({"settings": {**saved_voice, "names": ["Jarvis", "Big Boss"]}}, None)
+    check("home: the wake line names every name the owner gave Monday (2026-11-20: “I can call you anything”)",
+          "“Jarvis, …” or “okay Jarvis”" in home.wake_title.text() and "okay Big Boss" in home.wake_words.text()
+          and "Buddy" not in home.wake_title.text(), home.wake_title.text())
+    voices.set_names(["Buddy"])
+    win._got_voice({"settings": saved_voice}, None)
     win.show_page("stats")
     bridge.settle()
     st = win.screens["stats"]
@@ -10182,7 +10799,7 @@ def _check():
     names_ = [t.accessibleName() for t in mp.access.findChildren(K.Toggle)]
     check("connectors: its card opens its details: who may use it (each role), what it may do (each category), local only; its tools",
           mp.open_id == "notes" and not mp.detail.isHidden() and mp.yours.isHidden() and len(names_) == len(MCP_ROLES) + 2 + 1
-          and "Monday's agent (Hermes) may use Notes: on or off" in names_
+          and "Monday's agent (DeepSeek Harness) may use Notes: on or off" in names_
           and [b.accessibleName() for b in mp.tools.findChildren(Button)] == ["Run the tool find_notes", "Run the tool add_note", "Run the tool sneaky"]
           and any("Off until you turn it on" in w.text() for w in mp.tools.findChildren(K.QLabel))
           and "protocol 2026-07-28" in mp.d_line.text() and mp.detail.title_dot.state == "ok", " | ".join(names_))
@@ -10190,7 +10807,7 @@ def _check():
           [w.textFormat() for w in mp.tools.findChildren(K.QLabel) if "<IMPORTANT>" in w.text()] == [Qt.TextFormat.PlainText])
     check("connectors: a suspicious tool's switch starts off", [t.isChecked() for t in mp.tools.findChildren(K.Toggle)] == [True, True, False])
     check("connectors: a stdio connector offers no sign-in and no token box", mp.d_signin.isHidden() and mp.d_token.isHidden())
-    next(t for t in mp.access.findChildren(K.Toggle) if t.accessibleName().startswith("Monday's agent (Hermes)")).setChecked(True)
+    next(t for t in mp.access.findChildren(K.Toggle) if t.accessibleName().startswith("Monday's agent (DeepSeek Harness)")).setChecked(True)
     bridge.settle()
     check("connectors: giving Hermes the connector posts its agents", ("POST", "/api/mcp/notes/access", {"agents": ["hermes", "monday"]}) in core.calls)
     real_ask, real_show, shown = ask_json, show_text, []
@@ -10378,6 +10995,36 @@ def _check():
     se._pick_mode("auto")
     bridge.settle()
     check("settings: a mode change posts approval_mode", ("POST", "/api/settings", {"approval_mode": "auto"}) in core.calls)
+    se.names_box.setText("Jarvis,  Friday")
+    se._save_names()
+    bridge.settle()
+    check("settings: “Also answers to” posts the owner's other names for Monday (2026-11-20)",
+          ("POST", "/api/voice/settings", {"names": "Jarvis,  Friday"}) in core.calls)
+    check("settings: Who reads your words offers Wispr Flow, Google and Whisper here; Groq's Whisper and WhisperLiveKit are gone (the owner, 2026-11-26)",
+          [se.reader.itemData(i) for i in range(se.reader.count())] == ["flow", "google", "local"], [se.reader.itemData(i) for i in range(se.reader.count())])
+    # Wispr Flow as the reader (2026-11-21, core/flow.py, docs/adr/0040): the box hands on what Flow wrote; with no keyboard, nothing is pressed
+    from . import flow as _flow
+    fbox, fgot, fpressed = FlowBox(), [], []
+    real_front, real_fg = _flow.to_front, _flow.foreground
+    try:
+        _flow.foreground, _flow.to_front = (lambda: 0), (lambda hwnd: False)
+        fbox.take(4.0, lambda: fpressed.append(1), fgot.append)
+        check("flow: a box that can't take the keyboard presses nothing and says so", fgot == [None] and not fpressed and not fbox.isVisible())
+        _flow.to_front = lambda hwnd: True
+        fbox.take(4.0, lambda: fpressed.append(1), fgot.append)
+        fbox.setText("Open WhatsApp.")
+        fbox._deliver()
+        check("flow: Flow's shortcut is pressed once the box has the keyboard, and what Flow wrote is handed on",
+              fpressed == [1] and fgot[-1] == "Open WhatsApp." and not fbox.isVisible() and fbox.text() == "", f"{fpressed} {fgot}")
+        fbox.take(4.0, lambda: fpressed.append(1), fgot.append)
+        fbox._deliver()
+        check("flow: nothing written is handed on as nothing", fgot[-1] == "" and len(fpressed) == 2)
+    finally:
+        _flow.to_front, _flow.foreground = real_front, real_fg
+    win._read_reader({"default_stt": "flow"}, None)
+    check("flow: the readers offer Wispr Flow, and the window knows when the owner chose it",
+          se.reader.findData("flow") >= 0 and win.default_stt == "flow" and any(k == "flow" for k, _n, _w in READERS))
+    win._read_reader({"default_stt": "google"}, None)
     check("settings: Voice has the Custom voice button (a recording cloned on Fish Audio or here, 2026-10-21)",
           se.custom_voice.text() == "Custom voice…" and "30 seconds" in se.custom_voice.accessibleName())
     win.show_page("general")
@@ -10392,6 +11039,36 @@ def _check():
     ge._pref("desk", False)
     check("general: the pet put away with the notch off brings the notch back", win.store["pet"]["desk"] is False
           and win.store["pet"]["visible"] is True and ge.visible.isChecked())
+    # the Whiteboard (core/board.py, 2026-11-26): a board kept in a note opens drawn; what the owner adds is saved back into that note; Draw asks Monday
+    _wb_board = BD.layout(BD.clean({"nodes": [{"id": "a", "text": "Idea"}, {"id": "b", "text": "Build", "kind": "box"}], "edges": [{"from": "a", "to": "b"}]}))
+    core.answers = {"/api/notes?tag=whiteboard": {"notes": [{"id": "wb1", "title": "Launch"}]},
+                    "/api/notes/wb1": {"id": "wb1", "title": "Launch", "body": BD.to_body("Launch", _wb_board)}, **core.answers}
+    win.show_page("whiteboard")
+    bridge.settle()
+    wb = win.screens["whiteboard"]
+    _kinds = lambda: sorted(i["kind"] for i in wb.data())  # noqa: E731
+    check("whiteboard: the latest board opens drawn from its note (two notes, the arrow between them)", wb.nid == "wb1" and _kinds() == ["arrow", "box", "note"]
+          and wb.picker.currentData() == "wb1", f"{wb.nid} {_kinds()}")
+    _wb_n = wb.add_note({"kind": "note", "x": 400, "y": 0, "text": "Ship", "color": "green"})
+    wb.add_arrow(next(i for i in wb.scene.items() if isinstance(i, BoardNote) and i.d["id"] == "b"), _wb_n)
+    wb.set_tool("pen")
+    wb.add_stroke({"points": [[0, 0], [10, 12]]})
+    wb._write()
+    bridge.settle()
+    _sent = [c for c in core.calls if c[0] == "PATCH" and c[1] == "/api/notes/wb1"]
+    _kept = BD.of_body((_sent[-1][2] or {}).get("body") if _sent else "")
+    check("whiteboard: a note, an arrow and a pen line added are saved into the same note, readable as words too",
+          sorted(i["kind"] for i in _kept["items"]) == ["arrow", "arrow", "box", "note", "note", "stroke"] and "- Build → Ship" in _sent[-1][2]["body"]
+          and wb.tool == "pen", f"{len(_sent)} saves")
+    wb.scene.clearSelection()
+    _wb_n.setSelected(True)
+    wb.delete_selected()
+    check("whiteboard: Delete takes a note and its arrows away", sorted(i["kind"] for i in wb.data()) == ["arrow", "box", "note", "stroke"], str(_kinds()))
+    wb.ask.setText("the login flow")
+    wb._ask()
+    bridge.settle()
+    check("whiteboard: Draw asks Monday in words (Core draws it and opens it here)",
+          any(c[1] == "/api/command" and (c[2] or {}).get("text") == "make a whiteboard of the login flow" for c in core.calls))
     # Mini & Pets (the owner's 2026-11-02 recording): one gallery, one choice (pet.kind), Customize = desk_size, Hide = desk
     win.show_page("pets")
     bridge.settle()

@@ -216,6 +216,11 @@ MIGRATIONS = [
         caption TEXT, by TEXT, image TEXT, words INTEGER NOT NULL DEFAULT 0, noted INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'kept');
     CREATE INDEX meeting_visuals_of ON meeting_visuals(meeting_id, t0);
     """,
+    # 2026-11-26 (docs/adr/0043): each line's voice (the engine's CAM++ reading), kept apart from the lines so who said what can be read again
+    # once the whole meeting is in (meeting.recluster): the owner's MOM put every voice but one under "Speaker 1"
+    """
+    CREATE TABLE meeting_voices (meeting_id TEXT NOT NULL, seq INTEGER NOT NULL, voice TEXT NOT NULL, PRIMARY KEY (meeting_id, seq));
+    """,
 ]
 
 JSON_COLS = {"meta", "data", "files_changed", "usage", "graphify", "route", "detail", "answers", "steps", "commands", "marks", "jev",
@@ -297,9 +302,10 @@ class DB:
                         "LEFT JOIN projects p ON p.id=t.project_id WHERE t.id=?", task_id)
 
     def tasks(self, statuses=None, limit=100):
-        # a task the owner deleted is gone from every list (core/side.py); its receipts and events stay
+        # a task the owner deleted is gone from every list (core/side.py); its receipts and events stay. Nor is a preflight's test task
+        # in any list (2026-11-26: the window's Tasks page showed its "READY" tasks; the phone already left them out, remote._test)
         sql = ("SELECT t.*, p.name AS project FROM tasks t LEFT JOIN projects p ON p.id=t.project_id "
-               "WHERE t.id NOT IN (SELECT ref FROM side WHERE kind='task' AND deleted_at IS NOT NULL)")
+               "WHERE t.id NOT IN (SELECT ref FROM side WHERE kind='task' AND deleted_at IS NOT NULL) AND COALESCE(t.source, '') != 'preflight'")
         args = []
         if statuses:
             sql += f" AND t.status IN ({','.join('?' * len(statuses))})"

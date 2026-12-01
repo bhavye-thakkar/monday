@@ -22,6 +22,7 @@ HOME = Path.home()
 LOCAL = Path(os.environ.get("LOCALAPPDATA", HOME / "AppData" / "Local"))
 ROAMING = Path(os.environ.get("APPDATA", HOME / "AppData" / "Roaming"))
 ROOT = Path(__file__).resolve().parent.parent
+SCREEN_ENGINE = "deepseek_harness"  # the engine that is Monday's agent for screen tasks (workers.ScreenAgent; Hermes before 2026-11-23)
 OLLAMA = os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434").rstrip("/")
 if not OLLAMA.startswith("http"):
     OLLAMA = "http://" + OLLAMA
@@ -161,6 +162,31 @@ def start_ollama():
                     raise
 
 
+FREELLMAPI_DIR = Path(os.environ.get("FREELLMAPI_DIR") or r"E:\freellmapi")  # the owner's FreeLLMAPI router (2026-11-21)
+FREELLMAPI_LOG = LOCAL / "FreeLLMAPI" / "monday_serve.log"
+
+
+def start_freellmapi():
+    """The owner's FreeLLMAPI router as its own start-freellmapi.cmd runs it (node server\\dist\\index.js in its folder), hidden and detached
+    like `ollama serve` (log: FREELLMAPI_LOG) -> its pid, or None when it isn't built here or there's no Node to run it."""
+    import subprocess
+    entry = FREELLMAPI_DIR / "server" / "dist" / "index.js"
+    node = next((str(n) for n in (Path(r"E:\node.exe"),) if n.exists()), None) or shutil.which("node")
+    if not entry.exists() or not node:
+        return None
+    FREELLMAPI_LOG.parent.mkdir(parents=True, exist_ok=True)
+    win = sys.platform == "win32"
+    flags = subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP if win else 0
+    with open(FREELLMAPI_LOG, "ab") as log:
+        for extra in (subprocess.CREATE_BREAKAWAY_FROM_JOB, 0) if win else (0,):  # (outlives Monday, as the router's own window did)
+            try:
+                return subprocess.Popen([node, str(entry)], stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, cwd=str(FREELLMAPI_DIR),
+                                        creationflags=flags | extra, start_new_session=not win).pid
+            except OSError:
+                if not extra:
+                    raise
+
+
 _tls = None
 
 
@@ -207,43 +233,6 @@ def codex_exe():
     if bins:
         return str(max(bins, key=lambda p: p.stat().st_mtime))
     return _unshim(shutil.which("codex"))
-
-
-def hermes_exe():
-    return _unshim(shutil.which("hermes"))
-
-
-def hermes_acp_exe():
-    """Hermes' ACP server entry point sits next to hermes.exe in its venv."""
-    exe = hermes_exe()
-    if exe:
-        acp = Path(exe).with_name("hermes-acp.exe" if exe.lower().endswith(".exe") else "hermes-acp")
-        if acp.exists():
-            return str(acp)
-    return None
-
-
-def hermes_monday(acp):
-    """Windows: Hermes' ACP server as Monday.exe, so Task Manager shows it under Monday (2026-10-21; its launcher hermes-acp.exe, then the
-    venv's python.exe, each started the next program, and a different name is a row of its own): the venv's own interpreter (the Python
-    its pyvenv.cfg calls home) copied into the venv's Scripts as Monday.exe, running hermes-acp's entry point. -> argv, or None."""
-    if sys.platform != "win32" or not acp:
-        return None
-    from .desktop import APP_EXE, monday_copy
-    try:
-        venv = Path(acp).parent.parent
-        cfg = {k.strip().lower(): v.strip() for k, v in (line.split("=", 1) for line in (venv / "pyvenv.cfg").read_text(encoding="utf-8")
-                                                         .splitlines() if "=" in line)}
-        home = Path(cfg["home"])
-        entry = next(line.split("=", 1)[1].strip() for f in (venv / "Lib" / "site-packages").glob("*.dist-info/entry_points.txt")
-                     for line in f.read_text(encoding="utf-8").splitlines() if line.split("=", 1)[0].strip() == Path(acp).stem)
-        mod, func = entry.split(":")
-        dlls = [home / f for f in (f"python{cfg.get('version_info', '').replace('.', '')[:3]}.dll", "python3.dll", "vcruntime140.dll",
-                                   "vcruntime140_1.dll")]
-        exe = monday_copy(home / "python.exe", venv / "Scripts" / APP_EXE, dlls)
-        return [str(exe), "-c", f"import sys; from {mod} import {func}; sys.exit({func}())"] if exe else None
-    except (OSError, KeyError, StopIteration, ValueError):
-        return None
 
 
 def graphify_python():
@@ -359,8 +348,9 @@ class Health:
     """Cached health checks. Cheap ones refresh often; ones that spawn processes refresh rarely. meta(key) says when each check last ran,
     when it last succeeded and the last answer's error category."""
 
-    def __init__(self):
+    def __init__(self, data=None):
         self._cache, self._meta = {}, {}
+        self.data = Path(data) if data else ROOT / "data"  # Core's data folder (a test Core has its own): where its engines.json is
 
     async def _cached(self, key, ttl, fn):
         hit = self._cache.get(key)
@@ -472,17 +462,18 @@ class Health:
         return await self._cached("codex", 300, check)
 
     async def hermes(self):
+        """Monday's agent for screen tasks (the component keeps the role's key, "hermes"; Hermes itself was removed 2026-11-23): DeepSeek
+        Harness's command (its entry in data/engines.json, SCREEN_ENGINE) and the screen driver it works through, both on this PC. Its
+        model is chosen per task (workers.AcpEngine.pick_model: the owner's, else Kilo's free one while Ollama's cloud refuses)."""
         async def check():
-            exe = hermes_exe()
-            if not exe:
-                return {"status": "not_installed"}
-            cfg = hermes_model_config()
-            provider_ok = True
-            if cfg.get("provider") == "ollama":
-                provider_ok = (await self.ollama())["status"] == "online"
-            return {"status": "online" if provider_ok else "offline", "exe": exe,
-                    "model": cfg.get("default"), "provider": cfg.get("provider"),
-                    "detail": None if provider_ok else f"Model provider {cfg.get('provider')} is unreachable."}
+            from . import engines  # (here, not at the top: engines -> agents -> probes)
+            e = engines.load(self.data, builtin=False)[0].get(SCREEN_ENGINE) or {}
+            if not e.get("argv"):
+                return {"status": "not_installed", "detail": "DeepSeek Harness isn't set up here (data/engines.json), so Monday's agent can't run."}
+            if not cua_driver():
+                return {"status": "offline", "exe": e["argv"][0], "engine": e["name"],
+                        "detail": "screen control (cua-driver) isn't set up, so Monday's agent can't use the screen."}
+            return {"status": "online", "exe": e["argv"][0], "engine": e["name"], "model": None, "provider": None, "detail": None}
         return await self._cached("hermes", 10, check)
 
     async def graphify(self):
@@ -491,18 +482,36 @@ class Health:
             return {"status": "ready" if py else "not_installed", "python": py}
         return await self._cached("graphify", 300, check)
 
+    async def freellmapi(self):
+        """The owner's FreeLLMAPI router on this PC (2026-11-21): ready only when it answers /models to the unified key in Monday\\.env."""
+        async def check():
+            from . import providers
+            key = providers.key_for("freellmapi")
+            if not key:
+                return {"status": "not_configured", "detail": "No FreeLLMAPI key: add FREELLMAPI_API_KEY=<its dashboard's unified key> to Monday\\.env."}
+            try:
+                async with httpx.AsyncClient(timeout=3, verify=tls()) as c:
+                    r = await c.get(f"{providers.PROVIDERS['freellmapi']['base']}/models", headers=providers._headers("freellmapi", key))
+            except httpx.HTTPError:
+                return {"status": "offline", "detail": "FreeLLMAPI's router isn't answering: start E:\\freellmapi\\start-freellmapi.cmd."}
+            if r.status_code != 200:
+                return {"status": "error", "detail": f"FreeLLMAPI answered HTTP {r.status_code}: check the unified key in Monday\\.env."}
+            return {"status": "ready", "detail": f"{len(r.json().get('data') or [])} free models behind one address (model auto picks and fails over)."}
+        return await self._cached("freellmapi", 30, check)
+
     async def all(self):
-        ollama, claude, codex, hermes, graphify, internet = await asyncio.gather(
-            self.ollama(), self.claude(), self.codex(), self.hermes(), self.graphify(), self.internet())
+        ollama, claude, codex, hermes, graphify, internet, freellmapi = await asyncio.gather(
+            self.ollama(), self.claude(), self.codex(), self.hermes(), self.graphify(), self.internet(), self.freellmapi())
         return {  # "jev" is added by Monday from JevService.health()
             "hermes": hermes, "claude_code": claude, "codex": codex, "ollama": ollama, "graphify": graphify, "internet": internet,
-            "freellmapi": {"status": "not_configured", "detail": "No FreeLLMAPI endpoint configured."},
+            "freellmapi": freellmapi,
             "ai_providers": providers_status(),
             "calendar": {"status": "not_configured", "detail": "No calendar provider connected."},
             "computer_use": ({"status": "ready", "detail": f"Monday's agent can see and operate desktop apps (cua-driver at {cua_driver()}; "
                                                            "Monday blocks killing apps, the clipboard, recordings and installs)."}
                              if cua_driver() else {"status": "not_configured", "detail": "No MONDAY_CUA_DRIVER set: Monday's agent has no screen control."}),
-            "security": {"status": "not_configured", "detail": "Owner recognition is not implemented: only the open microphone's wake phrase checks the voice (Settings → Voice → Only my voice)."},
+            "security": {"status": "not_configured", "detail": "Owner recognition is not implemented: the open microphone's wake phrase checks the voice (Settings → Voice → Only my voice), "
+                                                              "and on a locked PC every spoken request does (docs/adr/0045); nothing else knows who is there."},
             "obsidian": obsidian_status(),
         }
 
@@ -548,27 +557,6 @@ def providers_status():
     off = [f"{P[p]['label']} ({P[p]['key']})" for p, ok in have.items() if not ok and "key" in P[p]]
     return {"status": "ready" if on else "not_configured", "configured": on,
             "detail": (f"Ready: {', '.join(on)}. " if on else "") + (f"Add a key to Monday\\.env for: {', '.join(off)}." if off else "")}
-
-
-def hermes_config():
-    """Hermes' own config.yaml (read-only)."""
-    try:
-        import yaml
-        return yaml.safe_load((LOCAL / "hermes" / "config.yaml").read_text(encoding="utf-8")) or {}
-    except Exception:
-        return {}
-
-
-def hermes_model_config():
-    return hermes_config().get("model") or {}
-
-
-def hermes_approval_timeout():
-    """Seconds Hermes waits for an approval before it blocks the action itself (approvals.timeout, default 300)."""
-    try:
-        return float((hermes_config().get("approvals") or {}).get("timeout", 300))
-    except (TypeError, ValueError):
-        return 300.0
 
 
 # -- Graphify ------------------------------------------------------------------

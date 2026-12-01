@@ -44,7 +44,9 @@ off, so the letter still types: Shortcuts says which and takes other keys.
   and use Ctrl+Space. The words are read by **Google's free recognizer**, the one Chrome's speech recognition used (the old pages'
   ear): each phrase you say goes to Google when you pause. Whisper on this PC shows your words while you speak, and reads a phrase
   itself when Google doesn't answer (the mic line then says so). To keep everything on this PC, choose Whisper alone (Monday Core's
-  `POST /api/settings {"default_stt": "local"}`; `"google"` brings Google back). The line at the top says what the ear has really
+  `POST /api/settings {"default_stt": "local"}`; `"google"` brings Google back; `"groq"` is Whisper large v3 on Groq with your own
+  free key in Settings → Integrations, the nearest Monday comes to Wispr Flow's reading: docs/adr/0039). What else Monday answers to is
+  yours to say: Settings → Also answers to ("Buddy, Jarvis"). The line at the top says what the ear has really
   done (capturing, speech detected, words heard), never just "listening". If Windows refuses the microphone, it says which switch is
   off.
 - **It talks back** in the voice Monday Core holds: in the silent modes only to answer a question you asked out loud, in assistant
@@ -76,7 +78,7 @@ Monday lives in the tray (the cyan ring near the clock), and starts when you log
 **On a Mac or a Linux PC** (2026-10-19): Python 3.14 with the packages Monday imports (the setup's list, `installer/build.py` PACKAGES,
 without its Windows ones: `pywin32` and `winrt-*`), plus `PySide6` and `pynput`; this folder; then `python3 -m core.desktop`. Global
 shortcuts there come from `pynput` (without it each one says "unavailable" and why; Wayland has none); circling the screen needs Screen
-Recording permission on macOS. Computer control, Windows' dictation and Windows' voices are Windows' only, and say so. Not yet run on a
+Recording permission on macOS. Computer control and Windows' voices are Windows' only, and say so. Not yet run on a
 real Mac or Linux desktop.
 
 - Monday starts what it needs in the background: if the **Ollama** server isn't running (its tray app doesn't always
@@ -92,7 +94,6 @@ in a browser, and anything from another device is refused.
 
 | What | Why | How |
 |---|---|---|
-| **Online speech recognition** (only for Windows' dictation) | Monday's own ear needs only the microphone (since 2026-10-15). If you choose Windows' dictation instead (settings `default_stt: windows`), Windows only allows it with this on | Settings › Privacy & security › Speech › *Online speech recognition*: On |
 | **Google** (optional) | Docs, Drive, Calendar, Tasks, Sheets (Gmail and Contacts if you turn them on) | Integrations shows the five steps: your own OAuth client from Google Cloud Console saved as `data/google/client_secret.json`, then **Connect Google** |
 | **Google Keep** (optional) | Notes ("save this as a note") go to keep.google.com in Monday's Chrome | On the Browser page: **Take control**, sign in to Google yourself, **Resume** |
 | **Ollama running** | Monday's chat, Hermes, explaining failed tests and "click the second result"-style screen tasks use its models. Chat uses Ollama's free cloud models (gpt-oss:120b and 20b, gemma4, nemotron-3), which need Ollama signed in to ollama.com. Hermes runs gemma4:31b through it since 2026-10-15 (it sees the screen and uses tools; its old Kilo key had stopped working) | Start the Ollama app, or run `ollama serve`; for the cloud models, `ollama signin` once |
@@ -182,7 +183,7 @@ Monday uses this PC directly, with its own code doing every click and keystroke:
 ## 2. Desktop only
 
 Monday is a desktop app: its window and its notch are the whole of it (Qt since 2026-10-19, so the same app runs on Windows, macOS and
-Linux; computer control, Windows' dictation and Windows' voices are Windows' only, and each says so elsewhere). The phone page and the
+Linux; computer control and Windows' voices are Windows' only, and each says so elsewhere). The phone page and the
 brain page went on 2026-10-13; the workspace and HUD pages, phone pairing and ngrok went on 2026-10-15 (the files are in the Recycle
 Bin). Monday answers this computer only, and only through its own window.
 
@@ -518,7 +519,7 @@ The MOM page keeps your meetings two ways (docs/adr/0032, 0036). Monday never jo
   the activity stream says why; no other voice speaks in its place.
   Say "use the Gemini voice", "switch to Google Cloud voices", "use browser voices" or "use my voice".
 - **If Monday stops hearing you** (the desktop app): the line under the box says which Windows switch is off, with a button to it:
-  the *microphone* privacy switch, or (only with Windows' dictation chosen) *Online speech recognition* (Settings › Privacy & security ›
+  the *microphone* privacy switch (Settings › Privacy & security ›
   Speech). The microphone switches are in (Settings › Privacy & security ›
   Microphone: "Microphone access" for the device and "Let desktop apps access your microphone"; on 2026-10-13 the device-wide one was
   off and Windows refused every app). Monday never flips these itself; it starts listening again by itself once they are on.
@@ -535,7 +536,7 @@ The MOM page keeps your meetings two ways (docs/adr/0032, 0036). Monday never jo
   the provider, or for browser voices by Windows or the voice's name. A voice whose gender isn't stated is never
   guessed.
 - **Listening:** Monday's own ear, Whisper (`base.en`) on this PC, in Monday's window (one session per sentence; nothing heard is
-  sent anywhere or kept). Windows' dictation is still there if you choose it (settings `default_stt: windows`). Google Cloud
+  sent anywhere or kept). Windows' own dictation, the ear before it, was removed 2026-11-20 (it heard nothing twice). Google Cloud
   Speech-to-Text isn't built.
 - **Short replies:** Monday speaks at most a couple of sentences and says "the rest is on screen". A finished task is
   said in one line ("Done. Claude Code finished: fix the login redirect. 4 files changed."), and the details stay on
@@ -655,7 +656,7 @@ The current database holds the test run from setup day (TASK-2026-0001 to 0008).
 ## 10. Not built yet
 
 These are shown as *not configured* on both screens; they are never faked:
-- **The FreeLLMAPI cloud pool.** Jev's "how hard is this" score picks between Ollama models instead.
+- **The FreeLLMAPI cloud pool as an automatic tier.** Jev's "how hard is this" score picks between Ollama models instead. (Say "use FreeLLMAPI" to chat through the router on this PC: it needs `FREELLMAPI_API_KEY` in `.env`.)
 - **Google without your OAuth client** (see One-time setup); moving or cancelling calendar events; organizing Drive files.
 - **A wake word engine.** "Okay Monday" is matched on the words the ear writes down (Whisper on this PC, or the reader you chose on
   Home), so the ear still transcribes what it hears; only what Monday acts on needs the phrase. From `go to sleep`, Monday wakes by two

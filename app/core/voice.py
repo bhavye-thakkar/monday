@@ -18,7 +18,7 @@ import sys
 # voice"), never as a fallback. voice_* is the voice chosen there; choices remembers the pick in each provider so switching back restores it.
 DEFAULT = {"tts_provider": "custom", "voice_provider": "custom", "voice_id": "owner", "voice_name": "Your voice", "language": None,
            "speed": 1.0, "pitch": 1.0, "enabled": True, "patience": "normal", "follow_up": True, "filming": False, "choices": {},
-           "interaction_mode": "pure_agent", "wake": True, "wake_sure": 0.80, "only_me": True}
+           "interaction_mode": "pure_agent", "wake": True, "wake_sure": 0.80, "only_me": True, "names": ["Buddy"]}
 # wake: the open microphone acts only on what starts with the assistant's name or "Buddy" (router.wake_rest); either name alone opens the
 # next sentence too (monday.WAKE_S). Push-to-talk and typing never need it.
 # wake_sure (2026-10-27): the bare name's sensitivity, 0-1. "Monday, …" alone (not "okay Monday") opens the ear with the sentence marked
@@ -26,11 +26,35 @@ DEFAULT = {"tts_provider": "custom", "voice_provider": "custom", "voice_id": "ow
 # this sure. Lower lets more of the room in; higher asks for a clearer "to me". POST /api/voice/settings sets it (Monday.set_voice).
 WAKE_SURE_MIN, WAKE_SURE_MAX = 0.0, 1.0
 # only_me (2026-11-07): once the owner has taught Monday their voice (setting my_voiceprint), the open microphone's wake phrase counts only in that voice (hear.Engine.same_voice).
+# names (2026-11-20, the owner: "instead of Monday I can call you anything … and then too you can understand me"): what else Monday
+# answers to, the owner's own list (Settings → Also answers to, POST /api/voice/settings; "Buddy" until they change it). Each is a wake name like
+# Monday's own: "Jarvis, …", "okay Jarvis", the name alone. Core, the ear and the window each hold the list in WAKE_ALIASES (set_names).
 WAKE_ALIASES = ("Buddy",)
+NAMES_MAX, NAME_CHARS = 8, 24
+
+
+def clean_names(value):
+    """The owner's other names for the assistant, as typed ("Buddy, Jarvis; Friday") or as a list -> at most NAMES_MAX of them, each
+    words of letters and digits (a name is said, so nothing else can be heard), no duplicates."""
+    out, seen = [], set()
+    for part in (re.split(r"[,;\n]+", value) if isinstance(value, str) else value or ()):
+        n = re.sub(r"\s+", " ", re.sub(r"[^\w '-]|_", " ", str(part))).strip(" '-")[:NAME_CHARS].strip()
+        if re.search(r"[^\W\d]", n) and n.casefold() not in seen and len(out) < NAMES_MAX:
+            out.append(n)
+            seen.add(n.casefold())
+    return out
+
+
+def set_names(value):
+    """This process answers to these other names from now on (None: as it was; a Core from before 2026-11-20 sends none)."""
+    global WAKE_ALIASES
+    if value is not None:
+        WAKE_ALIASES = tuple(clean_names(value))
+    return WAKE_ALIASES
 
 
 def wake_names(name="Monday"):
-    """The configured assistant name and its built-in spoken aliases, with duplicates removed."""
+    """The configured assistant name and the owner's other names for it (WAKE_ALIASES), with duplicates removed."""
     out, seen = [], set()
     for value in (name or "Monday", *WAKE_ALIASES):
         value = re.sub(r"\s+", " ", str(value)).strip()
@@ -263,6 +287,16 @@ if __name__ == "__main__":  # python -m core.voice
     assert adjust({}, "follow_up_off")["follow_up"] is False and adjust({"follow_up": False}, "follow_up_on")["follow_up"] is True
     assert DEFAULT["filming"] is False and adjust({}, "filming_on")["filming"] is True and adjust({"filming": True}, "filming_off")["filming"] is False
     assert DEFAULT["wake"] is True, "the open microphone waits for “okay Monday” unless the owner turns that off"
+    # the owner's other names (2026-11-20): typed or listed, cleaned, and what every wake phrase is made from in this process
+    assert DEFAULT["names"] == ["Buddy"] and wake_names("Monday") == ("Monday", "Buddy"), "Buddy until the owner says otherwise"
+    assert clean_names("Jarvis,  friday ; jarvis\nBig  Boss, 42, <b>x</b>!, O'Neil") == ["Jarvis", "friday", "Big Boss", "b x b", "O'Neil"], \
+        clean_names("Jarvis,  friday ; jarvis\nBig  Boss, 42, <b>x</b>!, O'Neil")
+    assert len(clean_names([f"name{i}" for i in range(20)])) == NAMES_MAX and clean_names(None) == [] and clean_names(["x" * 60])[0] == "x" * NAME_CHARS
+    assert set_names(None) == ("Buddy",), "a Core that sends no names changes nothing"
+    assert set_names("Jarvis, Monday, Big Boss") == ("Jarvis", "Monday", "Big Boss") and wake_names("Monday") == ("Monday", "Jarvis", "Big Boss")
+    assert re.fullmatch(wake_name_pattern("Monday"), "big   boss", re.I) and "“Jarvis, …” or “okay Jarvis”" in wake_phrases("Monday")
+    assert set_names("") == () and set_names([]) == () and wake_names("Monday") == ("Monday",), "no other names (the Settings box emptied, 2026-11-26: Buddy can be turned off): its own name alone"
+    set_names(["Buddy"])
     assert mode_now("assistant", False) == "voice" and mode_now("pure_agent", False) == mode_now("debug", False) == "silent" and mode_now("assistant", True) == "mom", "a MOM wins"
     assert WAKE_SURE_MIN <= DEFAULT["wake_sure"] <= WAKE_SURE_MAX and DEFAULT["wake_sure"] == 0.80, \
         "the bare name's sentence goes through when Jev is this sure it is said to Monday (jev.ADDRESSED_ROOM's 0.80 until 2026-10-27)"

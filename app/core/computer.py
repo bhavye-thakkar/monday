@@ -33,7 +33,8 @@ CURSOR_TIMEOUT_S = 5  # one move of Monday's cursor (Driver._cursor)
 LIST_APPS_TIMEOUT_S = 40
 START_APPS_TIMEOUT_S = 20
 APPS_TTL_S = 900                           # installed apps change rarely; list_apps takes ~5 s, so it is cached
-WINDOW_WAIT_S = 10                         # how long a launched app may take to show a window
+WINDOW_WAIT_S = 30                         # how long a launched app may take to show a window (the wait ends when it shows: 2026-11-30, the
+#                                            owner's "open vs code" from the phone failed at 10 s while VS Code restored their workspace)
 LABEL_WORDS = 4                            # a control's name at most this many words: a longer one is only looked for by its UI name
 VENDORS = {"google", "microsoft", "windows", "adobe", "mozilla", "apple", "jetbrains"}  # "google chrome": the app is its last word
 TYPO_MIN = 0.86                            # a name this close to an app's (or a well-known one's: "notpad") is that app
@@ -613,6 +614,55 @@ def locked():
 
 
 LOCKED = "Your PC is locked, so I can't see or use its apps right now. Unlock it and ask again."
+
+
+# Where typing writes (2026-11-29, the owner: "when I click on something … from which we can write … I'll have the physical keyboard in the phone"):
+# a tap from the phone that lands in a text box brings the phone's keyboard up. Windows' own caret first (classic edit boxes: no cost), then UI
+# Automation's focused element through pythonnet in pylib (.NET Framework's UIAutomationClient: ~0.4 s to load once, ~2 ms a question after;
+# cua-driver's element tree takes seconds). Nothing is clicked or typed.
+EDIT_CONTROLS = ("ControlType.Edit", "ControlType.Document")
+_UIA = []  # (AutomationElement, ValuePattern), once loaded
+
+
+def focus_editable():
+    """Does the keyboard focus sit where typing writes: an edit box, a document, a page's text field? -> True / False; None when Windows
+    can't say (no UI Automation, or the app didn't answer). Blocking: call it through asyncio.to_thread."""
+    if not WIN:
+        return None
+
+    class GUITHREADINFO(ctypes.Structure):
+        _fields_ = [("cbSize", wintypes.DWORD), ("flags", wintypes.DWORD), ("hwndActive", wintypes.HWND), ("hwndFocus", wintypes.HWND),
+                    ("hwndCapture", wintypes.HWND), ("hwndMenuOwner", wintypes.HWND), ("hwndMoveSize", wintypes.HWND),
+                    ("hwndCaret", wintypes.HWND), ("rcCaret", wintypes.RECT)]
+    gi = GUITHREADINFO(cbSize=ctypes.sizeof(GUITHREADINFO))
+    if user32.GetGUIThreadInfo(0, ctypes.byref(gi)) and (gi.hwndCaret or gi.flags & 1):  # (1: GUI_CARETBLINKING)
+        hw = gi.hwndFocus or gi.hwndCaret
+        cls = ctypes.create_unicode_buffer(32)
+        user32.GetClassNameW(hw, cls, 32)
+        if cls.value.lower().startswith(("edit", "richedit")) and user32.GetWindowLongW(hw, -16) & 0x0800:  # GWL_STYLE & ES_READONLY
+            return False  # (a licence text or a Properties field shows a caret too: nothing to type into; review 2026-11-30)
+        return True
+    try:
+        if not _UIA:
+            pylib = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "pylib")
+            if os.path.isdir(pylib) and pylib not in sys.path:
+                sys.path.append(pylib)
+            import clr
+            for asm in ("UIAutomationClient", "UIAutomationTypes"):  # (.NET Framework: the GAC's full names, as native.windows_speech)
+                clr.AddReference(f"{asm}, Version=4.0.0.0, Culture=neutral, PublicKeyToken=31bf3856ad364e35")
+            from System.Windows.Automation import AutomationElement, ValuePattern
+            _UIA[:] = [AutomationElement, ValuePattern]
+        el = _UIA[0].FocusedElement
+        if el is None:
+            return None
+        if el.Current.ControlType.ProgrammaticName not in EDIT_CONTROLS:
+            return False
+        try:
+            return not el.GetCurrentPattern(_UIA[1].Pattern).Current.IsReadOnly
+        except Exception:  # no ValuePattern: a document or a page's editable region, which its control type already said
+            return True
+    except Exception:
+        return None
 
 
 def activate(hwnd):
@@ -1701,9 +1751,10 @@ class Computer:
 
     async def screenshot(self):
         img = grab()
-        SHOTS.mkdir(parents=True, exist_ok=True)
+        shots = self.saves("screenshots") if getattr(self, "saves", None) else SHOTS  # (the owner's .monday folder: Monday.saves, 2026-11-30)
+        shots.mkdir(parents=True, exist_ok=True)
         name = f"screenshot-{time.strftime('%Y%m%d-%H%M%S')}.png"
-        path = SHOTS / name
+        path = shots / name
         img.save(path, optimize=False)
         ok = path.exists() and path.stat().st_size > 0
         note = " The PC is locked, so it shows the lock screen." if locked() else ""

@@ -764,15 +764,19 @@ class Ear:
     isn't run again when the sentence ends. A pause doesn't end a sentence here: the ear's endpointing (core/hear.py) does. Nothing heard
     is kept here."""
 
-    def __init__(self, core, say, heard, send, woke=None):
+    def __init__(self, core, say, heard, send, woke=None, locked_out=None):
         self.core, self.say, self.heard, self.send = core, say, heard, send
         self.woke = woke or (lambda carried: None)  # the ear heard "okay Monday" (core/hear.py): the window says "Yes?" at once
-        self.on, self.sid, self.page = False, None, f"native-{uuid.uuid4().hex[:12]}"
+        self.locked_out = locked_out or (lambda why=None: None)  # the PC is locked and the voice isn't told to be the owner's: the window says to unlock first (docs/adr/0045)
+        # one id for this app's window, not one per window: a relaunched window (an update, "Restart Monday") is the same listener to Core's
+        # one-ear rule, not a second one waiting out the first's heartbeat (2026-11-20; one window runs at a time, core/desktop.py)
+        self.on, self.sid, self.page = False, None, "native-window"
         self.lost, self.lost_at = False, 0.0  # a lasting error turned the mic off (not the owner): `back` turns it on again when it can
         self.thread = None
         self.words, self.still = "", 0.0  # the open sentence's words so far, and since when they have held still
         self.held, self.ptt_sid = False, None  # push-to-talk: the key is down; its sentence's session
         self.gen, self.resume = 0, False       # which open-mic loop is the live one; reopen the mic after push-to-talk
+        self.flow = None  # Wispr Flow as the reader of what follows the name (core/flow.py Reader), when the window gives one (2026-11-21)
 
     # push-to-talk (PushToTalk, from any app): one sentence while the key is held
     def hold(self):
@@ -823,23 +827,35 @@ class Ear:
                 marks.setdefault("stt_speech", now)
                 self.still = time.monotonic()
                 self.heard("", False)
+                if self.flow:
+                    self.flow.alive()
             elif k == "wake":  # "okay Monday", heard on this PC: what follows is for Monday
                 marks.setdefault("stt_speech", now)
                 self.woke(bool(ev.get("carried")))
+                if self.flow and ev.get("own") and not (ev.get("named") and ev.get("second")):  # the owner chose Wispr Flow to read what
+                    self.flow.begin()  # follows the name: it starts listening now (core/flow.py). Only when "Monday" itself was heard (`own`):
+                    # never on another name ("Buddy" in room talk), a clap, a whistle or speech over Monday's voice (those come `carried`),
+                    # nor on the bare name heard only on the second look (most false wakes, 2026-11-21). Each start is a dictation in the
+                    # owner's Flow plan (2026-11-26, the owner: "it starts the whisperflow everytime without even saying the word monday")
             elif k == "partial" and ev.get("text"):
                 marks.setdefault("stt_first_partial", now)
                 marks["stt_last_word"] = now
                 if ev["text"] != self.words:
                     self.words, self.still = ev["text"], time.monotonic()
                 self.heard(ev["text"], False)
+                if self.flow:
+                    self.flow.alive()
             elif k == "final" and ev.get("text"):
                 marks.setdefault("stt_first_partial", now)
                 marks["stt_last_word"] = marks["stt_final"] = now
                 self.words = ""  # the sentence is whole: no more early reads of it
-                self.heard(ev["text"], True)
+                text = self.flow.finish(ev["text"]) if self.flow else ev["text"]  # Flow's words for it when it wrote any, else the ear's own
+                self.heard(text, True)
                 if ev.get("note"):  # Google was asked and didn't answer: Whisper read some of it (core/hear.py), and that is said
                     self.say(f"Mic: {ev['note']}")
-                self.send(ev["text"], dict(marks), sid)
+                self.send(text, dict(marks), sid)
+            elif k == "locked_out":  # (why: another voice, "unsure", "unknown": core/hear.py same_voice)
+                self.locked_out(ev.get("why"))
             elif k == "error":
                 self.say(f"Mic: {ev.get('message') or ev.get('code')}")
                 if ev.get("code") in LASTING:  # audio-capture: the ear retries the mic by itself; unavailable: its engine exited or can't start
@@ -849,6 +865,10 @@ class Ear:
                 break
             if not live():
                 break
+        if self.flow and self.flow.since is not None:  # the sentence is over and Flow still listens: the ear let nothing in (not the
+            # owner's voice, the name alone, the room). Flow stops now, not 12-45 s of the room later; off this thread (taking its words
+            # back waits up to flow.WAIT_S), so the next sentence opens at once
+            threading.Thread(target=self.flow.drop, args=("the sentence ended without words for Monday",), daemon=True).start()
 
     def _early(self, sid):
         """Core's early execution for this sentence while it is open: the words so far, when they change and once they hold still.
@@ -881,7 +901,6 @@ class Ear:
         self.gen += 1  # a loop from before a stop sees it isn't the live one any more and ends
         self.thread = threading.Thread(target=self._run, args=(self.gen,), daemon=True)
         self.thread.start()
-        threading.Thread(target=self._beat, args=(self.gen,), daemon=True).start()
 
     def stop(self):
         self.on = False
@@ -890,17 +909,28 @@ class Ear:
             threading.Thread(target=self.core.call, args=("POST", "/api/stt/stop", {"session": sid}), daemon=True).start()
         threading.Thread(target=self.core.call, args=("POST", "/api/voice", {"state": "idle", "page": self.page}), daemon=True).start()
 
+    def _held_elsewhere(self):
+        """One heartbeat -> True when another Monday window holds the ear (one ear: core/app.py voice). This one then stands down as `lost`,
+        so the status poll asks again after EAR_BACK_S (back) and it listens once the other's heartbeat lapses. 2026-11-19: a window started
+        while the one it replaced still held the ear stood down for good, and the owner's microphone stayed off after Monday restarted."""
+        r, _ = self.core.call("POST", "/api/voice", {"state": "listening", "page": self.page})
+        if r and r.get("duplicate"):
+            self.on, self.lost, self.lost_at = False, True, time.monotonic()
+            self.say("Mic: another Monday window is listening; this one listens once it stops.")
+            return True
+        return False
+
     def _beat(self, gen=0):
         while self.on and self.gen == gen:
-            r, _ = self.core.call("POST", "/api/voice", {"state": "listening", "page": self.page})
-            if r and r.get("duplicate"):  # another Monday window holds the ear: one ear (core/app.py voice)
-                self.on = False
-                self.say("Mic: another Monday window is listening; this one stood down.")
-                return
             time.sleep(VOICE_BEAT_S)
+            if self.on and self.gen == gen and self._held_elsewhere():
+                return
 
     def _run(self, gen=0):
         live = lambda: self.on and self.gen == gen  # noqa: E731
+        if self._held_elsewhere():  # the heartbeat first: no sentence is opened while another window holds the ear
+            return
+        threading.Thread(target=self._beat, args=(gen,), daemon=True).start()
         while live():
             sid = self.sid = uuid.uuid4().hex
             marks = {"stt_start": time.time() * 1000}
@@ -1634,6 +1664,44 @@ if __name__ == "__main__":
         _e.on, _e.lost = False, False
         Ear.back(_e, force=True)
         assert _calls == [1, 1], "on already, or off by the owner's hand: nothing"
+        # 2026-11-19: another window holds the ear (a restart's new window, while the old one's heartbeat is still fresh): no sentence is opened,
+        # and the ear is `lost`, so the status poll asks again (back) instead of the microphone staying off for good
+        _e2, _posts = Ear.__new__(Ear), []
+        _e2.page, _e2.gen, _e2.on, _e2.lost, _e2.say = "w2", 1, True, False, lambda t: None
+        _e2.core = type("C", (), {"call": lambda self, m, p, b=None: (_posts.append(p), ({"duplicate": True}, None))[1]})()
+        Ear._run(_e2, 1)
+        assert _posts == ["/api/voice"] and not _e2.on and _e2.lost, ("held elsewhere: no sentence opened, asked again later", _posts)
+        assert Ear(None, None, None, None).page == Ear(None, None, None, None).page, "a relaunched window is the same listener, not a second one"
+        # Wispr Flow as the reader (2026-11-21, core/flow.py): begun at the name, kept going by speech, and what it wrote is the sentence
+        _lines = lambda evs: type("R", (), {"iter_lines": lambda self: [f"data: {json.dumps(e)}" for e in evs]})()  # noqa: E731
+        _calls, _sent, _shown, _dropped = [], [], [], threading.Event()
+        _fl = type("F", (), {"since": None,
+                             "begin": lambda self: (_calls.append("begin"), setattr(self, "since", 1.0)),
+                             "alive": lambda self: _calls.append("alive"),
+                             "finish": lambda self, t: (_calls.append(("finish", t)), setattr(self, "since", None))[0] or "Open WhatsApp.",
+                             "drop": lambda self, why: (_calls.append("drop"), setattr(self, "since", None), _dropped.set())})()
+        _e3 = Ear(None, lambda w: None, lambda t, f: _shown.append((t, f)), lambda t, m, sid: _sent.append(t), lambda c: None)
+        _e3.flow = _fl
+        _e3._events(_lines([{"type": "start"}, {"type": "wake", "own": True}, {"type": "speech"}, {"type": "partial", "text": "open watch"},
+                            {"type": "final", "text": "Open watch the phone"}, {"type": "end"}]), "s1", {}, lambda: True)
+        assert _calls == ["begin", "alive", "alive", ("finish", "Open watch the phone")] and _sent == ["Open WhatsApp."] \
+            and _shown[-1] == ("Open WhatsApp.", True), ("Flow's words are the sentence's, shown and sent; nothing dropped", _calls, _sent, _shown)
+        _calls.clear()
+        for _ev in ({"type": "wake", "named": True, "second": True, "own": True}, {"type": "wake"}, {"type": "wake", "second": True},
+                    {"type": "wake", "carried": True}, {"type": "wake", "carried": True, "named": True}):
+            _e3._events(_lines([_ev, {"type": "end"}]), "s1b", {}, lambda: True)
+        assert _calls == [], ("2026-11-26: only Monday's own name starts Flow: not another name ('Buddy'), not a clap or speech over "
+                              "Monday's voice (carried), not the bare name heard only on the second look", _calls)
+        _e3._events(_lines([{"type": "wake", "named": True, "own": True}, {"type": "speech"}, {"type": "end"}]), "s1c", {}, lambda: True)
+        assert _dropped.wait(2) and _calls == ["begin", "alive", "drop"] and _fl.since is None, \
+            ("'Monday' at a glance starts Flow; the sentence ending with nothing let in (not the owner's voice) stops it at once", _calls)
+        _e3.flow, _sent[:] = None, []
+        _e3._events(_lines([{"type": "final", "text": "Open Notepad"}, {"type": "end"}]), "s2", {}, lambda: True)
+        assert _sent == ["Open Notepad"], "no Flow reader: the ear's own words, as ever"
+        _outs = []  # docs/adr/0045: the PC locked and a voice that isn't the owner's: the window is told, nothing sent
+        _e4 = Ear(None, lambda w: None, lambda t, f: None, lambda t, m, sid: _sent.append(t), locked_out=_outs.append)
+        _e4._events(_lines([{"type": "start"}, {"type": "speech"}, {"type": "locked_out", "why": "unsure"}, {"type": "end"}]), "s3", {}, lambda: True)
+        assert _outs == ["unsure"] and _sent == ["Open Notepad"], ("told to say “unlock first”, and why; nothing sent", _outs, _sent)
         states, seen, saved = [], [], (STREAM_READ_S, RETRY_S)
         STREAM_READ_S, RETRY_S = 0.2, 0.05  # (for this check: events reads them as it runs; put back below)
         try:

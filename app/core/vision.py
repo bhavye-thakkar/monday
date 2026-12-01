@@ -39,6 +39,17 @@ SURE_MIN = 0.60       # below this a thing is said as a guess ("probably a cup")
 NAME_MIN = 0.45       # MobileNetV2's top probability from which the middle of the picture is named (as a guess below NAME_SURE);
 NAME_SURE = 0.70      # (2026-10-20: at .20 / .45 a dim frame was "a shower curtain", said as sure at .49)
 SAME_MIN = 0.78       # cosine of the features from which a thing is one the owner taught
+# The owner in view and nothing else found (2026-11-29: "whats on my hand rn ?" was "nothing in front of the camera I can name", three times; the owner:
+# "I just want a small model … it's there, sitting in Monday right now. You just have to say it"): what the two small models do see is said, as a guess
+HELD_DETECT_MIN = 0.20  # ...YOLOX's weaker finds of a thing that isn't a person (a hand over it lowers its score)
+HELD_NAME_MIN = 0.25    # ...else MobileNetV2's best name for the middle that isn't something worn, a face's or the room's
+WORN = {"sunglasses", "sunglass", "jersey", "sweatshirt", "cardigan", "suit", "bow tie", "Windsor tie", "wig", "lab coat", "mask", "ski mask",
+        "gasmask", "hair slide", "bonnet", "cowboy hat", "sombrero", "mortarboard", "bulletproof vest", "abaya", "kimono", "trench coat", "fur coat",
+        "poncho", "stole", "brassiere", "maillot", "bikini", "swimming trunks", "miniskirt", "apron", "pajama", "military uniform", "neck brace",
+        "chain mail", "breastplate", "cuirass", "crash helmet", "football helmet", "jean", "vestment", "academic gown", "overskirt", "hoopskirt",
+        "sarong", "cloak", "shower cap", "bathing cap", "velvet", "wool", "knee pad", "theater curtain", "shower curtain", "window shade",
+        "window screen", "home theater", "studio couch", "wardrobe", "sliding door", "quilt", "four-poster", "bookcase", "entertainment center"}
+#                       (MobileNetV2's names for what a person wears, a face's look and the room behind: never said of a thing held up; "a sunglasses", 2026-10-20)
 MIN_SIDE = 24         # pixels: a smaller box is too little to compare
 MAX_SAID = 4          # things named in one answer
 READ_MIN_WORDS = 3    # fewer words on a thing aren't read out (a logo, the letters on a key)
@@ -204,8 +215,8 @@ class Eyes:
             self._det, self._namer = det, namer
         return self._det, self._namer
 
-    def detect(self, rgb):
-        """YOLOX-S on one RGB picture: [{"label", "score", "box": [x0, y0, x1, y1]}], best first."""
+    def detect(self, rgb, least=DETECT_MIN):
+        """YOLOX-S on one RGB picture: [{"label", "score", "box": [x0, y0, x1, y1]}] scoring `least` or more, best first."""
         import cv2
         import numpy as np
         h, w = rgb.shape[:2]
@@ -222,7 +233,7 @@ class Eyes:
         x0, y0 = out[:, 0] - out[:, 2] / 2, out[:, 1] - out[:, 3] / 2
         scores = out[:, 4:5] * out[:, 5:]
         best, cls = scores.max(1), scores.argmax(1)
-        keep = cv2.dnn.NMSBoxesBatched(np.stack([x0, y0, out[:, 2], out[:, 3]], 1).tolist(), best.tolist(), cls.tolist(), DETECT_MIN, 0.5)
+        keep = cv2.dnn.NMSBoxesBatched(np.stack([x0, y0, out[:, 2], out[:, 3]], 1).tolist(), best.tolist(), cls.tolist(), least, 0.5)
         things = []
         for i in np.array(keep, dtype=int).reshape(-1):
             bx = [max(0, int(x0[i] / r)), max(0, int(y0[i] / r)), min(w, int((x0[i] + out[i, 2]) / r)), min(h, int((y0[i] + out[i, 3]) / r))]
@@ -261,26 +272,37 @@ class Eyes:
                 best, label = sim, t["label"]
         return (label, round(best, 3)) if best >= SAME_MIN else (None, round(best, 3))
 
-    def see(self, rgb):
-        """Everything one picture shows: (named things, best first; people). Things taught by the owner are named as theirs."""
+    def see(self, rgb, guess=True):
+        """Everything one picture shows: (named things, best first; people). Things taught by the owner are named as theirs. guess: with the
+        owner in view and nothing else found, the small models' guesses too (a look; the live view's boxes take only what they're sure of)."""
         h, w = rgb.shape[:2]
-        found = self.detect(rgb)
+        found_all = self.detect(rgb, HELD_DETECT_MIN)  # (one pass: what scores DETECT_MIN is the same set either way)
+        found = [t for t in found_all if t["score"] >= DETECT_MIN]
         people = [t for t in found if t["label"] == "person"]
-        named = []
-        for t in found:
-            x0, y0, x1, y1 = t["box"]
-            if t["label"] == "person" or min(x1 - x0, y1 - y0) < MIN_SIDE:
-                continue
-            v, _ = self.features(rgb[y0:y1, x0:x1])
-            known, sim = self.match(v)
-            named.append({**t, "known": known, "similarity": sim})
-        if not named:  # nothing of the 80 kinds: whatever is in the middle of the picture (its own thing, or a guess when no one is there:
-            side = int(min(h, w) * 0.6)  # with the owner in the picture its middle is their face and clothes, 2026-10-20 "a sunglasses")
+
+        def name_boxes(things):
+            out = []
+            for t in things:
+                x0, y0, x1, y1 = t["box"]
+                if t["label"] == "person" or min(x1 - x0, y1 - y0) < MIN_SIDE:
+                    continue
+                v, _ = self.features(rgb[y0:y1, x0:x1])
+                known, sim = self.match(v)
+                out.append({**t, "known": known, "similarity": sim})
+            return out
+        named = name_boxes(found)
+        if guess and people and not named:  # the owner in view, nothing else at DETECT_MIN: YOLOX's weaker finds, said as guesses (HELD_DETECT_MIN)
+            named = [t for t in name_boxes([t for t in found_all if t["score"] < DETECT_MIN]) if t["label"] not in BACKGROUND]
+        if not named:  # nothing of the 80 kinds: whatever is in the middle of the picture (its own thing, or a guess: with the owner in the
+            side = int(min(h, w) * 0.6)  # picture its middle is their face and clothes, 2026-10-20 "a sunglasses": what they wear isn't named)
             box = [(w - side) // 2, (h - side) // 2, (w + side) // 2, (h + side) // 2]
             v, p = self.features(rgb[box[1]:box[3], box[0]:box[2]])
             known, sim = self.match(v)
             top = int(p.argmax())
-            if known or (float(p[top]) >= NAME_MIN and not people):
+            if guess and people and not known:  # (the best name that isn't worn, a face's or the room's: HELD_NAME_MIN)
+                top = next((int(i) for i in p.argsort()[::-1][:10] if self._names[int(i)] not in WORN), top)
+            if known or (float(p[top]) >= NAME_MIN and not people) or \
+                    (guess and people and self._names[top] not in WORN and float(p[top]) >= HELD_NAME_MIN):
                 named.append({"label": self._names[top], "score": round(float(p[top]), 3), "box": box, "known": known, "similarity": sim, "by": "namer"})
         # the owner's things first, then what is held up (the biggest thing that isn't the room), then the room
         named.sort(key=lambda t: (not t.get("known"), t["label"] in BACKGROUND, -(t["box"][2] - t["box"][0]) * (t["box"][3] - t["box"][1])))
@@ -483,7 +505,7 @@ class Eyes:
                     self.error = str(e)
                     return
                 if time.monotonic() - seen_at >= DETECT_EVERY_S:
-                    named, people = await asyncio.to_thread(self.see, cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
+                    named, people = await asyncio.to_thread(self.see, cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB), False)  # (the live view: no guesses)
                     boxes, seen_at = named + people, time.monotonic()
                 yield await asyncio.to_thread(self._draw, bgr, boxes)
                 await asyncio.sleep(1 / STREAM_FPS)
@@ -648,6 +670,22 @@ if __name__ == "__main__":  # python -m core.vision [--live]: offline checks; --
         assert asyncio.run(e.look(image="x.jpg"))["text"] == "In the photo, this is a cup." and not asked
         del e.see, e._picture
         e.cloud = None
+        # the owner in view and nothing else found (2026-11-29, "whats on my hand rn ?"): the small models' guesses are said, never what's worn
+        g = Eyes(d)
+        g._names = ["sunglasses", "water bottle", "jersey", "cellular telephone"]
+        g.match = lambda v: (None, 0.0)
+        found = [{"label": "person", "score": 0.91, "box": [0, 0, 400, 470]}, {"label": "cell phone", "score": 0.31, "box": [200, 220, 290, 330]}]
+        g.detect = lambda rgb, least=DETECT_MIN: [x for x in found if x["score"] >= least]
+        g.features = lambda crop: (np.ones(1280, np.float32), np.array([0.55, 0.30, 0.10, 0.05], np.float32))
+        pic = np.zeros((480, 640, 3), np.uint8)
+        named, people = g.see(pic)
+        assert [(x["label"], x["score"]) for x in named] == [("cell phone", 0.31)] and len(people) == 1, ("YOLOX's weaker find in the hand", named)
+        assert say(named, people) == "This is probably a phone." and g.see(pic, guess=False)[0] == [], "said as a guess; the live view stays sure"
+        found[1:] = []  # nothing but the owner: MobileNetV2's best name that isn't worn ("sunglasses" first, then "water bottle")
+        named, _ = g.see(pic)
+        assert [(x["label"], x.get("by")) for x in named] == [("water bottle", "namer")] and say(named, people) == "This is probably a water bottle.", named
+        g.features = lambda crop: (np.ones(1280, np.float32), np.array([0.80, 0.10, 0.05, 0.05], np.float32))
+        assert g.see(pic)[0] == [], "only what's worn (or below HELD_NAME_MIN): nothing named, as before"
         ok, why = e.ready()
         if ok:  # the models are here: both nets run on a plain picture, and a plain picture names nothing for sure
             grey = np.full((480, 640, 3), 128, np.uint8)

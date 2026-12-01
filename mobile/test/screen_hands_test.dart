@@ -29,7 +29,10 @@ class _FakePc extends RemoteApi {
   final _frames = StreamController<Uint8List>();
 
   @override
-  Future<void> screenInput(String kind, double x, double y, {double dy = 0}) async => sent.add((kind: kind, x: x, y: y, dy: dy));
+  Future<bool?> screenInput(String kind, double x, double y, {double dy = 0}) async {
+    sent.add((kind: kind, x: x, y: y, dy: dy));
+    return null; // (whether a tap landed in a text box: screen_keyboard_test.dart)
+  }
 
   @override
   Future<({Stream<Uint8List> frames, void Function() cancel})> screen({int w = 720, int q = 55, double every = 0.7}) async {

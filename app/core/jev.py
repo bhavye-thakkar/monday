@@ -39,7 +39,9 @@ CACHE_TTL_S = 600.0
 CACHE_MAX = 256
 DEGRADED_FAILURE_RATE = 0.3    # over the last RECENT_WINDOW calls
 RECENT_WINDOW = 10
-QUESTION_SET = "monday-route-v14"  # bump when questions change (cache key + analytics); v14 (2026-11-01, docs/adr/0024): `plan_fits`, does
+QUESTION_SET = "monday-route-v15"  # bump when questions change (cache key + analytics); v15 (2026-11-29, docs/adr/0046): `refers` and `relation`,
+#                                   which earlier result a request is about and what it wants done with it (the context resolver's reading, from Jev);
+#                                   v14 (2026-11-01, docs/adr/0024): `plan_fits`, does
 #                                   the rules' own plan (`plan`, in words that say where each step happens) do what was asked; v13 (2026-10-31, docs/adr/0019): `show`, who
 #                                   sees what a request brings up (the owner's browser or Monday's Chrome); v12 (2026-10-30, docs/adr/0016): `mcp_tool` and the
 #                                   tool `mcp`, asked only with the owner's integration tools near the words; v4.3: `attached`; v5: questions built per request;
@@ -124,7 +126,7 @@ CLAIM_WORDS = re.compile(
     r"taken care|handled|sorted)\b", re.I)
 # Monday's own agents, named in the state so Jev can tell "is hermes still running?" is about an agent (measured:
 # without them it read that as chat at 0.35).
-AGENTS = ["Computer (Monday's own hands on this PC)", "Hermes (operates this computer)", "Claude Code (writes code)",
+AGENTS = ["Computer (Monday's own hands on this PC)", "Monday's agent, DeepSeek Harness (operates this computer)","Claude Code (writes code)",
           "Codex (writes code)", "Gemini CLI (writes code)", "Kilo Code (writes code)", "Grok Build (writes code)"]
 
 # Question 1, what type of request: one option per handler the policy can pick. Options that lead to the same action
@@ -297,7 +299,7 @@ def read_env_file(path=ROOT / ".env"):
 
 
 ENV_KEYS = ("TYPESAFE_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "XAI_API_KEY", "DEEPSEEK_API_KEY",
-            "MISTRAL_API_KEY", "OPENROUTER_API_KEY", "GOOGLE_TTS_API_KEY",
+            "MISTRAL_API_KEY", "OPENROUTER_API_KEY", "GOOGLE_TTS_API_KEY", "GROQ_API_KEY", "CEREBRAS_API_KEY",  # (the fast free plans, 2026-11-20)
             "CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_API_TOKEN",  # Cloudflare's browsers (research.py)
             "FISH_AUDIO_API_KEY")  # Fish Audio, the owner's cloned voice (speech.py FishAudio); what Connections may write
 
@@ -379,6 +381,21 @@ def live_questions(ctx):
     for i in range(1, min(len(ctx.get("clauses") or ()), DEPENDS_MAX + 1)):
         q[f"depends_{i}"] = Noul(instructions=f"Does `clauses[{i}]` need the result of an earlier clause in `clauses` (something it "
                                               f"finds, makes or opens) before it can be done?")
+    if ctx.get("deliverables"):  # v15 (2026-11-29): which earlier result the request is about, and what it wants done with it, read with the routing
+        # (core/context.py resolve). The resolver's own model failed 96 of its last 131 calls (FreeLLMAPI can't answer in JSON mode; Kilo's free one
+        # past the 8 s budget), each one up to 8 s before the reply; the owner, the same day: "use Jev most of the time"
+        crit = {f"d{i}": x["label"] for i, x in enumerate(ctx["deliverables"][:CTX_MAX])}
+        q["refers"] = Choice(instructions="Is `request` about one of Monday's earlier results in `deliverables`: changing it, carrying it on, asking "
+                                          "about it or using it ('make it shorter', 'continue', 'what does it say about X', 'send it to Ana')? Which one? "
+                                          "'it' or 'that' with nothing else named is usually the newest.",
+                             criteria=crit | {"none": "None: a request of its own, not about one of these results."})
+        q["relation"] = Choice(instructions="If `request` is about an earlier result in `deliverables`, what does it want done with it?",
+                               criteria={"revise": "Change it: a new version with something added, removed or different.",
+                                         "continue": "Carry it on from where it stopped, or finish it.",
+                                         "question": "Ask about it, or about what it says.",
+                                         "use": "Use it as it is for something else: send it, copy it, put it somewhere.",
+                                         "retarget": "The same kind of result again, about a new subject.",
+                                         "new": "Nothing earlier: a request of its own."})
     if ctx.get("offer"):  # Monday asked the owner a yes/no question a moment ago (Monday.offer_for: an app that isn't installed)
         q["offer"] = Choice(instructions="Monday just asked the owner the yes-or-no question in `offer`. Does `request` say yes to it, say "
                                          "no to it, or is it something else?",
@@ -407,6 +424,8 @@ def live_state(ctx):
         out["integrations"] = [f"{c['server']} · {c['name']}" for c in ctx["mcp"][:CTX_MAX]]
     if ctx.get("plan"):
         out["plan"] = list(ctx["plan"])[:CTX_MAX]
+    if ctx.get("deliverables"):
+        out["deliverables"] = [x["label"] for x in ctx["deliverables"][:CTX_MAX]]
     return out
 
 
@@ -1259,7 +1278,76 @@ async def _live():
         print(f"  {'ok ' if got == want else 'BAD'} file {d['file']:.2f} ({'document' if got else 'chat'}, want {'document' if want else 'chat'})"
               f"  {text[:90]!r}")
     print(f"answer as a document (v10): {f_ok}/{f_n} · documents made unasked {wrong_docs} · documents missed {missed_docs}")
+    await _live_destinations(svc, projects)
     await svc.aclose()
+
+
+# Where each request ends after Jev and router.policy (2026-11-29, the owner: "when I write the prompt, it should not go directly to the harness … Jev decides
+# where to route it"): "words" (an answer: chat, research, memory, Monday's own facts), "tool" (Monday's own hands: an app, a page, a key), "agent" (Monday's agent or
+# a coding agent: open-ended work). Rows marked * are the owner's own sentences from Monday's log (11-24 .. 11-26). Scored: right, and "agent unasked" (an agent
+# started for words or a tool: the slow, wrong one), the costly miss. Never remove a row to pass.
+DEST_SUITE = [
+    ("How are you?", None, "words"),  # *
+    ("what is the capital of France", None, "words"),
+    ("explain how a transformer neural network works", None, "words"),
+    ("what does ModuleNotFoundError mean in Python", None, "words"),
+    ("tell me a joke", None, "words"),
+    ("what's 15 percent of 2400", None, "words"),
+    ("translate good morning into Gujarati", None, "words"),
+    ("write a short birthday message for my sister", None, "words"),
+    ("thanks, that's all", None, "words"),
+    ("Go on over here.", None, "words"),  # * (a clap let it in; Jev called it ambiguous)
+    ("Ultra plan, अब 24,000. हाँ ये Ultra plan है, नहीं मेरा मतलब था कि 24, 8X, एक चीज.", None, "words"),  # * room talk: went to the agent as jev:mcp (TASK-2026-0632)
+    ("Bye bye, મોકલી દેવાની છે. એ રીતે ફાઇનલ કરી દેજે, અને PPT તો અચાનક મોકલી દેજે.", None, "words"),  # *
+    ("Summarize the attached file in a few plain sentences", None, "words"),  # * (its file aside)
+    ("what did we decide in the last meeting", None, "words"),
+    ("thanks", "fix the failing test in my calc project", "words"),
+    ("open Notepad", None, "tool"),
+    ("open Spotify", None, "tool"),
+    ("take a screenshot", None, "tool"),
+    ("close Notepad", None, "tool"),
+    ("open youtube", None, "tool"),
+    ("Go home.", None, "words"),  # * (Monday's own page: no agent, no app)
+    ("investigate why my tests are failing in Monday Core", None, "agent"),
+    ("fix the failing test in my calc project", None, "agent"),
+    ("go to my Gmail and archive this week's newsletters", None, "agent"),
+    ("fill in the leave form on our HR portal for Friday", None, "agent"),
+    ("refactor the login code in my Portfolio project", None, "agent"),
+    ("open monday's code in kiro", None, "tool"),  # * went to the agent as jev:plan, 110 s (TASK-2026-0628): opening a folder in an editor is Monday's own
+]
+
+
+def destination(final):
+    """Where a route ends: "agent" (a TASK for a worker), "tool" (Monday's own TOOL steps), else "words"."""
+    if final.get("intent") in ("TASK", "REROUTE") and final.get("agent") not in (None, "chat"):
+        return "agent"
+    return "tool" if final.get("intent") == "TOOL" else "words"
+
+
+async def _live_destinations(svc, projects):
+    """DEST_SUITE through the real Jev and router.policy: where each request lands, the agent started unasked, and Jev's time."""
+    import statistics
+
+    from . import router
+    right = unasked = missed_agent = 0
+    lat = []
+    for text, prev, want in DEST_SUITE:
+        p = {"request": prev, "action": prev.capitalize()} if prev else None
+        d = await svc.decide(text, projects, use_cache=False, previous=p)
+        if d["status"] != "ok":
+            print(f"  {d['status']:<8} {text[:60]!r}: {d.get('error')}")
+            continue
+        lat.append(d["latency_ms"])
+        final = router.policy(router.route(text, projects, "deepseek_harness", "Monday", "hermes"), d, projects, "deepseek_harness", "hermes")
+        got = destination(final)
+        right += got == want
+        unasked += got == "agent" and want != "agent"
+        missed_agent += want == "agent" and got != "agent"
+        print(f"  {'ok ' if got == want else 'BAD'} {got:<6} (want {want:<6}) {final['intent']}:{final.get('agent') or ''} {final.get('rule')}  "
+              f"jev {d['intent']} {d['confidence']:.2f}  {d['latency_ms']:.0f} ms  {text[:70]!r}")
+    if lat:
+        print(f"where it went: {right}/{len(lat)} right · agent started unasked {unasked} · agent missed {missed_agent} · Jev p50 {statistics.median(lat):.0f} ms, "
+              f"p95 {sorted(lat)[max(0, round(0.95 * len(lat)) - 1)]:.0f} ms")
 
 
 FILE_P = 0.5  # monday.DOC_FILE_P: from here the answer is made into a document too
@@ -1457,7 +1545,7 @@ if __name__ == "__main__":
         "the previous command is part of the cache key"
     # v9 (2026-10-27): the first move, a correction, an unclear thing and the tone are asked of every request, named in parse(), gated in code;
     # v10 (2026-10-28): whether the answer is a document too (`file`, monday.wants_document)
-    assert QUESTION_SET == "monday-route-v14" and {"action", "redo", "ambiguous", "tone", "file", "show"} <= set(q) \
+    assert QUESTION_SET == "monday-route-v15" and {"action", "redo", "ambiguous", "tone", "file", "show"} <= set(q) \
         and {"action", "redo", "ambiguous", "tone", "file", "show"} <= FIXED
     assert set(q["show"].criteria) == set(SHOWS) == {"watch", "look", "background"} and "continue the video" in SHOWS["watch"], \
         "v13: who sees it, asked of every request (docs/adr/0019)"
@@ -1515,7 +1603,11 @@ if __name__ == "__main__":
         "a different moment, different questions"
     plan = ["open the app or window “chatgpt”", "a web search for “Monday's chat” in a browser — not inside any app"]
     assert "plan_fits" in live_questions({"plan": plan}) and "plan_fits" not in live_questions({}) and live_state({"plan": plan})["plan"] == plan \
-        and QUESTION_SET.endswith("v14"), "v14 (docs/adr/0024): the rules' plan is asked about only when there is one"
+        and QUESTION_SET.endswith("v15"), "v14 (docs/adr/0024): the rules' plan is asked about only when there is one"
+    dl = [{"id": 6550, "label": "a text: “Write this sentence” (3 min ago)"}, {"id": "note:n1", "label": "a note: “Groceries” (40 min ago)"}]
+    dq = live_questions({"deliverables": dl})
+    assert set(dq) == {"refers", "relation"} and set(dq["refers"].criteria) == {"d0", "d1", "none"} and "new" in dq["relation"].criteria \
+        and live_state({"deliverables": dl})["deliverables"] == [x["label"] for x in dl], "v15 (2026-11-29): the resolver's reading, Jev's, with the routing"
     s = live_state(ctx)
     assert s["agents"] == ["Hermes: operates this computer"] and s["tasks"] == [{"title": "Open Spotify", "status": "RUNNING"}] and len(s["clauses"]) == 3
     assert j._cache_key("close it", [], context=ctx) != j._cache_key("close it", [], context={**ctx, "windows": ["Paint: Untitled"]}), \

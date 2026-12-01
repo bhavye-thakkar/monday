@@ -28,6 +28,7 @@ from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Res
 from pydantic import BaseModel
 
 from . import bots, chrome, google, memory, notes, probes, providers, router, side, speech, tools
+from . import files as files_mod
 from .db import ACTIVE as TASK_ACTIVE
 from . import jev as jevmod  # app.py has an endpoint named jev
 from .monday import ROOT, TEST, VERSION, Monday
@@ -64,7 +65,9 @@ def owner_only(request: Request, what):
     # an agent's own curl and anything that doesn't know Monday. Upgrade path: map the request's source port to its process
     # (GetExtendedTcpTable) and accept only the desktop app's.
     if not window_token or not hmac.compare_digest(request.headers.get(WINDOW_HEADER) or "", window_token):
-        print(time.strftime("%H:%M:%S"), f"refused: a request to {what} without Monday's window token", flush=True)
+        test = request.headers.get("x-monday-test") == "preflight"  # (preflight.py asks on purpose and expects this refusal: core.log says so, 2026-11-29)
+        print(time.strftime("%H:%M:%S"), f"refused{' (the preflight checking that it is)' if test else ''}: a request to {what} without Monday's window token",
+              flush=True)
         raise HTTPException(403, f"Only Monday's own window can {what}.")
 
 
@@ -223,18 +226,21 @@ class SettingsIn(BaseModel):
     default_editor: str | None = None
     default_terminal: str | None = None
     routing: Literal["jev", "rules"] | None = None
-    # who reads what the mic hears (core/stt.py reader_for): Google's free recognizer, Whisper alone on this PC (from the next sentence),
-    # or Windows' dictation (after a restart: a different ear)
-    default_stt: Literal["google", "local", "windows"] | None = None
+    # who reads what the mic hears (core/stt.py reader_for), from the next sentence: Google's free recognizer, Whisper alone on this PC, or
+    # WhisperLiveKit on this PC ("wlk", 2026-11-19, docs/adr/0037). Windows' own dictation, a different ear, went 2026-11-20
+    default_stt: Literal["google", "local", "flow"] | None = None  # ("groq", 2026-11-20: Whisper large v3 on Groq, the owner's own free
+    # key; "flow", 2026-11-21: the window has Wispr Flow read what follows the name, core/flow.py, and Monday's own ear reads beside it)
     minutes_language: str | None = None  # the minutes' language pinned ("hi", "gu", …); "auto", the default: each turn's own (core/minutes.py)
     minutes_languages: str | None = None  # the languages a turn is read as: "auto" (this PC's, the default), "any", or "en,hi,gu"
     minutes_sources: Literal["mic", "system", "both"] | None = None  # what Start MOM records (core/minutes.py sources_of)
     minutes_model: Literal["both", "local", "cloud"] | None = None  # who reads a meeting's words (Monday.meeting_think)
+    minutes_reader: Literal["flow", "google", "pc"] | None = None  # who reads what a MOM hears: Wispr Flow over Google (the default, docs/adr/0043, 0044), Google alone, or this PC's Whisper
     stt_language: str | None = None  # the language the owner speaks to Monday in, as Google's recognizer names it (en-IN, hi-IN, gu-IN…)
     jev_images: bool | None = None  # Jev may look at pictures of the screen (its image pack): checking work, finding icons
     restore_points: bool | None = None  # Dotpals' restore points (core/restore.py): a request's files at its start and end, to rewind
     approval_mode: Literal["ask", "always", "auto"] | None = None  # router.standing; only from Monday's own window
     vision_cloud: bool | None = None  # a camera picture OpenCV can't name goes to a model that can see (Ollama's cloud): off by default
+    save_folder: str | None = None  # where Monday keeps what it makes: its .monday folder goes inside (a drive or folder; the owner's E:\\)
     remote_access: bool | None = None  # the phone companion's listener (core/remote.py, docs/adr/0009): off by default; the window only
 
 
@@ -286,7 +292,8 @@ async def settings(body: SettingsIn, request: Request):
     for field, key in (("default_coding_agent", "default_coder"), ("default_computer_agent", "default_computer_agent"),
                        ("default_browser", "default_browser"), ("default_editor", "default_editor"),
                        ("default_terminal", "default_terminal"), ("routing", "routing"), ("default_stt", "default_stt"),
-                       ("minutes_language", "minutes_language"), ("minutes_languages", "minutes_languages"), ("minutes_sources", "minutes_sources"), ("minutes_model", "minutes_model"), ("stt_language", "stt_language")):
+                       ("minutes_language", "minutes_language"), ("minutes_languages", "minutes_languages"), ("minutes_sources", "minutes_sources"), ("minutes_model", "minutes_model"), ("minutes_reader", "minutes_reader"),
+                       ("stt_language", "stt_language")):
         v = getattr(body, field)
         if v is None:
             continue
@@ -305,6 +312,18 @@ async def settings(body: SettingsIn, request: Request):
             v = app_["name"].lower()
         core.db.set_setting(key, v)
         changed[field] = v
+    if body.save_folder is not None:  # where what Monday makes is kept: the owner's window only, like approvals (2026-11-30)
+        owner_only(request, "change where Monday saves what it makes")
+        raw = body.save_folder.strip().strip('"')
+        where = Path(raw + "\\") if re.fullmatch(r"[A-Za-z]:", raw) else Path(raw)
+        if not raw or not where.is_dir():
+            raise HTTPException(400, f"{raw or 'That'} isn't a folder on this PC.")
+        try:
+            files_mod.monday_folder(where)
+        except OSError as e:
+            raise HTTPException(400, f"Monday can't make its .monday folder in {where}: {e.strerror or e}.")
+        core.db.set_setting("save_folder", str(where))
+        changed["save_folder"] = str(where)
     for key in ("jev_images", "approval_mode", "restore_points", "vision_cloud"):
         if getattr(body, key) is not None:
             core.db.set_setting(key, getattr(body, key))
@@ -339,6 +358,8 @@ class ShutdownIn(BaseModel):
 async def shutdown(body: ShutdownIn, request: Request):
     """The desktop app's Quit and Restart (core/desktop.py): this computer only. Running tasks are stopped, as on any exit."""
     require_local(request)
+    if body.restart and not core.supervised():  # (2026-11-30: a restart with no desktop app running left the owner's Core down for good)
+        raise HTTPException(409, "Nothing would start Monday Core again: the desktop app isn't running. Start Monday instead.")
     core.receipt(None, "core.restart" if body.restart else "core.quit", "requested", {"by": "desktop app"})
     core.spawn(core.restart("the desktop app") if body.restart else core.quit())
     return {"ok": True, "restarting": body.restart}
@@ -1578,6 +1599,7 @@ class VoiceSettingsIn(BaseModel):
     wake: bool | None = None  # the open microphone acts only on what starts with Monday's name ("Monday, …", "okay Monday"; on by default)
     wake_sure: float | None = None  # 0-1: how sure Jev must be that a sentence after the bare name was said to Monday (core/voice.py DEFAULT)
     only_me: bool | None = None  # the wake phrase only in the owner's voice, once Monday has it (core/hear.py same_voice)
+    names: list[str] | str | None = None  # what else Monday answers to, typed ("Buddy, Jarvis") or listed (core/voice.py clean_names; 2026-11-20)
 
 
 @app.get("/api/voice")
@@ -1717,8 +1739,10 @@ async def command(body: CommandIn, request: Request):
                                  "sent: split it into parts, or put the long part in a file and attach it.")
     from .monday import FROM_OWNER
     FROM_OWNER.set(bool(window_token) and hmac.compare_digest(request.headers.get(WINDOW_HEADER) or "", window_token))  # (Monday's own window and notch: what may start a recording)
+    source = source_of(request)
+    dry = source == TEST and request.headers.get("x-monday-dry") == "route"  # (the routing benchmark, tests/bench/route.py: Jev and every rule decide, nothing runs)
     try:
-        return await core.command(body.text, source_of(request), body.client_id, body.attachments, body.timing, (body.utterance or "")[:64] or None)
+        return await core.command(body.text, source, body.client_id, body.attachments, body.timing, (body.utterance or "")[:64] or None, dry=dry)
     except ValueError as e:
         raise HTTPException(400, str(e))
 
@@ -1974,6 +1998,21 @@ async def minutes_stop(request: Request):
     return r
 
 
+class MinutesFlowIn(BaseModel):
+    text: str | None = None          # what Wispr Flow wrote for the stretch
+    wall_from: float | None = None   # when Flow began listening, and when it was asked for its words (the window's wall clock)
+    wall_to: float | None = None
+    open: bool = False               # Flow listens again after these words (False: it stopped)
+
+
+@app.post("/api/minutes/flow")
+async def minutes_flow(body: MinutesFlowIn, request: Request):
+    """Wispr Flow's words for a stretch of the MOM being recorded, in place of this PC's reading of the microphone there (core/flow.py MomReader collects
+    them; core/minutes.py flow_words; docs/adr/0043). Monday's own window only: a meeting's words come from the owner's own app."""
+    owner_only(request, "give MOM Wispr Flow's words")
+    return core.minutes.flow_words(body.text, body.wall_from, body.wall_to, open_=body.open)
+
+
 @app.post("/api/minutes/pause")
 async def minutes_pause(request: Request):
     owner_only(request, "pause a MOM")
@@ -1998,7 +2037,8 @@ async def minutes_devices(request: Request):
     """The microphones and speakers Windows has now (core/audio.py), what is chosen, and what Start MOM records."""
     from . import audio
     return {**(await asyncio.to_thread(audio.devices)), "chosen": core.db.setting("minutes_devices", {}) or {}, "sources": core.db.setting("minutes_sources") or "both",
-            "model": core.db.setting("minutes_model") or "both", "language": core.db.setting("minutes_language") or "auto"}
+            "model": core.db.setting("minutes_model") or "both", "language": core.db.setting("minutes_language") or "auto",
+            "reader": core.db.setting("minutes_reader") or "flow"}
 
 
 @app.post("/api/voice/forget")

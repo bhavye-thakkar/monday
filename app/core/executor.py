@@ -465,6 +465,7 @@ PLAYING_WAIT_S = 45.0   # after Hermes says it plays: Windows' media session sho
 FIRST_RESULT_WAIT_S = 6.0  # the results page's first video link, read through UI Automation, within this of the page showing; else Hermes picks it
 NAVIGATE_WAIT_S = 8.0      # after Monday's own click: the window's title leaving the results page within this means the click took
 LOOK_CLEAR_S = 0.45        # a look at the screen waits this long for Monday's chat to close before reading it (the notch's close: 340 ms)
+LOOK_THINK_S, LOOK_TOTAL_S = 60, 90  # a screen explained in words by an AI that can't see: each AI, and the whole wait (free AIs: 21-45 s)
 OWN_PLAY_WAIT_S = 12.0     # ...and when it didn't, the media session gets only this long before Hermes takes over as before (live 2026-10-20: the page
 #                            had opened on the click but the video sat loading, then paused, past 12 s: with the title changed, the full wait applies)
 HERMES_GOAL_NOTE = ("[Monday: {hint} Work in THAT window only, with the mcp__computer__* tools: mcp__computer__get_window_state {{pid, "
@@ -897,7 +898,7 @@ async def _hermes_goal(core, run, goal, hint, w=None):
     opened: Hermes' own session (core/workers.py Hermes: the screen driver's tools, its approvals the owner's as always), the task's Stop its
     stop. Hermes' word is never the result: the caller verifies (a media session, the screen). -> a result dict; not ok when Hermes can't
     run, strayed to a browser of its own, or failed, said in words: never a quiet fall-back to Monday's own Chrome (the owner, 2026-10-20)."""
-    from .workers import Hermes
+    from .workers import worker_for
     ready = getattr(core, "worker_ready", None)
     ok, why = (await ready("hermes")) if ready else (False, "there is no Hermes here")
     receipt = getattr(core, "receipt", None)
@@ -906,7 +907,8 @@ async def _hermes_goal(core, run, goal, hint, w=None):
         if receipt:
             receipt(tid, "hermes.handoff", "failed", {"goal": goal[:200], "why": str(why)[:200], "window": getattr(w, "title", None)})
         return failed(f"My agent isn't available ({str(why).rstrip('.')}), so I didn't go on in that window: it's open for you.", hermes=False)
-    h, prompt = Hermes(), f"{goal}\n\n{HERMES_GOAL_NOTE.format(hint=hint)}"
+    h = worker_for("hermes", getattr(core, "engines", None))  # Monday's agent: DeepSeek Harness on the screen (2026-11-23; Hermes before)
+    prompt = f"{goal}\n\n{HERMES_GOAL_NOTE.format(hint=hint)}"
 
     class Sub:  # the task's Run, with Hermes' own prompt for this step
         prompt = None
@@ -1334,11 +1336,15 @@ async def _explain_screen(core, run, c):
     if shot.get("picture") and not secret:
         reply, by = await core.see(overlay.LOOK_PROMPT, asked, [shot["picture"]])
     if not reply:
-        reply, by = await core.think_text(overlay.LOOK_PROMPT, asked, timeout=25), None
+        try:  # each AI gets LOOK_THINK_S, the whole wait at most LOOK_TOTAL_S (2026-11-23: free AIs took 21-45 s on this prompt, each was cut
+            reply = await asyncio.wait_for(core.think_text(overlay.LOOK_PROMPT, asked, timeout=LOOK_THINK_S), LOOK_TOTAL_S)  # at 25 s, and
+        except asyncio.TimeoutError:  # the owner got "No AI answered" after 169 s, TASK-2026-0624)
+            reply = None
+        by = None
     seen = (*shot.get("origin", (0, 0)), *shot["size"]) if by and shot.get("size") else None  # (where the picture it saw is on the screen)
     words, marks = overlay.explained(reply, lines, screen=seen)
-    read = "\n".join(ln["text"] for ln in lines[:60])
-    if not words:  # no model answered: what Windows read, as the screen's text was before
+    read = "\n".join(ln["text"] for ln in lines[:12]) + (f"\n… and {len(lines) - 12} more lines" if len(lines) > 12 else "")  # (a reply that fits:
+    if not words:  # no model answered: what Windows read, as the screen's text was before  # 60 raw lines didn't, 2026-11-20)
         return done(f"No AI answered, so here are the words on your screen:\n{read}" if read else
                     "No AI answered, and Windows read no words on your screen.", verified=True, lines=[ln["text"] for ln in lines[:60]])
     drawn = bool(marks) and bool(core.bus.subs)
@@ -1569,7 +1575,8 @@ async def make_document(core, kind, blocks, title, sources=(), cursor=None, time
     office step's, and a long chat answer's (Monday.as_document). -> {"ok": True, "path", "file", "row", "count", "unit", "pictures"}, or
     {"ok": False, "text": why}."""
     ext, app, _ = office.KINDS[kind]
-    path = office.target(files.known_folder("documents") or Path.home(), office.title_of(blocks, title), ext)  # (before "Sources" could be it)
+    folder = core.saves("documents") if callable(getattr(core, "saves", None)) else files.known_folder("documents") or Path.home()  # (the
+    path = office.target(folder, office.title_of(blocks, title), ext)  # owner's .monday folder, 2026-11-30; before "Sources" could be it)
     if sources:
         rows = [f"[{x['n']}] {x['title']}: {x['url']}" for x in sources]
         blocks = blocks + [("h1", "Sources", 0)] + ([("table", [["#", "Source", "Address"]] + [[str(x["n"]), x["title"], x["url"]] for x in sources], 0)]
@@ -3567,6 +3574,20 @@ if __name__ == "__main__":  # python -m core.executor  -> offline check of the p
         lc.drawn[1][1]["say"] == "It's a video about neural networks.", ("nothing marked: still said, the chat being closed", lc.drawn)
     r = asyncio.run(_act(LookCore(screen), run, look, []))
     assert r["text"] == "No AI answered, so here are the words on your screen:\nTypes of Neural Networks\nChatGPT" and r["verified"] is True, r
+    # 2026-11-23: each AI gets LOOK_THINK_S (a free one took 21-45 s; at 25 s every one was cut), the whole wait LOOK_TOTAL_S, then the words
+    slow, waited = LookCore(screen, thinks="It's a video."), []
+
+    async def _slow(system, user, timeout=None):
+        waited.append(timeout)
+        await asyncio.sleep(1)
+        return "too late"
+    slow.think_text, keep_total = _slow, LOOK_TOTAL_S
+    globals()["LOOK_TOTAL_S"] = 0.05
+    try:
+        r = asyncio.run(_act(slow, run, look, []))
+    finally:
+        globals()["LOOK_TOTAL_S"] = keep_total
+    assert waited == [LOOK_THINK_S] and LOOK_THINK_S >= 45 and r["text"].startswith("No AI answered, so here are the words"), (waited, r)
     r = asyncio.run(_act(LookCore(screen), run, {**look, "args": {"what": "error"}}, []))
     assert r["text"] == "read", "an error, or a named app's window: read as before (c.read), not looked at"
 

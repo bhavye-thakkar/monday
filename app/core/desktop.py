@@ -31,6 +31,8 @@ ICON = ROOT / "static" / "monday.ico"
 ICON_PNG = ROOT / "static" / "monday-256.png"   # the large icon (the shortcuts', notifications')
 APP_ID = "Monday.Desktop"                       # the taskbar and notification identity, shared with the shortcuts
 RESTART_EXIT = 75                               # core/monday.py RESTART_EXIT: a self-repair or "restart yourself"
+WINDOWS_ENDING = 0x40010004                     # a process's exit when Windows itself ends the session (shut down, restart, sign out): not a crash
+ENDING_WAIT_S = 30                              # ...and how long this app waits after it before starting Core again (a shutdown called off)
 RESTART_DELAY_S = 2
 MAX_CRASHES, CRASH_WINDOW_S = 5, 120            # this many crashes this close together: stop and say so
 CORE_WAIT_S = 90                                # a cold start (Ollama, the screen driver) answers well within this
@@ -201,6 +203,10 @@ class Supervisor:
             if code == 0:  # Core stopped on purpose (it was told to quit)
                 self.set("stopped", "Monday Core stopped")
                 return
+            if (code or 0) & 0xFFFFFFFF == WINDOWS_ENDING:  # Windows is ending the session: no Core is started into it at once (2026-11-24 08:49: one started 2 s
+                self.set("restarting", "Windows is ending the session")  # after this exit and printed nothing; 11-21 it died at once, 0xC0000142). This app
+                time.sleep(ENDING_WAIT_S)                                # ends with the session; still here after the wait, it was called off: Core again
+                continue
             crashes, stop = too_many(crashes + [time.time()], time.time())
             if stop:
                 self.set("failed", f"Monday Core stopped {len(crashes)} times in a row (exit code {code}). The log says why.")
@@ -307,8 +313,15 @@ def windowless_log():
     f = open(path, "a", encoding="utf-8", buffering=1)
     sys.stdout = sys.stderr = f  # (both: started by the Start menu or WMI, pythonw can get a stdout that leads nowhere, and every print
     # the window made was lost while only tracebacks reached this log: found 2026-10-21, when the notch's swipe lines never showed)
-    faulthandler.enable(f)
-    print(f"-- Monday's window, started {time.strftime('%Y-%m-%d %H:%M:%S')} (pid {os.getpid()})", file=f)
+    # A native crash's stacks go to a file of their own (2026-11-29): on Windows faulthandler also writes out every thread for an exception that is then
+    # handled (COM's 0x8001010d, "a call out during an input-synchronous call", which Qt recovers from), ~130 lines that read as a crash in 5 of 10 launches
+    faults = path.with_name("desktop-faults.log")
+    rotate(faults)
+    ff = open(faults, "a", encoding="utf-8", buffering=1)
+    print(f"-- Monday's window, started {time.strftime('%Y-%m-%d %H:%M:%S')} (pid {os.getpid()}). A \"Windows fatal exception\" here that the window "
+          "lived on after was handled by Windows or Qt (code 0x8001010d is COM's); one it didn't live on after is a crash.", file=ff)
+    faulthandler.enable(ff)
+    print(f"-- Monday's window, started {time.strftime('%Y-%m-%d %H:%M:%S')} (pid {os.getpid()}); native faults: {faults.name}", file=f)
 
 
 def code_stamp(root=ROOT):

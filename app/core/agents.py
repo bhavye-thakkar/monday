@@ -80,7 +80,6 @@ SETUP = {
               "site": "https://docs.factory.com/cli"},
     "openclaw": {"install": "npm install -g openclaw@latest", "login": ["openclaw", "onboard"], "needs_node": (24, 16),
                  "login_how": "OpenClaw's onboarding sets up its model provider (your key or sign-in) and its daemon.", "site": "https://docs.openclaw.ai/install"},
-    "hermes": {"site": "https://hermes-agent.nousresearch.com", "install_how": "Hermes' installer is per platform: its site says how."},
     "kiro": {"site": "https://kiro.dev"}, "cursor": {"site": "https://cursor.com"}, "antigravity": {"site": "https://antigravity.google"},
     "freebuff": {"install": "npm install -g freebuff", "login": ["freebuff", "login"], "login_how": "Sign in in Freebuff's window.",
                  "site": "https://freebuff.com"},
@@ -428,9 +427,9 @@ async def discover(core):
         "verified" if ol["status"] == "online" else "offline",
         f"{len(ol.get('models') or [])} models" if ol["status"] == "online" else "the Ollama server isn't running", meta=health.meta("ollama"))
     hm = await health.hermes()
-    add("hermes", "Hermes Agent", "computer agent", "headless", hm["status"] != "not_installed", hm.get("exe"), None,
-        {"online": "verified", "offline": "offline"}.get(hm["status"], "unknown"),
-        hm.get("detail") if hm["status"] == "offline" else f"{hm.get('model')} via {hm.get('provider')}" if hm.get("model") else "",
+    add("hermes", "Monday's agent (DeepSeek Harness)", "computer agent", "headless", hm["status"] != "not_installed", hm.get("exe"), None,
+        {"online": "verified", "offline": "offline"}.get(hm["status"], "unknown"),  # (Hermes until 2026-11-23: the row keeps the role's key)
+        hm.get("detail") or "works your screen tasks with Monday's screen control, on your chosen model or Kilo's free one",
         meta=health.meta("hermes"))
     # 2026-10-13 (the owner's MausBot reference): Droid, OpenClaw and the engines of data/engines.json (core/engines.py), each as it is here
     droid = shutil.which("droid") or npm_entry("droid")

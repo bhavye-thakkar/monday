@@ -1,0 +1,41 @@
+// The phone's own side of downloads (2026-11-30, the owner: "if we want we can download it too from our phone"): a file from the PC kept
+// in Downloads/Monday, opened in the app that reads it, and the phone app's new version handed to Android's installer (the owner confirms
+// it there). android/app/src/main/kotlin/.../MainActivity.kt answers these on the channel 'monday/files'.
+import 'package:flutter/services.dart';
+
+class Device {
+  static const _ch = MethodChannel('monday/files');
+
+  /// The app's own cache folder: where a download lands before it is kept.
+  static Future<String> cacheDir() async => (await _ch.invokeMethod<String>('cacheDir'))!;
+
+  /// The file at `path` kept in the phone's Downloads/Monday as `name` (the temporary copy removed) -> where it is now (a content URI).
+  static Future<String> save(String path, String name, String mime) async =>
+      (await _ch.invokeMethod<String>('save', {'path': path, 'name': name, 'mime': mime}))!;
+
+  /// A kept file opened in the app the phone reads it with.
+  static Future<void> open(String uri, String mime) => _ch.invokeMethod('open', {'uri': uri, 'mime': mime});
+
+  /// May this app hand Android's installer a new version? false: Android's page for that leave is open now (the owner allows it there,
+  /// then taps Update again). Asked before the 17 MB download, not after it (the emulator run, 2026-11-30, downloaded it twice).
+  static Future<bool> mayInstall() async => (await _ch.invokeMethod<bool>('mayInstall')) ?? false;
+
+  /// The downloaded APK to Android's installer -> "installing" (Android asks the owner there), or "asked" (Android first wants the owner's
+  /// leave for Monday to install apps: its settings page is open; Update again after).
+  static Future<String> install(String path) async => (await _ch.invokeMethod<String>('install', {'path': path}))!;
+}
+
+/// What kind of file a name is, for Android to choose the app that opens it.
+String mimeOf(String name) {
+  final ext = name.contains('.') ? name.split('.').last.toLowerCase() : '';
+  return const {
+        'pdf': 'application/pdf', 'txt': 'text/plain', 'md': 'text/markdown', 'csv': 'text/csv', 'json': 'application/json',
+        'html': 'text/html', 'png': 'image/png', 'jpg': 'image/jpeg', 'jpeg': 'image/jpeg', 'gif': 'image/gif', 'webp': 'image/webp',
+        'mp4': 'video/mp4', 'mkv': 'video/x-matroska', 'mov': 'video/quicktime', 'mp3': 'audio/mpeg', 'wav': 'audio/wav',
+        'm4a': 'audio/mp4', 'zip': 'application/zip', 'apk': 'application/vnd.android.package-archive',
+        'doc': 'application/msword', 'docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        'xls': 'application/vnd.ms-excel', 'xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        'ppt': 'application/vnd.ms-powerpoint', 'pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+      }[ext] ??
+      'application/octet-stream';
+}

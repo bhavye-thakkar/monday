@@ -6,6 +6,7 @@ import 'package:provider/provider.dart';
 import '../core/models.dart';
 import '../core/session.dart';
 import '../theme.dart';
+import 'chat_page.dart' show markdownSpan;
 
 class TaskCard extends StatelessWidget {
   const TaskCard({super.key, required this.task, this.compact = false, this.onOpen});
@@ -64,7 +65,9 @@ class TaskCard extends StatelessWidget {
               ],
               if (task.result != null && task.result!.isNotEmpty) ...[
                 const SizedBox(height: 10),
-                Text(task.result!, style: t.bodyMedium, maxLines: compact ? 4 : null, overflow: compact ? TextOverflow.ellipsis : null),
+                // Markdown, as the chat shows it (2026-11-23: the news routine's card showed "**Global and National Headlines**" raw)
+                Text.rich(markdownSpan(task.result!, t.bodyMedium),
+                    maxLines: compact ? 4 : null, overflow: compact ? TextOverflow.ellipsis : null),
               ],
               if (task.files.isNotEmpty && !compact) ...[
                 const SizedBox(height: 10),

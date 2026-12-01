@@ -1,22 +1,17 @@
-"""Windows' own speech recognition for Monday's desktop app (2026-10-09: the owner chose a native window, which has no browser
-speech recognition). One ear: a WinRT continuous dictation session in Monday Core, its words streamed to the page that asked.
+"""Core's side of Monday's own ear (core/hear.py, the voice environment's Python): one session per sentence, its events streamed to the
+window that asked (core/native.py Ear), who reads the words (`reader_for`), and what the ear has really got to, kept as evidence.
 
-- Monday's window (core/native.py Ear) opens a session per sentence and sends Windows' final words as the command.
-- Windows' dictation runs on Microsoft's online speech service and needs Settings > Privacy & security > Speech > "Online speech
-  recognition" on. When it is off Windows refuses, and Monday says exactly that; it never turns the setting on itself.
-- One session at a time: a new start ends the one before (one ear, as the HUD already keeps across pages).
-- What is heard goes only to the page's own event stream (an unguessable session id); nothing is logged or stored here.
-- Windows' speech runtime has stopped listening without a word to its client (it crashed, 2026-10-09/10; a session also just went
-  idle), leaving the ear "listening" for minutes while nothing could be heard. So an open session is checked every WATCH_S against
-  Windows' own record of the runtime's microphone use and the recognizer's state; one Windows hasn't captured for DEAD_S is ended
-  here, as if Windows had said so, and the page reopens the ear.
-- What the ear has really got to is kept as evidence, never assumed from an open session (2026-10-15: Core said "listening" while
-  no spoken message had reached it for two days): per session, whether Windows was seen capturing, and how many times it detected
-  speech, gave partial words and final words. Counts and times only, never a word. `stage` names the furthest step proven.
+- Monday's window opens a session per sentence and sends the final words as the command; the ear's engine starts on the first one.
+- One session at a time: a new start ends the one before (one ear, as Core's one-listener rule keeps across windows).
+- What is heard goes only to the window's own event stream (an unguessable session id); nothing is logged or stored here.
+- What the ear has got to is evidence, never assumed from an open session (2026-10-15: Core said "listening" while no spoken message
+  had reached it for two days): per session, whether the microphone was seen capturing, and how many times speech was detected and
+  partial and final words came back. Counts and times only, never a word. `stage` names the furthest step proven.
+- Windows' own online dictation (WinRT, settings default_stt "windows") was the first ear here. It went two days hearing nothing in
+  October and gave "final 0" sessions again on 2026-11-03; the owner moved off it both times, and it was removed 2026-11-20.
 """
 import asyncio
 import collections
-import datetime as dt
 import json
 import os
 import sys
@@ -26,40 +21,16 @@ from . import voice as voices
 
 if sys.platform == "win32":
     import winreg
-else:  # macOS / Linux (2026-10-19): no Windows dictation there; Core still imports this module, and every reader says "unknown"
+else:  # macOS / Linux (2026-10-19): no registry there; Core still imports this module, and microphone() says "unknown"
     winreg = None
 
-PYLIB = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "pylib")  # the desktop app's own (this projection), beside the app folder:
-# E:\monday\pylib here, <install>\pylib for an installed Monday (installer/build.py)
-RETRY_S = 5                  # after Windows refused, a new start this soon gets the same answer without asking Windows again
-SILENCE_STOP_S = 120         # Windows ends a continuous session after this much silence; the page's endpointing ends it far sooner
 QUEUE_MAX = 500
-PRIVACY = 0x80045509         # SPERR_SPEECH_PRIVACY_POLICY_NOT_ACCEPTED
-BUSY = 0x80131509            # "invalid operation": Windows hasn't let go of the last session yet (ours closing, or Settings' while the
-#                              Online speech switch is flipped; seen by the owner 2026-10-10). A moment later it opens.
-BUSY_WAITS = (0.3, 0.8, 1.5)  # seconds before each retry inside Core, before the page hears of it
-OPEN_S = 10                  # opening a session takes ~1 s; one that hangs is a failure the page hears of, never a request left open
-CLOSE_S = 3                  # Windows' cancel answers in ~0.03 s; this only bounds one that doesn't
-LASTING = ("service-not-allowed", "audio-capture")  # refusals that stand until the owner changes something: answered again at once
-NO_MIC = (0x80045505, 0x8004503A, 0x80070490)  # no audio input / the device is gone
-DENIED = 0x80070005          # E_ACCESSDENIED: Windows' microphone privacy switch is off (2026-10-13: the device-wide switch was off, every app
-#                              was refused, and Monday said "network … Access is denied" and tried again every 5 s)
-SPEECH_DETECTED = 5          # SpeechRecognizerState.SpeechDetected: Windows took the sound for speech (the page's stt_speech mark)
-PRIVACY_KEY = r"Software\Microsoft\Speech_OneCore\Settings\OnlineSpeechPrivacy"  # HKCU; HasAccepted = 1 once the owner turns it on
 MIC_KEY = r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone"  # Value = Allow / Deny: HKLM the
 #                              device-wide switch (needs an administrator), HKCU apps, HKCU\NonPackaged desktop apps (Monday is one)
-WATCH_S = 2                  # an open session is checked against Windows this often
-DEAD_S = 5                   # a session Windows hasn't been capturing for this long is over, whatever Windows said
-RUNTIME = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "Speech_OneCore", "common", "SpeechRuntime.exe")
-USE_KEY = (r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone\NonPackaged" + "\\"
-           + RUNTIME.replace("\\", "#"))  # HKCU; Windows' record of the runtime's microphone use (what the privacy indicator shows)
-RESULT_STATUS = {0: "success", 1: "topic language not supported", 2: "grammar language mismatch", 3: "grammar compilation failure",
-                 4: "audio quality failure", 5: "user canceled", 6: "unknown", 7: "timeout exceeded", 8: "pause limit exceeded",
-                 9: "network failure", 10: "microphone unavailable"}  # SpeechRecognitionResultStatus
 HISTORY = 8                 # closed sessions' evidence kept (in memory) for "what has the ear heard lately"
 STAGES = {  # stage -> what it proves, in the owner's words (the furthest one reached wins; see stage())
     "unavailable": "speech recognition isn't available to Monday",
-    "blocked": "Windows is refusing the microphone or speech recognition",
+    "blocked": "Windows is refusing the microphone",
     "closed": "not listening right now",
     "open": "a session is open, but the microphone hasn't been seen capturing yet",
     "capturing": "the microphone is capturing; no speech detected yet",
@@ -67,36 +38,6 @@ STAGES = {  # stage -> what it proves, in the owner's words (the furthest one re
     "partial": "words are coming through (partial transcription)",
     "final": "full sentences are coming through (final transcription)",
 }
-ERRORS = {  # Windows' reason -> the browser recognizer's error code the pages already handle, and words for the owner
-    PRIVACY: ("service-not-allowed", "Windows' Online speech recognition is off. Turn it on in Settings > Privacy & security > Speech, "
-                                     "then talk to Monday again."),
-    "mic": ("audio-capture", "Windows found no microphone Monday may use (Settings > Privacy & security > Microphone > let desktop apps use it)."),
-    DENIED: ("audio-capture", "Windows denied Monday the microphone{which}. Turn it on in Settings > Privacy & security > Microphone "
-                              "(Microphone access, and Let desktop apps access your microphone), then talk to Monday again."),
-}
-
-
-def _winrt():
-    if PYLIB not in sys.path:
-        sys.path.append(PYLIB)
-    from winrt.windows.media.speechrecognition import (SpeechContinuousRecognitionMode, SpeechRecognitionScenario,
-                                                       SpeechRecognitionTopicConstraint, SpeechRecognizer)
-    return SpeechRecognizer, SpeechRecognitionTopicConstraint, SpeechRecognitionScenario, SpeechContinuousRecognitionMode
-
-
-def privacy():
-    """Windows' Online speech recognition switch, read (never written): "on", "off" (never turned on, or turned off), or "unknown"."""
-    if winreg is None:
-        return "unknown"
-    try:
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, PRIVACY_KEY) as k:
-            return "on" if winreg.QueryValueEx(k, "HasAccepted")[0] == 1 else "off"
-    except FileNotFoundError:  # the key is written the first time the switch is used
-        return "off"
-    except OSError:
-        return "unknown"
-
-
 def microphone():
     """Windows' microphone privacy switches, read (never written): "allowed", or which one is off: "off for this device" (the device-wide
     switch, HKLM), "off for apps" (HKCU), "off for desktop apps" (HKCU\\NonPackaged); "unknown" when none can be read."""
@@ -118,50 +59,11 @@ def microphone():
     return "allowed" if (apps or desktop or device) else "unknown"
 
 
-def runtime_capturing():
-    """Is Windows' speech runtime reading the microphone right now? Its LastUsedTimeStop is 0 while a capture is open. None when there
-    is no record yet (the runtime has never run here) or it can't be read: then nothing is concluded from it."""
-    if winreg is None:
-        return None
-    try:
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, USE_KEY) as k:
-            return winreg.QueryValueEx(k, "LastUsedTimeStop")[0] == 0
-    except OSError:
-        return None
-
-
-class CompileFailed(Exception):
-    """Windows couldn't prepare dictation (SpeechRecognitionCompilationResult.status): a session opened anyway would hear nothing."""
-
-    def __init__(self, status):
-        super().__init__(RESULT_STATUS.get(status, f"status {status}"))
-        self.status = status
-
-
-def reason(e):
-    """A Windows failure -> (error code, words). HRESULTs arrive as negative ints on OSError.winerror."""
-    if isinstance(e, CompileFailed):
-        return ("language-not-supported" if e.status in (1, 2) else "network",
-                f"Windows couldn't prepare dictation: {e}. Check Settings > Time & language > Speech (the speech language) and the internet "
-                "connection (dictation uses Microsoft's online service).")
-    code = (getattr(e, "winerror", None) or 0) & 0xFFFFFFFF
-    if code == PRIVACY:
-        return ERRORS[PRIVACY]
-    if code in NO_MIC:
-        return ERRORS["mic"]
-    if code == DENIED:
-        which = microphone()
-        return ERRORS[DENIED][0], ERRORS[DENIED][1].format(which=f": it is {which}" if which not in ("allowed", "unknown") else "")
-    if code == BUSY:
-        return "network", "Windows' speech recognizer is busy (still closing the last session, or another app has it)."
-    return "network", f"Windows' speech recognition failed: {str(e).strip()[:160] or type(e).__name__}"
-
-
 def stage(st):
-    """The furthest step the ear has proven, from GET /api/stt's evidence: switches, then the open session's own counts."""
+    """The furthest step the ear has proven, from GET /api/stt's evidence: the microphone's switches, then the open session's own counts."""
     if not st["available"]:
         return "unavailable"
-    if st["privacy"] == "off" or str(st["microphone"]).startswith("off"):
+    if str(st["microphone"]).startswith("off"):
         return "blocked"
     s = st.get("session")
     if not s:
@@ -180,254 +82,15 @@ def recent_words(recent):
     got = {k: sum(1 for r in recent if r[k]) for k in ("captured", "speech", "partial", "final")}
     last = recent[-1]
     ago = max(0, round(time.time() - last["closed_at"]))
-    return (f"Last {n} session{'s' if n > 1 else ''}: Windows seen capturing in {got['captured']}, speech detected in {got['speech']}, "
+    return (f"Last {n} session{'s' if n > 1 else ''}: the microphone seen capturing in {got['captured']}, speech detected in {got['speech']}, "
             f"partial words in {got['partial']}, final words in {got['final']}. The last closed {ago} s ago ({last['why'] or 'ended'}).")
-
-
-async def close(rec):
-    """Let go of a recognizer (Windows' speech engine), off the event loop; one that doesn't answer in CLOSE_S is left to its thread."""
-    try:
-        await asyncio.wait_for(asyncio.to_thread(rec.close), CLOSE_S)
-    except Exception:
-        pass
-
-
-class Ear:
-    """Windows' online dictation (WinRT). Since 2026-10-15 only when the owner picks it (settings default_stt "windows"): on this PC it
-    detected speech and returned no words for two days (138 sessions, core.log); Local is the default."""
-    id, label = "windows", "Windows speech recognition (online dictation)"
-
-    def __init__(self, backend=None, capturing=None, log=None):
-        self.backend = backend    # tests: a stand-in for the WinRT classes
-        self.capturing = capturing or runtime_capturing  # tests: a stand-in for Windows' record of the runtime's microphone use
-        self.log = log or (lambda text: None)            # Monday's log (core.log): the sessions' lifecycle, never a word heard
-        self.watch = None         # the open session's watchdog (_watch)
-        self.releasing = None     # the last session's release (cancel + close), finished before the next opens
-        self.sid, self.rec, self.session = None, None, None
-        self.queues = {}          # session id -> asyncio.Queue of {"type": start|partial|final|error|end, ...}
-        self.loop = None
-        self.last_error = None
-        self.started_at = None
-        self.failed = None           # (monotonic time, code, words) of the last lasting refusal (LASTING)
-        self.gone = set()            # sessions their page ended (or left) while their start was still under way
-        self.cur = None              # the open session's evidence: opened_at, captured, speech/partial/final counts, last_at
-        self.recent = collections.deque(maxlen=HISTORY)  # closed sessions' evidence, oldest first
-        self.said_language = False   # the recognizer's language and the constraint's compile result are logged once per Core
-
-    def status(self):
-        try:
-            (self.backend or _winrt)()
-            ok, why = True, None
-        except Exception as e:  # the projection isn't installed
-            ok, why = False, f"Windows speech recognition isn't available to Monday ({type(e).__name__})."
-        st = {"available": ok, "detail": why or self.last_error, "listening": self.sid is not None, "privacy": privacy(),
-              "microphone": microphone(), "capturing": self.capturing(),
-              "session": dict(self.cur, open_s=round(time.time() - self.cur["opened_at"], 1)) if self.cur else None,
-              "recent": list(self.recent)}
-        st["stage"] = stage(st)
-        return st
-
-    def summary(self):
-        """(stage, sentence) for the status pages: what the desktop app's microphone has really done, not that a session is open."""
-        st = self.status()
-        k = st["stage"]
-        words = STAGES[k] + "."
-        if k in ("unavailable", "blocked"):
-            words = st["detail"] or (f"{STAGES[k]}: online speech recognition is {st['privacy']}, the microphone is {st['microphone']}.")
-        elif k != "final":
-            words += " " + recent_words(st["recent"])
-        return k, f"{self.label}: {words}"
-
-    def queue(self, sid):
-        q = self.queues.get(sid)
-        if q is None:
-            q = self.queues[sid] = asyncio.Queue(QUEUE_MAX)
-        return q
-
-    def _push(self, sid, ev):
-        if sid == self.sid and self.cur and ev["type"] in ("speech", "partial", "final"):
-            if ev["type"] == "speech" or ev.get("text"):
-                self.cur[ev["type"]] += 1
-                self.cur["last_at"] = time.time()
-            elif ev["type"] == "final":  # Windows' result without words: its status says why (network failure, audio quality…)
-                self.cur["empty"] += 1
-                self.cur["empty_status"] = RESULT_STATUS.get(ev.get("status"), ev.get("status"))
-        q = self.queues.get(sid)
-        if q is not None and not q.full():
-            q.put_nowait(ev)
-
-    def _from_windows(self, sid, ev):  # WinRT raises its events on its own threads
-        if self.loop and not self.loop.is_closed():
-            self.loop.call_soon_threadsafe(self._push, sid, ev)
-            if ev["type"] == "end":  # Windows ended the session itself: let go of it now, not when the next start comes
-                self.loop.call_soon_threadsafe(self.log, f"ear: the session ended (status {ev.get('status')})")
-                self.loop.call_soon_threadsafe(lambda: asyncio.ensure_future(self.stop(sid)))
-
-    async def _open(self, sid, Recognizer, Topic, Scenario):
-        """One recognizer and its running session, or the exception (a half-made recognizer is released, never left holding
-        Windows' speech engine). Windows' plain (not async) calls, making and closing a recognizer, run off the event loop: inside Core
-        they held it 1-3 s at a time (2026-10-10, asyncio debug), and every request to Core waited."""
-        rec = await asyncio.to_thread(Recognizer)
-        try:
-            rec.constraints.append(Topic(Scenario.DICTATION, "dictation"))
-            compiled = await asyncio.wait_for(rec.compile_constraints_async(), OPEN_S)
-            status = int(getattr(compiled, "status", 0) or 0)  # unchecked before 2026-10-15: a failed compile still opens a session
-            if not self.said_language:
-                self.said_language = True
-                lang = getattr(getattr(rec, "current_language", None), "language_tag", None)
-                self.log(f"ear: Windows' recognizer language {lang or 'N/A'}, dictation constraint {RESULT_STATUS.get(status, status)}")
-            if status:
-                raise CompileFailed(status)
-            s = rec.continuous_recognition_session
-            try:
-                s.auto_stop_silence_timeout = dt.timedelta(seconds=SILENCE_STOP_S)
-                # Windows' default initial-silence timeout is 5 s: a quiet session ended (status 7) and the page reopened the ear 0.3-1 s
-                # later, and a sentence begun meanwhile lost its first words (core.log 2026-10-12: a session every ~6 s). The ear now waits
-                # as long as the auto-stop; the page's endpointing ends every sentence long before either.
-                rec.timeouts.initial_silence_timeout = dt.timedelta(seconds=SILENCE_STOP_S)
-            except (AttributeError, TypeError, OSError):
-                pass
-            rec.add_state_changed(lambda _r, a: self._from_windows(sid, {"type": "speech"}) if int(a.state) == SPEECH_DETECTED else None)
-            rec.add_hypothesis_generated(lambda _r, a: self._from_windows(sid, {"type": "partial", "text": a.hypothesis.text}))
-            s.add_result_generated(lambda _s, a: self._from_windows(sid, {"type": "final", "text": a.result.text,
-                                                                          "confidence": int(a.result.confidence),
-                                                                          "status": int(getattr(a.result, "status", 0) or 0)}))
-            s.add_completed(lambda _s, a: self._from_windows(sid, {"type": "end", "status": int(a.status)}))
-            await asyncio.wait_for(s.start_async(), OPEN_S)  # (the overload with a mode is a different name in this projection)
-            return rec, s
-        except Exception:
-            await close(rec)
-            raise
-
-    async def start(self, sid, hold=False):
-        """Open the ear for this page's session (ending any other first). Errors go to the session's stream, never raised. Windows'
-        "busy" is tried again here (BUSY_WAITS) before the page hears of it; a lasting refusal is answered again at once."""
-        self.loop = asyncio.get_running_loop()
-        self.queue(sid)
-        self.gone.discard(sid)
-        if self.sid and self.sid != sid:
-            await self.stop(self.sid, "another session starts (one ear)")
-        if self.failed and time.monotonic() - self.failed[0] < RETRY_S:
-            self._push(sid, {"type": "error", "code": self.failed[1], "message": self.failed[2]})
-            self._push(sid, {"type": "end"})
-            return False
-        if self.releasing and not self.releasing.done():  # the last recognizer is still closing: one at a time (Windows' runtime is one)
-            await self.releasing
-        Recognizer, Topic, Scenario, Mode = (self.backend or _winrt)()
-        failure = None
-        for wait in (0, *BUSY_WAITS):
-            await asyncio.sleep(wait)
-            if sid in self.gone:  # the page ended it while Windows was busy
-                return False
-            try:
-                rec, s = await self._open(sid, Recognizer, Topic, Scenario)
-                failure = None
-                break
-            except Exception as e:
-                failure = e
-                if ((getattr(e, "winerror", None) or 0) & 0xFFFFFFFF) != BUSY:
-                    break
-        if failure is not None:
-            code, words = reason(failure)
-            self.last_error = words
-            if code in LASTING:
-                self.failed = (time.monotonic(), code, words)
-            self._push(sid, {"type": "error", "code": code, "message": words})
-            self._push(sid, {"type": "end"})
-            return False
-        if sid in self.gone:  # ended while it opened: never leave an ear open for a page that has gone
-            self.log("ear: the session opened for a page that had already left; cancelled")
-            try:
-                await asyncio.wait_for(s.cancel_async(), CLOSE_S)
-            except Exception:
-                pass
-            await close(rec)
-            return False
-        if self.sid and self.sid != sid:  # another page's start won while this one waited: one ear
-            await self.stop(self.sid, "a later session won the start (one ear)")
-        self.sid, self.rec, self.session, self.started_at, self.last_error, self.failed = sid, rec, s, time.time(), None, None
-        self.cur = {"opened_at": self.started_at, "captured": False, "speech": 0, "partial": 0, "final": 0, "last_at": None,
-                    "empty": 0, "empty_status": None}
-        self.watch = asyncio.ensure_future(self._watch(sid, rec))
-        self._push(sid, {"type": "start"})
-        return True
-
-    async def stop(self, sid=None, why=""):
-        """Close the ear (this session's, or whichever is open), at once. The page already has the words (partial results come as
-        they are heard), so the session is cancelled, never "stopped": Windows ends a quiet session by itself after ~5 s, and
-        stop_async on a session it had ended hung 30 s and more (2026-10-10). Each hung stop held one of the page's six connections
-        to Core, and with them all taken, the owner's typed messages waited and never went. `why` (who closed a live session) goes to
-        the log: 17 sessions cancelled in a minute on 2026-10-10 22:12 had no explanation."""
-        if sid and sid != self.sid:
-            self.gone.add(sid)
-            self._push(sid, {"type": "end"})
-            return False
-        s, rec, was = self.session, self.rec, self.sid
-        if was and why and s is not None:
-            self.log(f"ear: the open session is closed: {why}")
-        self.sid = self.rec = self.session = None
-        if self.cur:  # what this session proved, kept and logged (counts only, never a word)
-            c, self.cur = self.cur, None
-            c.update(closed_at=time.time(), why=why or None)
-            self.recent.append(c)
-            self.log(f"ear: session over after {c['closed_at'] - c['opened_at']:.0f} s: Windows seen capturing {c['captured']}, "
-                     f"speech {c['speech']}, partial {c['partial']}, final {c['final']}"
-                     + (f", results without words {c['empty']} ({c['empty_status']})" if c["empty"] else ""))
-        if self.watch:
-            self.watch.cancel()
-            self.watch = None
-        if s is not None or rec is not None:
-            self.releasing = asyncio.ensure_future(self._release(s, rec))
-            await self.releasing
-        if was:
-            self._push(was, {"type": "end"})
-        return bool(was)
-
-    async def finish(self, sid):
-        """Windows decides when its sentence ends: nothing to do."""
-        return False
-
-    async def _release(self, s, rec):
-        try:
-            if s is not None:
-                await asyncio.wait_for(s.cancel_async(), CLOSE_S)
-        except Exception:  # already ended by Windows ("invalid operation", raised at once), or a cancel that hangs
-            pass
-        if rec is not None:
-            await close(rec)
-
-    async def _watch(self, sid, rec):
-        """While this session is open, see that Windows is still listening for it (see the module notes): the recognizer's own state,
-        and Windows' record of its runtime's microphone use. Not captured for DEAD_S: ended here, as if Windows had said so."""
-        misses = 0
-        while self.sid == sid:
-            await asyncio.sleep(WATCH_S)
-            if self.sid != sid:
-                return
-            try:
-                idle = await asyncio.to_thread(lambda: int(rec.state) == 0)  # Idle: no session runs on this recognizer any more
-            except Exception:  # the recognizer's runtime is gone
-                idle = True
-            cap = self.capturing()
-            if cap and self.cur and self.sid == sid:
-                self.cur["captured"] = True
-            misses = misses + 1 if (idle or cap is False) else 0
-            if misses * WATCH_S >= DEAD_S:
-                self.log(f"ear: Windows stopped listening for the open session (recognizer idle: {idle}, runtime capturing: {cap}); "
-                         "ending it so the page reopens the ear")
-                self._from_windows(sid, {"type": "end", "status": "dead"})
-                return
-
-    def drop(self, sid):
-        self.queues.pop(sid, None)
-        self.gone.add(sid)
-        while len(self.gone) > QUEUE_MAX:  # a session id is spent once its page left; the set only needs the recent ones
-            self.gone.pop()
 
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 VOICE_PYTHON = os.environ.get("MONDAY_VOICE_PYTHON") or r"E:\monday\voice\env\python.exe"  # = core/speech.py's: the voice environment
-ENGINE_LOAD_S = 60           # the engine's start (Python, CTranslate2, the model): ~3 s here; a load that hangs is a failure said so
+ENGINE_LOAD_S = 60           # the engine's start (Python, CTranslate2, the model): 3-26 s once Windows has the files in memory; a load that hangs is a failure said so
+ENGINE_COLD_S = 180          # ...the first start in a Core's life: 49 s measured from a cold disk, past 60 s beside the boot's other starts ("the engine didn't start: it
+#                              didn't say it was ready within 60 s" at 3 of 13 starts, 11-10..11-29; the kill threw the load away and the retry 50-68 s later worked)
 ENGINE_RETRY_S = 30          # after the engine failed to load (2026-10-15: no memory for the model), a start this soon gets that answer
 VOCAB_WAIT_S = 0.3           # the names to expect are asked for each sentence; the app list can still be loading after a start: never a late ear
 VOCAB_MAX = 800              # characters of names the ear is told to expect: Whisper keeps ~220 tokens of hints, from the front
@@ -450,12 +113,14 @@ def names(*groups, limit=VOCAB_MAX):
 
 class Local:
     """Monday's own ear (core/hear.py): the microphone and Silero VAD on this PC; the words read by Google's free recognizer (reader
-    "google", the default since 2026-10-15) or by Whisper on this PC ("whisper": nothing leaves it). The engine runs in the voice
-    environment's Python, started here on the first session and spoken to over its pipes. The same face as Ear (start, stop, queue,
+    "google", the default since 2026-10-15) or by Whisper on this PC ("whisper": nothing leaves it); WhisperLiveKit and Groq's Whisper large went
+    2026-11-26 (the owner's word; Wispr Flow reads, core/flow.py). The engine runs in the voice
+    environment's Python, started here on the first session and spoken to over its pipes. Its face (start, stop, queue,
     drop, status, summary), so core/app.py and the window are unchanged; its status is evidence (the model that loaded, what each
     session proved), never "listening" alone."""
     id = "local"
-    LABELS = {"google": "Google's free recognizer", "whisper": "Whisper on this PC", "parakeet": "Parakeet on this PC"}
+    LABELS = {"google": "Google's free recognizer", "whisper": "Whisper on this PC"}
+    CLOUD = {"google": "Google's recognizer"}  # the reader a phrase leaves this PC for (hear.CLOUD)
 
     def __init__(self, python=None, log=None, patience=lambda: "normal", argv=("-m", "core.hear"), vocab=None, reader=lambda: "whisper",
                  lang=lambda: "en-US", wake=lambda: None):
@@ -465,16 +130,19 @@ class Local:
         self.word_reader, self.lang = reader, lang  # who reads each sentence's words (asked per sentence: a change needs no restart), and in what language
         self.wake = wake                  # the name of "okay Monday" when the open mic waits for it (voice setting `wake`), else None
         self.woke = collections.OrderedDict()  # sid -> True: the ear heard the wake phrase in that sentence (Monday.for_me trusts it)
-        self.careful_model = None         # Parakeet, when the engine loaded it
         self.patience = patience          # the owner's listening patience (core/voice.py PATIENCE): how long a pause ends a sentence
         self.vocab, self.vocab_last = vocab, ""  # the names to expect (Monday.ear_vocab, a coroutine), and the last ones known
         self.committed = {}                      # sid -> what the ear read carefully of that sentence (careful()); never in status()
         self.proc = self.reader = self.starting = None
         self.model, self.failed = None, None   # the model that loaded; (monotonic time, words) of the last failed start
+        self.ready_once = False           # an engine of this Core's was ready once: its files are in Windows' memory, a start is quick (ENGINE_COLD_S before)
         self.mic_lost = None              # (epoch time, words) of a lasting microphone refusal the ear is retrying by itself (2026-10-27)
         self.on_microphone = lambda: None  # Core's hook (Monday): the ear got the microphone back, the window may listen again
         self.on_barge = lambda: None       # Core's hook (Monday): speech over Monday's own voice: it stops at once
         self.voiceprint = lambda: None     # Core's: the owner's voice when the ear is to wake only for it
+        self.is_locked = lambda: False     # Core's: the PC is locked, and the ear lets in only the owner's voice (docs/adr/0045)
+        self.on_locked_out = lambda: None  # Core's hook: a voice that isn't the owner's asked while the PC is locked
+        self.mine_sids = collections.OrderedDict()  # sid -> True: the ear compared this sentence's voice and it is the owner's
         self.sid, self.cur, self.queues, self.gone = None, None, {}, set()
         self.recent = collections.deque(maxlen=HISTORY)
 
@@ -496,14 +164,15 @@ class Local:
             return why
         env = {**os.environ, "OPENBLAS_NUM_THREADS": "1", "PYTHONIOENCODING": "utf-8", "PYTHONUNBUFFERED": "1", "HF_HUB_OFFLINE": "1"}
         t = time.monotonic()
+        budget = ENGINE_LOAD_S if self.ready_once else ENGINE_COLD_S
         self.proc = await asyncio.create_subprocess_exec(self.python, *self.argv, cwd=ROOT, env=env, stdin=asyncio.subprocess.PIPE,
                                                          stdout=asyncio.subprocess.PIPE,
                                                          creationflags=0x08000000 if sys.platform == "win32" else 0)  # CREATE_NO_WINDOW
         try:
-            line = await asyncio.wait_for(self.proc.stdout.readline(), ENGINE_LOAD_S)
+            line = await asyncio.wait_for(self.proc.stdout.readline(), budget)
             ev = json.loads(line) if line else {"message": f"it exited (code {await self.proc.wait()})"}
         except (asyncio.TimeoutError, ValueError) as e:
-            ev = {"message": f"it didn't say it was ready within {ENGINE_LOAD_S} s" if isinstance(e, asyncio.TimeoutError) else "it said something unreadable"}
+            ev = {"message": f"it didn't say it was ready within {budget} s" if isinstance(e, asyncio.TimeoutError) else "it said something unreadable"}
         if ev.get("type") != "ready":
             why = ev.get("message") or "The ear's engine didn't start."
             self.failed = (time.monotonic(), why)
@@ -511,9 +180,8 @@ class Local:
             if self.proc.returncode is None:
                 self.proc.kill()
             return why
-        self.model, self.careful_model, self.failed = ev.get("model"), ev.get("careful"), None
-        self.log(f"ear: the engine is ready: Whisper {self.model}" + (f" and {self.careful_model}" if self.careful_model else "")
-                 + f" on the CPU, loaded in {ev.get('load_s')} s ({time.monotonic() - t:.1f} s with Python)")
+        self.model, self.failed, self.ready_once = ev.get("model"), None, True
+        self.log(f"ear: the engine is ready: Whisper {self.model} on the CPU, loaded in {ev.get('load_s')} s ({time.monotonic() - t:.1f} s with Python)")
         self.reader = asyncio.ensure_future(self._read(self.proc))
         return None
 
@@ -596,6 +264,14 @@ class Local:
             self.woke[sid] = "name" if ev.get("named") else True
             while len(self.woke) > QUEUE_MAX:
                 self.woke.popitem(last=False)
+        if t == "voice":  # the ear compared this sentence's voice with the owner's: theirs (Core lets in only that while the PC is locked)
+            self.mine_sids[sid] = bool(ev.get("mine"))
+            while len(self.mine_sids) > QUEUE_MAX:
+                self.mine_sids.popitem(last=False)
+            return
+        if t == "locked_out":  # the PC is locked and a voice that isn't the owner's said the name: the window says to unlock first
+            self.log("ear: the PC is locked and the voice isn't yours: not let in")
+            self.on_locked_out()
         if t == "speech" and ev.get("before_wake"):  # counted as evidence, never shown: before the phrase, nothing was heard for Monday
             return
         self._push(sid, {"type": t, **ev})
@@ -643,8 +319,19 @@ class Local:
         self.sid = sid
         self.cur = {"opened_at": time.time(), "captured": False, "speech": 0, "partial": 0, "final": 0, "last_at": None, "empty": 0}
         self._send({"op": "start", "sid": sid, "patience": "hold" if hold else self.patience(), "vocab": vocab, "reader": self.word_reader(),
-                    "lang": self.lang(), "wake": None if hold else self.wake(), "voiceprint": None if hold else self.voiceprint()})
+                    "lang": self.lang(), "wake": None if hold else self.wake(), "voiceprint": self.voiceprint() if not hold or self.is_locked() else None,
+                    "locked": bool(self.is_locked()),  # (locked: whatever let a sentence in, its voice is told first, push-to-talk's too)
+                    "names": list(voices.WAKE_ALIASES)})  # the owner's other names for Monday, as Core holds them now (core/voice.py set_names)
         return True
+
+    def lock(self, on):
+        """The PC locked or unlocked (Monday._lock_watch): the ear's open sentence and the next ones let in only the owner's voice while it is locked."""
+        if self.proc is not None and self.proc.returncode is None:
+            self._send({"op": "locked", "on": bool(on), "voiceprint": self.voiceprint() if on else None})
+
+    def mine(self, sid):
+        """Did the ear compare this sentence's voice with the owner's, and was it theirs?"""
+        return bool(sid and self.mine_sids.get(sid))
 
     def heard_wake(self, sid):
         """Did the ear hear the wake phrase in this sentence (the open mic, on this PC)?"""
@@ -654,14 +341,9 @@ class Local:
         """...and was it only Monday's bare name, not "okay Monday" (2026-10-22)? Core then asks Jev whether the sentence is said to it."""
         return bool(sid and self.woke.get(sid) == "name")
 
-    def _reads(self):
-        """Who reads the words now: "google", or this PC ("whisper"); "auto" is Google (Parakeet, the careful reader, went 2026-10-20 night)."""
-        r = self.word_reader()
-        return "google" if r == "auto" else r
-
     @property
     def label(self):
-        return self.LABELS.get(self._reads(), self.LABELS["whisper"])
+        return self.LABELS.get(self.word_reader(), self.LABELS["whisper"])
 
     async def _vocab_now(self):
         """The names this sentence should expect (Whisper's hotwords), waited for at most VOCAB_WAIT_S; else the last ones known."""
@@ -716,17 +398,17 @@ class Local:
         failed = self.failed if self.failed and not self.model and time.monotonic() - self.failed[0] < ENGINE_RETRY_S else None
         if failed:
             why = failed[1]
-        reads, name = self._reads(), self.wake()
+        reads, name = self.word_reader(), self.wake()
         phrases = voices.wake_phrases(name) if name else None
-        privacy = "each phrase goes to Google's recognizer" if reads == "google" else "not needed (heard on this PC)"
-        if name and reads == "google":
-            privacy = f"after {phrases}, each phrase goes to Google's recognizer (before it, nothing leaves this PC)"
+        privacy = f"each phrase goes to {self.CLOUD[reads]}" if reads in self.CLOUD else "not needed (heard on this PC)"
+        if name and reads in self.CLOUD:
+            privacy = f"what starts with {phrases}, and each phrase after it, goes to {self.CLOUD[reads]} (before it, nothing leaves this PC)"
         st = {"available": ok and not failed, "detail": why, "listening": self.sid is not None,
               "privacy": privacy, "reader": self.word_reader(), "reads": reads, "wake": phrases,
               "microphone": microphone(), "microphone_lost": self.mic_lost[1] if self.mic_lost else None,
               "capturing": bool(self.cur and self.cur["captured"]),
               "session": dict(self.cur, open_s=round(time.time() - self.cur["opened_at"], 1)) if self.cur else None,
-              "recent": list(self.recent), "engine": {"model": self.model, "careful": self.careful_model,
+              "recent": list(self.recent), "engine": {"model": self.model,
                                                       "running": bool(self.proc and self.proc.returncode is None),
                                                       "names_expected": len(self.vocab_last.split(", ")) if self.vocab_last else 0}}
         st["stage"] = stage(st)
@@ -744,182 +426,29 @@ class Local:
         return k, f"{self.label}{live if self.model else ''}: {words}"
 
 
-def make(choice=None, log=None, patience=lambda: "normal", vocab=None, reader=lambda: "whisper", lang=lambda: "en-US", wake=lambda: None):
-    """The ear Monday listens with: its own (Local, the default since 2026-10-15; reader() says who reads the words, wake() whether the
-    open mic waits for "okay Monday"), or Windows' online dictation when the owner chose it (settings default_stt "windows")."""
-    return Ear(log=log) if choice == "windows" else Local(log=log, patience=patience, vocab=vocab, reader=reader, lang=lang, wake=wake)
-
-
 def reader_for(choice):
     """settings default_stt -> who reads the words after "okay Monday": Google's free recognizer (unset, "google", or the old "browser":
     Chrome's was Google's), in the owner's English; it read them better than Parakeet live (2026-10-20: Parakeet wrote "a rigid singer"
-    for Arijit Singh), and this PC reads a phrase Google doesn't answer. "local" is this PC alone; "auto" is Parakeet, else Google."""
-    return {"local": "whisper", "auto": "auto"}.get(choice, "google")
+    for Arijit Singh), and this PC reads a phrase Google doesn't answer. "local" is this PC alone. (The old "auto" was Parakeet first,
+    then Google: Google now, like any other value; so are "wlk" and "groq", WhisperLiveKit and Whisper large on Groq, gone 2026-11-26.)
+    "flow" (2026-11-21): Wispr Flow reads what follows the name in the window (core/flow.py); the ear here reads beside it, by Google,
+    for a command said in one breath with the name and for whatever Flow doesn't write."""
+    return {"local": "whisper"}.get(choice, "google")
 
 
-if __name__ == "__main__":  # python -m core.stt: the session bookkeeping with a stand-in recognizer; --live tries Windows' own once
-    import types
-
-    class Ev:
-        def __init__(self):
-            self.fns = []
-
-        def add(self, fn):
-            self.fns.append(fn)
-
-        def fire(self, *a):
-            for f in self.fns:
-                f(None, *a)
-
-    def fake(fail=None, busy=0, compiled=0):
-        busy_left = [busy]  # Windows answers "invalid operation" this many times first (the last session still closing)
-
-        class Session:
-            def __init__(self):
-                self.result, self.done, self.started, self.stopped = Ev(), Ev(), False, False
-                self.add_result_generated, self.add_completed = self.result.add, self.done.add
-
-            async def start_async(self):
-                if fail:
-                    raise fail
-                if busy_left[0] > 0:
-                    busy_left[0] -= 1
-                    e = OSError("The text associated with this error code could not be found.")
-                    e.winerror = -2146233079  # 0x80131509, as the owner saw it 2026-10-10
-                    raise e
-                self.started = True
-
-            async def stop_async(self):  # as Windows' did on a session it had ended itself (2026-10-10): no answer
-                await asyncio.Event().wait()
-
-            async def cancel_async(self):
-                self.stopped = True
-
-        class Recognizer:
-            made = []
-
-            def __init__(self):
-                self.constraints, self.hyp, self.changed, self.continuous_recognition_session = [], Ev(), Ev(), Session()
-                self.add_hypothesis_generated, self.add_state_changed = self.hyp.add, self.changed.add
-                self.timeouts = types.SimpleNamespace(initial_silence_timeout=dt.timedelta(seconds=5))  # Windows' default
-                self.state = 1  # Capturing
-                Recognizer.made.append(self)
-
-            async def compile_constraints_async(self):
-                return types.SimpleNamespace(status=compiled)
-
-            def close(self):
-                pass
-        return lambda: (Recognizer, lambda *a: ("topic", a), types.SimpleNamespace(DICTATION=0), types.SimpleNamespace(DEFAULT=0))
-
+if __name__ == "__main__":  # python -m core.stt: the session bookkeeping, against a stand-in engine (no model, no microphone)
     async def check():
-        be = fake()
-        ear = Ear(be, capturing=lambda: None)  # not the real registry: the owner's own ear may be capturing right now
-        assert ear.status()["available"] and ear.status()["privacy"] in ("on", "off", "unknown")
-        assert await ear.start("a")
-        R = be()[0]
-        r = R.made[-1]
-        assert r.timeouts.initial_silence_timeout.total_seconds() == SILENCE_STOP_S, "a quiet session is not ended by Windows' 5 s default"
-        r.changed.fire(types.SimpleNamespace(state=1))               # Capturing: not speech
-        r.changed.fire(types.SimpleNamespace(state=SPEECH_DETECTED))
-        r.hyp.fire(types.SimpleNamespace(hypothesis=types.SimpleNamespace(text="open spot")))
-        r.continuous_recognition_session.result.fire(types.SimpleNamespace(result=types.SimpleNamespace(text="Open Spotify.", confidence=1)))
-        await asyncio.sleep(0.01)
-        q = ear.queue("a")
-        got = [q.get_nowait()["type"] for _ in range(q.qsize())]
-        assert got == ["start", "speech", "partial", "final"], got
-        r.continuous_recognition_session.result.fire(types.SimpleNamespace(result=types.SimpleNamespace(text="", confidence=3, status=9)))
-        await asyncio.sleep(0.01)
-        assert ear.cur["empty"] == 1 and ear.cur["empty_status"] == "network failure", "a result without words is counted, with Windows' why"
-        q.get_nowait()
-        st = ear.status()  # evidence, not "a session is open": counts only, never the words
-        assert st["stage"] == "final" and (st["session"]["speech"], st["session"]["partial"], st["session"]["final"]) == (1, 1, 1), st
-        assert "Open Spotify" not in repr(st) and "open spot" not in repr(st), "nothing heard is kept in the status"
-        base = {"available": True, "privacy": "on", "microphone": "allowed", "capturing": None}
+        base = {"available": True, "privacy": "not needed (heard on this PC)", "microphone": "allowed", "capturing": None}
         none = {"captured": False, "speech": 0, "partial": 0, "final": 0}
         assert stage({**base, "session": None}) == "closed"
         assert stage({**base, "session": none}) == "open", "an open session alone proves nothing"
         assert stage({**base, "capturing": True, "session": none}) == "capturing"
         assert stage({**base, "session": {**none, "captured": True, "speech": 2}}) == "speech"
-        assert stage({**base, "privacy": "off", "session": none}) == "blocked"
         assert stage({**base, "microphone": "off for desktop apps", "session": None}) == "blocked"
         assert stage({**base, "available": False, "session": None}) == "unavailable"
-        assert await asyncio.wait_for(ear.start("b"), 1) and r.continuous_recognition_session.stopped, "a second page's start ends the first ear"
-        assert len(ear.recent) == 1 and ear.recent[0]["final"] == 1 and ear.recent[0]["why"], "a closed session's evidence is kept"
-        assert ear.status()["stage"] == "open" and ear.status()["session"]["final"] == 0, "the new session starts with no evidence"
-        assert "final words in 1" in recent_words(list(ear.recent)), recent_words(list(ear.recent))
-        assert ear.queue("a").get_nowait()["type"] == "end" and ear.sid == "b"
-        assert await asyncio.wait_for(ear.stop("b"), 1) and ear.sid is None, "a stop answers at once (cancel), never waits on Windows' stop"
-        e = OSError("The speech privacy policy was not accepted prior to attempting a speech recognition.")
-        e.winerror = -2147199735
-        ear2 = Ear(fake(fail=e))
-        assert not await ear2.start("c")
-        q = ear2.queue("c")
-        ev = q.get_nowait()
-        assert ev["type"] == "error" and ev["code"] == "service-not-allowed" and "Online speech recognition" in ev["message"], ev
-        assert q.get_nowait()["type"] == "end" and ear2.sid is None and "Online speech" in ear2.status()["detail"]
-        made = len(ear2.backend()[0].made) if hasattr(ear2.backend()[0], "made") else None
-        assert not await ear2.start("d") and ear2.queue("d").get_nowait()["code"] == "service-not-allowed", "the refusal again, at once"
-        assert made is None or len(ear2.backend()[0].made) == made, "Windows isn't asked again within RETRY_S"
-        e = OSError("Access is denied.")  # the microphone privacy switch is off (2026-10-13): said as that, with the switch that is off
-        e.winerror = -2147024891
-        code, words = reason(e)
-        assert code == "audio-capture" and "Privacy & security > Microphone" in words and "Access is denied" not in words, words
         assert microphone() in ("allowed", "unknown", "off for this device", "off for apps", "off for desktop apps")
-        assert "microphone" in ear.status()
-
-        said = []
-        ear_c = Ear(fake(compiled=1), capturing=lambda: None, log=said.append)  # Windows can't prepare dictation: refused, never "listening"
-        assert not await ear_c.start("k") and ear_c.sid is None
-        ev = ear_c.queue("k").get_nowait()
-        assert ev["code"] == "language-not-supported" and "topic language not supported" in ev["message"], ev
-        assert said and "dictation constraint topic language not supported" in said[0], said
-
-        global BUSY_WAITS
-        BUSY_WAITS = (0.01, 0.01, 0.01)
-        ear3 = Ear(fake(busy=1))  # busy once: tried again inside Core; the page only hears that it started
-        assert await ear3.start("e") and ear3.sid == "e" and not ear3.failed
-        q = ear3.queue("e")
-        assert [q.get_nowait()["type"] for _ in range(q.qsize())] == ["start"]
-        ear4 = Ear(fake(busy=99))  # busy every time: said as busy, and not cached (the next start asks Windows again)
-        assert not await ear4.start("f") and not ear4.failed
-        ev = ear4.queue("f").get_nowait()
-        assert ev["type"] == "error" and "busy" in ev["message"] and "could not be found" not in ev["message"], ev
-        ear5 = Ear(fake())  # Windows ends the session itself: let go of at once
-        assert await ear5.start("g")
-        ear5.backend()[0].made[-1].continuous_recognition_session.done.fire(types.SimpleNamespace(status=0))
-        await asyncio.sleep(0.05)
-        assert ear5.sid is None, "a session Windows ended is released, not held until the next start"
-        BUSY_WAITS = (0.3, 0.3, 0.3)
-        ear6 = Ear(fake(busy=1))  # the page leaves while Windows is busy: no ear stays open for it
-        t = asyncio.ensure_future(ear6.start("h"))
-        await asyncio.sleep(0.05)
-        await ear6.stop("h")
-        assert not await t and ear6.sid is None and not [r for r in ear6.backend()[0].made if r.continuous_recognition_session.started and not r.continuous_recognition_session.stopped]
-
-        global WATCH_S, DEAD_S
-        WATCH_S, DEAD_S = 0.02, 0.05
-        alive, said = [True], []
-        ear7 = Ear(fake(), capturing=lambda: alive[0], log=said.append)  # Windows' runtime stops capturing without a word (2026-10-10)
-        assert await ear7.start("w")
-        await asyncio.sleep(0.15)
-        assert ear7.sid == "w", "a session Windows keeps capturing for stays open"
-        alive[0] = False
-        await asyncio.sleep(0.3)
-        assert ear7.sid is None and any("stopped listening" in s for s in said), (ear7.sid, said)
-        q = ear7.queue("w")
-        got = [q.get_nowait()["type"] for _ in range(q.qsize())]
-        assert got[0] == "start" and "end" in got, got
-        ear8 = Ear(fake(), capturing=lambda: True)
-        assert await ear8.start("x")
-        ear8.backend()[0].made[-1].state = 0  # the recognizer itself says idle: no session runs on it
-        await asyncio.sleep(0.3)
-        assert ear8.sid is None, "a recognizer gone idle under an open session is ended"
-        ear9 = Ear(fake(), capturing=lambda: None)  # no record of the runtime at all: nothing is concluded from it
-        assert await ear9.start("y")
-        await asyncio.sleep(0.2)
-        assert ear9.sid == "y"
-        await ear9.stop("y")
+        recent = [{**none, "captured": True, "speech": 1, "partial": 1, "final": 1, "closed_at": time.time() - 3, "why": "ended"}]
+        assert "final words in 1" in recent_words(recent) and recent_words([]).startswith("No session"), recent_words(recent)
 
         # Local: Core's side of core/hear.py, against a stand-in engine that speaks the same pipe protocol (no model, no microphone)
         engine = ("import json, sys, time\n"
@@ -936,6 +465,14 @@ if __name__ == "__main__":  # python -m core.stt: the session bookkeeping with a
                   "    elif c['op'] == 'start' and c['sid'].startswith('lost'):\n"
                   "        say(type='error', sid=c['sid'], code='audio-capture', message='no microphone'); say(type='end', sid=c['sid'])\n"
                   "        time.sleep(0.3); say(type='microphone', ok=True)\n"
+                  "    elif c['op'] == 'start' and c['sid'].startswith('lock'):\n"
+                  "        say(type='log', text='ear: locked ' + str(c.get('locked')) + ' voiceprint ' + str(c.get('voiceprint')))\n"
+                  "        say(type='start', sid=c['sid']); say(type='voice', sid=c['sid'], mine=c['sid'] == 'lockmine')\n"
+                  "        if c['sid'] != 'lockmine':\n"
+                  "            say(type='locked_out', sid=c['sid'])\n"
+                  "        say(type='end', sid=c['sid'])\n"
+                  "    elif c['op'] == 'locked':\n"
+                  "        say(type='log', text='ear: lock op ' + str(c['on']) + ' voiceprint ' + str(c.get('voiceprint')))\n"
                   "    elif c['op'] == 'start' and c['sid'].startswith('careful'):\n"
                   "        say(type='start', sid=c['sid']); say(type='partial', sid=c['sid'], text='Open Node.js', committed=False)\n"
                   "        say(type='partial', sid=c['sid'], text='Open Notepad', committed=True)\n"
@@ -962,9 +499,11 @@ if __name__ == "__main__":  # python -m core.stt: the session bookkeeping with a
         reader, wake = ["google"], [None]
         loc = Local(python=sys.executable, log=said.append, patience=lambda: "relaxed", argv=("-c", engine), vocab=ear_vocab,
                     reader=lambda: reader[0], lang=lambda: "en-US", wake=lambda: wake[0])
-        assert loc.status()["stage"] == "closed" and make("windows").id == "windows" and make("browser").id == make(None).id == "local"
-        assert [reader_for(c) for c in (None, "browser", "google", "local", "auto")] == ["google", "google", "google", "whisper", "auto"], \
-            "Google reads the words (after the phrase) unless the owner chose this PC alone (\"local\") or Parakeet first (\"auto\")"
+        assert loc.status()["stage"] == "closed"
+        assert [reader_for(c) for c in (None, "browser", "google", "local", "auto", "wlk", "groq", "flow")] == \
+            ["google", "google", "google", "whisper", "google", "google", "google", "google"], \
+            "Google reads the words (after the phrase) unless the owner chose this PC alone; the old \"auto\", and \"wlk\" and \"groq\" (gone 2026-11-26), are Google"
+        assert set(Local.CLOUD) == {"google"} and set(Local.LABELS) == {"google", "whisper"}, "Groq's Whisper and WhisperLiveKit gone (the owner, 2026-11-26)"
         assert loc.label == "Google's free recognizer" and "Google" in loc.status()["privacy"], "where the words go is said"
         loc.failed = (time.monotonic(), "no memory for the model")
         assert not loc.status()["available"], "a start that just failed: unavailable"
@@ -1046,6 +585,25 @@ if __name__ == "__main__":  # python -m core.stt: the session bookkeeping with a
         assert "Notepad" not in repr(loc.status()) and "Node" not in repr(loc.status()), "status counts, never a word"
         await loc.stop("careful1")
         assert loc.careful("careful1") == "", "a closed sentence keeps nothing"
+        # the PC locked (docs/adr/0045, the owner: "for me only … for others it'll be like open first"): the ear is told, with the owner's voice even
+        # for push-to-talk; which sentences were theirs is kept for Core, and another voice reaches Core's hook and the window
+        locked_now, outs = [True], []
+        loc.is_locked, loc.voiceprint, loc.on_locked_out = lambda: locked_now[0], lambda: [1.0, 0.0], lambda: outs.append(1)
+        for sid in ("lockmine", "lockother"):
+            assert await loc.start(sid, hold=sid == "lockmine")
+            q, got = loc.queue(sid), []
+            while not got or got[-1]["type"] != "end":
+                got.append(await asyncio.wait_for(q.get(), 10))
+        assert loc.mine("lockmine") and not loc.mine("lockother") and not loc.mine(None) and outs == [1], (loc.mine_sids, outs)
+        assert sum("ear: locked True voiceprint [1.0, 0.0]" in s for s in said) == 2, ("locked: the ear is told, with the owner's voice", said[-4:])
+        assert [e["type"] for e in got] == ["start", "locked_out", "end"], ("the window hears of it, to say so; the voice check stays here", got)
+        loc.lock(True)
+        for _ in range(100):
+            if any("ear: lock op True voiceprint [1.0, 0.0]" in s for s in said):
+                break
+            await asyncio.sleep(0.01)
+        assert any("ear: lock op True voiceprint [1.0, 0.0]" in s for s in said), ("a lock while a sentence is open reaches the ear", said[-3:])
+        loc.is_locked, loc.voiceprint, loc.on_locked_out = lambda: False, lambda: None, lambda: None
 
         async def broken():
             raise NameError("name 'stt' is not defined")
@@ -1080,15 +638,5 @@ if __name__ == "__main__":  # python -m core.stt: the session bookkeeping with a
         assert ev["code"] == "unavailable" and "exited" in ev["message"], ev
         assert not await dead.start("z") and dead.proc.returncode == 2, "a failed start is answered again at once (ENGINE_RETRY_S), not retried"
 
-        if "--live" in sys.argv:
-            live = Ear()
-            from . import wake
-            print("windows:", live.status(), "| online speech recognition:", privacy(), "| microphone:", microphone(),
-                  "| runtime capturing now:", runtime_capturing(), "| input level (1 s):", wake.mic_level(1.0))
-            ok = await live.start("live")
-            q = live.queue("live")
-            await asyncio.sleep(1.0)
-            print("started" if ok else "refused", [q.get_nowait() for _ in range(q.qsize())])
-            await live.stop("live")
     asyncio.run(check())
     print("stt self-check: OK")

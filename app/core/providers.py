@@ -74,6 +74,23 @@ PROVIDERS = {
     # choose() then keeps to those (checked 2026-10-10: the owner's key is free-tier; 15 free models, none of them Mistral's).
     "openrouter": {"label": "OpenRouter", "key": "OPENROUTER_API_KEY", "base": "https://openrouter.ai/api/v1", "style": "openai",
                    "pick": r"."},
+    # Free plans with a key of the owner's own that answer in about a second (2026-11-20, the owner: "make it compatible for other free AIs
+    # too, rn it takes too much time to respond": OpenRouter's free models and the CLIs behind failing ones took 22-95 s). A free plan bills
+    # nothing; an account upgraded to a paid plan would, as would a Gemini key from a Google project with billing on (its page says which).
+    "groq": {"label": "Groq", "key": "GROQ_API_KEY", "base": "https://api.groq.com/openai/v1", "style": "openai",
+             "pick": r"^(?:llama-|meta-llama/|openai/gpt-oss-|qwen/|moonshotai/)", "prefer": "llama-3.3-70b"},
+    "cerebras": {"label": "Cerebras", "key": "CEREBRAS_API_KEY", "base": "https://api.cerebras.ai/v1", "style": "openai",
+                 "pick": r"^(?:llama|gpt-oss|qwen|zai-glm)", "prefer": "llama-3.3-70b"},
+    "gemini_api": {"label": "Gemini API", "key": "GEMINI_API_KEY", "base": "https://generativelanguage.googleapis.com/v1beta/openai",
+                   "style": "openai", "pick": r"^(?:models/)?gemini-[\d.]+-flash$"},  # (a stable Flash: no preview, lite or image model)
+    # The owner's FreeLLMAPI router on this PC (2026-11-21, the owner: "set this up in Monday too"): one OpenAI-style address over many free tiers.
+    # Its model `auto` picks and fails over by itself, so nothing here chooses among them. The key is its dashboard's unified key; a pinned
+    # FREELLMAPI_MODEL wins (pick_model). The router must be running (E:\freellmapi\start-freellmapi.cmd): probes.freellmapi says when it isn't.
+    "freellmapi": {"label": "FreeLLMAPI", "key": "FREELLMAPI_API_KEY", "base": "http://127.0.0.1:3001/v1", "style": "openai", "pick": r"^auto$"},
+    # Kilo's free gateway itself, the one DeepSeek Harness works on (workers.KILO_FREE), asked straight (2026-11-29): the key "anonymous" is Kilo CLI's own default
+    # for its free models, not a secret of the owner's (KILO_API_KEY in .env wins). Measured that evening: one word in 1.8 s, where the Kilo CLI takes 10 s+
+    "kilo_free": {"label": "Kilo (free)", "key": "KILO_API_KEY", "open_key": "anonymous", "base": "https://ai-gateway.kilo.ai/api/v1", "style": "openai",
+                  "pick": r"^kilo-auto/free$", "prefer": "kilo-auto/free"},
 }
 ALIASES = {  # what the owner says -> (provider, model preference)
     "claude": ("anthropic", None), "anthropic": ("anthropic", None), "sonnet": ("anthropic", "sonnet"),
@@ -84,6 +101,8 @@ ALIASES = {  # what the owner says -> (provider, model preference)
     "deepseek": ("deepseek", None), "openrouter": ("openrouter", None), "kilo": ("kilo", None), "kilo code": ("kilo", None), "codex": ("codex", None),
     "antigravity": ("antigravity", None), "agy": ("antigravity", None),
     "mistral": ("mistral", None), "mistral ai": ("mistral", None), "le chat": ("mistral", None),
+    "groq": ("groq", None), "cerebras": ("cerebras", None), "gemini api": ("gemini_api", None),
+    "freellmapi": ("freellmapi", None), "free llm api": ("freellmapi", None),
 }
 _NOT_CHAT = re.compile(r"embed|audio|tts|whisper|image|dall-e|vision|realtime|search|transcribe|moderation|computer-use|"
                        r"instruct|codex|preview-tts|live|veo|imagen|aqa", re.I)
@@ -105,7 +124,7 @@ def parse(chat_model):
 
 def key_for(provider):
     c = PROVIDERS[provider]
-    return setting(c["key"]) if "key" in c else None
+    return (setting(c["key"]) or c.get("open_key")) if "key" in c else None  # (open_key: a service's own public key for its free models, kilo_free's)
 
 
 def cli_entry(provider):
@@ -134,7 +153,7 @@ def ready(provider):
 def configured():
     """{provider: True/False}: a key present (never the key) or the CLI installed."""
     vals = read_env_file()
-    return {p: bool(cli_entry(p)) if c["style"] == "cli" else bool(setting(c["key"], vals)) for p, c in PROVIDERS.items()}
+    return {p: bool(cli_entry(p)) if c["style"] == "cli" else bool(setting(c["key"], vals) or c.get("open_key")) for p, c in PROVIDERS.items()}
 
 
 def via(provider, prefer=None):
@@ -161,7 +180,7 @@ def choose(provider, items, prefer=None, free=False):
     "mistralai/..." must match: never another company's model in its place); a free-tier OpenRouter key keeps to ":free" models, the
     bigger general ones first; then the newest."""
     c = PROVIDERS[provider]
-    skip = _NOT_CHAT_OR if provider == "openrouter" else _NOT_CHAT
+    skip = _NOT_CHAT_OR if provider in ("openrouter", "groq", "cerebras") else _NOT_CHAT  # (theirs are named "…-instruct" too)
     items = [m for m in items if re.search(c["pick"], m.get("id", "")) and not skip.search(m["id"])]
     if free:  # its free models: ":free" ones, or any it prices at nothing (2026-10-15 it listed only "openrouter/free", a router to them)
         items = [m for m in items if m["id"].endswith(":free") or _zero(m.get("pricing"))]
@@ -250,7 +269,7 @@ async def cli_models(provider):
 
 def registry(ollama=None):
     """Every chat AI Monday knows, in the owner's five words (tools.STATUSES) with the reason: Ollama (Monday's cached
-    health), the providers above, and FreeLLMAPI (no endpoint configured). The coding agents are core/agents.py's.
+    health) and the providers above (FreeLLMAPI among them since 2026-11-21: the router on this PC). The coding agents are core/agents.py's.
     Since 2026-10-27 each row is also an entry of the authentication registry, in core/agents.py auth_fields' words: context (a key in
     Monday\\.env, the owner's CLI and its own sign-in, the local Ollama server, a cloud endpoint: separate, never equated), auth_status
     (a key or a CLI present is "unknown" until an answer proves it, never "authenticated"), required, checked_at, last_ok_at (LAST_OK),
@@ -281,6 +300,8 @@ def registry(ollama=None):
             c.get("dialect"), "key set in Monday\\.env; proven on first use")
         if p == "openrouter" and ok and OPENROUTER_FREE.get(key_for(p)):
             how = "key set in Monday\\.env; free tier, so only OpenRouter's free models answer it"
+        if ok and c.get("open_key") and not setting(c["key"]):  # (no key of the owner's: the service's own public one, for its free models)
+            how = f"no key needed: {c['label']}'s free models, with its public key; proven on first use"
         gw = c.get("via")
         if not ok and gw and ready(gw[0])[0]:  # reachable through a gateway: `use Mistral` tries it and says if it can't
             why += f"; or through {PROVIDERS[gw[0]]['label']} with your key there, when it has a {c['label']} model that key may use"
@@ -288,8 +309,6 @@ def registry(ollama=None):
                         None if ok else "not_installed" if cli else "key_missing",
                         (c["login"] if cli else NOT_PROVEN) if ok else (c["install"] if cli else why),  # a CLI's own sign-in word
                         key_env=c.get("key")))  # the .env name a pasted key goes to (Connections); None for a CLI's own sign-in
-    rows.append(row("freellmapi", "FreeLLMAPI", False, "no FreeLLMAPI endpoint configured", "cloud", "configuration_missing", "not_configured",
-                    "no FreeLLMAPI endpoint configured"))
     return rows
 
 
@@ -653,6 +672,16 @@ if __name__ == "__main__":  # python -m core.providers  -> offline self-check
     except RuntimeError as e:
         assert "no free model from mistralai" in str(e) and "free-tier" in str(e)
     assert choose("mistral", [{"id": "mistral-large-latest"}, {"id": "mistral-embed"}, {"id": "mistral-small-latest", "created": 9}])["id"] == "mistral-large-latest"
+    # 2026-11-20, the fast free plans: each picks a chat model from its own list, never a guard, speech or preview one
+    groq = [{"id": "llama-3.3-70b-versatile", "created": 1}, {"id": "llama-3.1-8b-instant", "created": 2}, {"id": "whisper-large-v3", "created": 9},
+            {"id": "meta-llama/llama-guard-4-12b", "created": 9}, {"id": "meta-llama/llama-4-scout-17b-16e-instruct", "created": 8}]
+    assert choose("groq", groq)["id"] == "llama-3.3-70b-versatile", "Groq: its 70B, as preferred"
+    assert choose("groq", groq[1:])["id"] == "meta-llama/llama-4-scout-17b-16e-instruct", "without it: the newest chat model, never the guard"
+    assert choose("cerebras", [{"id": "llama3.1-8b", "created": 5}, {"id": "llama-3.3-70b", "created": 1}, {"id": "qwen-3-32b", "created": 9}])["id"] == "llama-3.3-70b"
+    gem = [{"id": "models/gemini-2.5-flash"}, {"id": "models/gemini-2.5-flash-lite"}, {"id": "models/gemini-3.0-flash"}, {"id": "models/gemini-2.5-pro"},
+           {"id": "models/gemini-3.0-flash-preview-11-2026"}, {"id": "models/gemini-2.5-flash-image"}, {"id": "models/text-embedding-004"}]
+    assert choose("gemini_api", gem)["id"] == "models/gemini-3.0-flash", "the newest stable Flash"
+    assert {ALIASES[w][0] for w in ("groq", "cerebras", "gemini api")} == {"groq", "cerebras", "gemini_api"}
     real_key = key_for
     for keys, want in (({"OPENROUTER_API_KEY"}, ("openrouter", "mistralai/mistral-")), ({"MISTRAL_API_KEY", "OPENROUTER_API_KEY"}, ("mistral", None)),
                        (set(), ("mistral", None))):
@@ -660,13 +689,14 @@ if __name__ == "__main__":  # python -m core.providers  -> offline self-check
         assert via("mistral") == want, (keys, via("mistral"))
     key_for = real_key
     reg = {r["key"]: r for r in registry({"status": "offline"})}
-    assert reg["ollama"]["status"] == "unavailable" and reg["freellmapi"]["status"] == "unavailable" and "gemini" in reg
+    assert reg["ollama"]["status"] == "unavailable" and "freellmapi" in reg and "gemini" in reg
     assert all(r["status"] in ("available", "unavailable") and r["detail"] for r in reg.values()), "every row says why"
     # the authentication registry (2026-10-27): contexts kept apart, a key present is unknown until it answers, never a key's value
     from .agents import AUTH_STATUSES, CONTEXTS
     assert (reg["ollama"]["context"], reg["ollama"]["auth_status"], reg["ollama"]["last_error"], reg["ollama"]["required"]) == \
         ("local_runtime", "connection_unavailable", "offline", True) and reg["ollama"]["last_ok_at"] is None, reg["ollama"]
-    assert (reg["freellmapi"]["context"], reg["freellmapi"]["auth_status"], reg["freellmapi"]["last_error"]) == ("cloud", "configuration_missing", "not_configured")
+    assert reg["freellmapi"]["context"] == "api_key" and reg["freellmapi"]["key_env"] == "FREELLMAPI_API_KEY", reg["freellmapi"]
+    assert ALIASES["freellmapi"][0] == ALIASES["free llm api"][0] == "freellmapi" and choose("freellmapi", [{"id": "fusion"}, {"id": "auto"}])["id"] == "auto"
     assert reg["gemini"]["context"] == "cli" and reg["gemini"]["key_env"] is None and (
         reg["gemini"]["remediation"] == PROVIDERS["gemini"]["login"] if reg["gemini"]["status"] == "available" else reg["gemini"]["last_error"] == "not_installed")
     assert all(r["auth_status"] in AUTH_STATUSES and r["context"] in CONTEXTS and r["checked_at"] and r["capabilities"] == "chat"
@@ -681,6 +711,7 @@ if __name__ == "__main__":  # python -m core.providers  -> offline self-check
     reg = {r["key"]: r for r in registry()}
     assert (reg["anthropic"]["auth_status"], reg["anthropic"]["last_error"]) == ("configuration_missing", "key_missing") and \
         reg["anthropic"]["remediation"].startswith("add ANTHROPIC_API_KEY=") and "ollama" not in reg, reg["anthropic"]
+    assert reg["freellmapi"]["last_error"] == "key_missing" and reg["freellmapi"]["remediation"].startswith("add FREELLMAPI_API_KEY="), reg["freellmapi"]
     # an answer proves a key: the registry's last_ok_at (the stream read as the provider sends it, through a stand-in transport)
     key_for = lambda p: "k"  # noqa: E731
     _real_client = httpx.AsyncClient
@@ -693,6 +724,20 @@ if __name__ == "__main__":  # python -m core.providers  -> offline self-check
             return [p async for p in stream("anthropic", "claude-x", [{"role": "user", "content": "hi"}])]
         assert asyncio.run(_answer()) == ["Hi"] and LAST_OK.get("anthropic"), LAST_OK
         assert next(r for r in registry() if r["key"] == "anthropic")["last_ok_at"] == LAST_OK["anthropic"]
+        seen = []
+
+        async def _oai(request):  # Groq's answer, OpenAI's stream format, to its own address with the owner's key
+            seen.append((str(request.url), request.headers.get("authorization")))
+            return httpx.Response(200, text='data: {"choices":[{"delta":{"content":"Hi"}}]}\n\ndata: [DONE]\n')
+        httpx.AsyncClient = lambda **k: _real_client(transport=httpx.MockTransport(_oai))
+
+        async def _groq():
+            return [p async for p in stream("groq", "llama-3.3-70b-versatile", [{"role": "user", "content": "hi"}])]
+        assert asyncio.run(_groq()) == ["Hi"] and seen[0] == ("https://api.groq.com/openai/v1/chat/completions", "Bearer k"), seen
+
+        async def _free():  # the owner's router on this PC: plain http on loopback, the same stream
+            return [p async for p in stream("freellmapi", "auto", [{"role": "user", "content": "hi"}])]
+        assert asyncio.run(_free()) == ["Hi"] and seen[-1] == ("http://127.0.0.1:3001/v1/chat/completions", "Bearer k"), seen
     finally:
         httpx.AsyncClient, key_for = _real_client, real_key
     print("providers self-check: OK,", ", ".join(c["label"] for c in PROVIDERS.values()))

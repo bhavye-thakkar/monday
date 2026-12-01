@@ -474,7 +474,8 @@ class Uploads:
         m = M.get(db, mid)
         if not ranges:
             M.touch(db, mid, read_to=float(m.get("seconds") or end.get("seconds") or m.get("read_to") or 0), seconds=float(m.get("seconds") or end.get("seconds") or 0))
-        M.settle_speakers(db, mid)  # (with every line known: a few words too short to carry a voice go with the neighbour they are nearer to)
+        await MIN.reread_speakers(db, mid)  # (every line known: who said what read again over all of them, docs/adr/0043; then a few words too short to
+        #                                    carry a voice go with the neighbour they are nearer to)
         self._lines_changed(mid, force=True)
 
     async def _look(self, mid):

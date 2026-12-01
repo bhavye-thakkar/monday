@@ -14,6 +14,7 @@ import '../core/api.dart';
 import '../core/mjpeg.dart';
 import '../core/session.dart';
 import '../theme.dart';
+import 'files_page.dart';
 
 /// The live picture: subscribed while shown, opened again after a pause when the stream drops; the last frame stays meanwhile.
 class ScreenLive extends StatefulWidget {
@@ -135,8 +136,29 @@ Offset? pictureFraction(Offset p, Size view, Size picture, {double zoom = 1, Off
 
 /// The page: the screen large under the owner's finger (a tap clicks on the PC, a drag scrolls it, two fingers zoom), what runs now,
 /// and Stop Monday.
-class ScreenPage extends StatelessWidget {
+class ScreenPage extends StatefulWidget {
   const ScreenPage({super.key});
+  @override
+  State<ScreenPage> createState() => _ScreenPageState();
+}
+
+/// What the last tap on the PC landed on (2026-11-29): where typing writes (true), not (false), or Windows couldn't say (null).
+class TapSaid extends ChangeNotifier {
+  bool? editable;
+  void say(bool? e) {
+    editable = e;
+    notifyListeners();
+  }
+}
+
+class _ScreenPageState extends State<ScreenPage> {
+  final _tapSaid = TapSaid();
+
+  @override
+  void dispose() {
+    _tapSaid.dispose();
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -145,9 +167,15 @@ class ScreenPage extends StatelessWidget {
     final pc = s.creds?.pc.name.isNotEmpty == true ? s.creds!.pc.name : 'The PC';
     final t = Theme.of(context).textTheme;
     return Scaffold(
-      appBar: AppBar(title: Text("$pc's screen")),
+      appBar: AppBar(title: Text("$pc's screen"), actions: [
+        IconButton(
+          tooltip: 'Files on the PC',
+          icon: const Icon(Icons.folder_outlined),
+          onPressed: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const FilesPage())),
+        ),
+      ]),
       body: Column(children: [
-        const Expanded(child: _ScreenHands()),
+        Expanded(child: _ScreenHands(said: _tapSaid)),
         Material(
           color: Tokens.rail,
           child: SafeArea(
@@ -157,6 +185,8 @@ class ScreenPage extends StatelessWidget {
               child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
                 Text('Tap to click on the PC · drag to scroll · two fingers to zoom',
                     style: t.bodySmall?.copyWith(color: Tokens.textMuted)),
+                const SizedBox(height: 6),
+                _Keyboard(said: _tapSaid),
                 const SizedBox(height: 8),
                 Row(children: [
                 Expanded(
@@ -198,11 +228,201 @@ class ScreenPage extends StatelessWidget {
   }
 }
 
+/// Writing to the PC from the phone (2026-11-29). The owner: "right now I can see it and scroll it, but I also want to write to it from
+/// there"; then "when I click on something … from which we can write … I'll have the physical keyboard in the phone … and it will be written
+/// in the laptop too". A tap that lands where typing writes on the PC (the PC says so: computer.focus_editable) opens this with the phone's
+/// own keyboard up; "Type on the PC" opens it too. What is typed here is written there as it is typed: the letters added since the last send,
+/// the ones taken back as Backspaces (autocorrect's replacement is a few Backspaces and the new letters); Enter is Enter there. The keys below
+/// press one key or shortcut on the PC; after one, this box starts again from where the PC's cursor is. Nothing is kept.
+class _Keyboard extends StatefulWidget {
+  const _Keyboard({this.said});
+  final TapSaid? said;
+  @override
+  State<_Keyboard> createState() => _KeyboardState();
+}
+
+class _KeyboardState extends State<_Keyboard> {
+  static const _keys = <(String, List<String>)>[
+    ('Enter', ['enter']), ('⌫', ['backspace']), ('Tab', ['tab']), ('Esc', ['esc']),
+    ('←', ['left']), ('→', ['right']), ('↑', ['up']), ('↓', ['down']),
+    ('Select all', ['ctrl', 'a']), ('Copy', ['ctrl', 'c']), ('Paste', ['ctrl', 'v']), ('Undo', ['ctrl', 'z']),
+  ];
+  static const _quiet = Duration(milliseconds: 90); // letters typed this close together go in one input
+  final _text = TextEditingController();
+  final _focus = FocusNode();
+  bool _open = false;
+  int _gen = 0; // bumped by every new start (Close, a key, a tap): a send under way stops changing what it thinks the PC has
+  String _sent = ''; // what the PC has from this box since it last started again
+  Timer? _soon;
+  Future<void>? _inflight; // the send under way: a key chip waits for it, a second send never runs beside it
+
+  @override
+  void initState() {
+    super.initState();
+    widget.said?.addListener(_tapped);
+  }
+
+  @override
+  void dispose() {
+    widget.said?.removeListener(_tapped);
+    _soon?.cancel();
+    _text.dispose();
+    _focus.dispose();
+    super.dispose();
+  }
+
+  void _again() {
+    _gen++;
+    _text.clear(); // (a programmatic change: nothing is sent)
+    _sent = '';
+  }
+
+  void _show() {
+    setState(() => _open = true);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _focus.requestFocus(); // the phone's own keyboard comes up
+    });
+  }
+
+  void _tapped() {
+    final e = widget.said?.editable;
+    _again(); // a tap moved the PC's cursor, whatever Windows said of it (review 2026-11-30: a null kept the old text, then Backspaces)
+    if (e == true) _show();
+    if (e == false) _focus.unfocus();
+  }
+
+  void _changed(String _) {
+    _soon?.cancel();
+    _soon = Timer(_quiet, _flush);
+  }
+
+  /// What the box holds that the PC doesn't have yet, sent; the send under way when there is one (a key chip awaits it).
+  Future<void> _flush() => _inflight ??= _send().whenComplete(() => _inflight = null);
+
+  Future<void> _send() async {
+    final api = context.read<Session>().api;
+    if (api == null) return;
+    final gen = _gen;
+    var failed = false;
+    try {
+      for (var round = 0; round < 50 && gen == _gen && _text.text != _sent; round++) {
+        final now = _text.text.runes.toList(), was = _sent.runes.toList();
+        var same = 0;
+        while (same < now.length && same < was.length && now[same] == was[same]) {
+          same++;
+        }
+        for (var back = was.length - same; back > 0; back -= 200) {
+          await api.screenKey(const ['backspace'], times: math.min(back, 200));
+          if (gen != _gen) return; // (a new start meanwhile: the box was emptied on purpose)
+        }
+        _sent = String.fromCharCodes(was.sublist(0, same)); // (the Backspaces landed: text failing after them never repeats them)
+        if (same < now.length) {
+          final add = String.fromCharCodes(now.sublist(same));
+          await api.screenText(add, live: true);
+          if (gen != _gen) return;
+          _sent = String.fromCharCodes(now);
+          if (add.contains('\n')) {
+            _again(); // Enter went with it: what is above it on the PC is sent or done; an edit there must never re-send it
+            return;
+          }
+        }
+      }
+    } on ApiException catch (e) {
+      failed = true;
+      _say(e.reason);
+    } catch (e) {
+      failed = true;
+      _say('$e');
+    } finally {
+      if (mounted && !failed && gen == _gen && _text.text != _sent) {
+        _soon?.cancel(); // (typed during the last round, or past the cap: sent too)
+        _soon = Timer(_quiet, _flush);
+      }
+    }
+  }
+
+  Future<void> _press(List<String> keys) async {
+    final api = context.read<Session>().api;
+    if (api == null) return;
+    HapticFeedback.selectionClick();
+    _soon?.cancel();
+    await _flush(); // (the letters typed before the key land before it)
+    try {
+      await api.screenKey(keys);
+      _again(); // (an arrow or a shortcut moved the PC's cursor: this box starts from there)
+    } on ApiException catch (e) {
+      _say(e.reason);
+    } catch (e) {
+      _say('$e');
+    }
+  }
+
+  void _say(String words) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(content: Text(words), duration: const Duration(seconds: 2)));
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (!_open) {
+      return TextButton.icon(
+        onPressed: _show,
+        icon: const Icon(Icons.keyboard_outlined),
+        label: const Text('Type on the PC'),
+      );
+    }
+    return Column(mainAxisSize: MainAxisSize.min, children: [
+      Row(crossAxisAlignment: CrossAxisAlignment.end, children: [
+        Expanded(
+          child: TextField(
+            controller: _text,
+            focusNode: _focus,
+            onChanged: _changed,
+            minLines: 1,
+            maxLines: 4,
+            maxLength: 4000,
+            keyboardType: TextInputType.multiline,
+            autocorrect: false,
+            enableSuggestions: false,
+            decoration: const InputDecoration(hintText: 'Type here: it is written on the PC as you type', counterText: ''),
+          ),
+        ),
+        IconButton(
+          tooltip: 'Close the keyboard',
+          onPressed: () {
+            _focus.unfocus();
+            _again();
+            setState(() => _open = false);
+          },
+          icon: const Icon(Icons.keyboard_hide_outlined),
+        ),
+      ]),
+      const SizedBox(height: 6),
+      SizedBox(
+        height: 36,
+        child: ListView.separated(
+          scrollDirection: Axis.horizontal,
+          itemCount: _keys.length,
+          separatorBuilder: (_, __) => const SizedBox(width: 6),
+          itemBuilder: (_, i) => ActionChip(
+            label: Text(_keys[i].$1),
+            tooltip: 'Press ${_keys[i].$2.join('+')} on the PC',
+            onPressed: () => _press(_keys[i].$2),
+          ),
+        ),
+      ),
+    ]);
+  }
+}
+
 /// The PC under the owner's finger (2026-11-13): a tap clicks there on the PC (a second tap close by, soon after, lands on the same point:
 /// a double-click), one finger dragged scrolls what is under it (the content follows the finger), two fingers zoom and move the picture
 /// here. Each touch is one POST /remote/screen/input; a drag's travel goes out every 80 ms, one request at a time.
 class _ScreenHands extends StatefulWidget {
-  const _ScreenHands();
+  const _ScreenHands({this.said});
+  final TapSaid? said; // told what each tap landed on: the keyboard comes up on a text box
   @override
   State<_ScreenHands> createState() => _ScreenHandsState();
 }
@@ -236,7 +456,9 @@ class _ScreenHandsState extends State<_ScreenHands> {
     if (last != null && now.difference(last.at) < _again && (p - last.p).distance < 24) uv = last.uv; // a double-click's second click
     _lastTap = (p: p, uv: uv, at: now);
     HapticFeedback.selectionClick();
-    _input('tap', uv);
+    _input('tap', uv).then((e) {
+      if (mounted) widget.said?.say(e);
+    });
   }
 
   void _start(ScaleStartDetails d, Size view) {
@@ -274,16 +496,17 @@ class _ScreenHandsState extends State<_ScreenHands> {
     if (_dy != 0 && mounted) _flush ??= Timer(_every, _scroll); // what the finger did meanwhile
   }
 
-  Future<void> _input(String kind, Offset uv, {double dy = 0}) async {
+  Future<bool?> _input(String kind, Offset uv, {double dy = 0}) async {
     final api = context.read<Session>().api;
-    if (api == null) return;
+    if (api == null) return null;
     try {
-      await api.screenInput(kind, uv.dx, uv.dy, dy: dy);
+      return await api.screenInput(kind, uv.dx, uv.dy, dy: dy); // (a tap: whether it landed where typing writes)
     } on ApiException catch (e) {
       _say(e.reason);
     } catch (e) {
       _say('$e');
     }
+    return null;
   }
 
   void _say(String why) {

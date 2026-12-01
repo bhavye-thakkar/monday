@@ -41,6 +41,18 @@ def failed(text, **extra):
     return {"ok": False, "text": text, "verified": False, **extra}
 
 
+MONDAY_DIR = ".monday"  # what Monday makes (documents, screenshots, meeting notes), in its own folder at the place the owner chose
+
+
+def monday_folder(base=None, kind=None):
+    """Where Monday keeps what it makes: <base>/.monday/<kind>, made when missing. `base`: the owner's setting save_folder (2026-11-30,
+    the owner's is E:\\), else their home folder."""
+    p = Path(base) if base else Path.home()
+    p = p / MONDAY_DIR / kind if kind else p / MONDAY_DIR
+    p.mkdir(parents=True, exist_ok=True)
+    return p
+
+
 def known_folder(name):
     """Where Windows keeps the owner's Desktop, Documents… (e.g. the Desktop under OneDrive), or None."""
     key = FOLDER_WORDS.get(re.sub(r"^(?:the|my|your)\s+|\s+(?:folder|directory)$", "", (name or "").lower().strip()))
@@ -368,6 +380,8 @@ if __name__ == "__main__":  # python -m core.files: everything in a throwaway fo
     tmp = Path(tempfile.mkdtemp(prefix="monday-files-"))
     try:
         assert known_folder("desktop") and known_folder("the downloads folder") and known_folder("nowhere") is None
+        own = Path(tempfile.mkdtemp(prefix="monday-saves-"))  # (its own folder: tmp's listing is checked below)
+        assert monday_folder(own, "documents") == own / ".monday" / "documents" and (own / ".monday" / "documents").is_dir(), "its own folder, made"
         assert holds_project(MONDAY_ROOT) and holds_project(MONDAY_ROOT.parent) and not holds_project(MONDAY_ROOT / "data" / "x.txt")
         assert holds_project(tmp, [str(tmp)]) and holds_project(tmp.parent, [str(tmp)]) and not holds_project(tmp / "notes.txt", [str(tmp)])
         assert delete(tmp, roots=[str(tmp)])["ok"] is False and tmp.exists(), "a whole project is never deleted, even one the owner registered"

@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import sys
 import time
+import types
 from pathlib import Path
 
 from . import evidence, probes
@@ -29,6 +30,7 @@ ACP_TICK_S = 2.0
 # ...and one whole turn, however talkative, ends here: ACP_IDLE_S bounds its silence, not its length (2026-10-27: a Hermes loop that keeps
 # clicking is never "quiet"). Stopped the same way, FAILED "ran for 30 min"; the owner asks again or says what to do differently.
 ACP_MAX_S = 1800
+ASK_TIMEOUT_S = 285  # an agent's approval waits this long for the owner (Hermes' own was 300 s; 15 s less, as before)
 # How an ACP turn that didn't end on end_turn is said (the protocol's other stop reasons); any other, or none, is said as unknown
 ACP_STOPPED = {"cancelled": "{label} stopped (cancelled).", "refusal": "{label} refused the request.",
                "max_tokens": "{label} ran out of room to answer (max_tokens) before it finished: what it did so far wasn't checked.",
@@ -81,6 +83,22 @@ HERMES_OWN_BROWSER = re.compile(r"^browser_\w+", re.I)
 HERMES_OFFLINE_MODEL = "hermes-qwen3-4b:latest"  # Hermes' own tuned variant on this PC: its sessions' model while Monday is offline
 KILO_FREE = "kilo:kilo-auto/free"  # Kilo's free model through its gateway (monday-acp.patch.yml's `kilo` provider, 2026-11-19): online, when
 #                                   Ollama's cloud refuses, an engine works on it rather than the small model on this PC
+# Work inside one of the AI apps (2026-11-29, the owner: "Go to ChatGPT, paste this prompt … copy the output, and then paste it into the Claude code
+# field in the UI"): told to the screen agent with the task (ScreenAgent.engine_note). Its standing note says never to send unasked: here the owner asked.
+AI_APPS = {"chatgpt": "ChatGPT", "claude": "Claude", "claude.ai": "Claude", "gemini": "Gemini", "perplexity": "Perplexity", "copilot": "Copilot",
+           "grok": "Grok", "deepseek": "DeepSeek"}
+AI_APP_NOTE = ("[Monday: this is work inside {ai}, in its own window: the owner's {ai} desktop app if it is installed, else its website in their "
+               "browser (mcp__computer__launch_app); find that window's window_id with mcp__computer__list_windows and pass it on every act "
+               "and paste (another window of the same app, a second browser window, shares the pid). Put the owner's words into its message "
+               "box with mcp__computer__paste_text and send them: the "
+               "owner asked you to. Then wait until the answer has finished (no Stop button, the text no longer growing: read the window again every "
+               "few seconds) before you use it. To copy the answer use the Copy button under it, else select its text and press ctrl+c; put it where "
+               "the owner said with mcp__computer__paste_text {{pid, window_id, element_token, clipboard: true}}: exactly what was copied, never "
+               "retyped. Then do what "
+               "the owner said next, in the app they named (Claude Code is the message box of the Code tab in the Claude desktop app): paste there, "
+               "and send it only if they said so. End by saying, in a line, what you put where.]")
+FREELLMAPI_AUTO = "freellmapi:auto"  # FreeLLMAPI's router on this PC (the patch's `freellmapi` provider, 2026-11-29): asked before Kilo's free model
+#                                      while its router answers: 1.7-6.3 s a turn with a 30k-token prompt, where Kilo's took 27.7 s for one word
 ENGINE_OFFLINE_MODEL = HERMES_OFFLINE_MODEL  # an engine's too (DeepSeek Harness, 2026-11-02): the same local model, through its ACP model option,
 # when its session lists it (monday-acp.patch.yml names it); the owner, 2026-10-24: cloud models first online, this PC's models only offline
 WORKER_NOTE = ("You are being driven by Monday, the owner's local orchestrator, from their desktop. "
@@ -114,6 +132,7 @@ class WorkerError(Exception):
 # the task that takes it (a spare's session was opened before any task).
 MCP_HUB = None
 GATEWAY = "integrations"  # (mcphub.GATEWAY: its tools reach an agent as mcp__integrations__<server>__<tool>)
+SCREEN_KEY = "hermes"     # Monday's agent's worker key (ScreenAgent, docs/adr/0041): the one whose sessions carry no integrations unless a task is a connector's
 
 
 def gateway(key):
@@ -569,13 +588,13 @@ async def _handshake(worker, cwd):
                 return m["result"]
     try:
         init = await call(1, "initialize", {"protocolVersion": 1, "clientCapabilities": {}, "clientInfo": {"name": "monday-core", "version": "0.1"}})
-        mcp = worker.mcp() + gateway(worker.key)
-        s = await call(2, "session/new", {"cwd": cwd, "mcpServers": mcp})
+        mcp = worker.mcp() + ([] if worker.key == SCREEN_KEY else gateway(worker.key))  # (Monday's agent's spare: no integrations; a task Jev sent to a
+        s = await call(2, "session/new", {"cwd": cwd, "mcpServers": mcp})                # connector opens its own session on this process, AcpEngine.run)
     except BaseException:
         kill_tree(proc)
         drain.cancel()
         raise
-    return {"proc": proc, "err": err, "drain": drain, "init": init, "s": s, "mcp": mcp, "cwd": cwd, "at": time.monotonic()}
+    return {"proc": proc, "err": err, "drain": drain, "init": init, "s": s, "mcp": mcp, "cwd": cwd, "at": time.monotonic(), "argv": argv, "env": worker.env()}
 
 
 def warm(worker, cwd):
@@ -679,13 +698,20 @@ class Acp(Worker):
         # failed for want of a snapshot_id, the driver paused the tool, and Hermes ended the turn as if done
         return ("\n\n[Monday: to use desktop apps on this computer, use the mcp__computer__* tools. mcp__computer__launch_app opens an "
                 "app and gives its pid; mcp__computer__list_windows gives window_id; mcp__computer__get_window_state {pid, window_id} reads "
-                "a window: each control in `elements` has an `element_token`. Act on a control by passing that element_token (with pid) to "
+                "a window: its first line gives the snapshot_id and each control's element_token (snapshot_id:<its [index]>). Act on a control by "
+                "passing that element_token (with pid) to "
                 "mcp__computer__click, mcp__computer__set_value or mcp__computer__type_text; never an element_index alone (it needs the "
                 "snapshot_id it came from). A token is good only until the next get_window_state of that window, so read the window again "
                 "after each change, and check the result there before you say it is done. mcp__computer__press_key / "
-                "mcp__computer__hotkey {pid} send keys. For more than a few words, several lines, code, a URL or non-English text use "
-                "mcp__computer__paste_text {pid, text, element_token}: one exact paste, where type_text sends a key per character. Never "
-                "press Enter or a Send button after typing or pasting unless the owner asked you to send or submit it. If a click or keys "
+                "mcp__computer__hotkey {pid, window_id} send keys. Two windows of one app share a pid (a browser's ChatGPT and Claude, two "
+                "Notepads): pass the window_id of the one you mean with the pid on every act, or an element_token read from it; an act "
+                "with a pid alone that has several windows is refused. For more than a few words, several lines, code, a URL or non-English "
+                "text use mcp__computer__paste_text {pid, window_id, text, element_token}: one exact paste, where type_text sends a key per "
+                "character. Never "
+                "press Enter or a Send button after typing or pasting unless the owner asked you to send or submit it. When the owner asks you to "
+                "copy what an app shows (an answer, a result), paste only that, never something you wrote yourself; if you couldn't get it, "
+                "say so plainly instead of saying it is done (2026-11-30: an agent typed its own code and reported a copy); paste what you copied "
+                "with mcp__computer__paste_text {pid, window_id, element_token, clipboard: true}. If a click or keys "
                 "don't take effect (Electron or Store apps), call mcp__computer__bring_to_front and click again with delivery_mode: "
                 "foreground. To find something inside an app (a chat, a conversation, a project, a file in it), use that app's own search "
                 "box or sidebar on the screen, never a web search. To write something new in an editor (Notepad, Word…), start a new document or tab "
@@ -713,7 +739,17 @@ class Acp(Worker):
         # A warm ACP session cannot remove tools it was initialized with; MCP-only tasks start fresh without desktop controls.
         route = getattr(run, "route", None) or {}
         resume = route.get("acp_session") if route.get("resumed_from") else None  # (2026-11-02) the session the interrupted task kept
-        sp = None if route.get("mcp_only") or resume else await take_spare(self, run.cwd)  # (Run.started): opened again, never a new one
+        sp = None if resume else await take_spare(self, self.workdir(run))  # (Run.started): opened again, never a new one
+        if sp is None and not resume and route.get("mcp_only") and self.key != SCREEN_KEY:  # a connector task: Monday's agent's spare is the same program,
+            sp = await take_spare(types.SimpleNamespace(key=SCREEN_KEY), self.workdir(run))   # environment and folder (one engine entry); its start is done
+            if sp and (sp.get("argv") != self.argv() or sp.get("env") != self.env()):  # (never another program's process: then a start of its own)
+                kill_tree(sp["proc"])
+                sp["drain"].cancel()
+                sp = None
+        # Monday's agent's tasks carry the owner's integrations only when Jev sent them to one (route `mcp_only`, router.mcp_route): every tool's schema is
+        # read again at every turn, and on 2026-11-26 a one-word answer carried 50,690 tokens, a quarter of them Firecrawl's 25 tools (docs/adr/0044).
+        # Other engines (the Harness as the coder, Kilo, the owner's own) keep theirs as before.
+        own_session = sp is not None and not route.get("mcp_only")
         if sp:
             proc, err, drain = sp["proc"], sp["err"], sp["drain"]
             self.proc, self._id = proc, 2  # its initialize and session/new were requests 1 and 2
@@ -797,13 +833,13 @@ class Acp(Worker):
                 detail = f"{detail}\n\nIts reason: {str(raw['justification'])[:300]}"
             verb = {"RUN_COMMAND": "run a command", "WRITE": "change a file", "DELETE": "delete something",
                     "NETWORK": "use the network"}.get(kind, "do something that needs approval")
-            # Expire just before Hermes does: an answer after Hermes' own timeout would be ignored by it,
+            # Expire before the agent gives up waiting (ASK_TIMEOUT_S): an answer after that would be ignored by it,
             # so showing it as "approved" would be a lie.
             state["asking"] += 1  # the owner's turn, not the agent's silence
             try:
                 ok = await run.ask(kind, f"{self.label} wants to {verb}", detail,
                                    outside_project=bool(target) and not _under(target, self.workdir(run)),
-                                   timeout=max(30.0, probes.hermes_approval_timeout() - 15))
+                                   timeout=ASK_TIMEOUT_S)
             finally:
                 state["asking"] -= 1
                 state["heard"] = time.monotonic()
@@ -917,12 +953,12 @@ class Acp(Worker):
 
         read_task = asyncio.create_task(reader())
         try:
-            if sp:
+            if own_session:
                 init, mcp, s = sp["init"], sp["mcp"], sp["s"]
             else:
-                init = await self._call("initialize", {"protocolVersion": 1, "clientCapabilities": {},
-                                                       "clientInfo": {"name": "monday-core", "version": "0.1"}})
-                mcp = session_mcp(run, self.mcp(), gateway(self.key))
+                init = sp["init"] if sp else await self._call("initialize", {"protocolVersion": 1, "clientCapabilities": {},  # (a spare's process: its start
+                                                                             "clientInfo": {"name": "monday-core", "version": "0.1"}})  # is done, a session of its own is ~3 s)
+                mcp = session_mcp(run, self.mcp(), gateway(self.key) if route.get("mcp_only") or self.key != SCREEN_KEY else [])
                 if resume:  # the same session, with its own record of what it did (DeepSeek Harness' session/resume, 2026-11-02): the agent
                     s = {**await self._call("session/resume", {"sessionId": resume, "cwd": self.workdir(run), "mcpServers": mcp}),
                          "sessionId": resume}  # carries on from where it was cut short instead of starting over
@@ -1053,37 +1089,6 @@ class Acp(Worker):
         kill_tree(self.proc)
 
 
-class Hermes(Acp):
-    """`hermes-acp` (next to hermes.exe in its venv), with Monday's desktop-control MCP server when cua-driver is configured."""
-    key, label = "hermes", "Monday's agent"  # its name in what the owner reads ("Monday's agent wants to run a command"; the owner, 2026-10-20: no Hermes in the UI)
-    own_browser_blocked = True
-
-    def argv(self):
-        exe = probes.hermes_acp_exe()
-        return (probes.hermes_monday(exe) or [exe]) if exe else None  # (on Windows as Monday.exe: Task Manager's one "Monday")
-
-    def env(self):
-        env = probes.worker_env()
-        env["HERMES_EXEC_ASK"] = "1"  # route execute_code through the same approval callback
-        return env
-
-    def mcp(self):
-        return probes.computer_use_mcp()
-
-    async def offline_model(self, run, current):
-        """Offline, Hermes' cloud model can't answer: its session moves to HERMES_OFFLINE_MODEL on this PC (the owner, 2026-10-24: "when I'm
-        offline, have Hermes use hermes-qwen3-4b so open-ended computer tasks work without internet"), on the endpoint it already uses
-        (Hermes calls the configured Ollama base_url "custom": `custom:gemma4:31b-cloud` -> `custom:hermes-qwen3-4b:latest`; measured
-        2026-10-24: the switch takes ~1 s, also with Hermes' own internet cut). None online, when its model already runs here, or when
-        that model isn't on this PC."""
-        health = getattr(getattr(run, "core", None), "health", None)
-        if health is None or (current and not current.endswith("cloud")) or not await cloud_out(run, health):
-            return None
-        if not any(m["name"] == HERMES_OFFLINE_MODEL and not m["remote"] for m in (await health.ollama()).get("models") or []):
-            return None
-        return f"{current.split(':', 1)[0] if current and ':' in current else 'ollama'}:{HERMES_OFFLINE_MODEL}"
-
-
 class AcpEngine(Acp):
     """An engine from data/engines.json (core/engines.py): its own command line, Monday's desktop-control MCP server only when its entry asks."""
 
@@ -1095,7 +1100,19 @@ class AcpEngine(Acp):
         return self.entry.get("argv")
 
     def env(self):
-        return {**probes.worker_env(), **(self.entry.get("env") or {})}
+        env = {**probes.worker_env(), **(self.entry.get("env") or {})}
+        if env.get("DSH_HOME") and "FREELLMAPI_API_KEY" not in env:  # its `freellmapi` provider's key (monday-acp.patch.yml), from Monday\.env:
+            from . import providers                                  # in its environment only, never written to its home (2026-11-29)
+            key = providers.key_for("freellmapi")
+            if key:
+                env["FREELLMAPI_API_KEY"] = key
+        if env.get("DSH_HOME"):  # DeepSeek Harness: the owner's Claude skills, linked into its home's skills folder at every start (2026-11-26,
+            try:                 # the owner: "all the things that claude can do now … except the meeting one"; core/engines.py link_skills)
+                from .engines import claude_skill_roots, link_skills
+                link_skills(Path(env["DSH_HOME"]) / "skills", claude_skill_roots())
+            except OSError:
+                pass  # (the harness starts with what it had)
+        return env
 
     def mcp(self):
         return probes.computer_use_mcp() if self.entry.get("mcp") else []
@@ -1171,19 +1188,43 @@ class AcpEngine(Acp):
             sel = reg.get("selected")
             row = next((m for m in reg.get("models") or [] if m.get("id") == sel), None)
             if row and sel != "auto":
-                prov = row.get("provider")
-                want = f"ollama:{sel}" if prov == "ollama" else f"kilo:{str(row.get('name') or sel).removeprefix('kilo/')}" if prov == "kilo" else None
-                why = ("isn't an Ollama or Kilo model" if not want else "doesn't call tools" if prov == "ollama" and not row.get("tools")
+                prov, name = row.get("provider"), str(row.get("name") or sel)
+                want = (f"ollama:{sel}" if prov == "ollama" else f"kilo:{name.removeprefix('kilo/')}" if prov == "kilo"
+                        else f"freellmapi:{name.removeprefix('freellmapi/')}" if prov == "freellmapi" else None)
+                why = ("isn't an Ollama, Kilo or FreeLLMAPI model" if not want else "doesn't call tools" if prov == "ollama" and not row.get("tools")
                        else "isn't one its patch lists" if want not in choices else None)
                 if not why and want.startswith("ollama:") and want.endswith("cloud") and await cloud_out(run, health):
                     why = f"can't answer now ({run.cloud_out})"
                 if not why:
                     return None if want == current else (want, f"{self.label} works on {sel}, the model you chose, for this task.")
                 run.log(f"{self.label} can't work on your chosen model {sel}: it {why}.")
-        if online and (not current or current.endswith("cloud")) and KILO_FREE in choices and current != KILO_FREE and await cloud_out(run, health):
+        if online and (not current or current.endswith("cloud")) and (FREELLMAPI_AUTO in choices or KILO_FREE in choices) and await cloud_out(run, health):
             why = run.cloud_out if isinstance(getattr(run, "cloud_out", None), str) else "Ollama's cloud refuses"
-            return KILO_FREE, f"{why[:1].upper()}{why[1:]}, so {self.label} works on Kilo's free model (kilo-auto/free) for this task."
+            why = f"{why[:1].upper()}{why[1:]}"
+            router = getattr(health, "freellmapi", None)  # (FreeLLMAPI first while its router answers: 2026-11-29, Kilo's free model took 27.7 s a turn)
+            if FREELLMAPI_AUTO in choices and current != FREELLMAPI_AUTO and router and (await router())["status"] == "ready":
+                return FREELLMAPI_AUTO, f"{why}, so {self.label} works on FreeLLMAPI's free models (auto, this PC's router) for this task."
+            if KILO_FREE in choices and current != KILO_FREE:
+                return KILO_FREE, f"{why}, so {self.label} works on Kilo's free model (kilo-auto/free) for this task."
         return await super().pick_model(run, current)
+
+
+class ScreenAgent(AcpEngine):
+    """Monday's agent for open-ended screen tasks (the owner, 2026-11-23: "remove the hermes agent … deepseek harness for the thinking"):
+    DeepSeek Harness (probes.SCREEN_ENGINE's entry in data/engines.json) with Monday's desktop-control MCP server, in the engine's own
+    folder, never coding. Its key stays "hermes": the screen agent's role in stored tasks, routes, grants and the owner's
+    default_computer_agent setting (Hermes itself, the program, is no longer started anywhere)."""
+    own_browser_blocked = True  # the owner's browser is worked through the screen (executor._owner_browser), never a hidden one
+
+    def __init__(self, entry):
+        super().__init__({**entry, "mcp": True, "coding": False, "think": False})
+        self.key, self.label = "hermes", "Monday's agent"  # (the owner, 2026-10-20: no agent's own name in what they read)
+
+    def engine_note(self, run):
+        """Work inside an AI app (router "ai-app", 2026-11-29): how its message box, its answer and the owner's next step go."""
+        route = getattr(run, "route", None) or {}
+        ai = route.get("ai_app") if route.get("rule") == "ai-app" else None
+        return ("\n\n" + AI_APP_NOTE.format(ai=AI_APPS.get(ai, ai))) if ai else ""
 
 
 async def cloud_out(run, health):
@@ -1200,6 +1241,8 @@ async def cloud_out(run, health):
 
 def worker_for(key, engines=None):
     """The worker for an agent key: a built-in one, else an engine from the config (core/engines.py)."""
+    if key == "hermes":  # Monday's agent: DeepSeek Harness on the screen (ScreenAgent)
+        return ScreenAgent((engines or {}).get(probes.SCREEN_ENGINE) or {"key": probes.SCREEN_ENGINE, "name": "DeepSeek Harness", "argv": None})
     if key in WORKERS:
         return WORKERS[key]()
     e = (engines or {}).get(key)
@@ -1471,7 +1514,7 @@ class EditorAgent(Worker):
 
 
 WORKERS = {"claude_code": ClaudeCode, "codex": Codex, "gemini_cli": GeminiCLI, "kilo": KiloCode, "grok_build": GrokBuild,
-           "hermes": Hermes, "computer": Computer,
+           "computer": Computer,
            **{k: type(f"{k.title()}Agent", (EditorAgent,), {"key": k, "name": n, "cmd": c}) for k, n, c in EDITORS}}
 # can't relay approvals mid-run: Monday asks once before launch whenever the request itself is risky
 NO_RELAY = ("codex", "gemini_cli", "grok_build", *HANDOFF)
@@ -1557,7 +1600,8 @@ if __name__ == "__main__":  # python -m core.workers  -> JSON-lines adapters aga
                                     {"index": i, "step": s, "status": status, "result": result, "seconds": seconds}))
     k = KiloCode()  # Kilo 7 speaks ACP: its approvals are relayed (not asked once before launch), and Monday's note goes with the task
     assert isinstance(k, Acp) and "kilo" not in NO_RELAY and WORKER_NOTE in k.note([]) and (k.argv() is None or k.argv()[-1] == "acp")
-    assert "new document or tab" in Hermes().note(["computer"]) and not Hermes().note([]), \
+    screen = ScreenAgent({"key": probes.SCREEN_ENGINE, "name": "DeepSeek Harness", "argv": None, "cwd": None})
+    assert "new document or tab" in screen.note(["computer"]) and not screen.note([]), \
         "2026-10-20: Hermes typed into the open Notepad document ('here therehello im hello'), not a new one"
     g, st = GeminiCLI(), {"final": "", "failure": None, "text": []}
     for ev in ({"type": "init", "model": "gemini-2.5-pro"}, {"type": "message", "role": "assistant", "content": "RE", "delta": True},
@@ -1731,23 +1775,6 @@ for line in sys.stdin:
         send({"jsonrpc": "2.0", "method": "session/update", "params": {"update": {"sessionUpdate": "tool_call", "toolCallId": "t1", "title": "browser_exec: search", "kind": "fetch"}}})
     elif m.get("method") == "session/cancel": sys.exit(0)
 '''
-    # Hermes as it opens a session (its own word for the Ollama base_url it is configured with: "custom"), taking session/set_model
-    SWITCH_ACP = r'''
-import json, sys
-def send(o): sys.stdout.write(json.dumps(o) + "\n"); sys.stdout.flush()
-model = "custom:gemma4:31b-cloud"
-for line in sys.stdin:
-    m = json.loads(line)
-    if m.get("method") == "initialize": send({"jsonrpc": "2.0", "id": m["id"], "result": {"agentInfo": {"name": "hermes", "version": "1"}}})
-    elif m.get("method") == "session/new": send({"jsonrpc": "2.0", "id": m["id"], "result": {"sessionId": "s1", "models": {"currentModelId": model}}})
-    elif m.get("method") == "session/set_model":
-        model = m["params"]["modelId"]
-        send({"jsonrpc": "2.0", "id": m["id"], "result": {}})
-    elif m.get("method") == "session/prompt":
-        send({"jsonrpc": "2.0", "method": "session/update", "params": {"update": {"sessionUpdate": "agent_message_chunk", "messageId": "m1",
-              "content": {"type": "text", "text": "on " + model}}}})
-        send({"jsonrpc": "2.0", "id": m["id"], "result": {"stopReason": "end_turn"}})
-'''
     # One that never stops acting (a Hermes loop clicking on and on, 2026-10-27): never quiet, so only the whole-turn cap (ACP_MAX_S) ends it
     BUSY_ACP = r'''
 import json, sys, threading, time
@@ -1773,7 +1800,8 @@ import json, sys
 def send(o): sys.stdout.write(json.dumps(o) + "\n"); sys.stdout.flush()
 current = json.dumps(["ollama", "gpt-oss:120b-cloud"])
 choices = [{"value": json.dumps(["ollama", "gpt-oss:120b-cloud"]), "name": "gpt-oss"}, {"value": json.dumps(["ollama", "hermes-qwen3-4b:latest"]), "name": "local"},
-           {"value": json.dumps(["ollama", "gemma4:31b-cloud"]), "name": "gemma4"}, {"value": json.dumps(["kilo", "kilo-auto/free"]), "name": "kilo"}]
+           {"value": json.dumps(["ollama", "gemma4:31b-cloud"]), "name": "gemma4"}, {"value": json.dumps(["kilo", "kilo-auto/free"]), "name": "kilo"},
+           {"value": json.dumps(["freellmapi", "auto"]), "name": "freellmapi"}]
 def options(): return [{"id": "model", "name": "Model", "category": "model", "type": "select", "currentValue": current,
                         "options": [{"group": "ollama", "name": "Ollama", "options": choices}]}]
 for line in sys.stdin:
@@ -1906,13 +1934,13 @@ for line in sys.stdin:
                 assert "went quiet" in str(e) and "browser_exec: search" in str(e), e
             assert w.proc.returncode is not None, "and its process is gone"
 
-            class StandInHermes(Hermes):  # Hermes with a stand-in process: its own browser tool ends the task at once (HERMES_OWN_BROWSER, 2026-10-20)
+            class StandInHermes(ScreenAgent):  # Hermes with a stand-in process: its own browser tool ends the task at once (HERMES_OWN_BROWSER, 2026-10-20)
                 def argv(self):
                     return [sys.executable, str(stuck)]
 
                 def mcp(self):
                     return []
-            w = StandInHermes()
+            w = StandInHermes({"key": probes.SCREEN_ENGINE, "name": "DeepSeek Harness"})
             logged = []
             r = types.SimpleNamespace(cwd=d, prompt="find photos", say=lambda t: None, action=lambda t: None, log=logged.append,
                                       file=lambda p: None, started=lambda **k: None, usage=lambda **k: None)
@@ -1941,57 +1969,35 @@ for line in sys.stdin:
             assert w.proc.returncode is not None and len(acts) >= 3, ("it acted all along, and its process is gone", w.proc.returncode, len(acts))
             assert ACP_MAX_S == 1800 and ACP_MAX_S // 60 == 30, "the cap is 30 minutes of one turn"
 
-            # offline (the owner, 2026-10-24): Hermes' session moves to the model on this PC made for it, on the same endpoint; online it
-            # stays on its own; a model that isn't on this PC is never asked for
-            switch = Path(d) / "switch_acp.py"
-            switch.write_text(SWITCH_ACP, encoding="utf-8")
-
-            class SwitchHermes(Hermes):
-                def argv(self):
-                    return [sys.executable, str(switch)]
-
-                def mcp(self):
-                    return []
-            for net, have, refused, want in (("offline", True, None, f"on custom:{HERMES_OFFLINE_MODEL}"), ("online", True, None, "on custom:gemma4:31b-cloud"),
-                                             ("offline", False, None, "on custom:gemma4:31b-cloud"),
-                                             # 2026-11-12: online, Ollama's cloud refusing (402: usage used up): as offline, said as the refusal
-                                             ("online", True, "Ollama's cloud usage is used up for now", f"on custom:{HERMES_OFFLINE_MODEL}")):
-                here = [{"name": HERMES_OFFLINE_MODEL, "remote": False}] if have else []
-                core = types.SimpleNamespace(health=types.SimpleNamespace(
-                    internet=lambda net=net: asyncio.sleep(0, {"status": net}),
-                    ollama=lambda here=here: asyncio.sleep(0, {"status": "online", "models": here})),
-                    cloud_refused=lambda refused=refused: asyncio.sleep(0, refused))
-                seen, said = {}, []
-                r = types.SimpleNamespace(cwd=d, prompt="open notepad", say=lambda t: None, action=lambda t: None, log=said.append,
-                                          file=lambda p: None, started=lambda **k: seen.update(k), usage=lambda **k: None, core=core)
-                out = await asyncio.wait_for(SwitchHermes().run(r), 30)
-                assert out == want and seen.get("model") == want[3:], (net, have, refused, out, seen)
-                moved = want != "on custom:gemma4:31b-cloud"
-                assert any(("usage is used up for now, so" if refused else "Offline:") in x for x in said) == moved, said
-
             # an engine with a `model` config option (DeepSeek Harness): online it follows the model the owner chose when that is an Ollama
             # model with tools that its session lists (else it stays and says why; its own default needs no switch); offline it moves to
             # ENGINE_OFFLINE_MODEL through session/set_config_option when its session lists it and Ollama has it here, whatever was chosen
             optioned = Path(d) / "optioned_acp.py"
             optioned.write_text(OPTIONS_ACP, encoding="utf-8")
             opt_cfg = {"opt": {"key": "opt", "name": "Optioned", "argv": [sys.executable, str(optioned)], "mcp": False}}
-            for net, have, sel, want, word in (("online", True, "gpt-oss:120b-cloud", "on ollama:gpt-oss:120b-cloud", None),
-                                               ("online", True, "gemma4:31b-cloud", "on ollama:gemma4:31b-cloud", "you chose"),
-                                               ("online", True, "kilo/kilo/kilo-auto/free", "on kilo:kilo-auto/free", "you chose"),
-                                               ("refused", True, "gemma4:31b-cloud", "on kilo:kilo-auto/free", "Kilo's free model"),
-                                               ("refused", True, "auto", "on kilo:kilo-auto/free", "Kilo's free model"),
-                                               ("online", True, "nemotron-3-ultra:cloud", "on ollama:gpt-oss:120b-cloud", "isn't one its patch lists"),
-                                               ("online", True, "xai/grok-4.7", "on ollama:gpt-oss:120b-cloud", "isn't an Ollama or Kilo model"),
-                                               ("online", True, "smollm:135m", "on ollama:gpt-oss:120b-cloud", "doesn't call tools"),
-                                               ("online", True, "auto", "on ollama:gpt-oss:120b-cloud", None),
-                                               ("offline", True, "gemma4:31b-cloud", f"on ollama:{ENGINE_OFFLINE_MODEL}", "Offline:"),
-                                               ("offline", False, "gpt-oss:120b-cloud", "on ollama:gpt-oss:120b-cloud", None)):
+            # (2026-11-29: with Ollama's cloud refusing, FreeLLMAPI's router first while it answers, then Kilo's free model)
+            for net, have, sel, want, word, router in (("online", True, "gpt-oss:120b-cloud", "on ollama:gpt-oss:120b-cloud", None, "ready"),
+                                                       ("online", True, "gemma4:31b-cloud", "on ollama:gemma4:31b-cloud", "you chose", "ready"),
+                                                       ("online", True, "kilo/kilo/kilo-auto/free", "on kilo:kilo-auto/free", "you chose", "ready"),
+                                                       ("online", True, "freellmapi/auto", "on freellmapi:auto", "you chose", "ready"),
+                                                       ("refused", True, "gemma4:31b-cloud", "on freellmapi:auto", "FreeLLMAPI's free models", "ready"),
+                                                       ("refused", True, "auto", "on freellmapi:auto", "FreeLLMAPI's free models", "ready"),
+                                                       ("refused", True, "gemma4:31b-cloud", "on kilo:kilo-auto/free", "Kilo's free model", "offline"),
+                                                       ("refused", True, "auto", "on kilo:kilo-auto/free", "Kilo's free model", None),
+                                                       ("online", True, "nemotron-3-ultra:cloud", "on ollama:gpt-oss:120b-cloud", "isn't one its patch lists", "ready"),
+                                                       ("online", True, "xai/grok-4.7", "on ollama:gpt-oss:120b-cloud", "isn't an Ollama, Kilo or FreeLLMAPI model", "ready"),
+                                                       ("online", True, "smollm:135m", "on ollama:gpt-oss:120b-cloud", "doesn't call tools", "ready"),
+                                                       ("online", True, "auto", "on ollama:gpt-oss:120b-cloud", None, "ready"),
+                                                       ("offline", True, "gemma4:31b-cloud", f"on ollama:{ENGINE_OFFLINE_MODEL}", "Offline:", "ready"),
+                                                       ("offline", False, "gpt-oss:120b-cloud", "on ollama:gpt-oss:120b-cloud", None, "ready")):
                 here = [{"name": ENGINE_OFFLINE_MODEL, "remote": False}] if have else []
-                reg = {"selected": sel, "models": [{"id": sel, "provider": "kilo" if sel.startswith("kilo/") else "xai" if "/" in sel else "monday" if sel == "auto"
-                                                    else "ollama", "name": sel.removeprefix("kilo/"), "tools": "smollm" not in sel}]}
-                core = types.SimpleNamespace(health=types.SimpleNamespace(
-                    internet=lambda net=net: asyncio.sleep(0, {"status": "online" if net == "refused" else net}),
-                    ollama=lambda here=here: asyncio.sleep(0, {"status": "online", "models": here})),
+                reg = {"selected": sel, "models": [{"id": sel, "provider": sel.split("/")[0] if "/" in sel else "monday" if sel == "auto" else "ollama",
+                                                    "name": sel.removeprefix("kilo/").removeprefix("freellmapi/"), "tools": "smollm" not in sel}]}
+                health = types.SimpleNamespace(internet=lambda net=net: asyncio.sleep(0, {"status": "online" if net == "refused" else net}),
+                                               ollama=lambda here=here: asyncio.sleep(0, {"status": "online", "models": here}))
+                if router:  # (None: a Core from before the router's check: Kilo's, as before)
+                    health.freellmapi = lambda router=router: asyncio.sleep(0, {"status": router})
+                core = types.SimpleNamespace(health=health,
                     models=lambda wait=False, reg=reg: asyncio.sleep(0, reg),
                     cloud_refused=lambda net=net: asyncio.sleep(0, "Ollama's cloud usage is used up for now" if net == "refused" else None))
                 seen, said = {}, []
@@ -2031,7 +2037,7 @@ for line in sys.stdin:
             except WorkerError as e:
                 assert "not installed" in str(e)
     asyncio.run(acp_engine())
-    assert isinstance(worker_for("hermes"), Hermes) and Hermes.label == "Monday's agent", "Hermes is the same ACP worker; the owner reads it as Monday's agent"
+    assert ScreenAgent({"key": probes.SCREEN_ENGINE, "name": "DeepSeek Harness"}).label == "Monday's agent", "the owner reads it as Monday's agent"
     seen_401 = ("Kilo Code rejected your API key, so the model can't be reached. Update it in Settings → Providers, or run `hermes setup` "
                 "in a terminal.\n\nProvider said: HTTP 401: Your authentication token is invalid. Please sign in again.")  # TASK-2026-0201
     assert HERMES_FAILED.search(seen_401) and HERMES_FAILED.search("Kilo Code didn't answer after 3 attempts.\n\nProvider said: x")
@@ -2043,8 +2049,20 @@ for line in sys.stdin:
         assert HERMES_OWN_BROWSER.match(own), own
     for ok in ("mcp__computer__launch_app: chrome", "mcp__computer__get_window_state", "web_search: cats", "terminal: dir", "Thinking"):
         assert not HERMES_OWN_BROWSER.match(ok), ("the desktop tools and the web fetchers are not a browser of Hermes' own", ok)
-    assert Hermes.own_browser_blocked and not AcpEngine.own_browser_blocked and not KiloCode.own_browser_blocked, "a coding engine may browse docs"
-    assert "launch_app {\"urls\"" in Hermes().note([{"name": "computer"}]) and "NEVER use browser_navigate" in Hermes().note([{"name": "computer"}])
+    assert ScreenAgent.own_browser_blocked and not AcpEngine.own_browser_blocked and not KiloCode.own_browser_blocked, "a coding engine may browse docs"
+    assert "launch_app {\"urls\"" in screen.note([{"name": "computer"}]) and "NEVER use browser_navigate" in screen.note([{"name": "computer"}])
+    ai_note = screen.engine_note(types.SimpleNamespace(route={"rule": "ai-app", "ai_app": "chatgpt"}))  # (2026-11-29: work inside an AI app)
+    assert "inside ChatGPT" in ai_note and "send them: the owner asked you to" in ai_note and "Copy button" in ai_note and "Claude Code" in ai_note, ai_note
+    assert screen.engine_note(types.SimpleNamespace(route={"rule": "computer-verb"})) == "" and screen.engine_note(types.SimpleNamespace()) == ""
+    eng = {probes.SCREEN_ENGINE: {"key": probes.SCREEN_ENGINE, "name": "DeepSeek Harness", "argv": ["node", "dsh"], "coding": True,
+                                  "cwd": str(Path(tempfile.gettempdir()) / "monday-screen-check")}}
+    w = worker_for("hermes", eng)
+    assert isinstance(w, ScreenAgent) and (w.key, w.label) == ("hermes", "Monday's agent") and w.entry["mcp"] and not w.entry["coding"] \
+        and not w.think_turn and w.argv() == ["node", "dsh"], "the screen agent is DeepSeek Harness with screen control, never coding"
+    assert w.workdir(types.SimpleNamespace(cwd="X", project_path="P")) == eng[probes.SCREEN_ENGINE]["cwd"], "its own folder, never a project"
+    gone = worker_for("hermes", {})  # no Harness entry: a worker all the same (a Run makes its worker at once), not installed when it starts
+    assert isinstance(gone, ScreenAgent) and gone.argv() is None and gone.label == "Monday's agent", "Acp.run says: Monday's agent is not installed"
+    assert "hermes" not in WORKERS and resource_of("hermes") == "screen", "Hermes the program is gone; the role holds the screen"
     # what a task holds while it runs (Monday.lease): the screen for every agent that works the desktop (Hermes, Monday's own hands, an
     # editor's own agent), a project's folder for the coders, nothing for chat and research; an engine by its entry (data/engines.json)
     here = os.getcwd()

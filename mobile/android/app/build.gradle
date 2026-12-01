@@ -30,11 +30,29 @@ android {
         versionName = flutter.versionName
     }
 
+    // The release key (2026-11-30, the owner: "Yes, new release key"): E:\monday\keys\phone-release.jks, its password only in
+    // phone-release.properties beside it (never in this repo). Every later build, the phone's own updates from the PC and the website's
+    // download must be signed with it: Android installs an update only from the same key. Without the file (another machine), the
+    // debug key, as before, so the project still builds.
+    def releaseProps = new Properties()
+    def releaseFile = new File("E:/monday/keys/phone-release.properties")
+    if (releaseFile.exists()) {
+        releaseFile.withInputStream { releaseProps.load(it) }
+    }
+    signingConfigs {
+        if (releaseFile.exists()) {
+            release {
+                storeFile = file(releaseProps["storeFile"])
+                storePassword = releaseProps["storePassword"]
+                keyAlias = releaseProps["keyAlias"]
+                keyPassword = releaseProps["keyPassword"]
+            }
+        }
+    }
+
     buildTypes {
         release {
-            // TODO: Add your own signing config for the release build.
-            // Signing with the debug keys for now, so `flutter run --release` works.
-            signingConfig = signingConfigs.debug
+            signingConfig = releaseFile.exists() ? signingConfigs.release : signingConfigs.debug
         }
     }
 }
