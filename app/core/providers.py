@@ -29,6 +29,7 @@ CLI_DIR = Path(__file__).resolve().parent.parent / "data" / "cli-chat"  # the CL
 GEMINI_SETTINGS = json.dumps({"general": {"maxAttempts": 2}})
 CLI_NOISE = re.compile(r"true color|ripgrep|skill conflict|deprecat|loaded cached credentials|^\s*$", re.I)
 CLI_TRACE = re.compile(r"^\s*at\s+\S|^\s*[{}\[\]],?\s*$|^\s+\w+:\s*\S+,?\s*$|node:internal|^Node\.js v", re.I)  # a stack frame or a dumped object's line: never the reason
+NO_WORDS_S = 90  # a stream that sends lines but no words for this long has failed (providers.stream)
 CLI_ERR_KEEP = 200_000  # characters of what a CLI printed that are read for its reason (the last 2000 once held only stack frames)
 
 PROVIDERS = {
@@ -116,9 +117,16 @@ _ANTHROPIC_JSON_SCHEMA = {"type": "object", "properties": {"json": {"type": "str
                           "required": ["json"], "additionalProperties": False}
 
 
+_KILO_FREE_MODEL = re.compile(r"(?:/|:)free$")
+
+
 def parse(chat_model):
-    """'anthropic/claude-sonnet-5' -> ('anthropic', 'claude-sonnet-5'); anything else (Ollama names, 'auto') -> None."""
+    """'anthropic/claude-sonnet-5' -> ('anthropic', 'claude-sonnet-5'); anything else (Ollama names, 'auto') -> None. Kilo's free models
+    picked through its CLI ('kilo/kilo/kilo-auto/free') are asked straight at Kilo's gateway (2026-12-01: the CLI took 9-11 s to start for
+    every reply, and failed every one once Kilo refused the owner's sign-in; the gateway answers them in 1-2 s with no sign-in)."""
     prov, _, model = (chat_model or "").partition("/")
+    if prov == "kilo" and _KILO_FREE_MODEL.search(model):
+        return "kilo_free", model.removeprefix("kilo/")
     return (prov, model) if prov in PROVIDERS and model else None
 
 
@@ -551,7 +559,12 @@ async def stream(provider, model, messages, timeout=180, info=None, research=Fal
             if r.status_code != 200:
                 detail = (await r.aread())[:200].decode(errors="replace")
                 raise RuntimeError(f"{c['label']} HTTP {r.status_code}: {detail}")
+            said = time.monotonic()
             async for line in r.aiter_lines():
+                # ponytail: keep-alives and reasoning-only chunks reset httpx's read timeout while no words come (2026-11-30: a reply
+                # waited 20 min 33 s on a free model); words are what count. A model that thinks longer than this is cut: raise it if so.
+                if time.monotonic() - said > NO_WORDS_S:
+                    raise RuntimeError(f"{c['label']}: no words for {NO_WORDS_S} s")
                 if not line.startswith("data:"):
                     continue
                 data = line[5:].strip()
@@ -566,6 +579,7 @@ async def stream(provider, model, messages, timeout=180, info=None, research=Fal
                 piece = ((j.get("delta") or {}).get("text") if c["style"] == "anthropic"
                          else ((j.get("choices") or [{}])[0].get("delta") or {}).get("content"))
                 if piece:
+                    said = time.monotonic()
                     yield piece
     LAST_OK[provider] = time.time()  # (it answered: the key is proven; the registry's last_ok_at)
 
@@ -574,6 +588,8 @@ if __name__ == "__main__":  # python -m core.providers  -> offline self-check
     assert parse("anthropic/claude-sonnet-5") == ("anthropic", "claude-sonnet-5")
     assert parse("openrouter/x-ai/grok-4") == ("openrouter", "x-ai/grok-4")
     assert parse("gpt-oss:120b-cloud") is None and parse("auto") is None
+    assert parse("kilo/kilo/kilo-auto/free") == ("kilo_free", "kilo-auto/free") and parse("kilo/kilo/nvidia/x:free") == ("kilo_free", "nvidia/x:free") \
+        and parse("kilo/kilo/anthropic/claude-sonnet-5") == ("kilo", "kilo/anthropic/claude-sonnet-5"), "Kilo's free models by its gateway, the rest by its CLI"
     assert PROVIDERS["anthropic"]["style"] == "anthropic" and PROVIDERS["deepseek"]["style"] == "openai"
     assert json_parameters("anthropic")["output_config"]["format"]["schema"]["additionalProperties"] is False
     assert json_parameters("deepseek") == {"response_format": {"type": "json_object"}}
@@ -738,6 +754,18 @@ if __name__ == "__main__":  # python -m core.providers  -> offline self-check
         async def _free():  # the owner's router on this PC: plain http on loopback, the same stream
             return [p async for p in stream("freellmapi", "auto", [{"role": "user", "content": "hi"}])]
         assert asyncio.run(_free()) == ["Hi"] and seen[-1] == ("http://127.0.0.1:3001/v1/chat/completions", "Bearer k"), seen
+
+        async def _thinking(request):  # lines, but no words (reasoning-only chunks, keep-alives): cut, never waited on for 20 min
+            return httpx.Response(200, text='data: {"choices":[{"delta":{"reasoning_content":"hmm"}}]}\n\n' * 3 + "data: [DONE]\n")
+        httpx.AsyncClient = lambda **k: _real_client(transport=httpx.MockTransport(_thinking))
+        NO_WORDS_S, _kept_s = 0, NO_WORDS_S
+        try:
+            asyncio.run(_groq())
+            raise AssertionError("a stream with no words must fail")
+        except RuntimeError as e:
+            assert "no words" in str(e), e
+        finally:
+            NO_WORDS_S = _kept_s
     finally:
         httpx.AsyncClient, key_for = _real_client, real_key
     print("providers self-check: OK,", ", ".join(c["label"] for c in PROVIDERS.values()))

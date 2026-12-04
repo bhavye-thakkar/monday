@@ -12,13 +12,16 @@ Pictures of every page: `python -m core.qtwindow --shot <folder> [--port 8773]` 
 from __future__ import annotations
 
 import contextlib
+import itertools
 import math
 import os
 import re
 import sys
+import textwrap
 import threading
 import time
 import traceback
+import unicodedata
 import urllib.parse
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -31,7 +34,7 @@ from .qtkit import (DIVIDER, EDGE, GREEN_TEXT, ORANGE, PANEL, PANEL_EDGE, RADIUS
                     filled, font, label, make_app, named, render)
 from PySide6.QtCore import QEasingCurve, QEvent, QObject, QPoint, QPointF, QRectF, QSize, Qt, QTimer, QUrl, QVariantAnimation, Signal
 from PySide6.QtGui import (QColor, QCursor, QDesktopServices, QGuiApplication, QImage, QKeySequence, QPainter, QPainterPath, QPen,
-                           QShortcut)
+                           QRadialGradient, QShortcut)
 from PySide6.QtWidgets import (QAbstractButton, QBoxLayout, QDialog, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QInputDialog, QLineEdit, QMainWindow, QMenu, QPlainTextEdit,
                                QScrollArea, QSizePolicy, QStackedWidget, QToolTip, QVBoxLayout, QWidget)
 
@@ -40,7 +43,9 @@ CORE_DOWN_LOG_S = 10      # a call Core didn't answer goes to desktop.log at mos
 HOLD_MAX_S = 240          # a call held while the desktop app is still (re)starting Core (Bridge.waiting) waits this long at most, then fails
 WARM_S = 180              # this long after Core first answers, a read it was too busy to answer in time is asked again (its warm-up: Ollama's
 #                           start, the AI tools' first discovery; 2026-10-29: GET /api/ai-tools waited 50 s on them, the window gave up at 15)
-CONTENT_W = 1100          # a page's column at most (the recording's: 1373 px at 125 %), left in the panel
+CONTENT_W = 1240          # a page's column at most: it fills the panel in a window as wide as the owner's screen (1534), and stands in the
+#                           middle of a wider one (Coucou's own stops at 1100 and leaves the rest empty at the right)
+NARROW = 762              # a page this narrow or narrower lays its columns under each other (Coucou's max-width: 1000px, less the rail)
 WHERE_OPENED, WHERE_AGENTS = 5, 3   # Statistics' "Where Monday worked": the most opened, then the agents most used
 WINDOW_SIZE = (1280, 800)  # the first time; then where the owner left it (data/desktop.json "rect")
 MIN_SIZE = (900, 600)
@@ -54,6 +59,7 @@ LOOK_VOICE_WAIT_MS = 12000  # a look's explanation not heard within this: its ma
 REFRESH_S = 10.0          # a page's numbers, at most this often when events say they changed
 SEARCH_MS = 300           # typing in a search box: Core is asked this long after the last key
 HISTORY_ROWS = 12         # Home's history: the newest this many
+FOUND = 30                # the rail's search: at most this many rows
 GREETINGS = ((12, "Good morning"), (18, "Good afternoon"), (24, "Good evening"))  # as the notch's brief (Notch._brief)
 READERS = (("flow", "Wispr Flow (your dictation app)", "After its name, Monday starts Flow listening with Flow's own shortcut and takes what Flow "
             "writes. Say the name, wait for Flow's sound, then speak. A command said in one breath with the name, and anything Flow doesn't "
@@ -233,41 +239,224 @@ class Panel(QWidget):
         p.end()
 
 
-class StatusPill(QWidget):
-    """The rail's foot: Monday's state as Core and the ear report it (the recording's "● Dictation is off")."""
+class _Enter:
+    """Return and Enter press a button too (Space does by itself)."""
+
+    def keyPressEvent(self, e):
+        if e.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and not e.isAutoRepeat():
+            return self.click()
+        super().keyPressEvent(e)
+
+
+class StatusPill(_Enter, K._Keyed, QAbstractButton):
+    """The rail's foot: Monday's state as Core and the ear report it (the recording's "● Dictation is off"). A click goes where that state is
+    looked after (Window.open_state): it answers, stops and switches nothing."""
 
     def __init__(self):
         super().__init__()
-        self.setFixedHeight(32)
-        self.dot, self.words = "off", "Connecting…"
+        self.setFixedHeight(36)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self._hover = K.Hover(self)
+        self.dot, self.words, self.leads = "off", "Connecting…", ""
         self.setAccessibleName("Monday's state: Connecting…")
 
     def set(self, dot, words):
         if (dot, words) != (self.dot, self.words):
             self.dot, self.words = dot, words
             self.setAccessibleName(f"Monday's state: {words}")
-            self.setToolTip(words)
+            self.lead(self.leads)
             self.update()
+
+    def lead(self, leads):
+        """Where a click goes, in words (its tooltip's second line)."""
+        self.leads = leads
+        self.setAccessibleDescription(leads)
+        self.setToolTip(K.tip("\n".join(filter(None, (self.words, leads)))))
+
+    def enterEvent(self, e):
+        self._hover.go(True)
+        super().enterEvent(e)
+
+    def leaveEvent(self, e):
+        self._hover.go(False)
+        super().leaveEvent(e)
 
     def paintEvent(self, _e):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        p.setPen(QPen(QColor(EDGE), 1))
+        p.setBrush(K.mix(K.CARD, "#ffffff", 0.04 * self._hover.value))
+        p.drawRoundedRect(r, 10, 10)
         p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor("#0c0c0c"))
-        p.drawRoundedRect(r, 8, 8)
         p.setBrush(QColor(Dot.COLORS.get(self.dot, self.dot)))
         p.drawEllipse(QPointF(16, r.center().y()), 3.5, 3.5)
-        p.setPen(QColor(TEXT_3))
-        p.setFont(font(12.5))
+        p.setPen(QColor(TEXT_2))
+        p.setFont(font(12))
         fm = p.fontMetrics()
         p.drawText(QRectF(28, 0, r.width() - 36, r.height()), Qt.AlignmentFlag.AlignVCenter,
                    fm.elidedText(self.words, Qt.TextElideMode.ElideRight, int(r.width() - 36)))
+        self._ring(p, r.adjusted(1, 1, -1, -1), 10)
         p.end()
 
 
+class RailItem(_Enter, NavItem):
+    """A page's row. (Not auto-exclusive: that holds among the buttons of one parent only; Rail.lit lights one of them all.)"""
+
+    def __init__(self, icon_name, name):
+        super().__init__(icon_name, name)
+        self.setAutoExclusive(False)
+        self.setFixedWidth(RAIL_W - 24)
+
+
+class RailRow(_Enter, K._Keyed, QAbstractButton):
+    """The rail's own rows (the reference app's, MIT). head: a section's name, which folds its pages; with one_settings (Settings → One Settings
+    button) also settings, the button at the foot, and back, over the settings pages."""
+    HEIGHT = {"head": 26, "settings": 34, "back": 32}
+
+    def __init__(self, kind, text, name=None):
+        super().__init__()
+        self.kind, self.turn, self.dot = kind, 1.0, False  # turn: how far a head's chevron points down; dot: a MOM records and its row is folded away
+        self.setText(text)
+        self.setAccessibleName(name or text)
+        self.setFixedSize(RAIL_W - 24, self.HEIGHT[kind])
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self._hover = K.Hover(self, 140)
+
+    def enterEvent(self, e):
+        self._hover.go(True)
+        super().enterEvent(e)
+
+    def leaveEvent(self, e):
+        self._hover.go(False)
+        super().leaveEvent(e)
+
+    def paintEvent(self, _e):
+        p, over = QPainter(self), self._hover.value
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        r, mid = QRectF(self.rect()), self.height() / 2
+        head, back = self.kind == "head", self.kind == "back"
+        if over:
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(K.alpha("#ffffff", (0.03 if head else 0.05) * over))
+            p.drawRoundedRect(r, 7 if head else 9, 7 if head else 9)
+        x = 10
+        if not head:
+            s = 14 if back else 17
+            K.paint_icon(p, "chevron_left" if back else "gear", QRectF(10 if back else 12, mid - s / 2, s, s), K.mix(K.ICON, TEXT, over).name())
+            x = 32 if back else 40
+        p.setPen(K.mix(TEXT_3, K.TEXT_NAV, over) if head else QColor(TEXT if back else K.TEXT_NAV))
+        p.setFont(font(10.5, 700, spacing=1.26) if head else font(15 if back else 13.5, 600 if back else 500))
+        p.drawText(QRectF(x, 0, r.width() - x - 24, r.height()), Qt.AlignmentFlag.AlignVCenter, self.text().upper() if head else self.text())
+        if self.dot:
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(K.RED))
+            p.drawEllipse(QPointF(r.right() - 30, mid), 3, 3)
+        if not back:
+            p.save()
+            p.translate(r.right() - 15, mid)
+            p.rotate(90 * self.turn if head else 0)
+            p.setOpacity(0.6 + 0.4 * over)
+            K.paint_icon(p, "chevron_right", QRectF(-5.5, -5.5, 11, 11), TEXT_3, 2.4)
+            p.restore()
+        self._ring(p, r.adjusted(1, 1, -1, -1), 8)
+        p.end()
+
+
+class RailSection(QObject):
+    """A section of the rail: its head and its pages' rows, which fold away on a click. The page on show never goes with them: its row stays.
+    ponytail: the rows give way together, no stagger; add one if missed."""
+    MS = 240
+
+    def __init__(self, rail, name, lay):
+        super().__init__(rail)
+        self.rail, self.name, self.rows, self.folded, self.key = rail, name, {}, False, None
+        self.head = RailRow("head", name)
+        self.head.clicked.connect(lambda: rail.fold(self, not self.folded))
+        lay.addWidget(self.head)
+        self.lay = QVBoxLayout()
+        lay.addLayout(self.lay)
+        self._a = QVariantAnimation(self)
+        self._a.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._a.setDuration(self.MS)
+        self._a.valueChanged.connect(lambda v: self.place(float(v)))
+        self._a.finished.connect(lambda: rail._see())
+
+    def add(self, key, item):
+        self.rows[key] = item
+        self.lay.addWidget(item)
+
+    def place(self, v):
+        """The rows as open as v (1: whole; 0: only the lit one)."""
+        self.head.turn = v
+        self.head.update()
+        self.lay.setSpacing(round(3 * v))  # (the reference app's step: 35)
+        for key, item in self.rows.items():
+            h = K.NAV_H if key == self.key else round(K.NAV_H * v)
+            item.setVisible(h > 0)
+            item.setFixedHeight(max(1, h))
+
+    def go(self, folded, now=False):
+        """Fold or unfold."""
+        self.folded, to = folded, 0.0 if folded else 1.0
+        self._a.stop()
+        if now or K.reduced_motion() or not self.head.isVisible():
+            self.place(to)
+        else:
+            self._a.setStartValue(self.head.turn)
+            self._a.setEndValue(to)
+            self._a.start()
+        self.say()
+
+    def say(self):
+        self.head.dot = self.rail.recording and self.folded and "minutes" in self.rows and self.key != "minutes"
+        self.head.setAccessibleName(f"{self.name} pages, {'folded' if self.folded else 'open'}" + (": MOM is recording" if self.head.dot else ""))
+        self.head.setToolTip(("MOM is recording. " if self.head.dot else "") + ", ".join(i.text() for i in self.rows.values()))
+        self.head.update()
+
+
+class _Deck(QWidget):
+    """The rail's sides, one on show: Monday's pages, and with one_settings the settings pages, slid in from the right."""
+    MS = 320
+
+    def __init__(self, *sides):
+        super().__init__()
+        self.sides, self.at, self.t = sides, 0, 0.0
+        for s in sides:
+            s.setParent(self)
+        self._a = QVariantAnimation(self)
+        self._a.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._a.setDuration(self.MS)
+        self._a.valueChanged.connect(lambda v: self.place(float(v)))
+        self.place(0.0)
+
+    def place(self, t):
+        self.t = t
+        for i, s in enumerate(self.sides):
+            s.setGeometry(round((i - t) * self.width()), 0, self.width(), self.height())
+            s.setVisible(abs(i - t) < 1)
+
+    def go(self, i):
+        if i == self.at:
+            return
+        self.at = i
+        self._a.stop()
+        if K.reduced_motion() or not self.isVisible():
+            return self.place(float(i))
+        self._a.setStartValue(self.t)
+        self._a.setEndValue(float(i))
+        self._a.start()
+
+    def resizeEvent(self, e):
+        self.place(self.t)
+        super().resizeEvent(e)
+
+
 class Rail(QWidget):
-    """The left rail: Monday's mark and name, its pages in sections (the recording's FLOW / NOTCH), its state and version."""
+    """The left rail: Monday's mark and name, the search over every page and setting, its pages in sections that fold (the recording's FLOW /
+    NOTCH), its state and version."""
 
     def __init__(self, win: "Window"):
         super().__init__()
@@ -275,60 +464,246 @@ class Rail(QWidget):
         self.win = win
         self.setFixedWidth(RAIL_W)
         v = QVBoxLayout(self)
-        v.setContentsMargins(12, 22, 12, 12)
+        v.setContentsMargins(12, 22, 0, 12)  # (right: each part ends 12 before the edge by itself, so the scroll bar stands in that margin)
         v.setSpacing(0)
         head = QHBoxLayout()
         head.setContentsMargins(10, 0, 0, 0)
         head.setSpacing(10)
-        self.pet = Pet(30, PetArt(win.pet_prefs), name="Monday")
+        self.pet = Pet(30, PetArt(win.pet_prefs), live=True, watch=True, ms=50, name="Monday")  # (it blinks, and looks at the pointer over the window)
         head.addWidget(self.pet)
         self.name = label("Monday", 18, 700)
         head.addWidget(self.name)
         head.addStretch(1)
         v.addLayout(head)
-        v.addSpacing(22)
-        nav = QWidget()
-        self.nav = QVBoxLayout(nav)
-        self.nav.setContentsMargins(0, 0, 0, 0)
-        self.nav.setSpacing(0)  # (the recording's step is 35 for its 9 rows; Monday's 17 fit the first window's 800 at 32)
-        scroll = QScrollArea()
-        scroll.setWidget(nav)
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QFrame.Shape.NoFrame)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        v.addWidget(scroll, 1)
-        self.items: dict[str, NavItem] = {}
-        section = None
+        v.addSpacing(16)
+        self.find = field("Find a page or setting", "Find a page or a setting", width=RAIL_W - 24)
+        self.find.addAction(K.icon("search", K.TEXT_HINT, 14), QLineEdit.ActionPosition.LeadingPosition).setText("Search")  # (its name)
+        self.clear = self.find.addAction(K.icon("x", K.TEXT_HINT, 14), QLineEdit.ActionPosition.TrailingPosition)
+        self.clear.setText("Clear the search")
+        self.clear.setVisible(False)
+        self.clear.triggered.connect(self.find.clear)
+        self.find.textChanged.connect(self._search)
+        self._make = QTimer(self)
+        self._make.setSingleShot(True)
+        self._make.setInterval(15)  # (the hits so far are drawn between two pages)
+        self._make.timeout.connect(self._make_one)
+        self.find.returnPressed.connect(lambda: self.hits and self._go(0, True))
+        self.find.installEventFilter(self)
+        v.addWidget(self.find)
+        v.addSpacing(14)
+        one = win.store.get("one_settings") is True  # (Settings → One Settings button: read once, here)
+        self.items: dict[str, RailItem] = {}
+        self.sections: list[RailSection] = []
+        self.side_of = {s.key: 1 if one and s.group else 0 for s in win.screens.values()}
+        self.last, self.recording, self.hits, self.at, self.gear = ["home", "settings"], False, [], None, None
+        self.scroll, self.nav = self._side()
+        folded, sec_ = win.store.get("rail_folded"), None
         for sec, key, icon_name, name in win.pages_listed():
-            if sec != section:
-                if section is not None:
-                    self.nav.addSpacing(10)
-                lb = _section(sec)
-                lb.setContentsMargins(10, 0, 0, 6)
-                self.nav.addWidget(lb)
-                section = sec
-            item = NavItem(icon_name, name)
-            item.clicked.connect(lambda _=False, k=key: win.show_page(k))
-            self.items[key] = item
-            self.nav.addWidget(item)
+            if self.side_of[key]:
+                continue
+            if sec_ is None or sec != sec_.name:
+                if sec_:
+                    self.nav.addSpacing(8)
+                sec_ = RailSection(self, sec, self.nav)
+                self.sections.append(sec_)
+            sec_.add(key, self._item(key, icon_name, name))
+        for s in self.sections:
+            s.go(isinstance(folded, list) and s.name in folded, now=True)
         self.nav.addStretch(1)
+        sides = [self.scroll]
+        if one:
+            scroll, nav = self._side()
+            back = RailRow("back", "Settings", "Back to Monday's pages")
+            back.clicked.connect(lambda: self._other(0, back))
+            nav.addWidget(back)
+            for group in GROUPS:
+                nav.addSpacing(12)
+                lb = _section(group)
+                lb.setFont(font(10.5, 700, spacing=1.26))
+                lb.setContentsMargins(10, 0, 0, 6)
+                nav.addWidget(lb)
+                for s in (s for s in win.screens.values() if s.group == group):
+                    nav.addWidget(self._item(s.key, s.icon, s.in_rail or s.name))
+                    nav.addSpacing(3)
+            nav.addStretch(1)
+            sides.append(scroll)
+        self.deck = _Deck(*sides)
+        v.addWidget(self.deck, 1)
+        self.results, self.found = self._side()
+        self.results.hide()
+        v.addWidget(self.results, 1)
         v.addSpacing(10)
+        if one:
+            self.gear = RailRow("settings", "Settings", "Settings: all of Monday's settings pages")
+            self.gear.clicked.connect(lambda: self._other(1, self.gear))
+            v.addWidget(self.gear)
+            v.addSpacing(8)
         self.pill = StatusPill()
+        self.pill.setFixedWidth(RAIL_W - 24)
+        self.pill.clicked.connect(win.open_state)
         v.addWidget(self.pill)
         v.addSpacing(10)
         self.version = label("", 11, 400, TEXT_3)
         self.version.setContentsMargins(10, 0, 0, 0)
         v.addWidget(self.version)
 
+    def _side(self):
+        """A scrolled column of the rail -> (its scroll area, its layout)."""
+        box, scroll = QWidget(), QScrollArea()
+        lay = QVBoxLayout(box)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+        scroll.setWidget(box)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        K.SmoothScroll(scroll)
+        return scroll, lay
+
+    def _item(self, key, icon_name, name):
+        item = self.items[key] = RailItem(icon_name, name)
+        item.clicked.connect(lambda: self.win.show_page(key))
+        return item
+
     def lit(self, key):
-        if key in self.items:
-            self.items[key].setChecked(True)
+        """The page on show: its row alone lit, its side on show, its section unfolded when it was just gone to."""
+        for k, item in self.items.items():
+            item.setChecked(k == key)
+        came, self.at, i = key != self.at, key, self.side_of[key]
+        self.last[i] = key
+        self.deck.go(i)
+        if self.gear:
+            self.gear.setVisible(i == 0)
+        for s in self.sections:
+            s.key = key if key in s.rows else None
+            if came and s.key and s.folded:
+                s.go(False)
+            elif s.folded and s._a.state() != QVariantAnimation.State.Running:
+                s.place(0.0)  # (the row that stayed for the last page goes)
+            s.say()
+        self._see()
+
+    def fold(self, section, folded):
+        """The owner folded or unfolded a section: kept for the next start too (which opens Home, and so Home's section)."""
+        section.go(folded)
+        self.win.keep("rail_folded", [s.name for s in self.sections if s.folded] or None)
+
+    def mom(self, on):
+        """A MOM records (Window._mom_mode): a folded section that holds its row says so."""
+        self.recording = on
+        for s in self.sections:
+            s.say()
+
+    def _other(self, i, button):
+        """The Settings button and the way back: the page last seen on that side."""
+        kb = button._kb
+        self.win.show_page(self.last[i])
+        if kb:
+            self.items[self.last[i]].setFocus(Qt.FocusReason.OtherFocusReason)
+
+    def _see(self):
+        """The lit page's row scrolled into view (more pages than fit a low window)."""
+        if self.at in self.items:
+            self.deck.sides[self.side_of[self.at]].ensureWidgetVisible(self.items[self.at], 0, 12)
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        QTimer.singleShot(0, self._see)  # (once the rows have their places)
+
+    # the search: every page, and every card and setting of the settings pages, as they stand there (Window.find_settings)
+    def eventFilter(self, obj, e):
+        """Esc clears the search while it has words, on a hit too; without any it is the window's own Esc (Stop everything), as everywhere. Down: the hits."""
+        if e.type() in (QEvent.Type.ShortcutOverride, QEvent.Type.KeyPress):
+            if e.key() == Qt.Key.Key_Escape and self.find.text():
+                e.accept()
+                if e.type() == QEvent.Type.KeyPress:
+                    self.find.setFocus(Qt.FocusReason.OtherFocusReason)
+                    self.find.clear()
+                return True
+            if obj is self.find and e.key() == Qt.Key.Key_Down and self.hits and e.type() == QEvent.Type.KeyPress:
+                self.found.itemAt(0).widget().setFocus(Qt.FocusReason.OtherFocusReason)
+                return True
+        return super().eventFilter(obj, e)
+
+    def _search(self, _t=None):
+        q = self.find.text().strip()
+        self.clear.setVisible(bool(self.find.text()))
+        self.deck.setVisible(not q)
+        self.results.setVisible(bool(q))
+        was, self.hits = [h[:3] for h in self.hits], self.win.find_settings(q)
+        if self.hits and was == [h[:3] for h in self.hits] and self.found.count():  # (a page made meanwhile added none: the rows stay, not drawn again)
+            return self._make.start() if self._todo() is not None else None
+        on, held = self.window().focusWidget(), None
+        for i, h in enumerate(was):
+            if self.found.itemAt(i).widget() is on:
+                held = h  # (the keyboard is on this hit: a page made meanwhile must not take it away)
+        while self.found.count():
+            w = self.found.takeAt(0).widget()
+            if w:
+                w.hide()
+                w.deleteLater()
+        if not q:
+            return
+        for n, (key, title, where, _w) in enumerate(self.hits):
+            row = PickRow(f"{title}: {where}")
+            row.setFixedWidth(RAIL_W - 24)
+            pic = K.QLabel()
+            pic.setPixmap(K.icon(self.win.screens[key].icon, K.ICON, 15).pixmap(15, 15))
+            row.add(pic)
+            col = QWidget()
+            cv = QVBoxLayout(col)
+            cv.setContentsMargins(0, 0, 0, 0)
+            cv.setSpacing(1)
+            cv.addWidget(label(textwrap.shorten(title, 46, placeholder="…"), 13, 500, wrap=True))  # (two lines at most; its name has it whole)
+            cv.addWidget(label(where, 11, 400, TEXT_3, wrap=True))
+            row.add(col, 1)
+            row.setFixedHeight(row.layout().heightForWidth(RAIL_W - 24))  # (both its lines may wrap)
+            row.clicked.connect(lambda _=False, n=n, row=row: self._go(n, row._kb))
+            row.installEventFilter(self)
+            self.found.addWidget(row)
+            row.show()  # (now, not a turn later: a hidden one can't take the keyboard)
+            if (key, title, where) == held:
+                row.setFocus(Qt.FocusReason.OtherFocusReason)
+        if not self.hits:
+            none = label("No page or setting found", 12.5, 400, TEXT_3, wrap=True)
+            none.setContentsMargins(10, 6, 0, 0)
+            self.found.addWidget(none)
+        self.found.addStretch(1)
+        if self._todo() is not None:  # (the settings pages are made on the first search, one a turn: making one asks Core nothing)
+            self._make.start()
+
+    def _todo(self):
+        return next((s for s in self.win.screens.values() if s.group and not s.built), None)
+
+    def _make_one(self):
+        if self._todo() is not None:
+            self._todo().ensure()
+            self._search()
+
+    def _go(self, n, kb):
+        """One of the hits: its page, scrolled to it and lit. The search and its hits stay."""
+        key, _title, _where, w = self.hits[n]
+        for i in range(len(self.hits)):
+            self.found.itemAt(i).widget().setChecked(i == n)
+        self.win.reveal(key, w, focus=kb)
+
+
+def flat(text):
+    """Words as the search compares them: no case, no accents."""
+    return "".join(c for c in unicodedata.normalize("NFD", str(text or "").casefold()) if not unicodedata.combining(c))
+
+
+GROUPS = ("Monday", "Notch", "Agents")  # the settings pages' groups behind the one Settings button (one_settings)
 
 
 class Screen(QScrollArea):
-    """One page: its banner and cards in a column (at most CONTENT_W wide, left in the panel), scrolled. build() makes it once,
-    load() asks Core for what it shows, on_event(ev) keeps it current (each only while it is the page on show)."""
+    """One page: its banner and cards in a column (at most CONTENT_W wide, in the middle of the panel), scrolled. build() makes it once,
+    load() asks Core for what it shows, on_event(ev) keeps it current (each only while it is the page on show); reflow(narrow) puts its
+    columns under each other in a small window, and back."""
     key = icon = name = section = ""
+    group = in_rail = also = ""  # a settings page: its group behind the one Settings button (GROUPS), its row's name there; other words people look for it by
+    narrow_at = NARROW  # a page whose columns need more room says from where they stand under each other
+    stack = None        # those columns: (their QBoxLayout, the one at the side, its width)
 
     def __init__(self, win: "Window"):
         super().__init__()
@@ -338,13 +713,18 @@ class Screen(QScrollArea):
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         holder = QWidget()
         h = QHBoxLayout(holder)
-        h.setContentsMargins(28, 24, 18, 0)
+        h.setContentsMargins(28, 24, 28, 0)
+        h.setSpacing(0)
         self.page = Page()
         self.page.setMaximumWidth(CONTENT_W)
         self.page.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        h.addStretch(0)
         h.addWidget(self.page, 1)
         h.addStretch(0)
         self.setWidget(holder)
+        self.verticalScrollBar().rangeChanged.connect(  # (the bar stands in the right gutter: the page is as wide with it as without)
+            lambda _lo, hi: h.setContentsMargins(28, 24, 18 if hi else 28, 0))
+        self.narrow = None
         K.SmoothScroll(self)
         self.setAccessibleName(self.name)
         self.built, self.loaded_at = False, 0.0
@@ -353,15 +733,64 @@ class Screen(QScrollArea):
         if not self.built:
             self.built = True
             self.build()
+            self._narrow()
 
     def build(self):
         raise NotImplementedError
+
+    def reflow(self, narrow):
+        if self.stack:
+            cols, side, w = self.stack
+            cols.setDirection(QBoxLayout.Direction.TopToBottom if narrow else QBoxLayout.Direction.LeftToRight)
+            side.setMinimumWidth(0 if narrow else w)
+            side.setMaximumWidth(16777215 if narrow else w)
+
+    def _narrow(self):
+        narrow = self.width() <= self.narrow_at
+        if self.built and narrow != self.narrow:
+            self.narrow = narrow
+            self.reflow(narrow)
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        self._narrow()
 
     def load(self):
         self.loaded_at = time.monotonic()
 
     def on_event(self, ev):
         pass
+
+    def glide(self, w):
+        """The page scrolled to one of its widgets, eased as its wheel is."""
+        bar = self.verticalScrollBar()
+        to = min(bar.maximum(), max(0, w.mapTo(self.widget(), QPoint(0, 0)).y() - 60))
+        if K.reduced_motion():
+            return bar.setValue(to)
+        if not hasattr(self, "_run"):  # (one: two at once pulled the page both ways, and each stayed with the page)
+            self._run = QVariantAnimation(self)
+            self._run.setDuration(350)
+            self._run.setEasingCurve(QEasingCurve.Type.InOutQuad)
+            self._run.valueChanged.connect(lambda v: bar.setValue(int(v)))
+        self._run.stop()
+        self._run.setStartValue(bar.value())
+        self._run.setEndValue(to)
+        self._run.start()
+
+    def bring(self, w, focus=False):
+        """One of its cards or rows brought into view and lit (Window.reveal); focus: the keyboard goes to its first control."""
+        with contextlib.suppress(RuntimeError):  # (it was drawn anew meanwhile)
+            if self.win.current != self.key or not w.isVisibleTo(self):
+                return
+            self.glide(w)
+            K.Glow(w)
+            first = next((c for c in w.findChildren(QWidget) if c.isVisibleTo(w) and c.isEnabled() and c.focusPolicy() & Qt.FocusPolicy.TabFocus), None)
+            if focus and first is not None:
+                first.setFocus(Qt.FocusReason.OtherFocusReason)
+
+    def cards_named(self):
+        """Its cards as the search and reveal know them: (name, card)."""
+        return [(c.title_label.text() if c.title_label else c.under, c) for c in (*self.page.findChildren(Card), *self.page.findChildren(GlowCard))]
 
     def leave(self):
         """Another page was chosen, or the window hid: what runs only while the page shows (a live picture) stops."""
@@ -372,7 +801,10 @@ class Screen(QScrollArea):
             self.load()
 
 
-START_MIN_MS, START_FADE_MS = 700, 320  # the start screen stays at least this long (one start, not a flash), then fades over this
+START_MIN_MS, START_FADE_MS = 700, 340  # the start screen stays at least this long (one start, not a flash), then fades over this
+BUBBLE = "background: rgba(0,0,0,240); border: 1px solid rgba(255,255,255,36);"   # a black bubble on a white hairline (Coucou 0.9.1's, MIT)
+START_HALO = ("#E8C39A", "#3B9EFF", ((101, 0.18), (163, 0.07)))  # the light behind its pet (2026-12-02, Coucou 0.9.1's, MIT): gold while Core
+#                                         is coming up, blue once it answers; each pass's radius and alpha
 
 
 class _Breath(QWidget):
@@ -410,7 +842,8 @@ class StartScreen(QWidget):
     """The start (the owner, 2026-10-21: "a starting animation like the video"): over the pages until Monday Core answers, the owner's own
     pet (alive: its blink and bob), "Monday", "Starting…" and three dots breathing while Core is still coming up. It stays at least
     START_MIN_MS so the start reads as one, then fades out (done, on the first ONLINE). Nothing here pretends: the dots breathe only while
-    Core hasn't answered. Motion off: no breathing, no fade; it simply goes."""
+    Core hasn't answered, and the light behind the pet turns from gold to blue only when it did. Motion off: no breathing, no fade; it
+    simply goes."""
 
     def __init__(self, parent, pet_prefs):
         super().__init__(parent)
@@ -428,6 +861,11 @@ class StartScreen(QWidget):
         lay.addWidget(self.words, 0, Qt.AlignmentFlag.AlignHCenter)
         self.dots = _Breath()
         lay.addWidget(self.dots, 0, Qt.AlignmentFlag.AlignHCenter)
+        self.halo, self.blue = self._light(700, 3 / 7), self._light(300)  # (it comes in over .3 to .7 s; the blue over .3 s, from done)
+        if K.reduced_motion():
+            self.halo.setCurrentTime(700)
+        else:
+            self.halo.start()
         parent.installEventFilter(self)
         self.setGeometry(parent.rect())
         self.raise_()
@@ -437,13 +875,40 @@ class StartScreen(QWidget):
             self.setGeometry(obj.rect())
         return False
 
+    def _light(self, ms, wait=0.0):
+        a = QVariantAnimation(self)
+        a.setDuration(ms)
+        a.setStartValue(0.0)
+        a.setKeyValueAt(wait, 0.0)
+        a.setEndValue(1.0)
+        a.valueChanged.connect(lambda _v: self.update())
+        return a
+
+    def paintEvent(self, _e):
+        gold, blue, passes = START_HALO
+        p, at = QPainter(self), QPointF(self.pet.geometry().center())
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setPen(Qt.PenStyle.NoPen)
+        c, k = K.mix(gold, blue, float(self.blue.currentValue())), float(self.halo.currentValue())
+        for r, a in passes:
+            g = QRadialGradient(at, r)
+            g.setColorAt(0, K.alpha(c, a * k))
+            g.setColorAt(1, K.alpha(c, 0.0))
+            p.setBrush(g)
+            p.drawEllipse(at, r, r)
+        p.end()
+
     def done(self):
-        """Monday Core answered: the dots stop, and after START_MIN_MS since the start the screen fades out and goes."""
+        """Monday Core answered: the dots stop, the light turns blue, and after START_MIN_MS since the start the screen fades out and goes."""
         if self.leaving or self.isHidden():
             return
         self.leaving = True
         self.dots.stop()
         self.words.setText("Ready.")
+        if K.reduced_motion():
+            self.blue.setCurrentTime(300)
+        else:
+            self.blue.start()
         QTimer.singleShot(max(0, START_MIN_MS - int((time.monotonic() - self.shown_at) * 1000)), self._fade_out)
 
     def _fade_out(self):
@@ -456,7 +921,9 @@ class StartScreen(QWidget):
         self._fade.setDuration(START_FADE_MS)
         self._fade.setStartValue(1.0)
         self._fade.setEndValue(0.0)
-        self._fade.setEasingCurve(QEasingCurve.Type.InOutQuad)
+        curve = QEasingCurve(QEasingCurve.Type.BezierSpline)  # (notch.CLOSE_CURVE)
+        curve.addCubicBezierSegment(QPointF(0.45, 0), QPointF(0.2, 1), QPointF(1, 1))
+        self._fade.setEasingCurve(curve)
         self._fade.valueChanged.connect(lambda v: eff.setOpacity(float(v)))
         self._fade.finished.connect(self.hide)
         self._fade.start()
@@ -476,6 +943,10 @@ class FlowBox(QLineEdit):
         self.setPlaceholderText("Wispr Flow is writing what you said…")
         self.setAccessibleName("What Wispr Flow heard for Monday")
         self.resize(420, 36)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)  # (a bubble since 2026-12-02, its edge lit while it has the keyboard)
+        self.setStyleSheet("QLineEdit { " + BUBBLE + " border-radius: 18px; padding: 0 14px; color: #F5F6F8; placeholder-text-color: #8E939C; } "
+                           "QLineEdit:focus { border-color: rgba(251,146,60,153); }")
+        self.setFont(K.font(12.5, 600))
         self._done, self._prev = None, 0
         self._settle, self._giveup = QTimer(self), QTimer(self)
         for t in (self._settle, self._giveup):
@@ -525,6 +996,7 @@ class Window(QMainWindow):
         self.bridge, self.store = bridge, store if store is not None else {}
         self.hotkeys, self.persist, self.notch = hotkeys, persist, None
         self.pet_prefs = (self.store.get("pet") if hasattr(self.store, "get") else None) or {}
+        K.PAL_MOTION = self.pet_prefs.get("idle") != "still"  # (and keep: the banners' pals, the rail's logo)
         self.status, self.ptt_ok, self.stt = {}, None, {}
         self.voice: dict = {}             # Core's voice settings (GET /api/voice; VOICE_CHANGED): who speaks, when, filming, debug mode
         self.rx_want, self.rx_turn, self.rx_shown, self.rx_totals, self.rx_view = None, 0, None, None, None  # the reflex strip's sentence
@@ -593,7 +1065,8 @@ class Window(QMainWindow):
         self.last_partial = 0.0
         self._poll = QTimer(self)
         self._poll.setInterval(int(POLL_S * 1000))
-        self._poll.timeout.connect(self.poll)
+        self._poll.timeout.connect(lambda: self.poll() if self.isVisible() or getattr(self.ear, "lost", False) else None)  # (hidden: Core's
+        #                                                        events keep the state; a microphone that was lost still waits for Core)
         QShortcut(QKeySequence("Ctrl+M"), self, activated=self.toggle_mic)
         QShortcut(QKeySequence("Esc"), self, activated=self.stop_all)
         self.hide_on_close, self.quitting = False, False  # the desktop app's: closing leaves Monday in the tray; Quit closes it
@@ -603,7 +1076,8 @@ class Window(QMainWindow):
         self._geo.timeout.connect(lambda: self.keep("qrect", [self.normalGeometry().x(), self.normalGeometry().y(),
                                                               self.normalGeometry().width(), self.normalGeometry().height()]))
         self.show_page("home")
-        QTimer.singleShot(2000, lambda: self.bridge.get("/api/minutes", lambda d, _e: self._mom_mode(bool((d or {}).get("on"))) if isinstance(d, dict) else None))  # (a window started during a MOM)
+        self.rail.items["home"].setFocus(Qt.FocusReason.MouseFocusReason)  # (not the search: no caret in it at every start)
+        QTimer.singleShot(2000, self, lambda: self.bridge.get("/api/minutes", lambda d, _e: self._mom_mode(bool((d or {}).get("on"))) if isinstance(d, dict) else None))  # (a window started during a MOM)
 
     def keep(self, key, value):
         """One of the window process's own choices (the pet, the keys, the notch's place) into data/desktop.json, read fresh first so
@@ -620,27 +1094,92 @@ class Window(QMainWindow):
             else:
                 st[key] = value
             desktop.save_state(st)
+        if key == "pet":
+            K.PAL_MOTION = (value or {}).get("idle") != "still"
+            for w in (*self.findChildren(Pet), *self.findChildren(Hero)):  # (those on show move again; to Still they stop by themselves)
+                w._go()
         if key == "pet" and self.notch is not None and hasattr(self.notch, "set_prefs"):
             self.notch.set_prefs(value)
         if key == "pet" and getattr(self, "pet_changed", None):  # the app's icon follows the pet (core/desktop.py apply_icon)
             self.pet_changed(value)
+
+    def keep_pet(self, drop=(), **new):
+        """Some of the pet's and the notch's choices (notch.prefs) changed and kept, the rest as they are now: read here, not when a page was
+        loaded, so what the notch's own menu or another page set meanwhile stays (2026-12-03). drop: left to what `new` brings. -> all of them."""
+        from .notch import prefs
+        p = prefs({**{k: v for k, v in prefs(self.store.get("pet")).items() if k not in drop}, **new})
+        self.keep("pet", p)
+        return p
 
     # pages
     def pages_listed(self):
         return [(cls.section, cls.key, cls.icon, cls.name) for cls in SCREENS]
 
     def show_page(self, key):
+        key = {"voice": "settings"}.get(key, key)  # (the old window's Voice page, which the voice menus still ask for: its card is on Settings)
         s = self.screens[key]
         if self.current not in (None, key):
             self.screens[self.current].leave()
         s.ensure()
+        if self.current != key:
+            s.verticalScrollBar().setValue(0)  # (a page opens at its top, as Coucou's; asked for again while it shows, it stays where it is)
         held = K.QApplication.focusWidget()
         if held is not None and self.stack.isAncestorOf(held):  # (hidden with the old page, its focus would go on to the new page's first
             held.clearFocus()                                  # control as if Tab was pressed: an orange ring nobody asked for)
         self.stack.setCurrentWidget(s)
         self.rail.lit(key)
         self.current = key
+        if self.focusWidget() is None and self.rail.items[key].isVisible():  # (else Windows gives it to the search, the first there is, when the
+            self.rail.items[key].setFocus(Qt.FocusReason.MouseFocusReason)   # window comes to the front again)
         s.load()
+
+    def reveal(self, key, what=None, focus=False):
+        """A page, and one thing on it scrolled to and lit: one of its widgets, or a card by its name ("Voice"). focus: the keyboard too."""
+        self.show_page(key)
+        s = self.page()
+        if isinstance(what, str):
+            what = next((c for name, c in s.cards_named() if name == what), None)
+        if what is not None:
+            QTimer.singleShot(120, s, lambda: s.bring(what, focus))  # (once the page has its places)
+
+    def find_settings(self, q):
+        """The rail's search: every page by its name, then the cards and the rows of the settings pages and Home as they stand there (their names
+        and hints, never a value, a key or the history), every word of q in them -> at most FOUND of (page, what, where it is, its widget)."""
+        want, cards, rows = flat(q).split(), [], []
+
+        def has(text):
+            text = flat(text)
+            return all(w in text for w in want)
+        if not want:
+            return []
+        pages = [(s.key, s.name, "Page", None) for s in self.screens.values() if has(f"{s.name} {s.also}")]
+        for s in self.screens.values():
+            for name, c in s.cards_named() if s.built and (s.group or s.key == "home") else ():
+                if not c.isVisibleTo(s.page):
+                    continue
+                if name and has(f"{name} {s.name}") and any(w in flat(name) for w in want):
+                    cards.append((s.key, name, s.name, c))
+                rows += [(s.key, lb.text(), " › ".join(filter(None, (s.name, name))), w) for lb, w in c.parts if w.isVisibleTo(s.page)
+                         and has(" ".join((lb.text(), *(x.text() for x in w.findChildren(K.QLabel)))))]
+        return (pages + cards + rows)[:FOUND]
+
+    def open_state(self):
+        """The rail's state clicked: where it is looked after. It answers nothing, stops nothing and leaves the microphone as it is."""
+        where = self._leads()[0]
+        if where == "home":
+            return self.reveal("home", self.screens["home"].talk_card)
+        if where:
+            self.show_page(where)
+
+    def _leads(self):
+        """Where the rail's state leads now: (page, words)."""
+        if self.bridge.state != "ONLINE":
+            return None, ""
+        if self.status.get("pending_permissions"):
+            return "chat", "Opens Chat, where the approval waits"
+        if self.status.get("running"):
+            return "tasks", "Opens Tasks"
+        return "home", "Opens the microphone's switch on Home"
 
     def page(self) -> Screen:
         return self.screens[self.current]
@@ -706,6 +1245,7 @@ class Window(QMainWindow):
 
     def _pill(self):
         """The rail's state, most important first: Core away, asleep, waiting for the owner, working, the ear."""
+        self.rail.pill.lead(self._leads()[1])
         st = self.status
         if self.bridge.state in ("OFFLINE",) and not st:
             return self.rail.pill.set(*(("wait", self._starting()) if self._starting() else ("bad", "Monday Core is offline")))
@@ -723,6 +1263,7 @@ class Window(QMainWindow):
                             else "Mic is off: Ctrl+M turns it on"))
 
     def _online(self, s):
+        self.rail.pill.lead(self._leads()[1])
         if s != "ONLINE":
             self._down = True
             self.rail.pill.set(*(("wait", self._starting()) if self._starting() else
@@ -865,6 +1406,7 @@ class Window(QMainWindow):
             self.ear_before_mom = False
             self.ear.start()
         self._pill()
+        self.rail.mom(on)
         for s in self.screens.values():
             if s.built and hasattr(s, "mic_changed") and self.ear:
                 s.mic_changed(self.ear.on)
@@ -1004,10 +1546,15 @@ class Window(QMainWindow):
                 chat.heard(text, final)
             if self.notch is not None:  # speech began (no words yet), words, the sentence sent (notch.Notch.heard's rules)
                 st = self.notch.state
+                from .notch import HEARD_S
                 st.last = time.monotonic()
                 if text and not final:
                     st.heard = text
+                elif final or st.last - st.heard_at > HEARD_S:  # (its words are on the closed notch since 2026-12-02: never those of a
+                    st.heard = ""                               # sentence that is over as what is being heard now)
                 st.heard_at = float("-inf") if final else time.monotonic()
+                if final and getattr(self.notch, "caption", None) is not None:
+                    self.notch.caption.whole(text)
                 self.notch.refresh()
         self.bridge.later(show)
 
@@ -1125,29 +1672,130 @@ class Window(QMainWindow):
 
     def showEvent(self, e):
         super().showEvent(e)
+        if sys.platform == "win32" and QGuiApplication.platformName() == "windows" and not getattr(self, "_caption", False):
+            import ctypes
+            from ctypes import wintypes
+            self._caption = True  # (once: the window keeps it)
+            with contextlib.suppress(Exception):  # Windows 11 paints the caption in this colour, the rail's black (DWMWA_CAPTION_COLOR); 10 says no
+                d = ctypes.WinDLL("dwmapi")
+                d.DwmSetWindowAttribute.argtypes = [wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD]
+                d.DwmSetWindowAttribute(int(self.winId()), 35, ctypes.byref(ctypes.c_int(0)), 4)
+        if self._poll.isActive():  # (what it may have missed while it was hidden)
+            self.poll()
         if self.current and getattr(self.page(), "live", False):
             self.page().load()
 
 
 # -- pages ---------------------------------------------------------------------------------------------------------------------
-class ActivityRow(QWidget):
-    """One line of Monday's history: when, its tone, what happened and to what."""
+class ListRow(QWidget):
+    """A row of a list: a hairline over it, the first one's apart (line)."""
 
-    def __init__(self, item: dict):
+    def __init__(self, line: bool = True):
         super().__init__()
+        self.line = line
+
+    def paintEvent(self, _e):
+        if self.line:
+            p = QPainter(self)
+            p.fillRect(0, 0, self.width(), 1, QColor(DIVIDER))
+            p.end()
+
+
+class ActivityRow(ListRow):
+    """One line of Monday's history: when, its tone, what happened and to what. clock: a row of a day's card (Home), as Coucou's: its hour over
+    where it comes from, its words over as many lines as they take (DETAIL at most; the whole of them in the tooltip and in what Copy copies),
+    and its small square button, faint until the row is pointed at."""
+    DETAIL = 400
+    SOURCES = {"TASK": "Task", "PERMISSION": "Approval", "BROWSER": "Browser", "GOOGLE": "Google", "MEMORY": "Memory"}
+
+    def __init__(self, item: dict, line: bool = True, clock: bool = False):
+        super().__init__(line)
         h = QHBoxLayout(self)
-        h.setContentsMargins(4, 6, 4, 6)
-        h.setSpacing(10)
-        when = label(ago(item.get("ts") or time.time()), 12, 400, TEXT_3)
-        when.setFixedWidth(64)
-        h.addWidget(when)
-        h.addWidget(Dot(TONES.get(item.get("tone"), "off"), 8), 0, Qt.AlignmentFlag.AlignVCenter)
+        self.copy, self.item = None, item
+        ts, said = item.get("ts") or time.time(), " ".join(str(item.get("detail") or "").split())
         what = item.get("what") or (item.get("type") or "").replace("_", " ").capitalize()
-        h.addWidget(label(what, 13, 600))
-        detail = K.Elided(item.get("detail") or "", 12.5, 400, TEXT_2)
-        detail.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        h.addWidget(detail, 1)
-        self.setAccessibleName(f"{what}: {item.get('detail') or ''}, {ago(item.get('ts') or time.time())}")
+        self.setAccessibleName(f"{what}: {said}, {ago(ts)}")
+        dot = Dot(TONES.get(item.get("tone"), "off"), 8)
+        if not clock:
+            h.setContentsMargins(4, 7, 4, 7)
+            h.setSpacing(10)
+            when = label(ago(ts), 12, 400, TEXT_3)
+            when.setFixedWidth(64)
+            detail = K.Elided(said, 12.5, 400, TEXT_2)
+            detail.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+            for w in (when, dot, label(what, 13, 600)):
+                h.addWidget(w, 0, Qt.AlignmentFlag.AlignVCenter)
+            h.addWidget(detail, 1)
+            return
+        top = Qt.AlignmentFlag.AlignTop
+        h.setContentsMargins(18, 16, 18, 16)
+        h.setSpacing(18)
+        side = QWidget()
+        side.setFixedWidth(70)
+        left = QVBoxLayout(side)
+        left.setContentsMargins(0, 0, 0, 0)
+        left.setSpacing(6)
+        left.addWidget(label(time.strftime("%H:%M", time.localtime(ts)), 12, 400, TEXT_3))
+        tag = label(item.get("source") or self.SOURCES.get((item.get("type") or "").split("_")[0], "Monday"), 11)
+        tag.setStyleSheet(f"color: {K.TEXT_HINT}; background: rgba(255, 255, 255, 18); border-radius: 5px; padding: 1px 7px;")
+        left.addWidget(tag, 0, Qt.AlignmentFlag.AlignLeft)
+        h.addWidget(side, 0, top)
+        col = QVBoxLayout()
+        col.setSpacing(3)
+        head = QHBoxLayout()
+        head.setSpacing(6)
+        head.addWidget(dot, 0, Qt.AlignmentFlag.AlignVCenter)
+        head.addWidget(label(what, 13.5, 600), 1)
+        col.addLayout(head)
+        if said:
+            detail = label(said if len(said) <= self.DETAIL else said[:self.DETAIL].rstrip() + "…", 14, 400, "#e1e3e6", wrap=True)
+            detail.setTextFormat(Qt.TextFormat.PlainText)
+            detail.setToolTip(K.tip(said) if len(said) > self.DETAIL else "")
+            col.addWidget(detail)
+        col.addStretch(1)
+        h.addLayout(col, 1)
+        self.copy = K.IconButton("copy", f"Copy: {what}", 30, square=True)
+        self.copy.faint = True
+        self.copy.clicked.connect(lambda: self._copied(item.get("full") or item.get("detail") or what))
+        h.addWidget(self.copy, 0, top)
+
+    def _clip(self, text):
+        """(the self-check watches here: the real clipboard is the owner's)"""
+        QGuiApplication.clipboard().setText(text)
+
+    def _copied(self, text):
+        self._clip(text)
+        self._copy_icon("check", "Copied")
+        QTimer.singleShot(1200, self.copy, lambda: self._copy_icon("copy", ""))
+
+    def _copy_icon(self, name, said):
+        self.copy.icon_name = name
+        self.copy.setAccessibleDescription(said)
+        self.copy.update()
+
+    def _near(self, on):
+        if self.copy is not None:
+            self.copy.faint = not on
+            self.copy.update()
+
+    def enterEvent(self, e):
+        self._near(True)
+        super().enterEvent(e)
+
+    def leaveEvent(self, e):
+        self._near(False)
+        super().leaveEvent(e)
+
+
+def day_words(ts, now=None):
+    """A day's heading: Today, Yesterday, "Mon 12 Oct"."""
+    day = time.localtime(ts)[:3]
+    today = time.localtime(now)
+    if day == today[:3]:
+        return "Today"
+    if day == time.localtime(time.mktime((*today[:3], 12, 0, 0, 0, 0, -1)) - 86400)[:3]:
+        return "Yesterday"
+    return time.strftime("%a ", time.localtime(ts)) + time.strftime("%d %b", time.localtime(ts)).lstrip("0")
 
 
 class StatLine(QWidget):
@@ -1158,8 +1806,9 @@ class StatLine(QWidget):
         h = QHBoxLayout(self)
         h.setContentsMargins(0, 0, 0, 0)
         h.setSpacing(10)
-        self.num = label("–", 30, 700)
-        self.words = label(words, 13, 400, TEXT_2)
+        self.num = label("–", 32, 700)
+        self.num.setFont(font(32, 700, spacing=-0.64))
+        self.words = label(words, 13, 400, K.TEXT_HINT)
         # one baseline, as the recording's "0 words dictated" (a box layout ignores AlignBaseline: the words sit as low as the number's)
         self.words.setContentsMargins(0, 0, 0, max(0, self.num.fontMetrics().descent() - self.words.fontMetrics().descent()))
         h.addWidget(self.num, 0, Qt.AlignmentFlag.AlignBottom)
@@ -1174,8 +1823,8 @@ class StatLine(QWidget):
 
 
 class HomeScreen(Screen):
-    """Home (the recording's dashboard): a greeting and the one thing to do from here (ask Monday); talking to Monday from any app
-    (the ear: on or off, who reads the words); Monday's history; today's numbers; what the owner's agents did since yesterday."""
+    """Home (Coucou's dashboard): a greeting and the one thing to do from here (ask Monday); under it Monday's history at the left, today's
+    numbers, the microphone and what the owner's agents did since yesterday at the right; then the voice's settings (who reads the words)."""
     key, icon, name, section = "home", "home", "Home", "Monday"
 
     def build(self):
@@ -1185,68 +1834,28 @@ class HomeScreen(Screen):
         self.hero = Hero(greeting(), "Say what you want. Monday does it on this computer, and shows you what really happened.", "warm",
                          ("white", "orange", "pink"), action=self.ask)
         self.page.add(self.hero)
-        self.page.lay.addSpacing(18)  # (the recording's dashboard leaves twice the gap under its banner)
-        # talking to Monday from any app: the ear
-        ear = GlowCard("warm", 0.75)
-        ear.lay.addWidget(label("Talk to Monday from any app", 16.5, 700))
-        self.ear_words = label("", 13, 400, "#b8bcc1", wrap=True)
-        ear.lay.addWidget(self.ear_words)
-        ear.lay.addSpacing(8)
-        row = QHBoxLayout()
-        row.addWidget(label("Listen on this computer", 13.5, 600))
-        row.addStretch(1)
-        self.mic = K.Toggle("Listen on this computer (Ctrl+M)", bool(self.win.ear and self.win.ear.on))
-        self.mic.toggled.connect(lambda on: self.win.toggle_mic() if bool(self.win.ear and self.win.ear.on) != on else None)
-        self.mic.setEnabled(self.win.ear is not None)
-        row.addWidget(self.mic)
-        ear.lay.addLayout(row)
-        self.mic_words = label("", 12.5, 400, "#9fa3a8", wrap=True)
-        ear.lay.addWidget(self.mic_words)
-        ear.lay.addSpacing(6)
-        # the wake phrase (voice `wake`, Core's rule): the open microphone acts only on what starts with Monday's name, "Monday, …" or
-        # "okay Monday" (router.wake_rest; the owner, 2026-10-20: the bare name)
-        roww = QHBoxLayout()
-        self.wake_title = label("Only after “Monday, …” or “okay Monday”", 13.5, 600, wrap=True)  # (its names: wake_changed)
-        roww.addWidget(self.wake_title, 1)
-        roww.addStretch(1)
-        self.wake = K.Toggle("Only after “Monday, …” or “okay Monday” or “Buddy, …” or “okay Buddy”: on or off", True)
-        self.wake.toggled.connect(lambda on: self.bridge.post("/api/voice/settings", {"wake": on}, lambda _d, err: (
-            self.reader_note.say(f"Not changed: {err}"), self.wake_changed()) if err else None))
-        roww.addWidget(self.wake)
-        ear.lay.addLayout(roww)
-        self.wake_words = label("", 12.5, 400, "#9fa3a8", wrap=True)
-        ear.lay.addWidget(self.wake_words)
-        ear.lay.addSpacing(6)
-        row2 = QHBoxLayout()
-        left = QVBoxLayout()
-        left.setSpacing(2)
-        self.reader_name = label("Who reads your words", 13.5, 600)
-        self.reader_words = label("", 12.5, 400, "#9fa3a8", wrap=True)
-        left.addWidget(self.reader_name)
-        left.addWidget(self.reader_words)
-        row2.addLayout(left, 1)
-        options = [(k, n) for k, n, _ in READERS]
-        self.reader = dropdown(options, None, "Who reads your words", 240)
-        self.reader.activated.connect(self._pick_reader)
-        row2.addWidget(self.reader, 0, Qt.AlignmentFlag.AlignVCenter)
-        ear.lay.addLayout(row2)
-        self.reader_note = Notice("", "red")
-        ear.lay.addWidget(self.reader_note)
-        self.page.add(ear)
-        # the history, today's numbers, the brief
-        below = QHBoxLayout()
-        below.setSpacing(22)
+        from .mixer import Level
+        self.level, self.hero.heard = Level(), self._voice  # ponytail: its own reading of the meter; the notch's once that has one to share
+        self._unheard = QTimer(self)  # (the banner stopped asking: another page, behind another window, motion off)
+        self._unheard.setSingleShot(True)
+        self._unheard.setInterval(300)
+        self._unheard.timeout.connect(lambda: self.level.want(None))
+        # the history; beside it today's numbers, the microphone and the brief (Coucou's: the history and its numbers come first)
+        self.cols = below = QHBoxLayout()
+        below.setSpacing(20)
         hist = QVBoxLayout()
-        hist.setSpacing(6)
+        hist.setSpacing(10)
         top = QHBoxLayout()
+        top.setContentsMargins(2, 0, 0, 0)
         top.addWidget(_section("History"))
         top.addStretch(1)
-        self.search = field("Search your history", "Search what you asked and what Monday did", width=280)
+        self.search = field("Search your history", "Search what you asked and what Monday did", width=210)
+        self.search.addAction(K.icon("search", K.TEXT_HINT, 14), QLineEdit.ActionPosition.LeadingPosition).setText("Search")  # (its name)
         self.search.textChanged.connect(lambda _t: self._search_timer.start())
         top.addWidget(self.search)
         hist.addLayout(top)
-        self.rows = QVBoxLayout()
-        self.rows.setSpacing(0)
+        self.rows = QVBoxLayout()  # a block a day: its heading and one card of that day's lines (_fill)
+        self.rows.setSpacing(16)
         hist.addLayout(self.rows)
         self.empty = Empty("What Monday does shows here. Hold Ctrl+Space anywhere and speak, or ask in the chat.")
         hist.addWidget(self.empty)
@@ -1254,36 +1863,88 @@ class HomeScreen(Screen):
         hist.addWidget(self.hist_note)
         hist.addStretch(1)
         below.addLayout(hist, 1)
-        side = QVBoxLayout()
-        side.setSpacing(16)
+        self.side = QWidget()
+        self.stack = (self.cols, self.side, 270)
+        side = QVBoxLayout(self.side)
+        side.setContentsMargins(0, 0, 0, 0)
+        side.setSpacing(14)
         today = Card(up=True)
-        today.setFixedWidth(268)
-        today.lay.setSpacing(14)  # (the recording's numbers are ~54 apart)
         self.n_asked, self.n_done, self.n_streak = StatLine("requests today"), StatLine("tasks done today"), StatLine("days in a row")
         for w in (self.n_asked, self.n_done, self.n_streak):
             today.lay.addWidget(w)
-        rule = K._Hairline()
-        today.lay.addSpacing(8)
-        today.lay.addWidget(rule)
-        today.lay.addSpacing(6)
+        today.lay.addWidget(K._Hairline())
         self.kept = label("✓  Counted on this computer", 13, 600, GREEN_TEXT)
         today.lay.addWidget(self.kept)
         side.addWidget(today)
-        brief = GlowCard("warm", 0.7)
-        brief.setFixedWidth(268)
+        self.talk_card = talk = GlowCard("warm", pad=20)
+        talk.lay.setSpacing(10)
+        row = QHBoxLayout()
+        talk.title_label = label("Talk to Monday", 15, 700)
+        talk.parts = [(label("Microphone: listen on this computer (Ctrl+M)"), talk)]
+        row.addWidget(talk.title_label)
+        row.addStretch(1)
+        self.mic = K.Toggle("Listen on this computer (Ctrl+M)", bool(self.win.ear and self.win.ear.on))
+        self.mic.toggled.connect(lambda on: self.win.toggle_mic() if bool(self.win.ear and self.win.ear.on) != on else None)
+        self.mic.setEnabled(self.win.ear is not None)
+        row.addWidget(self.mic)
+        talk.lay.addLayout(row)
+        self.mic_words = label("", 13, 400, "#b7bbc2", wrap=True)
+        talk.lay.addWidget(self.mic_words)
+        more = Button("Voice settings ↓", "link", name="Voice settings: further down this page", height=22)
+        more.KINDS = {**Button.KINDS, "link": ("#00000000", "#00000000", ORANGE, False)}  # (a link on an orange card is orange: Coucou's)
+        more.clicked.connect(lambda: self.glide(self.ear_card))
+        talk.lay.addWidget(more, 0, Qt.AlignmentFlag.AlignLeft)
+        side.addWidget(talk)
+        brief = GlowCard("warm", pad=20)
         brief.lay.addWidget(label("Since yesterday", 15, 700))
-        self.brief = label("Reading your agents' logs…", 12.5, 400, "#b8bcc1", wrap=True)
+        self.brief = label("Reading your agents' logs…", 13, 400, "#b7bbc2", wrap=True)
         brief.lay.addWidget(self.brief)
         self.to_agents = label("", 12.5, 600, ORANGE)
         brief.lay.addWidget(self.to_agents)
         side.addWidget(brief)
         side.addStretch(1)
-        below.addLayout(side)
+        below.addWidget(self.side)
         self.page.lay.addLayout(below)
+        # talking to Monday from any app: what it listens for, and who reads the words
+        self.page.section("Voice")
+        self.ear_card = ear = Card()
+        self.ear_words = ear.row("Talk to Monday from any app", None, "…").hint
+        # the wake phrase (voice `wake`, Core's rule): the open microphone acts only on what starts with Monday's name, "Monday, …" or
+        # "okay Monday" (router.wake_rest; the owner, 2026-10-20: the bare name)
+        self.wake = K.Toggle("Only after “Monday, …” or “okay Monday” or “Buddy, …” or “okay Buddy”: on or off", True)
+        self.wake.toggled.connect(lambda on: self.bridge.post("/api/voice/settings", {"wake": on}, lambda _d, err: (
+            self.reader_note.say(f"Not changed: {err}"), self.wake_changed()) if err else None))
+        wake_row = ear.row("Only after “Monday, …” or “okay Monday”", self.wake, "…")  # (its names: wake_changed)
+        self.wake_title, self.wake_words = wake_row.title, wake_row.hint
+        self.wake_title.setWordWrap(True)
+        self.reader = dropdown([(k, n) for k, n, _ in READERS], None, "Who reads your words", 250)
+        self.reader.activated.connect(self._pick_reader)
+        reader_row = ear.row("Who reads your words", self.reader, "…")
+        self.reader_name, self.reader_words = reader_row.title, reader_row.hint
+        self.reader_note = Notice("", "red")
+        ear.lay.addWidget(self.reader_note)
+        self.page.add(ear)
         self._search_timer = QTimer(self)
         self._search_timer.setSingleShot(True)
         self._search_timer.setInterval(SEARCH_MS)
         self._search_timer.timeout.connect(self._search)
+
+    def _voice(self):
+        """How loud the owner is now (0..1) while Monday hears them, as Windows' own meter of the microphone says; None: nothing is heard, or
+        there is no reading, and the banner is as always. The banner asks on each frame it moves; nothing is kept."""
+        if getattr(self.win.notch, "shown", ("idle",))[0] != "hearing":
+            return self.level.want(None)
+        self.level.want("mic")
+        self._unheard.start()
+        bars = self.level.bars()
+        return bars[-1] if bars else None
+
+    def reflow(self, narrow):
+        """In a small window the microphone's card stands under the banner, not below the history: its state and its switch stay on the first
+        screen at every size (the reference app keeps its voice card on top while voice needs the owner)."""
+        super().reflow(narrow)
+        (self.page.lay if narrow else self.side.layout()).insertWidget(1, self.talk_card)
+        self.talk_card.show()
 
     def load(self):
         super().load()
@@ -1328,12 +1989,28 @@ class HomeScreen(Screen):
         self._fill([] if err else (d or {}).get("items") or [], err)
 
     def _fill(self, items, err=None):
+        held, last = next((r for r in self.findChildren(ActivityRow) if r.copy == self.window().focusWidget()), None), self.search
         while self.rows.count():
             w = self.rows.takeAt(0).widget()
             if w:
                 w.deleteLater()
-        for it in items[:HISTORY_ROWS]:
-            self.rows.addWidget(ActivityRow(it))
+        for day, rows in itertools.groupby(items[:HISTORY_ROWS], lambda it: day_words(it.get("ts") or time.time())):
+            block, card = QWidget(), Card()
+            v = QVBoxLayout(block)
+            v.setContentsMargins(0, 0, 0, 0)
+            v.setSpacing(8)
+            v.addWidget(label(day, 12.5, 600, "#8e939c"))
+            card.lay.setContentsMargins(0, 0, 0, 0)  # (a row's hairline goes from edge to edge)
+            card.lay.setSpacing(0)
+            for i, it in enumerate(rows):
+                card.lay.addWidget(ActivityRow(it, line=i > 0, clock=True))
+            v.addWidget(card)
+            self.rows.addWidget(block)
+            for r in block.findChildren(ActivityRow):  # (Tab: from the search through the rows; redrawn, the keyboard stays on its row)
+                self.setTabOrder(last, r.copy)
+                last = r.copy
+                if held and r.item == held.item:  # (its ring only if it had one)
+                    last.setFocus(Qt.FocusReason.OtherFocusReason if held.copy._kb else Qt.FocusReason.MouseFocusReason)
         self.empty.setVisible(not items and not err)
         self.hist_note.say(f"The history couldn't be read: {err}" if err else "")
 
@@ -1348,11 +2025,11 @@ class HomeScreen(Screen):
         if q != self.search.text().strip():
             return
         d = d or {}
-        items = [{"ts": t.get("created_at"), "what": f"Task · {str(t.get('status') or '').replace('_', ' ').lower()}",
+        items = [{"ts": t.get("created_at"), "source": "Task", "what": f"Task · {str(t.get('status') or '').replace('_', ' ').lower()}",
                   "detail": t.get("title"), "tone": {"COMPLETED": "done", "FAILED": "bad"}.get(t.get("status"), "off")}
                  for t in d.get("tasks") or []]
-        items += [{"ts": m.get("created_at"), "what": "You asked" if m.get("role") == "user" else "Monday said",
-                   "detail": (m.get("text") or "").replace("\n", " ")[:200], "tone": "off"} for m in d.get("messages") or []]
+        items += [{"ts": m.get("created_at"), "what": "You asked" if m.get("role") == "user" else "Monday said", "source": "Chat",
+                   "detail": (m.get("text") or "").replace("\n", " ")[:200], "full": m.get("text"), "tone": "off"} for m in d.get("messages") or []]
         items.sort(key=lambda i: i["ts"] or 0, reverse=True)
         self._fill(items, err)
         if not items and not err:
@@ -1409,8 +2086,9 @@ class HomeScreen(Screen):
 
 
 class DayBars(QWidget):
-    """Requests per day as bars on a dotted baseline (the recording's "Words per day"): one series, so no legend; each bar says its
-    day and count when pointed at; the whole series is the widget's accessible description (the table a screen reader gets)."""
+    """Requests per day as bars (the recording's "Words per day"): one series, so no legend; today's whole, the other days fainter, a day
+    without any a line; each bar says its day and count when pointed at; the whole series is the widget's accessible description (the table
+    a screen reader gets)."""
 
     def __init__(self):
         super().__init__()
@@ -1456,27 +2134,23 @@ class DayBars(QWidget):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         r, slot = self._geometry()
-        top = max([d["requests"] for d in self.days] + [1])
-        pen = QPen(QColor("#3a3e43"), 1, Qt.PenStyle.DotLine)
-        p.setPen(pen)
-        p.drawLine(QPointF(r.left(), r.bottom() + 0.5), QPointF(r.right(), r.bottom() + 0.5))
-        bar_w = max(2.0, min(28.0, slot - 4))
-        p.setFont(font(11.5))
-        step = max(1, math.ceil(len(self.days) / 8))
+        n, top = len(self.days), max([d["requests"] for d in self.days] + [1])
+        bar_w = slot - min(10 if n <= 10 else 4, slot * 0.4)
+        step = 1 if n <= 10 else max(5, math.ceil(24 / slot))
+        date = time.strftime("%Y-%m-%d")
+        now = next((i for i, d in enumerate(self.days) if d["date"] == date), None)  # the day that is today, if it is among them
         for i, d in enumerate(self.days):
-            x = r.left() + i * slot + (slot - bar_w) / 2
-            if d["requests"]:
-                h = max(3.0, (r.height() - 8) * d["requests"] / top)
-                p.setPen(Qt.PenStyle.NoPen)
-                p.setBrush(QColor("#f1f2f4" if i == self._hover else "#c9ccd1"))
-                rad = min(4.0, bar_w / 2)
-                p.drawRoundedRect(QRectF(x, r.bottom() - h, bar_w, h + rad), rad, rad)  # rounded top, square on the baseline
-                p.setBrush(QColor(K.CARD))
-                p.drawRect(QRectF(x - 1, r.bottom() + 0.5, bar_w + 2, rad + 1))
-            if i % step == 0 or i == len(self.days) - 1:
-                p.setPen(QColor(TEXT_3))
-                day = str(int(d["date"][8:]))
-                p.drawText(QRectF(r.left() + i * slot - 10, r.bottom() + 8, slot + 20, 16), Qt.AlignmentFlag.AlignHCenter, day)
+            x, h = r.left() + i * slot + (slot - bar_w) / 2, max(3.0, (r.height() - 8) * d["requests"] / top) if d["requests"] else 2.0
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(K.alpha(QColor(ORANGE), 1.0 if i == now else 0.63 if i == self._hover else 0.35))
+            rad = min(4.0, bar_w / 2, h)
+            p.setClipRect(QRectF(x, r.bottom() - h, bar_w, h))  # rounded top, square at its foot
+            p.drawRoundedRect(QRectF(x, r.bottom() - h, bar_w, h + rad), rad, rad)
+            p.setClipping(False)
+            if i == now or (i % step == 0 and (now is None or abs(now - i) * slot > 18)):
+                p.setFont(font(10.5, 700 if i == now else 400))
+                p.setPen(QColor(TEXT if i == now else TEXT_3))
+                p.drawText(QRectF(r.left() + i * slot - 10, r.bottom() + 8, slot + 20, 16), Qt.AlignmentFlag.AlignHCenter, str(int(d["date"][8:])))
         p.end()
 
 
@@ -1484,35 +2158,37 @@ class StatsScreen(Screen):
     """Statistics (the recording's): what the owner asked, what Monday did, how long it worked and where; counted by Monday Core from
     its own database on this computer (GET /api/stats). Monday takes requests, not dictation: no words dictated, no time saved."""
     key, icon, name, section = "stats", "stats", "Statistics", "Monday"
+    also = "numbers"
 
     def build(self):
         self.span = Segmented([("week", "Week"), ("month", "Month"), ("all", "All")], "month", "Show the last")
         self.span.changed.connect(lambda _v: self.load())
         self.hero = Hero("Statistics", "What you asked, what Monday did, and where.", "green", ("yellow", "green", "white"), action=self.span)
         self.page.add(self.hero)
-        cards = QHBoxLayout()
-        cards.setSpacing(16)
+        self.cards = cards = QGridLayout()
+        cards.setSpacing(14)
         self.tiles = {}
         for key, words in (("requests", "Requests"), ("worked", "Time Monday worked"), ("success", "Done, of finished"),
                            ("streak", "Days in a row")):
-            c = Card(pad=20, up=True)
-            c.lay.setSpacing(2)
-            c.lay.addWidget(label(words, 13, 400, TEXT_2))
-            num = label("–", 26.5, 700)
-            sub = label("", 12, 400, TEXT_3)
+            c = Card(up=True)
+            c.lay.setContentsMargins(18, 14, 18, 14)
+            c.lay.setSpacing(3)
+            c.lay.addWidget(label(words, 12.5, 400, K.TEXT_HINT))
+            num = label("–", 28, 700)
+            num.setFont(font(28, 700, spacing=-0.56))
+            sub = label("", 12, 400, TEXT_3, wrap=True)  # (under a narrow card's number its words take a second line: the four stay as wide)
             c.lay.addWidget(num)
             c.lay.addWidget(sub)
             c.lay.addStretch(1)
-            c.setMinimumHeight(118)
+            c.setMinimumHeight(104)
             self.tiles[key] = (num, sub, c)
-            cards.addWidget(c, 1)
         self.page.lay.addLayout(cards)
-        below = QHBoxLayout()
-        below.setSpacing(16)
+        self.cols = below = QHBoxLayout()
+        below.setSpacing(14)
         chart = Card("Requests per day", up=True)
         self.bars = DayBars()
         chart.lay.addWidget(self.bars)
-        below.addWidget(chart, 3)
+        below.addWidget(chart, 8)
         where = Card("Where Monday worked", up=True)
         self.where = QVBoxLayout()
         self.where.setSpacing(6)
@@ -1520,7 +2196,8 @@ class StatsScreen(Screen):
         self.where_empty = Empty("Ask Monday to open an app or a site and it shows here.", "idle")
         where.lay.addWidget(self.where_empty)
         where.lay.addStretch(1)
-        below.addWidget(where, 2)
+        below.addWidget(where, 5, Qt.AlignmentFlag.AlignTop)
+        self.where_card = where
         self.page.lay.addLayout(below)
         # what Monday learns from (2026-11-12, docs/adr/0034): the evidence Core keeps (GET /api/learning), as Core reports it
         learn = Card("What Monday learns from", "How each agent's tasks ended and how many of them were checked, your corrections, claims that "
@@ -1532,9 +2209,18 @@ class StatsScreen(Screen):
         self.page.add(learn)
         self.note = Notice("", "red")
         self.page.add(self.note)
-        self.foot = label("Counted on this computer, never sent anywhere.", 12.5, 400, TEXT_3)
+        self.foot = label("Counted on this computer, never sent anywhere.", 12, 400, TEXT_3)
         self.page.add(self.foot)
         self.page.lay.addStretch(1)
+
+    def reflow(self, narrow):
+        for i, (_n, _s, c) in enumerate(self.tiles.values()):
+            self.cards.addWidget(c, *((i // 2, i % 2) if narrow else (0, i)))
+        for i in range(4):
+            self.cards.setColumnStretch(i, 1 if not narrow or i < 2 else 0)
+            self.cards.setColumnMinimumWidth(i, 0)
+        self.cols.setDirection(QBoxLayout.Direction.TopToBottom if narrow else QBoxLayout.Direction.LeftToRight)
+        self.cols.setAlignment(self.where_card, Qt.AlignmentFlag(0) if narrow else Qt.AlignmentFlag.AlignTop)
 
     def load(self):
         super().load()
@@ -1626,10 +2312,10 @@ class WhereRow(QWidget):
         p.drawText(QRectF(w * 0.5, 0, w * 0.5, 18), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight,
                    f"{self.n} {'opened' if self.kind == 'opened' else 'tasks'}")
         p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor("#22262a"))
-        p.drawRoundedRect(QRectF(0, 22, w, 4), 2, 2)
-        p.setBrush(QColor("#c9ccd1" if self.kind == "opened" else ORANGE))
-        p.drawRoundedRect(QRectF(0, 22, max(4.0, w * self.n / self.top), 4), 2, 2)
+        p.setBrush(QColor(255, 255, 255, 15))
+        p.drawRoundedRect(QRectF(0, 22, w, 6), 3, 3)
+        p.setBrush(QColor(ORANGE))
+        p.drawRoundedRect(QRectF(0, 22, max(6.0, w * self.n / self.top), 6), 3, 3)
         p.end()
 
 
@@ -1651,17 +2337,28 @@ def words(s):
 
 
 class Form(QWidget):
-    """Rows of a card laid out on one grid, so their labels, fields and buttons line up as the recording's Integrations do."""
+    """Rows of a card laid out on one grid, so their labels, fields and buttons line up as the recording's Integrations do. lines: a list's,
+    a hairline between two rows (painted, so the grid holds the rows alone); a row that goes on from the one above (its first cell empty) has none."""
 
-    def __init__(self, stretch: int = 2):
+    def __init__(self, stretch: int = 2, lines: bool = False):
         super().__init__()
-        from PySide6.QtWidgets import QGridLayout
+        self.lines = lines
         self.grid = QGridLayout(self)
         self.grid.setContentsMargins(0, 0, 0, 0)
         self.grid.setHorizontalSpacing(14)
-        self.grid.setVerticalSpacing(10)
+        self.grid.setVerticalSpacing(17 if lines else 10)
         self.grid.setColumnStretch(stretch, 1)
         self.n = 0
+
+    def paintEvent(self, _e):
+        if not self.lines:
+            return
+        p = QPainter(self)
+        for row in range(1, self.n):  # (over its tallest cell: the grid's own cellRect doesn't know a row of wrapped words)
+            cells = [c for c in (self.grid.itemAtPosition(row, i) for i in range(self.grid.columnCount())) if c]
+            if cells and self.grid.itemAtPosition(row, 0) and not cells[0].isEmpty():
+                p.fillRect(0, min(c.geometry().top() for c in cells) - 9, self.width(), 1, QColor(DIVIDER))
+        p.end()
 
     def add(self, *cells, span_last=False):
         for col, w in enumerate(cells):
@@ -1699,65 +2396,50 @@ class ShortcutsScreen(Screen):
     (Ctrl+Alt is AltGr on many), why one isn't on (another app holds it, the OS doesn't allow it), Reset to defaults; then the keys
     that work inside Monday's window and notch. Kept in data/desktop.json ("keys"); taken by the desktop app's Hotkeys."""
     key, icon, name, section = "shortcuts", "keyboard", "Shortcuts", "Notch"
+    group, also = "Monday", "keys hotkeys"
 
     def build(self):
         from . import hotkeys
         self.hk = hotkeys
         self.page.add(Hero("Shortcuts", "The keys that open the notch and talk to Monday, from any app.", "indigo", ("purple", "white")))
-        card = Card("Shortcuts", "Work from any app. Click a shortcut's keys to change them, then press the new keys: Esc cancels, "
-                                 "Backspace removes them.")
-        self.info = label("", 12.5, 400, TEXT_3, wrap=True)
-        card.lay.addWidget(self.info)
+        self.page.section("From anywhere", words="Work from any app. Click a shortcut's keys to change them, then press the new keys: Esc cancels, "
+                                                 "Backspace removes them.")
         self.note = Notice("", "amber")
-        card.lay.addWidget(self.note)
-        card.lay.addSpacing(4)
-        card.lay.addWidget(_section("From anywhere"))
-        rows = QVBoxLayout()
-        rows.setSpacing(6)  # (the recording's rows: 32 px apart)
-        card.lay.addLayout(rows)
+        self.page.add(self.note)
+        card = Card()
         self.rows = {}
         for a, name, *_rest in hotkeys.ACTIONS:
-            row = QWidget()
-            h = QHBoxLayout(row)
-            h.setContentsMargins(0, 0, 0, 0)
-            h.setSpacing(12)
             sw = K.Toggle(f"{name}: on or off")
             sw.toggled.connect(lambda on, a=a: self._switch(a, on))
-            h.addWidget(sw)
-            col = QVBoxLayout()
-            col.setSpacing(0)
-            title = label(name, 12.5)  # (the recording's rows: 12.5)
-            state = label("", 12, 400, TEXT_3)
-            col.addWidget(title)
-            col.addWidget(state)
-            h.addLayout(col, 1)
             types = K.Chip("", "amber", small=True)  # (the recording's 59 x 19)
-            h.addWidget(types)
             chip = K.KeyChip("", f"{name}: its keys (click to change)")
             chip.clicked.connect(lambda _=False, a=a: self._capture(a))
-            h.addWidget(chip)
-            rows.addWidget(row)
-            self.rows[a] = (sw, title, state, types, chip)
-        card.lay.addSpacing(10)
+            keys = QWidget()
+            h = QHBoxLayout(keys)
+            h.setContentsMargins(0, 0, 0, 0)
+            h.setSpacing(12)
+            for w in (types, chip, sw):
+                h.addWidget(w)
+            row = card.row(name, keys)
+            self.rows[a] = (sw, row.title, row.hint, types, chip)
+        self.page.add(card)
+        self.info = label("", 12, 400, TEXT_3, wrap=True)
         reset = Button("Reset to defaults", "secondary")
         reset.clicked.connect(self._reset)
         rr = QHBoxLayout()
-        rr.addWidget(reset)
+        rr.addWidget(self.info, 9)
         rr.addStretch(1)
-        card.lay.addLayout(rr)
-        card.lay.addSpacing(10)
-        card.lay.addWidget(_section("In Monday's window and notch"))
+        rr.addWidget(reset)
+        self.page.lay.addLayout(rr)
+        self.page.section("In Monday's window and notch")
+        card = Card()
         for words_, keys in (("Turn the microphone on or off", "Ctrl+M"), ("Stop everything Monday is doing", "Esc"),
                              ("Send what you typed", "Enter"), ("A new line in what you type", "Shift+Enter"),
-                             ("Clear the notch's prompt, then close it", "Esc")):
-            r = QHBoxLayout()
-            r.addWidget(label(words_, 12.5))
-            r.addStretch(1)
+                             ("Clear the notch's prompt, then close it", "Esc"),
+                             ("Pick an option of an agent's question, the keyboard on its card", "1–9")):
             c = K.KeyChip(keys, f"{words_}: {keys} (fixed)")
             c.setEnabled(False)
-            c.set_state(off=True)
-            r.addWidget(c)
-            card.lay.addLayout(r)
+            card.row(words_, c)
         self.page.add(card)
         self.page.lay.addStretch(1)
         self.capturing = None
@@ -1863,19 +2545,20 @@ class IntegrationsScreen(Screen):
     (saved into Monday's .env on this computer, never shown again), Google, and the owner's webhooks. "Connected" only where Core
     checked it; a key saved is "set", proven on first use."""
     key, icon, name, section = "integrations", "puzzle", "Integrations", "Notch"
+    group, also = "Agents", "API keys Google webhooks Groq Gemini Fish Audio"
 
     def build(self):
         self.hero = Hero("Integrations", "Google, the AIs Monday can ask, your webhooks, and what else it reaches.", "violet",
                          ("purple", "cyan", "yellow"))
         self.page.add(self.hero)
         self.keys_card = Card("Keys", "A key goes into Monday's .env file on this computer, never anywhere else, and is never shown "
-                                      "here again. A saved key counts as set; it is proven the first time Monday uses it.")
-        self.keys = Form()
+                                      "here again. A saved key counts as set; it is proven the first time Monday uses it.", out=True)
+        self.keys = Form(lines=True)
         self.keys_card.lay.addWidget(self.keys)
         self.keys_note = Notice("", "red")
         self.keys_card.lay.addWidget(self.keys_note)
         self.page.add(self.keys_card)
-        self.google_card = Card("Google", dot="off")
+        self.google_card = Card("Google", dot="off", out=True)
         self.google_line = label("", 12.5, 400, TEXT_2, wrap=True)
         self.google_card.lay.addWidget(self.google_line)
         gb = QHBoxLayout()
@@ -1892,12 +2575,12 @@ class IntegrationsScreen(Screen):
         self.google_note = Notice("", "red")
         self.google_card.lay.addWidget(self.google_note)
         self.page.add(self.google_card)
-        self.parts_card = Card("What Monday reaches", "As Monday Core last checked it.")
+        self.parts_card = Card("What Monday reaches", "As Monday Core last checked it.", out=True)
         self.parts = Form()
         self.parts_card.lay.addWidget(self.parts)
         self.page.add(self.parts_card)
         hooks = Card("Webhooks", "A program on this computer can ask Monday to do something by calling a webhook's script. Each one "
-                                 "starts off; only its script holds its secret.")
+                                 "starts off; only its script holds its secret.", out=True)
         self.hooks = Form()
         hooks.lay.addWidget(self.hooks)
         add = QHBoxLayout()
@@ -1952,7 +2635,7 @@ class IntegrationsScreen(Screen):
             save = Button("Save", "save", name=f"Save {name}", height=26)  # (the recording's 26)
             save.clicked.connect(lambda _=False, n=name, b=box: self._save_key(n, b))
             box.returnPressed.connect(save.click)
-            state = label("Set" if set_ else "Not set", 12, 600, GREEN_TEXT if set_ else K.RED_TEXT)
+            state = label("Set" if set_ else "Not set", 12, 600 if set_ else 400, GREEN_TEXT if set_ else TEXT_3)  # (its dot says it in red already)
             self.keys.add(nd, label(name, 12, 400, TEXT_3, mono=True), box, save, state)
             if set_ and status and status not in ("available", "ready"):  # (not set already says why it isn't ready)
                 self.keys.add(None, None, label(f"Set, but {words(status)}" + (f": {detail}" if detail else ""), 12, 400, K.AMBER, wrap=True),
@@ -2052,7 +2735,7 @@ class IntegrationsScreen(Screen):
             script = Button("Show its script", "ghost", name=f"Show webhook {h.get('name')}'s script")
             script.clicked.connect(lambda _=False, p=h.get("script"): self._reveal(p))
             script.setVisible(bool(h.get("script")))
-            rm = K.IconButton("trash", f"Delete webhook {h.get('name')}")
+            rm = K.IconButton("trash", f"Delete webhook {h.get('name')}", square=True)
             rm.clicked.connect(lambda _=False, h=h: self._hook_delete(h))
             self.hooks.add(sw, label(h.get("name") or "", 13.5, 600), line, script, rm)
 
@@ -2092,6 +2775,7 @@ class AgentsScreen(Screen):
     """Agents (the recording's): Monday's hooks in the owner's Claude Code (read only: changing them is the owner's), who does
     Monday's computer work and code, and every agent and tool Monday found, each with what can be done here (install, sign in, open)."""
     key, icon, name, section = "agents", "terminal", "Agents", "Notch"
+    group, also = "Agents", "Claude Code Codex tools engines"
     HOOK_WORDS = (("approvals", "Approvals from the notch", "Claude Code's permission prompts show in Monday's notch"),
                   ("stop", "The fix loop", "a session that broke its tests goes back to them"),
                   ("pre", "The commit gate and the two-agents guard", "no commit while tests fail; one file, one agent"),
@@ -2102,11 +2786,11 @@ class AgentsScreen(Screen):
         self.hero = Hero("Agents", "Claude Code, Codex and the other agents Monday can hand work to.", "steel", ("blue", "red", "green"))
         self.page.add(self.hero)
         self.cc = Card("Claude Code", "Monday's hooks in your Claude Code. Read only: they change only when you change "
-                                      "~/.claude/settings.json yourself.", dot="off")
+                                      "~/.claude/settings.json yourself.", dot="off", out=True)
         self.hook_rows = Form(stretch=1)
         self.cc.lay.addWidget(self.hook_rows)
         self.page.add(self.cc)
-        who = Card("Who does the work", "Monday picks from these; a request can still name another (“ask Codex to …”).")
+        who = Card("Who does the work", "Monday picks from these; a request can still name another (“ask Codex to …”).", out=True)
         self.comp = dropdown([("", "Reading…")], "", "Who does computer work")
         self.code = dropdown([("", "Reading…")], "", "Who writes code")
         self.comp.activated.connect(lambda _i: self._pick("default_computer_agent", self.comp))
@@ -2116,7 +2800,7 @@ class AgentsScreen(Screen):
         self.who_note = Notice("", "red")
         who.lay.addWidget(self.who_note)
         self.page.add(who)
-        self.tools_card = Card("Agents and tools", "What Monday found on this computer, as each one answered when it was last asked.")
+        self.tools_card = Card("Agents and tools", "What Monday found on this computer, as each one answered when it was last asked.", out=True)
         refresh = Button("Look again", "ghost", icon_name="refresh", name="Look for agents and tools again")
         refresh.clicked.connect(lambda: self.bridge.get("/api/ai-tools?refresh=true", self._got_tools))
         self.tools_card.head.addWidget(refresh)
@@ -2204,10 +2888,10 @@ class AgentsScreen(Screen):
             iv = QVBoxLayout(info)
             iv.setContentsMargins(0, 0, 0, 0)
             iv.setSpacing(1)
-            iv.addWidget(label(tool_line(kind, status, t), 12.5, 400, TEXT_2))
+            iv.addWidget(label(tool_line(kind, status, t), 12.5, 400, TEXT_2, wrap=True))
             # what Core found, then core/agents.py's words on what to do about it (2026-10-27): each once and whole (2026-10-31: cut at "…")
             for words in dict.fromkeys(w for w in (detail, str(t.get("remediation") or "")) if w and w != status):
-                iv.addWidget(label(words, 12, 400, TEXT_3, wrap=True))
+                iv.addWidget(label(words.replace("\\", "\\\u200b"), 12, 400, TEXT_3, wrap=True))  # (a long path breaks after a backslash)
             line = label("", 12, 400, K.AMBER, wrap=True, mono=True)
             line.hide()
             iv.addWidget(line)
@@ -2227,7 +2911,7 @@ class AgentsScreen(Screen):
                 opener = Button("Open", "secondary", name=f"Open {name}")
                 opener.clicked.connect(lambda _=False, k=key, n=name: self._open(k, n))
             if b["site"]:
-                site = K.IconButton("open", f"{name}'s site")
+                site = K.IconButton("open", f"{name}'s site", square=True)
                 site.clicked.connect(lambda _=False, u=b["site"]: QDesktopServices.openUrl(QUrl(u)))
             self.tools.add(nd, info, first, opener, site)
 
@@ -2290,11 +2974,13 @@ class SettingsScreen(Screen):
     each revocable), how Monday answers out loud, and who reads the microphone's words. Every change goes to Core and the page shows
     what Core answered."""
     key, icon, name, section = "settings", "sliders", "Settings", "Monday"
+    group, in_rail, also = "Monday", "Main settings", "name chat model approvals voice microphone language preferences"
 
     def build(self):
         from .native import APPROVAL_MODES, MODES
         self.page.add(Hero("Settings", "How Monday works on this computer.", "cool", ("white", "grey")))
         self.looks_card = LooksCard(self.win)  # the notch's look, first here (the owner, 2026-10-29: "how can i change the ui?")
+        self.page.section(*LooksCard.HEAD)
         self.page.add(self.looks_card)
         self.page.section("Monday")
         c = Card(up=True)
@@ -2332,6 +3018,10 @@ class SettingsScreen(Screen):
         self.cloud_eyes.toggled.connect(lambda on: self._set("vision_cloud", on, self.cloud_eyes))
         c.row("A vision model sees what OpenCV can't", self.cloud_eyes, "When the camera can't name what you show it, the picture goes to your "
               "Ollama model that can see (Gemma, in Ollama's cloud): it leaves this computer.")
+        self.one = K.Toggle("One Settings button in the side bar: on or off", self.win.store.get("one_settings") is True)
+        self.one.toggled.connect(lambda on: (self.win.keep("one_settings", on), self.note.say(
+            f"From Monday's next start: {'the nine settings pages behind one Settings button at the foot of the side bar' if on else 'every page in the side bar'}.", "green")))
+        c.row("One Settings button", self.one, "The side bar shows your everyday pages; the nine settings pages open behind one Settings button at its foot. From the next start.")
         self.note = Notice("", "red")
         c.lay.addWidget(self.note)
         self.page.add(c)
@@ -2340,10 +3030,8 @@ class SettingsScreen(Screen):
         self.mode = Segmented([(k, {"ask": "Ask", "always": "Always allow", "auto": "Auto"}[k]) for k, _w in APPROVAL_MODES], "ask",
                               "How approvals work")
         self.mode.changed.connect(self._pick_mode)
-        self.mode_words = label("", 12.5, 400, TEXT_2, wrap=True)
         self._mode_words = dict(APPROVAL_MODES)
-        row = a.row("How Monday asks", self.mode)
-        row.layout().itemAt(0).layout().addWidget(self.mode_words)
+        self.mode_words = a.row("How Monday asks", self.mode, "…").hint
         a.lay.addWidget(label("Deleting, installing, paying, sending, publishing and anything outside a project ask every time, in every "
                               "mode.", 12, 400, TEXT_3, wrap=True))
         self.grants = Form()
@@ -2377,6 +3065,19 @@ class SettingsScreen(Screen):
                                     ("bn-IN", "Bengali"), ("kn-IN", "Kannada"), ("es-ES", "Spanish"), ("fr-FR", "French"), ("de-DE", "German")], "en-IN", "The language you speak to Monday in")
         self.speak_lang.activated.connect(lambda _i: self._set("stt_language", self.speak_lang.currentData(), None))
         m.row("You speak", self.speak_lang, "Google reads your words in this language. Whisper on this PC reads English; MOM hears every language by itself.")
+        self.words_box = field("Buddi, Taiga, …", "Words Monday should know", width=240)
+        know = Button("Save", "save", height=26)
+        know.clicked.connect(self._save_words)
+        self.words_box.returnPressed.connect(know.click)
+        kb = QWidget()
+        kh = QHBoxLayout(kb)
+        kh.setContentsMargins(0, 0, 0, 0)
+        kh.addWidget(self.words_box)
+        kh.addWidget(know)
+        m.row("Words Monday should know", kb, f"Names the ear should spell right: up to {voices.WORDS_MAX}, commas between them. Google and Whisper use them; "
+                                              "Wispr Flow and MOM have their own.")
+        self.words_note = Notice("", "red")
+        m.lay.addWidget(self.words_note)
         self.only_me = K.Toggle("Only my voice wakes Monday: on or off", True)
         self.only_me.toggled.connect(lambda on: self._voice({"only_me": on}))
         self.only_me_row = m.row("Only my voice wakes Monday", self.only_me, "Once it knows your voice: name yourself “Me” in a MOM's Speakers. Then the room saying its name doesn't wake it.")
@@ -2467,6 +3168,18 @@ class SettingsScreen(Screen):
                           "Monday answers to its own name only.", "red" if err else "green")
         self.bridge.post("/api/voice/settings", {"names": self.names_box.text()}, done)
 
+    def _save_words(self):
+        """The names the ear should spell right (voice setting `words`; an empty box: none). Core cleans the list and the box shows what it kept."""
+        def done(d, err):
+            words = ((d or {}).get("settings") or {}).get("words")
+            if not err and words is None:
+                err = "Monday's Core is from before this setting; it takes it after its next restart"
+            if not err:
+                self.words_box.setText(", ".join(words))
+            self.words_note.say(f"Not changed: {err}." if err else f"The ear expects {', '.join(words)}." if words else "No words of yours: the ear expects its own names only.",
+                                "red" if err else "green")
+        self.bridge.post("/api/voice/settings", {"words": self.words_box.text()}, done)
+
     def _set(self, key, value, sw):
         def done(d, err):
             if err:
@@ -2508,6 +3221,8 @@ class SettingsScreen(Screen):
         s = (d or {}).get("settings") or {}
         if not self.names_box.hasFocus():
             self.names_box.setText(", ".join(s.get("names") or []))
+        if not self.words_box.hasFocus():
+            self.words_box.setText(", ".join(s.get("words") or []))
         i = self.voice_mode.findData(s.get("interaction_mode"))
         self.voice_mode.setCurrentIndex(i)
         self.spoken.set_quiet(s.get("enabled") is not False)
@@ -2551,15 +3266,17 @@ class LooksCard(Card):
     """Appearance & notch UI (docs/adr/0011): the notch's three looks, the one in use marked. Use switches the notch at once (Notch.set_mode
     keeps it and unfolds the notch so the look is seen); Reset puts back that look's own layout and place. On Settings and on General;
     the notch's own settings (its gear) and its right-click menu switch it too."""
+    HEAD = ("Appearance & notch UI", None, "How the notch looks: pick one and it changes now. Each look keeps its own layout and place; switching "
+                                           "never stops a task, an approval or the chat. The notch's own settings (its gear) and its right-click "
+                                           "menu switch it too.")
 
     def __init__(self, win):
         from . import island as I
-        super().__init__("Appearance & notch UI", "How the notch looks: pick one and it changes now. Each look keeps its own layout and "
-                                                  "place; switching never stops a task, an approval or the chat. The notch's own settings "
-                                                  "(its gear) and its right-click menu switch it too.")
+        super().__init__()
         self.win, self.looks = win, {}
         for k, (name, line) in I.MODES.items():
             use, reset = Button("Use", "light"), Button("Reset", "secondary")
+            use.setMinimumWidth(66)  # ("In use" is as wide: the Resets stand in one line)
             use.clicked.connect(lambda _=False, k_=k: self.use(k_))
             reset.clicked.connect(lambda _=False, k_=k: self.reset(k_))
             reset.setAccessibleName(f"Reset the {name} look's layout and place")
@@ -2601,18 +3318,69 @@ class LooksCard(Card):
         self.note.say(f"The {I.MODES[mode][0]} look is back to its first layout and place.", "green")
 
 
-class GeneralScreen(Screen):
+BUILT_PREFS = ("hover_open", "rest", "rest_small", "hush", "recap", "taps", "one_pet", "desk_thin", "greet_card", "captions", "bar")  # the notch's choices (notch.PET_DEFAULTS) whose notch half is built: only these have their row. Each one finished: its key goes in here
+PREF_ROWS = {     # key: (its title, what it does, the choice without which it does nothing)
+    "taps": ("Sounds when I press", "Small tones as you open, close, send and answer; only while Sound is on", "sounds"),
+    "hover_open": ("Open on hover", "Rest the mouse on the closed notch to look inside; a click opens it to stay", None),
+    "rest": ("At rest, the notch shows", "When nothing is happening; anything that happens always comes first", None),
+    "rest_small": ("Smaller at rest", "After a quiet minute the closed notch shrinks, until the mouse comes near or something happens", None),
+    "captions": ("Captions under the notch", "What Monday hears and answers, over your screen; hidden from screen sharing", None),
+    "hush": ("Other apps go quiet while I talk to Monday", "After “Monday” or the talk key, until your sentence ends. Calls go quiet too. Off while a MOM records.", None),
+    "greet_card": ("Greeting when Monday starts", "The notch opens for 5 seconds once Monday is ready; off: a short one inside the closed notch", None),
+    "recap": ("Weekly recap", "On Mondays from 8:00, a card in the notch with your last 7 days: only numbers from Statistics", None),
+    "bar": ("Bar at the bottom", "Talk, MOM and Monday, above the taskbar; Middle may sit over Wispr Flow's own bar", None),
+    "one_pet": ("One pet at a time", "While your pet is on the desktop, the closed notch shows only its eyes", "desk"),
+    "desk_thin": ("Thin bar under the pet", "It opens when the mouse is near", "desk"),
+}
+
+
+class _PrefRows:
+    """General and Mini & Pets: the rows of PREF_ROWS, kept in data/desktop.json ("pet"); the notch takes a change at once."""
+
+    def pref_row(self, card, *keys):
+        from .notch import BAR, REST
+        self.more = getattr(self, "more", {})
+        for k in keys:
+            if k not in BUILT_PREFS:
+                continue
+            title, words, _needs = PREF_ROWS[k]
+            if k in ("rest", "bar"):
+                box = dropdown(list((REST if k == "rest" else BAR).items()), None, title, 190)
+                box.activated.connect(lambda _i, k=k, box=box: self._keep_pref(k, box.currentData()))
+            else:
+                box = K.Toggle(f"{title}: on or off")
+                box.toggled.connect(lambda on, k=k: self._keep_pref(k, on))
+            card.row(title, box, words)
+            self.more[k] = box
+
+    def _keep_pref(self, k, v):
+        self.p = self.win.keep_pet(**{k: v})
+        self.pref_fill()
+
+    def pref_fill(self):
+        for k, box in self.more.items():
+            if k in ("rest", "bar"):
+                box.setCurrentIndex(box.findData(self.p[k]))
+            else:
+                box.set_quiet(self.p[k])
+            box.setEnabled(PREF_ROWS[k][2] is None or self.p[PREF_ROWS[k][2]])
+
+
+class GeneralScreen(_PrefRows, Screen):
     """General (the recording's): the notch and its pet: sound and its volume, auto-close, showing the notch, notifications, starting
     with the computer, and the pet itself (its wardrobe). Kept in data/desktop.json ("pet", notch.prefs checks every value); the
     notch takes a change at once."""
     key, icon, name, section = "general", "sun", "General", "Notch"
+    group, also = "Notch", "notch sound volume updates startup wardrobe save folder"
 
     def build(self):
         from .notch import AUTOCLOSE, IDLE, INTERACT, PETS, TEMPER, WEAR
         self.page.add(Hero("General", "The notch, its pet, its sounds, and how it behaves.", "grey", ("white", "orange")))
         self.looks_card = LooksCard(self.win)  # the three looks (the owner's brief of 2026-10-29; docs/adr/0011): how the notch is drawn
+        self.page.section(*LooksCard.HEAD)
         self.page.add(self.looks_card)
-        c = Card("General")
+        self.page.section("General")
+        c = Card()
         self.sound = K.Toggle("The notch's sounds: on or off")
         self.sound.toggled.connect(lambda on: self._pref("sounds", on))
         self.volume = K.slider(60, "The notch's volume")
@@ -2621,15 +3389,17 @@ class GeneralScreen(Screen):
         sh = QHBoxLayout(sv)
         sh.setContentsMargins(0, 0, 0, 0)
         sh.setSpacing(14)
-        sh.addWidget(self.sound)
         sh.addWidget(self.volume)
-        c.field("Sound", sv, "Its tones only; Monday's voice is in Settings.")
+        sh.addWidget(self.sound)
+        c.row("Sound", sv, "Its tones only; Monday's voice is in Settings.")
+        self.pref_row(c, "taps", "hover_open")
         self.auto = dropdown([(str(s), f"{s} seconds") for s in AUTOCLOSE], None, "Auto-close", 140)
         self.auto.activated.connect(lambda _i: self._pref("autoclose", int(self.auto.currentData())))
-        c.field("Auto-close", self.auto, "after the pointer leaves the open notch")
+        c.row("Auto-close", self.auto, "After the pointer leaves the open notch")
+        self.pref_row(c, "rest", "rest_small")
         self.visible = K.Toggle("Show the notch: on or off")
         self.visible.toggled.connect(lambda on: self._pref("visible", on))
-        c.field("Show the notch", self.visible)
+        c.row("Show the notch", self.visible)
         self.desk = K.Toggle("Your pet on the desktop: on or off")
         self.desk.toggled.connect(lambda on: self._pref("desk", on))
         self.desk_size = K.slider(100, "Your pet's size on the desktop")
@@ -2639,36 +3409,37 @@ class GeneralScreen(Screen):
         dh = QHBoxLayout(dv)
         dh.setContentsMargins(0, 0, 0, 0)
         dh.setSpacing(14)
-        dh.addWidget(self.desk)
         dh.addWidget(self.desk_size)
-        c.field("Pet on the desktop", dv, "above the taskbar; drag it anywhere")
+        dh.addWidget(self.desk)
+        c.row("Pet on the desktop", dv, "Above the taskbar; drag it anywhere")
         self.on_start = K.Toggle("Show the notch when Monday starts: on or off")
         self.on_start.toggled.connect(lambda on: self._pref("on_start", on))
-        c.field("When Monday starts", self.on_start, "show the notch")
+        c.row("When Monday starts", self.on_start, "Show the notch")
         self.notify = K.Toggle("Notifications: on or off")
         self.notify.toggled.connect(lambda on: self._pref("notify", on))
-        c.field("Notifications", self.notify, "when an approval waits or an agent may be stuck")
+        c.row("Notifications", self.notify, "When an approval waits or an agent may be stuck")
+        self.pref_row(c, "captions", "hush", "greet_card", "recap", "bar")
         self.startup = K.Toggle("Start Monday when you log in: on or off")
         self.startup.toggled.connect(self._startup)
-        c.field("Launch at startup", self.startup)
+        c.row("Launch at startup", self.startup)
         reset = Button("Reset the notch's place", "secondary")
         reset.clicked.connect(self._reset_place)
-        c.field("Position", reset, "back to the top centre of the main screen")
+        c.row("Position", reset, "Back to the top centre of the main screen")
         self.note = Notice("", "red")
         c.lay.addWidget(self.note)
         self.page.add(c)
         # updates (docs/adr/0010): what Core found in the update channel, the owner's Update, and where updates come from
-        u = Card("Updates", "Monday looks for a newer version when it starts and every 6 hours. Only one signed with your update key "
-                            "is offered.")
+        self.page.section("Updates", words="Monday looks for a newer version when it starts and every 6 hours. Only one signed with your "
+                                           "update key is offered.")
+        u = Card()
         self.upd_go = Button("Update", "light")
         self.upd_go.clicked.connect(self._update_go)
         self.upd_go.setVisible(False)  # (only when there is something to install or load)
         self.upd_check = Button("Check now", "secondary")
         self.upd_check.clicked.connect(self._update_check)
         r = u.row("Not checked yet", self.upd_go, "What Monday finds where updates come from shows here.", extra=self.upd_check)
-        self.upd_state = r.title
-        self.upd_words = next(w for w in r.findChildren(K.QLabel, options=Qt.FindChildOption.FindDirectChildrenOnly) if w is not r.title)
-        self.upd_folder = field("A folder this PC can read", "Where updates come from", width=320)
+        self.upd_state, self.upd_words = r.title, r.hint
+        self.upd_folder = field("A folder this PC can read", "Where updates come from", width=260)
         save = Button("Save", "secondary")
         save.clicked.connect(self._update_folder)
         fv = QWidget()
@@ -2677,15 +3448,15 @@ class GeneralScreen(Screen):
         fh.setSpacing(10)
         fh.addWidget(self.upd_folder)
         fh.addWidget(save)
-        fh.addStretch(1)
-        u.field("Updates from", fv, "this PC's releases folder, or a shared or synced one")
+        u.row("Updates from", fv, "This PC's releases folder, or a shared or synced one")
         self.upd_note = Notice("", "red")
         u.lay.addWidget(self.upd_note)
         self.page.add(u)
         # what Monday makes (2026-11-30, the owner: "saved by its own .monday … as per the user preference and for me it should be e drive")
-        m = Card("What Monday makes", "Documents, screenshots and meeting notes Monday writes go in its own .monday folder, in the place you "
-                                      "choose. The phone can download them.")
-        self.save_folder = field("A drive or folder on this PC (E:\\ for one)", "Where Monday saves what it makes", width=320)
+        self.page.section("What Monday makes", words="Documents, screenshots and meeting notes Monday writes go in its own .monday folder, in "
+                                                     "the place you choose. The phone can download them.")
+        m = Card()
+        self.save_folder = field("A drive or folder on this PC (E:\\ for one)", "Where Monday saves what it makes", width=260)
         keep = Button("Save", "secondary")
         keep.clicked.connect(self._save_folder)
         sv = QWidget()
@@ -2694,16 +3465,18 @@ class GeneralScreen(Screen):
         sh.setSpacing(10)
         sh.addWidget(self.save_folder)
         sh.addWidget(keep)
-        sh.addStretch(1)
-        m.field("Saved in", sv, "Monday's .monday folder goes inside")
+        m.row("Saved in", sv, "Monday's .monday folder goes inside")
         self.save_note = Notice("", "plain")
         m.lay.addWidget(self.save_note)
         self.page.add(m)
-        w = Card("The pet", "Its look and how it moves. The notch and the desktop show the same one.")
+        self.page.section("The pet", words="Its look and how it moves. The notch and the desktop show the same one.")
+        w = Card()
         top = QHBoxLayout()
+        top.setSpacing(24)
         self.preview = Pet(96, PetArt(self.win.pet_prefs), live=True, name="The pet, as it will look")
         top.addWidget(self.preview, 0, Qt.AlignmentFlag.AlignTop)
         form = QVBoxLayout()
+        form.setSpacing(12)
         self.kind = dropdown([(k, v[0]) for k, v in PETS.items()], None, "Which pet", 240)
         self.kind.activated.connect(lambda _i: self._draft("kind", self.kind.currentData()))
         self.pet_name = field("Its name", "The pet's name", width=240)
@@ -2718,13 +3491,16 @@ class GeneralScreen(Screen):
         self.wear.activated.connect(lambda _i: self._draft("wear", self.wear.currentData()))
         for words_, box in (("Pet", self.kind), ("Name", self.pet_name), ("At rest", self.idle), ("When clicked", self.interact),
                             ("Its face", self.temper), ("Wears", self.wear)):
-            r = QHBoxLayout()
-            lb = label(words_, 13, 400, TEXT_2)
-            lb.setFixedWidth(110)
-            r.addWidget(lb)
+            if form.count():
+                form.addWidget(K._Hairline())
+            line = QWidget()
+            r = QHBoxLayout(line)
+            r.setContentsMargins(0, 0, 0, 0)
+            w.parts.append((label(words_, 13.5, 600), line))
+            r.addWidget(w.parts[-1][0], 1)
+            box.setFixedHeight(30 if box is self.pet_name else 26)
             r.addWidget(box)
-            r.addStretch(1)
-            form.addLayout(r)
+            form.addWidget(line)
         top.addLayout(form, 1)
         w.lay.addLayout(top)
         self.page.add(w)
@@ -2750,6 +3526,7 @@ class GeneralScreen(Screen):
         for box, k in ((self.kind, "kind"), (self.idle, "idle"), (self.interact, "interact"), (self.temper, "temper"), (self.wear, "wear")):
             box.setCurrentIndex(box.findData(p[k]))
         self.pet_name.setText(p["name"])
+        self.pref_fill()
         self.looks_card.fill()
         from . import desktop
         self.startup.set_quiet(desktop.autostart_on())
@@ -2787,8 +3564,11 @@ class GeneralScreen(Screen):
                 f"Monday {v} is published{when}", "restart": f"Monday {v} is on this PC: restart to load it"}.get(st, f"Couldn't check{when}")
         note = next((x.strip() for x in str((d.get("latest") or {}).get("notes") or "").split("\n") if x.strip()), "")
         self.upd_state.setText(head)
-        # (under the state: the release's note when there is something to do, else why it says what it says; nothing more when up to date)
-        self.upd_words.setText((note or d.get("detail") or "") if d.get("action") else "" if st == "up_to_date" else d.get("detail") or "")
+        # (under the state: the release's note when there is something to do, up to date what this version brought, all of its notes, else why
+        # it says what it says)
+        new = str((d.get("latest") or {}).get("notes") or "").strip() if v == d.get("current") else ""
+        self.upd_words.setText((note or d.get("detail") or "") if d.get("action") else (f"New in {v}:\n{new}" if new else "") if st == "up_to_date"
+                               else d.get("detail") or "")
         self.upd_words.setVisible(bool(self.upd_words.text()))  # (no empty line under "up to date")
         self.upd_go.setText("Restart" if d.get("action") == "restart" else "Update")
         self.upd_go.setVisible(d.get("action") in ("install", "restart"))
@@ -2814,27 +3594,24 @@ class GeneralScreen(Screen):
 
     def _pref(self, k, v):
         from .notch import prefs
-        if k == "visible" and not v and not self.p.get("desk"):
+        now = prefs(self.win.store.get("pet"))
+        if k == "visible" and not v and not now["desk"]:
             self.visible.set_quiet(True)  # (the owner, 2026-10-16: "it should always be there, the pet or the notch, one of them")
             return self.note.say("The notch stays while the pet isn't on the desktop: one of them is always there.", "amber")
-        back = k == "desk" and not v and not self.p.get("visible")  # the pet put away while the notch is off: the notch comes back
-        self.p = prefs({**self.p, k: v, **({"visible": True} if back else {})})
+        back = k == "desk" and not v and not now["visible"]  # the pet put away while the notch is off: the notch comes back
+        self.p = self.win.keep_pet(**{k: v, **({"visible": True} if back else {})})
         self.visible.set_quiet(self.p["visible"])
         self.volume.setEnabled(self.p["sounds"])
         self.desk_size.setEnabled(self.p["desk"])
-        self.win.keep("pet", self.p)
+        self.pref_fill()
         self.note.say("The notch is back while the pet is away: one of them is always there." if back else "", "amber")
 
     def _draft(self, k, v):
-        from .notch import prefs
-        if k == "kind":  # a kind brings its own name and colours
-            self.p = prefs({**{x: y for x, y in self.p.items() if x not in ("name", "body", "accent")}, "kind": v})
+        self.p = self.win.keep_pet(("name", "body", "accent") if k == "kind" else (), **{k: v})  # (a kind brings its own name and colours)
+        if k == "kind":
             self.pet_name.setText(self.p["name"])
-        else:
-            self.p = prefs({**self.p, k: v})
         self.preview.art.set(self.p)
         self.preview.update()
-        self.win.keep("pet", self.p)
         self.win.rail.pet.art.set(self.p)
         self.win.rail.pet.update()
 
@@ -2902,8 +3679,8 @@ class PetCard(K._Keyed, QAbstractButton):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
-        p.setPen(QPen(QColor("#3a4045" if self.on else EDGE), 1.5 if self.on else 1))
-        p.setBrush(QColor(K.CARD_UP if (self.on or self._hover.value > 0.5) else K.CARD))
+        p.setPen(QPen(QColor("#6b7079" if self.on else EDGE), 1.5 if self.on else 1))
+        p.setBrush(QColor(K.FIELD if (self.on or self._hover.value > 0.5) else K.CARD))
         p.drawRoundedRect(r, K.RADIUS_CARD, K.RADIUS_CARD)
         self._ring(p, r, K.RADIUS_CARD)
         p.end()
@@ -3001,14 +3778,15 @@ class CustomizeBox(QFrame):
         p.end()
 
 
-class PetsScreen(Screen):
+class PetsScreen(_PrefRows, Screen):
     """Mini & Pets (the owner's 2026-11-02 recording): the owner's pet large, the recording's bar and Customize under it, My pets (every
     pet Monday has: the pixel pets of static/pets and the owner's data/pets first, then Monday's drawn ones) in a grid, the chosen one lit,
     Create pet (a pet file of the owner's into data/pets) and ↻ (the files read again). One choice: `pet.kind` in data/desktop.json
     (notch.prefs), so the notch, the pet on the desktop and the app's icon change with the card (Window.keep → Notch.set_prefs → DeskPet).
     Hide / Show the pet is the `desk` choice (General's "Pet on the desktop"), Customize's size its `desk_size`. The preview wears the
     notch's real mood: Core's events, as the desk pet does."""
-    key, icon, name, section = "pets", "bot", "Mini & Pets", "Notch"
+    key, icon, name, section = "pets", "paw", "Mini & Pets", "Notch"
+    group, also = "Notch", "pet desktop mascot"
     COLS = 3
 
     def build(self):
@@ -3032,12 +3810,17 @@ class PetsScreen(Screen):
         row.addWidget(self.custom)
         self.card.lay.addLayout(row)
         self.page.add(self.card)
+        where = Card()
+        self.pref_row(where, "one_pet", "desk_thin")
+        if self.more:
+            self.page.section("On the desktop")
+            self.page.add(where)
         self.box = CustomizeBox(self)
         head = QHBoxLayout()
         head.setContentsMargins(2, 4, 0, 0)
         head.addWidget(label("My pets", 13.5, 600))
         head.addStretch(1)
-        self.reload = K.IconButton("refresh", "Read the pet files again", 28)
+        self.reload = K.IconButton("refresh", "Read the pet files again", 28, square=True)
         self.reload.clicked.connect(lambda: self._fill(True))
         head.addWidget(self.reload)
         self.create = Button("Create pet", "secondary")
@@ -3100,6 +3883,7 @@ class PetsScreen(Screen):
         self.preview.art.set(self.p)
         self.preview.update()
         self.hide_btn.setText("Hide the pet" if self.p["desk"] else "Show the pet")
+        self.pref_fill()
         self._mark()
         self._words()
         self.box.sync(self.p)
@@ -3112,8 +3896,8 @@ class PetsScreen(Screen):
     def _words(self):
         from . import hotkeys as HK
         km = HK.keymap(self.win.store.get("keys"))["pets"]
-        self.hero.words_label.setText(f"Show and focus your pet by pressing {km['keys']}." if km["on"] and km["keys"] else
-                                      "Turn on “Show and focus your pet” in Shortcuts to bring it up from any app.")
+        self.hero.words_label.setText(f"Show or hide your pet by pressing {km['keys']}." if km["on"] and km["keys"] else
+                                      "Turn on “Show or hide your pet” in Shortcuts to do it from any app.")
 
     def _follow(self):
         """The preview wears the notch's real mood (Core's events: working, waiting, happy, sad…), as the desk pet does."""
@@ -3126,9 +3910,7 @@ class PetsScreen(Screen):
 
     def _pick(self, kind):
         """A card: the one pet everywhere (a kind brings its own name and colours), kept."""
-        from .notch import prefs
-        self.p = prefs({**{x: y for x, y in self.p.items() if x not in ("name", "body", "accent")}, "kind": kind})
-        self.win.keep("pet", self.p)  # → the notch and the desk pet (Notch.set_prefs), the app's icon (pet_changed)
+        self.p = self.win.keep_pet(("name", "body", "accent"), kind=kind)  # → the notch and the desk pet (Notch.set_prefs), the app's icon (pet_changed)
         self.preview.art.set(self.p)
         self.preview.update()
         self.win.rail.pet.art.set(self.p)
@@ -3136,11 +3918,10 @@ class PetsScreen(Screen):
         self._mark()
 
     def _toggle_desk(self):
-        from .notch import prefs
-        on = not self.p["desk"]
-        self.p = prefs({**self.p, "desk": on, **({"visible": True} if not on and not self.p["visible"] else {})})  # (one of the two stays)
-        self.win.keep("pet", self.p)
+        on = not self.p["desk"]  # (what the button said)
+        self.p = self.win.keep_pet(desk=on, **({} if on else {"visible": True}))  # (one of the two stays)
         self.hide_btn.setText("Hide the pet" if on else "Show the pet")
+        self.pref_fill()
 
     def _customize(self):
         self.box.sync(self.p)
@@ -3149,9 +3930,7 @@ class PetsScreen(Screen):
         self.box.raise_()
 
     def set_size(self, v):
-        from .notch import prefs
-        self.p = prefs({**self.p, "desk_size": v})
-        self.win.keep("pet", self.p)
+        self.p = self.win.keep_pet(desk_size=v)
 
     def _create(self):
         """Create pet: a pet file of the owner's (the form of static/pets/*.json) into data/pets, checked first, then their pet."""
@@ -3170,6 +3949,7 @@ class PetsScreen(Screen):
 
 UPLOAD_ASK_S = 60         # giving Core a recording: it opens the file once to see what it holds (a cold start of the voice environment's Python)
 LINE_LIT = "rgba(240, 140, 64, 36)"   # the line being played: the page's orange, faint
+SPEAKERS = ("#3b9eff", "#34d399", "#a78bfa", "#f7b32b", "#f472b6", "#22d3ee")  # who spoke, by their place in the meeting's speakers
 
 
 def media_kit():
@@ -3289,11 +4069,11 @@ class Player(QFrame):
         lay.addWidget(self.bar)
         row = QHBoxLayout()
         row.setSpacing(6)
-        self.back = K.IconButton("rewind", "Back ten seconds", 26)
+        self.back = K.IconButton("rewind", "Back ten seconds", 26, square=True)
         self.back.clicked.connect(lambda: self.seek(max(0.0, self.at() - 10), play=None))
         self.play = Button("Play", "secondary", height=28, name="Play the recording", size=12.5)
         self.play.clicked.connect(self.toggle)
-        self.on = K.IconButton("fast_forward", "On ten seconds", 26)
+        self.on = K.IconButton("fast_forward", "On ten seconds", 26, square=True)
         self.on.clicked.connect(lambda: self.seek(self.at() + 10, play=None))
         self.speed = dropdown(self.SPEEDS, "1", "How fast it plays", 82)
         self.speed.setFixedHeight(28)
@@ -3385,6 +4165,17 @@ class Player(QFrame):
         self.play.setAccessibleName("Pause the recording" if self.playing() else "Play the recording")
 
 
+def _two(title, words, cut=True):
+    """A row's title, in one line (cut: ending in … when it doesn't fit), and its words under it."""
+    w = QWidget()
+    v = QVBoxLayout(w)
+    v.setContentsMargins(0, 0, 0, 0)
+    v.setSpacing(2)
+    v.addWidget(K.Elided(title, 13, 600) if cut else label(title, 13, 400, wrap=True))
+    v.addWidget(label(words, 12, 400, TEXT_3, wrap=True))
+    return w
+
+
 class MinutesScreen(Screen):
     """MOM's workspace (docs/adr/0030, 0032, 0036): Start MOM (what it records from, who reads the meeting's words; while it records, each source, the lines as they are said)
     and Upload meeting (a recording the owner already has: a file chosen or dropped on the page, read where it is; how far each one is, Cancel, Retry). Every meeting,
@@ -3393,11 +4184,14 @@ class MinutesScreen(Screen):
     (short or whole, edited by hand, copied, saved as Word, PDF, Markdown or text, kept as a note), with a question answered from the record. Nothing is shown that Core
     didn't report."""
     key, icon, name, section = "minutes", "mic", "MOM", "Monday"
+    also = "minutes meetings recorder transcript notes upload speakers record"
     SHOWN = 6
     PAGE_LINES = 120
     BODY_H = 460             # the tab's own scroll, so the recording stays in sight beside its transcript
+    LIST_W, narrow_at = 264, 1032  # the list of MOMs beside the meeting (the reference app's meetings); from here down over it: its tabs need the width
     FOLLOW_MS = 4000         # a recording being read: the open page draws its new lines this often, not at every one
     FOUND_LINES = 200        # a search of the transcript shows this many lines at most
+    SAID_S = 6.0             # "Saved", "Copied", "That wasn't saved": on the page at least this long, whatever is drawn again
     TABS = [("over", "Overview"), ("lines", "Transcript"), ("decisions", "Decisions"), ("actions", "Action items"), ("notes", "Notes"), ("shown", "Slides"), ("who", "Speakers"),
             ("doc", "Final MOM")]
     STATUS = {"complete": "", "incomplete": "not finished", "interrupted": "interrupted", "recording": "recording", "paused": "paused", "processing": "being written",
@@ -3410,6 +4204,8 @@ class MinutesScreen(Screen):
         self._follow.setSingleShot(True)
         self._follow.setInterval(self.FOLLOW_MS)
         self._follow.timeout.connect(lambda: self._open(self.open_id, quiet=True) if self.open_id and not self._typing() else None)
+        self.at_id = self.want = None  # the meeting (or the older note) the page shows: its row is lit; the one last asked for: an answer about another is late
+        self.listed, self.said_at = None, float("-inf")  # the list's rows as drawn; when something was last said over the meeting (_say)
         self.setAcceptDrops(True)
         self.btn = Button("Start MOM", "primary", dot=True, name="Start recording MOM")
         self.btn.clicked.connect(self._toggle)
@@ -3422,14 +4218,13 @@ class MinutesScreen(Screen):
         al.addWidget(self.up_btn)
         al.addWidget(self.btn)
         self.page.add(Hero("MOM", "It listens in the background, transcribes as the meeting goes and keeps what matters, so you don't have to memorize it.", "#F27D7D", ("white", "orange", "pink"),
-                           action=acts))
-        self.page.lay.addSpacing(18)
-        c = Card("This meeting")
+                           action=acts, compact=True))
+        self.now_card = c = Card("This meeting", out=True)
         top = QHBoxLayout()
         top.setSpacing(10)
-        self.dot = Dot("off", 8)
+        self.dot = Dot("off", 10)
         self.state_words = label("", 13.5, 600)
-        self.clock = label("", 12.5, 400, TEXT_2)
+        self.clock = label("", 12.5, 400, TEXT_2)  # (large while it records or is paused: _show)
         self.src_words = label("", 12.5, 400, TEXT_2)
         self.pause_btn = Button("Pause", "secondary", height=28, name="Pause MOM", size=12.5)
         self.pause_btn.clicked.connect(self._pause)
@@ -3440,7 +4235,7 @@ class MinutesScreen(Screen):
         top.addStretch(1)
         top.addWidget(self.pause_btn)
         c.lay.addLayout(top)
-        self.lines = label("", 12.5, 400, TEXT, wrap=True, select=True)
+        self.lines = label("", 14, 400, "#e1e3e6", wrap=True, select=True)
         c.lay.addWidget(self.lines)
         self.partial = label("", 12.5, 400, TEXT_2, wrap=True)
         c.lay.addWidget(self.partial)
@@ -3465,17 +4260,16 @@ class MinutesScreen(Screen):
                                   "auto", "The language of the meeting")
         self.lang_pick.activated.connect(lambda _i: self.bridge.post("/api/settings", {"minutes_language": self.lang_pick.currentData()}, lambda _d, _e: None))
         self.lang_row = c.row("Language", self.lang_pick, "Each turn is read in the language it was spoken. Pin one if a meeting is all in one language and the detection stumbles.")
-        self.page.add(c)
         # recordings being read (Upload meeting)
         u = Card("Upload meeting", "A recording you already have, video or sound: choose it, or drop it anywhere on this page. Monday reads the file where it is, on this PC: "
-                                   "nothing is recorded, no meeting is joined, and the file stays yours.")
+                                   "nothing is recorded, no meeting is joined, and the file stays yours.", out=True)
         self.up_card = u
         self.up_rows = Form(stretch=0)
         u.lay.addWidget(self.up_rows)
         self.up_note = Notice("", "red")
-        u.lay.addWidget(self.up_note)
-        self.page.add(u)
-        p = Card("Your MOMs")
+        self.list_card = p = Card("Your MOMs", out=True)
+        self.find_lay = QBoxLayout(QBoxLayout.Direction.LeftToRight)  # (over its buttons in the list at the side)
+        self.find_lay.setSpacing(8)
         find = QHBoxLayout()
         find.setSpacing(8)
         self.find_box = field("Find in your meetings: the mobile app", "Find the meetings that speak of something")
@@ -3484,25 +4278,26 @@ class MinutesScreen(Screen):
         self.find_btn.clicked.connect(self._find)
         self.pending_btn = Button("Pending actions", "secondary", height=28, name="Every action item still open, across your meetings", size=12.5)
         self.pending_btn.clicked.connect(self._pending)
-        find.addWidget(self.find_box, 1)
         find.addWidget(self.find_btn)
         find.addWidget(self.pending_btn)
-        p.lay.addLayout(find)
-        self.found = Form(stretch=1)
+        find.addStretch(1)
+        self.find_lay.addWidget(self.find_box, 1)
+        self.find_lay.addLayout(find)
+        p.lay.addLayout(self.find_lay)
+        self.found = Form(stretch=0)
         self.found.hide()
         p.lay.addWidget(self.found)
-        self.past = Form(stretch=0)
+        self.past = Form(stretch=0, lines=True)
         p.lay.addWidget(self.past)
         self.past_note = Notice("", "red")
         p.lay.addWidget(self.past_note)
-        self.page.add(p)
-        self.read_card = Card("Reading")
+        self.read_card = Card("Reading", out=True)
         r = self.read_card
         head = QHBoxLayout()
         head.setSpacing(8)
         self.w_title = K.field("Title", name="This MOM's title")
         self.w_title.editingFinished.connect(self._rename)
-        head.addWidget(self.w_title, 1)
+        r.lay.addWidget(self.w_title)
         self.w_copy = Button("Copy", "secondary", height=28, name="Copy this MOM", size=12.5)
         self.w_copy.clicked.connect(lambda: self._export(False))
         self.w_save = Button("Save as…", "secondary", height=28, name="Save this MOM as a file", size=12.5)
@@ -3521,6 +4316,10 @@ class MinutesScreen(Screen):
         self.w_delete.clicked.connect(self._delete)
         for b in (self.w_cancel, self.w_retry, self.w_resume, self.w_finish, self.w_copy, self.w_save, self.w_keep, self.w_delete):
             head.addWidget(b)
+        head.addStretch(1)
+        self.w_close = K.IconButton("x", "Close this MOM", 26)
+        self.w_close.clicked.connect(self._close)
+        head.addWidget(self.w_close)
         r.lay.addLayout(head)
         self.w_state = Notice("", "amber")
         r.lay.addWidget(self.w_state)
@@ -3536,6 +4335,7 @@ class MinutesScreen(Screen):
         r.lay.addWidget(self.w_prog)
         self.tabs = Segmented(self.TABS, "over", "What to read of this MOM")
         self.tabs.changed.connect(lambda _v: self._draw())
+        self.tabs.squeeze()  # (a small window has no room for eight as wide as they like)
         r.lay.addWidget(self.tabs)
         work = self.work = QBoxLayout(QBoxLayout.Direction.LeftToRight)  # the recording beside what is read of it; above it, as one line, when it can't be played here
         work.setSpacing(18)
@@ -3626,10 +4426,76 @@ class MinutesScreen(Screen):
         self.answer.setVisible(False)
         r.lay.addWidget(self.answer)
         r.hide()
-        self.page.add(r)
+        # the list at the left, the meeting at the right; in a narrower window one under the other, as it always was (reflow)
+        self.cols, self.right = QHBoxLayout(), QVBoxLayout()
+        self.cols.setSpacing(18)
+        self.right.setSpacing(self.page.lay.spacing())
+        self.cols.addLayout(self.right, 1)
+        self.page.lay.addLayout(self.cols)
         self.page.lay.addStretch(1)
+        self.reflow(True)
         self._show({})
         self._show_jobs()
+
+    def reflow(self, narrow):
+        """Only where the cards sit: none is made anew, and nothing of a meeting being recorded changes."""
+        order = (self.now_card, self.up_card, self.up_note, self.list_card, self.read_card) if narrow else (self.now_card, self.read_card, self.up_card, self.up_note)
+        if not narrow:
+            self.cols.insertWidget(0, self.list_card, 0, Qt.AlignmentFlag.AlignTop)
+        for i, w in enumerate(order):
+            self.right.insertWidget(i, w)
+        if not narrow:
+            self.right.addStretch(1)
+        elif self.right.count() > len(order):
+            self.right.takeAt(len(order))
+        self.list_card.setMinimumWidth(0 if narrow else self.LIST_W)
+        self.list_card.setMaximumWidth(16777215 if narrow else self.LIST_W)
+        self.find_lay.setDirection(QBoxLayout.Direction.LeftToRight if narrow else QBoxLayout.Direction.TopToBottom)
+        self.w_close.setVisible(not narrow)
+        self._lay_work()
+        self._choices()
+
+    def _lay_work(self):
+        """The recording beside what is read of it; above it when it can't be played here, or the list leaves too little for both."""
+        over = self.player.slim or self.narrow is False and self.viewport().width() < 1206  # (46 of it beside the page, which may still hold its old width)
+        self.work.setDirection(QBoxLayout.Direction.TopToBottom if over else QBoxLayout.Direction.LeftToRight)
+        self.work.setSpacing(10 if over else 18)
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        if self.built:
+            self._lay_work()
+
+    def _choices(self):
+        """What the next MOM records and who reads it: away while one records or is written, and while a past one is read beside the list."""
+        busy, reading = bool(self.st.get("on")) or self.st.get("state") in ("stopping", "processing"), self.narrow is False and not self.read_card.isHidden()
+        for row in (self.src_row, self.model_row, self.lang_row):
+            row.setVisible(not busy and not reading)
+        self.reader_row.setVisible(not reading)
+        for line in self.now_card.findChildren(K._Hairline):  # (between those rows)
+            line.setVisible(not busy and not reading)
+
+    def _mark_row(self):
+        for k, row in self.read_btns.items():
+            row.setChecked(k == self.at_id)
+
+    def _close(self):
+        """The meeting on the page closed (it stays in the list as it was)."""
+        self._keep_edit()
+        self.player.load(None)
+        self.open_id = self.open_m = self.at_id = self.want = None
+        self.read_card.hide()
+        self._mark_row()
+        self._choices()
+
+    def _row(self, mid, title, words, go):
+        """One MOM in the list: its title, what is said of it under it; a click opens it, and it is lit while it is on the page."""
+        row = PickRow(f"Open {title}")
+        row.setAccessibleDescription(words)
+        row.add(_two(title, words), 1)
+        row.clicked.connect(lambda: (self._mark_row(), go(mid)))
+        self.read_btns[mid] = row
+        self.past.add(row)
 
     def load(self):
         super().load()
@@ -3684,9 +4550,8 @@ class MinutesScreen(Screen):
                 self._show_jobs()
             self._load_past()
             if d.get("deleted") and d.get("id") == self.open_id:
-                self.open_id = None
-                self.player.load(None)
-                self.read_card.hide()
+                self.editing = False  # (nothing is left to keep the words in)
+                self._close()
             elif d.get("id") == self.open_id and d.get("reading"):  # a recording being read: its lines come every few seconds; the page follows at its own pace
                 if not self._follow.isActive():
                     self._follow.start()
@@ -3704,6 +4569,8 @@ class MinutesScreen(Screen):
         self.dot.set("wait" if paused or writing else "bad" if on else "off")
         self.state_words.setText("Paused: not listening" if paused else "Recording" if on else "Writing the MOM" if writing else ("Saved" if st.get("note") else "Not recording"))
         self.clock.setText(f"{clock(st.get('seconds') or 0)} · {n} line{'' if n == 1 else 's'}" if on or n else "")
+        self.clock.setFont(font(26, 700) if on else font(12.5))
+        self.clock.setStyleSheet(f"color: {TEXT if on else TEXT_2}; background: transparent;")
         srcs = st.get("sources") or {}
         self.src_words.setText(" · ".join(f"{s.get('label') or k} {s.get('state')}" for k, s in srcs.items()) if on else "")
         self.src_words.setToolTip("\n".join(f"{s.get('label') or k}: {s.get('words') or s.get('state')}" for k, s in srcs.items()))
@@ -3731,8 +4598,7 @@ class MinutesScreen(Screen):
             bits.append(st["notes_state"])
         self.who.setText(" · ".join(bits))
         self.who.setVisible(bool(bits))
-        for row in (self.src_row, self.model_row, self.lang_row):
-            getattr(row, "box", row).setVisible(not on and not writing)
+        self._choices()
         if st.get("error"):
             self.note.say(str(st["error"]))
 
@@ -3819,7 +4685,7 @@ class MinutesScreen(Screen):
             see = Button("Open", "secondary", height=26, name=f"Open {title}", size=12)
             see.clicked.connect(lambda _=False, i=j["id"]: self._open(i))
             self.up_rows.add(label(title, 13, 600), label(" · ".join(x for x in (self._job_words(j), size) if x), 12, 400, TEXT_3), meter, see, stop)
-        self.up_rows.setVisible(bool(rows))
+        self.up_card.body.setVisible(bool(rows))
 
     def _show_step(self, j):
         busy = j.get("status") in ("queued", "processing")
@@ -3839,29 +4705,32 @@ class MinutesScreen(Screen):
     # -- the list, and what is found across it ---------------------------------------------------------------------------------------------
     def _load_past(self):
         def got_notes(meetings, d, err):
-            self.past.clear()
-            self.read_btns = {}
-            linked = {m.get("note_id") for m in meetings}
-            old = [n for n in (d or {}).get("notes") or [] if n.get("id") not in linked]
-            if not meetings and not old:
-                self.past.add(label("No MOM yet. The first one shows here when you start it, or when you upload a recording.", 12.5, 400, TEXT_3), span_last=True)
+            linked, rows = {m.get("note_id") for m in meetings}, []
             for m in meetings:
                 title = m.get("title") or m.get("id")
-                read = Button("Open", "secondary", height=26, name=f"Open {title}", size=12)
-                read.clicked.connect(lambda _=False, i=m.get("id"): self._open(i))
-                self.read_btns[m.get("id")] = read
                 up = m.get("upload")
                 words = self._job_words(up) if up and up.get("status") in ("queued", "processing") else self.STATUS.get(m.get("status"), m.get("status") or "")
                 acts = f" · {m['open_actions']} open action{'' if m['open_actions'] == 1 else 's'}" if m.get("open_actions") else ""
                 gaps = f" · {m['gaps']} part{'' if m['gaps'] == 1 else 's'} not transcribed" if m.get("gaps") else ""
                 kind = "a recording · " if m.get("origin") == "upload" else ""
-                self.past.add(label(title, 13, 600), label(kind + ((words + " · ") if words else "") + (ago(m["started_at"]) if m.get("started_at") else "") + acts + gaps, 12, 400, TEXT_3), read)
-            for r in old:  # (MOMs from before 2026-11-07 are notes only)
-                title = r.get("title") or "MOM"
-                read = Button("Read", "secondary", height=26, name=f"Read {title}", size=12)
-                read.clicked.connect(lambda _=False, i=r.get("id"): self._read(i))
-                self.read_btns[r.get("id")] = read
-                self.past.add(label(title, 13, 600), label(ago(r["updated_at"]) if r.get("updated_at") else "", 12, 400, TEXT_3), read)
+                rows.append((m.get("id"), title, kind + ((words + " · ") if words else "") + (ago(m["started_at"]) if m.get("started_at") else "") + acts + gaps, self._open))
+            rows += [(r.get("id"), r.get("title") or "MOM", ago(r["updated_at"]) if r.get("updated_at") else "", self._read)  # (MOMs from before 2026-11-07 are notes only)
+                     for r in (d or {}).get("notes") or [] if r.get("id") not in linked]
+            if rows != self.listed:  # (an event that changes nothing here leaves the rows alone, and the keyboard on them)
+                self.listed, on = rows, self.window().focusWidget()
+                held = next(((k, b._kb) for k, b in self.read_btns.items() if b is on), None)
+                self.past.hide()  # (all its rows at once: shown one by one, each laid the whole list out again)
+                self.past.clear()
+                self.read_btns = {}
+                if not rows:
+                    self.past.add(label("No MOM yet. The first one shows here when you start it, or when you upload a recording.", 12.5, 400, TEXT_3, wrap=True), span_last=True)
+                for r in rows:
+                    self._row(*r)
+                    self.read_btns[r[0]].show()
+                self.past.show()
+                if held and held[0] in self.read_btns:
+                    self.read_btns[held[0]].setFocus(Qt.FocusReason.OtherFocusReason if held[1] else Qt.FocusReason.MouseFocusReason)
+            self._mark_row()
 
         def got(d, err):
             if err:
@@ -3873,7 +4742,7 @@ class MinutesScreen(Screen):
             self.jobs = {k: {**live[k], **{x: v for x, v in self.jobs.get(k, {}).items() if x in ("part", "words", "lines") and v is not None}} for k in live}
             self._show_jobs()
             self.bridge.get("/api/notes?tag=minutes", lambda nd, _e: got_notes(meetings, nd, None))
-        self.bridge.get("/api/meetings", got)
+        self.bridge.get("/api/meetings?limit=200", got)  # (Core's most: an older one was only its note here, or nowhere)
 
     def _find(self):
         from .meeting import clock
@@ -3893,7 +4762,7 @@ class MinutesScreen(Screen):
                 for x in h.get("moments") or [{"t": 0, "text": "", "shown": False}]:
                     go = Button(clock(x["t"]), "secondary", height=26, size=12, name=f"Open {h['title']} at {clock(x['t'])}")
                     go.clicked.connect(lambda _=False, i=h["meeting"], t=x["t"]: self._open(i, at=t))
-                    self.found.add(label(h["title"], 13, 600), label(("on screen: " if x.get("shown") else "") + (x.get("text") or "")[:160], 12, 400, TEXT_2, wrap=True), go)
+                    self.found.add(_two(h["title"], ("on screen: " if x.get("shown") else "") + (x.get("text") or "")[:160]), go)
         self.bridge.post("/api/meetings/find", {"q": q}, got)
 
     def _pending(self):
@@ -3909,50 +4778,72 @@ class MinutesScreen(Screen):
             for a in rows:
                 see = Button("Open", "secondary", height=26, size=12, name=f"Open {a['meeting']}")
                 see.clicked.connect(lambda _=False, i=a["meeting_id"]: (self.tabs.set_value("actions"), self._open(i)))
-                self.found.add(label(a["text"], 13, 400, wrap=True), label(" · ".join(x for x in (a.get("owner"), f"by {a['due']}" if a.get("due") else "", a["meeting"]) if x), 12, 400, TEXT_3), see)
+                self.found.add(_two(a["text"], " · ".join(x for x in (a.get("owner"), f"by {a['due']}" if a.get("due") else "", a["meeting"]) if x), cut=False), see)
         self.bridge.get("/api/meetings/pending", got)
 
     def _read(self, nid):
         """An older MOM: only its note."""
+        self.want = nid
+
         def got(d, err):
+            if self.want != nid:
+                return  # (another was asked for meanwhile)
             if err or not isinstance(d, dict):
+                self.want = self.open_id
                 return self.past_note.say(f"That MOM couldn't be read: {err or 'no answer'}")
+            self._keep_edit()
+            self.player.load(None)  # (the recording that was open doesn't go on playing)
             self.open_id, self.open_m = None, None
             for w in (self.w_title, self.w_copy, self.w_save, self.w_keep, self.w_resume, self.w_finish, self.w_retry, self.w_cancel, self.w_delete, self.tabs, self.ask_box, self.ask_btn, self.body,
                       self.w_state, self.w_prog, self.line_bar, self.doc_bar, self.player, self.answer, self.doc_edit):
                 w.hide()
             self.prose.show()
             self.prose.set(d.get("body") or "")
-            self.read_card.show()
-            QTimer.singleShot(0, lambda: self.ensureWidgetVisible(self.read_card))
+            self._read_shown(nid)
         self.bridge.get(f"/api/notes/{nid}", got)
+
+    def _read_shown(self, mid, quiet=False):
+        """The meeting is on the page: its row lit, and (opened by the owner) scrolled to; beside the list both tops are in sight."""
+        self.at_id = mid
+        self.read_card.show()
+        self._mark_row()
+        self._choices()
+        if not quiet:
+            QTimer.singleShot(0, self, lambda: self.glide(self.now_card if self.narrow is False else self.read_card))
 
     # -- one MOM ----------------------------------------------------------------------------------------------------------------------------
     def _open(self, mid, quiet=False, at=None):
         """A meeting on the page. at: a place in it to go to (found by a search): its line lit, the recording there."""
+        if not quiet:
+            self.want = mid
+
         def got(d, err):
+            if self.want != mid:
+                return  # (another was asked for meanwhile, or this one was closed)
             if err or not isinstance(d, dict):
+                self.want = self.open_id
                 return self.past_note.say(f"That MOM couldn't be read: {err or 'no answer'}")
-            fresh = mid != self.open_id
-            self.open_id, self.open_m = mid, d
-            if fresh:
-                self.page_i, self.lit, self.asked, self.editing = None, None, None, False
-                self.line_find.setText("")
-                self.answer.setVisible(False)
-                self.doc_pick.setCurrentIndex(0)
-                self.detail_pick.set_value("detailed")
-                if not quiet:
-                    self.tabs.set_value("over")
 
             def got_lines(s, _e):
+                if self.want != mid:
+                    return
+                fresh = mid != self.open_id
+                if fresh:
+                    self._keep_edit()
+                    self.page_i, self.lit, self.asked, self.said_at = None, None, None, float("-inf")
+                    self.line_find.setText("")
+                    self.answer.setVisible(False)
+                    self.doc_pick.setCurrentIndex(0)
+                    self.detail_pick.set_value("detailed")
+                    if not quiet:
+                        self.tabs.set_value("over")
+                self.open_id, self.open_m = mid, d  # (with its lines: never one meeting's head over another's transcript)
                 self.segs = (s or {}).get("segments") or []
                 self._draw()
-                self.read_card.show()
+                self._read_shown(mid, quiet)
                 if at is not None:
                     self.tabs.set_value("lines")
                     self._jump(at, play=False)
-                if not quiet:
-                    QTimer.singleShot(0, lambda: self.ensureWidgetVisible(self.read_card))
             self.bridge.get(f"/api/meetings/{mid}/segments?gaps=1", got_lines)
         self.bridge.get(f"/api/meetings/{mid}", got)
 
@@ -3987,13 +4878,13 @@ class MinutesScreen(Screen):
                      "cancelled": "You stopped this recording. What was read is kept: Retry goes on from where it stopped.", "queued": "", "processing": ""}.get(status, m.get("error") or "")
         if status == "interrupted" and m.get("spool"):
             words += f" {m['spool']} turn(s) wait to be read."
-        self.w_state.say(words, "red" if status == "failed" else "amber" if status in ("interrupted", "incomplete", "cancelled") else "plain")
+        if time.monotonic() - self.said_at > self.SAID_S:  # (Core tells of every change: what was just said of it isn't wiped at once)
+            self.w_state.say(words, "red" if status == "failed" else "amber" if status in ("interrupted", "incomplete", "cancelled") else "plain")
         self._show_step(self.jobs.get(m["id"]) or m.get("upload") or {})
         media = m.get("media") if up else None
         self.player.setVisible(bool(media))
         self.player.load(media, bool(m.get("media_there")))
-        self.work.setDirection(QBoxLayout.Direction.TopToBottom if self.player.slim else QBoxLayout.Direction.LeftToRight)
-        self.work.setSpacing(10 if self.player.slim else 18)
+        self._lay_work()
         tab = self.tabs.value
         self.line_bar.setVisible(tab == "lines")
         self.doc_bar.setVisible(tab == "doc")
@@ -4005,6 +4896,7 @@ class MinutesScreen(Screen):
          "shown": self._draw_shown, "who": self._draw_speakers}[tab](m)
 
     def _say(self, words, tone="amber"):
+        self.said_at = time.monotonic()
         self.w_state.say(words, tone)
 
     def _patch_item(self, iid, changes):
@@ -4218,6 +5110,7 @@ class MinutesScreen(Screen):
             return
         q = self.line_find.text().strip().lower()
         spk = [(str(s["id"]), s.get("name") or s["label"]) for s in m.get("speakers") or []]
+        hue = {i: SPEAKERS[n % len(SPEAKERS)] for n, (i, _name) in enumerate(spk)}
         said = [s for s in segs if s.get("status") not in ("failed", "unclear")]
         if q:
             words = q.split()
@@ -4242,8 +5135,8 @@ class MinutesScreen(Screen):
             row = QFrame()
             row.setObjectName("line")
             h = QHBoxLayout(row)
-            h.setContentsMargins(6, 3, 6, 3)
-            h.setSpacing(8)
+            h.setContentsMargins(6, 6, 6, 6)
+            h.setSpacing(12)
             go = Button(clock(s["t0"]), "link", height=24, size=12, name=f"Play from {clock(s['t0'])}")
             go.setFixedWidth(64)
             go.clicked.connect(lambda _=False, t=s["t0"]: self._jump(t))
@@ -4254,11 +5147,14 @@ class MinutesScreen(Screen):
             else:
                 who = K.dropdown(spk, str(s.get("speaker_id")) if s.get("speaker_id") else None, f"Who said the line at {clock(s['t0'])}", 130)
                 who.setFixedHeight(26)
+                who.setFont(font(13, 600))  # (a name in its colour, flat; its box shows under the pointer or the focus)
+                who.setStyleSheet(f"QComboBox {{ color: {hue.get(str(s.get('speaker_id')), TEXT_3)}; background: transparent; border-color: transparent; padding: 0 22px 0 6px; }}"
+                                  f"QComboBox:hover {{ border-color: {K.FIELD_EDGE}; }} QComboBox:focus {{ border-color: {K.FOCUS}; }}")
                 who.currentIndexChanged.connect(lambda _i, c=who, sid=s["id"]: self.bridge.call("PATCH", f"/api/meetings/{self.open_id}/segments/{sid}", {"speaker_id": int(c.currentData())},
                                                                                                lambda _d, err: self._say(f"That wasn't saved: {err}", "red") if err else None))
                 h.addWidget(who, 0, Qt.AlignmentFlag.AlignTop)
                 unsure = (s.get("confidence") if s.get("confidence") is not None else 1.0) < UNSURE
-                h.addWidget(label(s["text"] + (" (unclear)" if unsure else ""), 13, 400, TEXT_2 if unsure else TEXT, wrap=True, select=True), 1)
+                h.addWidget(label(s["text"] + (" (unclear)" if unsure else ""), 14, 400, TEXT_2 if unsure else "#e1e3e6", wrap=True, select=True), 1)
                 fix = Button("Edit", "ghost", height=24, size=12, name=f"Correct the line at {clock(s['t0'])}")
                 fix.clicked.connect(lambda _=False, x=s: self._edit_line(x))
                 h.addWidget(fix, 0, Qt.AlignmentFlag.AlignTop)
@@ -4375,11 +5271,16 @@ class MinutesScreen(Screen):
         for s in self.segs:
             if s.get("speaker_id") and s.get("status") == "final":
                 said[s["speaker_id"]] = said.get(s["speaker_id"], 0) + 1
-        for s in rows:
+        for n, s in enumerate(rows):
             row = QWidget()
             h = QHBoxLayout(row)
             h.setContentsMargins(0, 0, 0, 0)
             h.setSpacing(10)
+            mark = label((s.get("name") or s["label"].rsplit(" ", 1)[-1])[:1].upper(), 11, 700)  # (their first letter, or "Speaker 2"'s 2, in their colour)
+            mark.setStyleSheet(f"color: #0b0c0e; background: {SPEAKERS[n % len(SPEAKERS)]}; border-radius: 11px;")
+            mark.setFixedSize(22, 22)
+            mark.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            h.addWidget(mark)
             how = {"voice": "told apart by voice", "source": "from its source, an assumption", "none": "no voice model", "owner": "named by you"}.get(s.get("basis"), "")
             h.addWidget(label(s["label"], 13, 600))
             h.addWidget(label(f"{said.get(s['id'], s.get('turns') or 0)} lines · {how}", 12, 400, TEXT_3), 1)
@@ -4428,13 +5329,19 @@ class MinutesScreen(Screen):
             self._draw()
             self.doc_edit.setFocus()
             return
-        text = self.doc_edit.toPlainText()
+        text, mid = self.doc_edit.toPlainText(), self.open_id
         self.editing = False
         if text.strip() and text != (m.get("mom") or ""):
-            self.bridge.call("PATCH", f"/api/meetings/{self.open_id}", {"mom": text}, lambda _d, err: self._say(f"Your edit wasn't saved: {err}" if err else "Saved: this document is yours now. "
-                             "Changes to its items no longer rewrite it; “Write it again” puts the record's own back.", "red" if err else "green"))
+            self.bridge.call("PATCH", f"/api/meetings/{mid}", {"mom": text}, lambda _d, err: self._say(f"Your edit wasn't saved: {err}" if err else "Saved: this document is yours now. "
+                             "Changes to its items no longer rewrite it; “Write it again” puts the record's own back.", "red" if err else "green") if mid == self.open_id else
+                             self.past_note.say(f"Your edit of “{m.get('title')}” wasn't saved: {err}" if err else ""))
             m["mom"], m["mom_edited"] = text, 1
         self._draw()
+
+    def _keep_edit(self):
+        """The document being edited is kept, as Save keeps it, before its meeting leaves the page (every other field here is kept when it is left)."""
+        if self.editing:
+            self._edit_doc()
 
     def _rewrite_doc(self):
         if K.confirm(self, "Write the document again?", "Your own edits to this document go, and it is written again from the meeting's record (its notes, its transcript).", "Write it again", danger=True):
@@ -4522,11 +5429,12 @@ class PhoneScreen(Screen):
     Its switch and what Core reports of it (the addresses, the way across networks, the certificate the phone pins), a pairing code
     that lives two minutes, and every paired phone with its last use, its approvals switch and Revoke. Nothing is shown that Core
     didn't report: Off, N/A, "No phone paired yet."."""
-    key, icon, name, section = "phone", "link", "Phone", "Notch"  # (the kit has no phone icon; the link is the pairing)
+    key, icon, name, section = "phone", "phone", "Phone", "Notch"
+    group, also = "Monday", "pair companion Android"
 
     def build(self):
         self.page.add(Hero("Phone", "Your phone as a remote for this PC: pair it once, revoke it any time.", "teal", ("cyan", "white", "green")))
-        c = Card("Phone access", "The companion app reaches this PC over HTTPS on its own port, with a credential it gets once from a "
+        c = Card(None, "The companion app reaches this PC over HTTPS on its own port, with a credential it gets once from a "
                                  "pairing code. Off until you turn it on; Monday's own port stays closed to everything but this computer.")
         self.switch = K.Toggle("Phone access: on or off")
         self.switch.toggled.connect(self._switch)
@@ -4542,7 +5450,7 @@ class PhoneScreen(Screen):
         c.lay.addWidget(self.note)
         self.page.add(c)
         p = Card("Pair a phone", "In the companion, enter one of the addresses above and this code. A code lives two minutes and works once; "
-                                 "its last six digits let the phone check it reached this PC before it sends anything.")
+                                 "its last six digits let the phone check it reached this PC before it sends anything.", out=True)
         self.pair = Button("Show a pairing code", "primary")
         self.pair.clicked.connect(lambda: self.bridge.post("/api/remote/pairing", {}, self._got_code))
         self.off_line = label("Turn Phone access on first.", 12.5, 400, TEXT_3)
@@ -4559,7 +5467,7 @@ class PhoneScreen(Screen):
         self.pair_note = Notice("", "red")
         p.lay.addWidget(self.pair_note)
         self.page.add(p)
-        d = Card("Paired phones", "Each keeps its credential until you revoke it here, or forget this PC on the phone.")
+        d = Card("Paired phones", "Each keeps its credential until you revoke it here, or forget this PC on the phone.", out=True)
         self.devices = Form(stretch=1)
         d.lay.addWidget(self.devices)
         self.dev_note = Notice("", "red")
@@ -4853,9 +5761,10 @@ class TaskCard(Card):
     as it stands was tested (Core's line), "N steps · took", Stop while it runs."""
     COLORS = {"AZURE": K.BLUE, "AMBER": K.AMBER, "GOOD": GREEN_TEXT, "BAD": K.RED_TEXT, "GREY": TEXT_3, "MUTED": TEXT_3}
 
-    def __init__(self, t, stop):
+    def __init__(self, t, stop, rate=None):
         super().__init__(pad=16)
         self.lay.setSpacing(4)
+        self.verdict = None  # the owner's 👍 "good" / 👎 "bad" once Core kept it (2026-12-01)
         self.title = label("", 14, 700)
         self.state = label("", 12, 600, K.BLUE)
         self.steps = label("", 12, 400, "#c9ccd1", mono=True, wrap=True)
@@ -4869,8 +5778,21 @@ class TaskCard(Card):
         row = QHBoxLayout()
         row.addWidget(self.stop)
         row.addStretch(1)
+        # 👍 / 👎 on a finished task: evidence for Monday's learning (POST /api/feedback, core/feedback.py), shown lit once kept
+        self.thumbs = {}
+        for v, icon_, words_ in (("good", "thumbs-up", "It went well"), ("bad", "thumbs-down", "It went badly")):
+            b = self.thumbs[v] = Button("", "ghost", icon_name=icon_, height=28, name=f"{words_}: {t.get('title') or ''}")
+            b.setToolTip(words_)
+            b.clicked.connect(lambda _=False, v=v: rate and rate(t["id"], v))
+            row.addWidget(b)
         self.lay.addLayout(row)
         self.lines: list = []
+
+    def rated(self, v):
+        self.verdict = v
+        for k, b in self.thumbs.items():
+            b.kind = "secondary" if k == v else "ghost"
+            b.update()
 
     def fill(self, t):
         from .chat import RUNNING, STATES as TASK_STATES, tests_line, took
@@ -4895,28 +5817,64 @@ class TaskCard(Card):
         self.tests.setStyleSheet(f"color: {self.COLORS.get(tl[1], TEXT_3) if tl else TEXT_3}; background: transparent;")
         self.tests.setVisible(bool(tl))
         self.stop.setVisible(running)
+        for b in self.thumbs.values():
+            b.setVisible(not running and bool(t.get("status")))
+        if t.get("verdict") != self.verdict:
+            self.rated(t.get("verdict"))
         self.setAccessibleName(f"Task: {self.title.text()}, {words_}")
+
+
+LONG_WORD = re.compile(r"\S{60,}")  # a path, an address or a hash in one piece: no line can fold it, so its card grew out of the window
+
+
+def short_words(text):
+    """Words for a line, one too long to fold ending in …: a WholeBox under it has all of it."""
+    return LONG_WORD.sub(lambda m: m[0][:56] + "…", str(text or ""))
+
+
+class WholeBox(QPlainTextEdit):
+    """All of a command, a path or a plan whose line is shortened, scrolled in itself: never a blind Allow."""
+
+    def __init__(self):
+        super().__init__()
+        self.setReadOnly(True)
+        self.setFont(font(12, mono=True))
+        self.setTabChangesFocus(True)
+        self.setAccessibleName("All of what is asked")
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)  # (else the card takes half the page)
+        self.hide()
+
+    def put(self, text):
+        if text != self.toPlainText():  # (the same one drawn again keeps its place)
+            self.setPlainText(text)
+            self.setFixedHeight(min(180, 22 + self.fontMetrics().lineSpacing() * (2 + text.count("\n") + len(text) // 100)))
+        self.setVisible(bool(text))
 
 
 class PermCard(Card):
     """An approval waiting (the old window's, above the composer): the question, its risk, what exactly it will do, and Approve /
     Always allow (only when Core offers it) / Deny. A click is the owner's answer; Core's reply (or why it wasn't recorded) shows."""
 
-    def __init__(self, p, decide):
+    def __init__(self, p, decide, guard):
         super().__init__(up=True, pad=16)
         from .native import perm_question
+        self.guard, q, detail = guard, perm_question(p), str(p.get("detail") or "")
         self.lay.setSpacing(4)
-        self.lay.addWidget(label(perm_question(p), 14, 700, wrap=True))
+        self.lay.addWidget(label(short_words(q), 14, 700, wrap=True))
         self.lay.addWidget(label(f"{(p.get('risk') or 'N/A').capitalize()} risk. Nothing runs until you answer.", 12.5, 600, K.AMBER))
-        if p.get("detail"):
-            self.lay.addWidget(label(str(p["detail"])[:300], 12.5, 400, TEXT_2, wrap=True, select=True))
+        boxed = len(detail) > 300 or bool(LONG_WORD.search(detail))  # (more than a line or two: all of it in the box, not its first words alone)
+        if detail and not boxed:
+            self.lay.addWidget(label(detail, 12.5, 400, TEXT_2, wrap=True, select=True))
+        self.whole = WholeBox()
+        self.lay.addWidget(self.whole)
+        self.whole.put("\n".join(x for x in (q if LONG_WORD.search(q) else "", detail if boxed else "") if x))
         row = QHBoxLayout()
         self.buttons = []
         for words_, d, kind in (("Approve", "approve", "light"), ("Always allow", "always", "secondary"), ("Deny", "deny", "secondary")):
             if d == "always" and not p.get("always"):
                 continue
             b = Button(words_, kind, height=30, name=f"{words_}: {perm_question(p)}")
-            b.clicked.connect(lambda _=False, d=d: decide(p, d, self))
+            guard.wire(b, lambda d=d: decide(p, d, self))
             self.buttons.append(b)
             row.addWidget(b)
         row.addStretch(1)
@@ -4924,6 +5882,13 @@ class PermCard(Card):
         self.note = Notice("", "red")
         self.lay.addWidget(self.note)
         self.setAccessibleName(f"Approval: {perm_question(p)}")
+
+    def showEvent(self, e):
+        self.guard.again()  # (Chat came to the front with it already there: the press was on its way to something else)
+        super().showEvent(e)
+
+
+PLAN_WORDS = "Allow starts it; its edits still ask as Claude Code is set. Change plan: Claude stays in plan mode."
 
 
 class AskBar(Card):
@@ -4934,6 +5899,14 @@ class AskBar(Card):
     def __init__(self, win):
         super().__init__(up=True, pad=14)
         self.win, self.asks, self.q_for, self.q_at, self.picks = win, {}, None, 0, {}
+        self.guard = K.Guard()  # what is asked takes no press for a moment after it came up (by its id, and by the question it is on)
+        self.typed: dict = {}  # what is typed as an own answer, by request and question: it is there again when the card is drawn anew
+        self.options: list[Button] = []  # the question's options on show, in order: the keys 1 to 9 press them, never an approval's buttons
+        self.setFocusPolicy(Qt.FocusPolicy.ClickFocus)  # (a click on the card gives it the keyboard)
+        for i in range(9):
+            s = QShortcut(QKeySequence(str(i + 1)), self, context=Qt.ShortcutContext.WidgetWithChildrenShortcut)
+            s.setAutoRepeat(False)  # (a key held down answers one question, not the next one too)
+            s.activated.connect(lambda i=i: self._key(i))
         self.lay.setSpacing(6)
         head = QHBoxLayout()
         head.setSpacing(8)
@@ -4945,78 +5918,147 @@ class AskBar(Card):
         self.lay.addLayout(head)
         self.line = label("", 12.5, 400, TEXT_2, wrap=True, select=True)
         self.lay.addWidget(self.line)
-        self.row = QHBoxLayout()
-        self.row.setSpacing(8)
+        self.whole = WholeBox()  # (Core's `full`, watch.ask_full, or a path the line above had to cut)
+        self.lay.addWidget(self.whole)
+        self.row, self.opts, self.rest = (QBoxLayout(QBoxLayout.Direction.LeftToRight) for _ in range(3))  # a question's options, and the buttons
+        #                                                                  after them: in one line, or under each other where they don't fit (_fit)
+        for lay in (self.row, self.opts, self.rest):
+            lay.setSpacing(8)
+        self.row.addLayout(self.opts)
+        self.row.addLayout(self.rest)
+        self.row.setAlignment(self.opts, Qt.AlignmentFlag.AlignLeft)
         self.lay.addLayout(self.row)
         self.note = Notice("", "red")
         self.lay.addWidget(self.note)
         self.setAccessibleName("An agent asks you")
         self.hide()
 
+    def _shown(self):
+        return list(self.asks.values())[-1] if self.asks else None
+
     def on_event(self, t, d):
+        was = self._shown()
         if t == "AGENT_ASK" and (d.get("ask") or {}).get("id"):
             self.asks[d["ask"]["id"]] = d["ask"]
         elif t == "AGENT_ASK_DONE":
             self.asks.pop(d.get("id"), None)
         else:
             return
+        if was is not None and self._shown() == was:  # (another one came or went behind it: what is being typed or pressed here stays)
+            return self._count()
         self.note.say("")
         self.draw()
 
+    def _count(self):
+        self.more.setText(f"{len(self.asks) - 1} more waiting" if len(self.asks) > 1 else "")
+
+    def _fit(self):
+        """Where a question's options don't fit beside the rest, they stand over it, and over each other where even they don't fit in one line.
+        (Measured by hand: a button made just now is hidden for a turn, and its layout counts it as nothing.)"""
+        def wide(lay):
+            ws = [w for w in (lay.itemAt(i).widget() for i in range(lay.count())) if w]
+            return sum(w.sizeHint().expandedTo(w.minimumSize()).boundedTo(w.maximumSize()).width() + 8 for w in ws)
+        side, down = QBoxLayout.Direction.LeftToRight, QBoxLayout.Direction.TopToBottom
+        m, opts = self.lay.contentsMargins(), wide(self.opts)
+        room = self.width() - m.left() - m.right() + 8
+        self.row.setDirection(side if not opts or opts + wide(self.rest) <= room else down)
+        self.opts.setDirection(side if opts <= room else down)
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        self._fit()
+
+    def showEvent(self, e):
+        self.guard.again()
+        super().showEvent(e)
+
+    def _key(self, i):
+        """A digit while the keyboard is on this card: that option pressed, as a click would (a box being typed in keeps its digits)."""
+        if i < len(self.options) and not isinstance(self.window().focusWidget(), QLineEdit):
+            self.options[i].click()
+
     def draw(self):
         from .notch import ask_words
-        while self.row.count():
-            w = self.row.takeAt(0).widget()
-            if w:
-                w.hide()
-                w.deleteLater()
-        a = list(self.asks.values())[-1] if self.asks else None
+        a, on, was = self._shown(), self.window().focusWidget(), self.guard.key
+        held = self.options.index(on) if on in self.options else 0 if on is self else None  # the keyboard is on the options: it stays there, but
+        if not a or not was or was[0] != a["id"]:                                           # it is never handed to what another request asks
+            held = None
+        if on is not None and (on is self or self.isAncestorOf(on)):  # (it would go on to the first field there is, the rail's search)
+            at = self.win.rail.items.get(self.win.current)
+            if at is not None and at.isVisible():
+                at.setFocus(Qt.FocusReason.MouseFocusReason)
+            else:
+                on.clearFocus()
+        self.options = []
+        for lay in (self.opts, self.rest):
+            while lay.count():
+                w = lay.takeAt(0).widget()
+                if w:
+                    w.hide()
+                    w.deleteLater()
         self.setVisible(bool(a))
         if self.parentWidget() is not None:
             self.parentWidget().setVisible(bool(a))
         if not a:
-            return
+            self.typed = {}
+            return self.guard.show(None)
         who, qs = a.get("agent") or "An agent", a.get("questions")
-        self.more.setText(f"{len(self.asks) - 1} more waiting" if len(self.asks) > 1 else "")
+        self._count()
+        if qs and self.q_for != a["id"]:
+            self.q_for, self.q_at, self.picks = a["id"], 0, {}
+        self.guard.show((a["id"], self.q_at if qs else 0))
         if qs:
-            if self.q_for != a["id"]:
-                self.q_for, self.q_at, self.picks = a["id"], 0, {}
             q, picks = qs[self.q_at], self.picks.get(self.q_at) or []
             self.title.setText(f"{who} asks you" + (f" ({self.q_at + 1} of {len(qs)})" if len(qs) > 1 else ""))
-            self.line.setText(q["question"] + (" (pick any)" if q["multi"] else ""))
-            for o in q["options"]:
-                on = o["label"] in picks
+            line = q["question"] + (" (pick any)" if q["multi"] else "")
+            self.whole.put(q["question"] if LONG_WORD.search(line) else "")
+            for i, o in enumerate(q["options"], 1):
+                on, key = o["label"] in picks, f"(press {i})" if i < 10 else ""
                 b = Button(("✓ " if on else "") + o["label"], "light" if on else "secondary", height=30,
-                           name=o["label"] + (f": {o['description']}" if o["description"] else ""))
-                b.setToolTip(o["description"])
-                b.clicked.connect(lambda _=False, lab=o["label"]: self._pick(a, lab))
-                self.row.addWidget(b)
+                           name=" ".join(filter(None, (o["label"] + (f": {o['description']}" if o["description"] else ""), key))))
+                b.setToolTip(K.tip(" ".join(filter(None, (o["description"], key)))))
+                self.guard.wire(b, lambda lab=o["label"]: self._pick(a, lab))
+                b.setMinimumWidth(min(60, b.sizeHint().width()))  # (one longer than the window is wide is cut, not the card)
+                self.options.append(b)
+                self.opts.addWidget(b)
             other = field("Other: your own answer, then Enter", f"Your own answer to: {q['question'][:80]}", width=240)
             other.setMaxLength(500)  # (Core keeps as many: monday.ANSWER_CHARS)
+            other.setText(self.typed.get(self.guard.key, ""))
+            other.textChanged.connect(lambda t, key=self.guard.key: self.typed.__setitem__(key, t))
             other.returnPressed.connect(lambda: self._other(a, other.text()))
-            self.row.addWidget(other)
+            self.rest.addWidget(other)
             up = K.UpButton("Send your answer", 30)  # (the composer's ↑, wherever words are sent: the owner, 2026-10-31)
             up.clicked.connect(lambda: self._other(a, other.text()))
-            self.row.addWidget(up)
+            self.rest.addWidget(up)
             if q["multi"]:
                 done = Button("Done", "light", height=30, name="Done: send these picks")
                 done.setEnabled(bool(picks))
-                done.clicked.connect(lambda: self._next(a))
-                self.row.addWidget(done)
+                self.guard.wire(done, lambda: self._next(a))
+                self.rest.addWidget(done)
             later = Button("Answer in Claude Code", "quiet", height=30, name="Answer this in Claude Code instead")
-            later.clicked.connect(lambda: self._post(a, "gone"))
-            self.row.addWidget(later)
+            self.guard.wire(later, lambda: self._post(a, "gone"))
+            self.rest.addWidget(later)
+            if held is not None and self.options:  # (the next question: its first option)
+                b = self.options[held if self.guard.key == was else 0]
+                b.show()  # (its row shows new ones a turn later; a hidden one can't take the keyboard)
+                b.setFocus(Qt.FocusReason.OtherFocusReason)
         else:
-            self.title.setText(f"{who} wants to {a.get('what') or 'act'}")
+            plan = a.get("tool") == "ExitPlanMode"  # Claude Code's plan, waiting for its go: Deny is how its owner asks for another
+            self.title.setText(f"{who} has a plan ready" if plan else f"{who} wants to {a.get('what') or 'act'}")
             keys = self.win.hotkeys is None or all(self.win.hotkeys.status(k)[0] == "on" for k in ("allow", "deny"))
-            self.line.setText(ask_words(a, keys=keys).split("\n", 1)[-1])
-            for words_, dcs, kind in (("Allow", "allow", "light"), ("Always", "always", "secondary"), ("Deny", "deny", "secondary")):
-                if dcs == "always" and not a.get("always"):
+            line = (PLAN_WORDS + "\n" if plan else "") + ask_words(a, keys=keys).split("\n", 1)[-1]
+            self.whole.put(str(a.get("full") or (a.get("detail") if LONG_WORD.search(line) else "") or ""))
+            for words_, dcs, kind in (("Allow", "allow", "light"), ("Always", "always", "secondary"),
+                                      ("Change plan" if plan else "Deny", "deny", "secondary")):
+                if dcs == "always" and (plan or not a.get("always")):
                     continue
-                b = Button(words_, kind, height=30, name=f"{words_}: {who} wants to {a.get('what') or 'act'}")
-                b.clicked.connect(lambda _=False, dcs=dcs: self._post(a, dcs))
-                self.row.addWidget(b)
-        self.row.addStretch(1)
+                b = Button(words_, kind, height=30, name="Change plan: Claude stays in plan mode" if plan and dcs == "deny" else
+                           f"{words_}: {who} wants to {a.get('what') or 'act'}")
+                self.guard.wire(b, lambda dcs=dcs: self._post(a, dcs))
+                self.rest.addWidget(b)
+        self.rest.addStretch(1)
+        self.line.setText(short_words(line))
+        self._fit()
 
     def _pick(self, a, label_):
         q = a["questions"][self.q_at]
@@ -5032,6 +6074,7 @@ class AskBar(Card):
         text = " ".join((text or "").split())
         if text:
             picks = self.picks.setdefault(self.q_at, [])
+            self.typed.pop(self.guard.key, None)
             picks[:] = [*picks, text] if a["questions"][self.q_at]["multi"] else [text]
             self._next(a)
 
@@ -5107,6 +6150,7 @@ class PillsScreen(Screen):
     on the notch's Home, at most notch.PILLS_MAX, each with its state as Core last found it (GET /api/ai-tools). Kept in data/desktop.json
     ("pet" → "pills"; None: Monday's pick, notch.auto_pills); the notch takes a change at once."""
     key, icon, name, section = "pills", "grid", "Active pills", "Notch"
+    group, also = "Notch", "agents beside the pet"
     GROUPS = (("Your editors", ("editor",)), ("Computer agent and models", ("computer agent", "models", "agent")),
               ("Apps", ("app",)))  # (no command-line coding agents: the owner, 2026-10-20, "don't use the CLIs" in the pills; notch.PILL_KINDS)
 
@@ -5114,7 +6158,7 @@ class PillsScreen(Screen):
         self.page.add(Hero("Active pills", "The agents and tools beside your pet in the notch, each as Monday last found it.", "gold",
                            ("yellow", "blue", "green", "orange", "purple")))
         self.card = Card("Active pills", "Choose up to 4 to show on the notch's Home, next to the pet. Open IDE windows come first; a "
-                                         "pill shows its state, and a click opens its agent here.")
+                                         "pill shows its state, and a click opens its agent here.", out=True)
         refresh = Button("Look again", "ghost", icon_name="refresh", name="Look for agents and tools again")
         refresh.clicked.connect(lambda: self.bridge.get("/api/ai-tools?refresh=true", self._got_tools))
         self.card.head.addWidget(refresh)
@@ -5168,12 +6212,12 @@ class PillsScreen(Screen):
                 continue
             self.rows.addSpacing(10)
             self.rows.addWidget(label(title, 12.5, 600, TEXT_2))
-            for t in sorted(group, key=lambda t: (t.get("installed") is not True, str(t.get("name")))):
+            for i, t in enumerate(sorted(group, key=lambda t: (t.get("installed") is not True, str(t.get("name"))))):
                 dot, words = pill_state(t)
                 on = t["key"] in keys
-                row = QWidget()
+                row = ListRow(line=i > 0)
                 h = QHBoxLayout(row)
-                h.setContentsMargins(0, 4, 0, 4)
+                h.setContentsMargins(0, 8, 0, 8)
                 h.setSpacing(10)
                 h.addWidget(Dot(PILL_COLOURS.get(t["key"], K.PALS["purple"]), 9, t.get("name") or ""))
                 h.addWidget(label(t.get("name") or t["key"], 13, 600 if on else 400, TEXT if on else TEXT_2), 1)
@@ -5194,8 +6238,7 @@ class PillsScreen(Screen):
         self._save(keys)
 
     def _save(self, keys):
-        from .notch import prefs
-        self.win.keep("pet", prefs({**prefs(self.win.store.get("pet")), "pills": keys}))
+        self.win.keep_pet(pills=keys)
         self._draw()
 
 
@@ -5224,6 +6267,7 @@ class ChatScreen(Screen):
         self.hero = Hero("Chat", "Talk to Monday: it does the work on this computer and says what really happened.", "ember",
                          ("red", "white"), action=acts)
         self.hero.setFixedHeight(150)
+        self.hero.layout().setContentsMargins(26, 17, 26, 18)  # (so its buttons keep clear of its words)
         self.page.add(self.hero)
         self.banner = Notice("", "plain")
         self.back_btn = Button("Back to this chat", "secondary")
@@ -5271,6 +6315,7 @@ class ChatScreen(Screen):
         self.shown: set = set()
         self.said: dict = {}
         self.perm_cards: dict = {}
+        self.perm_guard = K.Guard()  # a card that just came up takes no press for a moment
         self.viewing = None
         self.reading = None  # the line saying what Monday's Chrome reads for the answer on its way (WEB_READING), until it comes
         self.attachments: list[tuple[str, str]] = []
@@ -5287,7 +6332,7 @@ class ChatScreen(Screen):
         v.addWidget(self.reflex)
         self.heard_lbl = label("", 12, 400, TEXT_3)
         self.heard_lbl.hide()
-        v.addWidget(self.heard_lbl)
+        v.addWidget(self.heard_lbl, 0, Qt.AlignmentFlag.AlignLeft)
         self.attach_row = QHBoxLayout()
         self.attach_row.setSpacing(6)
         v.addLayout(self.attach_row)
@@ -5298,7 +6343,7 @@ class ChatScreen(Screen):
         row.addWidget(plus)
         from .qtnotch import Prompt, SendButton
         self.box = Prompt()
-        self.box.setPlaceholderText("Ask Monday or tell it what to do")
+        self.box.setPlaceholderText("Ask Monday or tell it what to do. / shows the skills, /rea reverse-engineers")  # (core/engines.py slash)
         self.box.setAccessibleName("Ask Monday or tell it what to do")
         self.box.send.connect(self.send)
         self.box.escape.connect(lambda: self.box.clear())
@@ -5395,8 +6440,7 @@ class ChatScreen(Screen):
                 return None
             self.shown.add(m["id"])
         if getattr(self, "greeting", None) is not None:
-            self.greeting.deleteLater()
-            self.greeting = None
+            self._ungreet()
         if m.get("kind") == "permission" and m.get("permission"):
             return self._perm(m["permission"])
         if m.get("kind") == "task" and m.get("task"):
@@ -5497,7 +6541,7 @@ class ChatScreen(Screen):
         self.tasks[t["id"]] = t
         card = self.cards.get(t["id"])
         if card is None and new and self.viewing is None:
-            card = self.cards[t["id"]] = self._add(TaskCard(t, self._stop))
+            card = self.cards[t["id"]] = self._add(TaskCard(t, self._stop, self._rate))
             from .chat import plan_lines, step_lines
             card.lines = plan_lines(t["plan"]) if t.get("plan") else step_lines(t.get("steps"))
         if card is not None:
@@ -5535,6 +6579,16 @@ class ChatScreen(Screen):
     def _stop(self, tid):
         self.bridge.post(f"/api/tasks/{tid}/stop", None, lambda _d, err: self._say(f"Couldn't stop it: {err}") if err else None)
 
+    def _rate(self, tid, v):
+        """The owner's 👍 / 👎 on a task's card: the thumb lights only once Core kept it (the lit thumb is the answer; a failure is said)."""
+        def kept(_d, err):
+            if err:
+                return self._say(f"Couldn't note it: {err}")
+            self.tasks.setdefault(tid, {"id": tid})["verdict"] = v
+            if self.cards.get(tid) is not None:  # (the card clicked may have been redrawn meanwhile: the one showing now)
+                self.cards[tid].rated(v)
+        self.bridge.post("/api/feedback", {"task_id": tid, "verdict": v}, kept)
+
     def _greet(self):
         from .chat import SUGGESTIONS
         g = Empty(f"A new chat. Say what you want; {self.win.rail.name.text()} does it on this computer.", "idle")
@@ -5550,6 +6604,23 @@ class ChatScreen(Screen):
         self.greeting = self._add(g)
         self.bridge.get("/api/side", lambda d, e: self._personal(d))
         return g
+
+    def _ungreet(self):
+        """The conversation starts: the new chat's words and suggestions fade and shrink away (at once when nobody sees it, or motion is off)."""
+        g, self.greeting = self.greeting, None
+        if K.reduced_motion() or not g.isVisible():
+            return g.deleteLater()
+        from PySide6.QtWidgets import QGraphicsOpacityEffect
+        g.setEnabled(False)  # (on their way out they take no click)
+        eff, h, go = QGraphicsOpacityEffect(g), g.height(), QVariantAnimation(g)
+        g.setGraphicsEffect(eff)
+        go.setDuration(280)
+        go.setEasingCurve(QEasingCurve.Type.OutCubic)
+        go.setStartValue(1.0)
+        go.setEndValue(0.0)
+        go.valueChanged.connect(lambda v: (eff.setOpacity(float(v)), g.setFixedHeight(round(h * float(v)))))
+        go.finished.connect(g.deleteLater)
+        go.start()
 
     def _personal(self, side):
         """A new chat's suggestions from the owner's own things (chat.personal_suggestions): only when they exist."""
@@ -5645,9 +6716,13 @@ class ChatScreen(Screen):
         self.mic.setAccessibleName(f"Microphone: {'on' if on else 'off'} (Ctrl+M)")
 
     def heard(self, text, final):
-        """The ear's words as they come (the old window's line above the box)."""
-        self.heard_lbl.setText(("Sent: " if final else "Hearing: ") + text if text else "")
-        self.heard_lbl.setVisible(bool(text))
+        """The ear's words as they come (the old window's line above the box): a black bubble while it hears (2026-12-02, Coucou 0.9.1's
+        caption, MIT), its start cut off so the newest words stay in sight; then what was sent, a plain line."""
+        lb = self.heard_lbl
+        lb.setStyleSheet(f"color: {TEXT_3}; background: transparent;" if final else
+                         f"{BUBBLE} border-radius: 16px; padding: 8px 13px; color: #9A9EA8; font-weight: 500;")
+        lb.setText("" if not text else f"Sent: {text}" if final else "Hearing: " + lb.fontMetrics().elidedText(text, Qt.TextElideMode.ElideLeft, 360))
+        lb.setVisible(bool(text))
 
     # approvals
     def _perm(self, p):
@@ -5658,13 +6733,15 @@ class ChatScreen(Screen):
             if card is not None:
                 card.deleteLater()
                 del self.perm_cards[pid]
+                self.perm_guard.show(tuple(self.perm_cards))
                 by = {"always allow": " by your Always allow", "auto mode": " by auto mode"}.get(p.get("decided_by") or "", "")
                 self.note_line(f"{perm_question(p)} {'Granted' if p.get('status') == 'GRANTED' else 'Denied'}{by}.",
                                GREEN_TEXT if p.get("status") == "GRANTED" else TEXT_3)
             return None
         if card is None:
-            card = self.perm_cards[pid] = PermCard(p, self._decide)
+            card = self.perm_cards[pid] = PermCard(p, self._decide, self.perm_guard)
             self.perms.addWidget(card)
+            self.perm_guard.show(tuple(self.perm_cards))  # (one more or one less: the stack moved under the pointer)
         return card
 
     def _decide(self, p, decision, card):
@@ -5835,7 +6912,7 @@ class ChatScreen(Screen):
         if m.isEmpty():
             m.addAction("The voices couldn't be read").setEnabled(False)
         m.addSeparator()
-        m.addAction("Voice settings: voices, speed, your own recording…").triggered.connect(lambda: self.win.show_page("voice"))
+        m.addAction("Voice settings: voices, speed, your own recording…").triggered.connect(lambda: self.win.reveal("settings", "Voice"))
         m.exec(QCursor.pos())
 
     def _chats_menu(self):
@@ -5932,15 +7009,15 @@ class TraceDialog(QDialog):
         screen.bridge.get(f"/api/tasks/{tid}/trace", got)
 
 
-class SideRow(QWidget):
+class SideRow(ListRow):
     """One of Monday's tasks or one of the owner's to-dos (native.task_rows / todo_rows): a to-do's tick or a task's state, its title,
     its group, when, and ⋯ for what can be done to it."""
 
-    def __init__(self, screen: "TasksScreen", r: dict):
-        super().__init__()
+    def __init__(self, screen: "TasksScreen", r: dict, line: bool = True):
+        super().__init__(line)
         self.r = r
         h = QHBoxLayout(self)
-        h.setContentsMargins(2, 4, 2, 4)
+        h.setContentsMargins(2, 7, 2, 7)
         h.setSpacing(10)
         if r["kind"] == "todo":
             self.tick = K.Tick(f"Done: {r['title']}", r["done"])
@@ -5962,7 +7039,7 @@ class SideRow(QWidget):
         when = label(r.get("started") or r.get("added") or "", 12, 400, TEXT_3)
         when.setFixedWidth(76)
         h.addWidget(when)
-        more = K.IconButton("more", f"What to do with “{r['title']}”", 26)
+        more = K.IconButton("more", f"What to do with “{r['title']}”", 26, square=True)
         more.clicked.connect(lambda: screen.menu(r, more))
         h.addWidget(more)
         self.setAccessibleName(f"{'Task' if r['kind'] == 'task' else 'To-do'}: {r['title']}"
@@ -5979,7 +7056,7 @@ class TasksScreen(Screen):
         from .native import ALL_GROUPS
         self.state, self.tasks, self.judged = {}, [], None
         self.page.add(Hero("Tasks", "Monday's own tasks and your to-dos, in groups of your own.", "violet", ("purple", "white")))
-        add = Card("Add a to-do", "Jev reads it first: who would do it, and whether money is involved (then Monday waits for your word).")
+        add = Card("Add a to-do", "Jev reads it first: who would do it, and whether money is involved (then Monday waits for your word).", out=True)
         row = QHBoxLayout()
         row.setSpacing(8)
         self.box = field("What needs doing", "A new to-do")
@@ -6008,13 +7085,19 @@ class TasksScreen(Screen):
         bar.addWidget(label("Archived", 13, 400, TEXT_2))
         bar.addStretch(1)
         self.group_buttons = {}
+        groups = QHBoxLayout()
+        groups.setSpacing(8)
         for text, what in (("New group…", "group_new"), ("Rename group…", "group_rename"), ("Delete group", "group_delete")):
             b = Button(text, "ghost")
             b.clicked.connect(lambda _=False, w=what: self._group(w))
-            bar.addWidget(b)
+            groups.addWidget(b)
             self.group_buttons[what] = b
-        self.page.lay.addLayout(bar)
-        self.task_card, self.todo_card = Card("Monday's tasks"), Card("Your to-dos")
+        self.bar = QHBoxLayout()
+        self.bar.setSpacing(8)
+        self.bar.addLayout(bar, 1)
+        self.bar.addLayout(groups)
+        self.page.lay.addLayout(self.bar)
+        self.task_card, self.todo_card = Card("Monday's tasks", out=True), Card("Your to-dos", out=True)
         self.task_rows, self.todo_rows = QVBoxLayout(), QVBoxLayout()
         for card, rows, empty in ((self.task_card, self.task_rows, "No tasks here. What you ask Monday to do shows up here."),
                                   (self.todo_card, self.todo_rows, "No to-dos here. Add one above.")):
@@ -6028,6 +7111,9 @@ class TasksScreen(Screen):
         self.count = label("", 12.5, 400, TEXT_3)
         self.page.add(self.count)
         self.page.lay.addStretch(1)
+
+    def reflow(self, narrow):
+        self.bar.setDirection(QBoxLayout.Direction.TopToBottom if narrow else QBoxLayout.Direction.LeftToRight)
 
     def load(self):
         super().load()
@@ -6076,8 +7162,8 @@ class TasksScreen(Screen):
                 w = rows.takeAt(0).widget()
                 if w:
                     w.deleteLater()
-            for r in items:
-                rows.addWidget(SideRow(self, r))
+            for i, r in enumerate(items):
+                rows.addWidget(SideRow(self, r, line=i > 0))
             card.empty.setVisible(not items)
             card.n = len(items)
         a = " archived" if archived else ""
@@ -6394,7 +7480,7 @@ class BrowserScreen(Screen):
         top = QHBoxLayout()
         top.setSpacing(6)
         for icon_name, words, action in (("left", "Back", "back"), ("right", "Forward", "forward"), ("refresh", "Reload", "reload")):
-            b = K.IconButton(icon_name, words, 30)
+            b = K.IconButton(icon_name, words, 30, square=True)
             b.clicked.connect(lambda _=False, a=action: self.nav(a))
             top.addWidget(b)
         self.url = field("Type an address or what to search for", "Address")
@@ -6531,6 +7617,7 @@ class ActivityScreen(Screen):
     """Activity (the old window's): what Monday did, from Core's persisted events only (GET /api/activity: tasks, steps checked,
     approvals, the browser, Google, memory), newest first, older ones a page at a time; kept current while it shows."""
     key, icon, name, section = "activity", "activity", "Activity", "Monday"
+    also = "history log"
 
     def build(self):
         self.items, self.kind = [], "all"
@@ -6592,8 +7679,8 @@ class ActivityScreen(Screen):
             if w:
                 w.deleteLater()
         shown = [i for i in self.items if self.kind == "all" or str(i.get("type") or "").startswith(self.kind)]
-        for it in shown:
-            self.rows.addWidget(ActivityRow(it))
+        for i, it in enumerate(shown):
+            self.rows.addWidget(ActivityRow(it, line=i > 0))
         self.empty.setVisible(not shown)
         if not shown and self.items:
             self.empty.say("Nothing of this kind in what is shown. Show older to look further back.", "idle")
@@ -6607,6 +7694,7 @@ class LibraryScreen(Screen):
     """Library (the old window's): what Monday remembers (the vault's dated lines: correct one, or forget it into Forgotten.md),
     the owner's projects (add one, update its Graphify map), and what Monday learned by itself (only what it saw work)."""
     key, icon, name, section = "library", "book", "Library", "Tools"
+    also = "memory skills projects files"
 
     def build(self):
         self.memory, self.projects, self.learned = [], [], []
@@ -6622,12 +7710,12 @@ class LibraryScreen(Screen):
         self.filter.textChanged.connect(lambda _t: self._fill_memory())
         bar.addWidget(self.filter)
         self.page.lay.addLayout(bar)
-        self.mem_card = Card("Remembered", "Kept in your Obsidian vault. A line older than Core's limit may be out of date.")
-        self.mem_rows = Form(stretch=0)
+        self.mem_card = Card("Remembered", "Kept in your Obsidian vault. A line older than Core's limit may be out of date.", out=True)
+        self.mem_rows = Form(stretch=0, lines=True)
         self.mem_card.lay.addWidget(self.mem_rows)
         self.mem_more = label("", 12, 400, TEXT_3)
         self.mem_card.lay.addWidget(self.mem_more)
-        self.proj_card = Card("Projects", "Folders Monday knows by name (“work on shop”), each with its Graphify map.")
+        self.proj_card = Card("Projects", "Folders Monday knows by name (“work on shop”), each with its Graphify map.", out=True)
         add = QHBoxLayout()
         add.setSpacing(8)
         self.proj_name = field("Its name", "The project's name", width=180)
@@ -6641,9 +7729,9 @@ class LibraryScreen(Screen):
         add.addWidget(browse)
         add.addWidget(plus)
         self.proj_card.lay.addLayout(add)
-        self.proj_rows = Form(stretch=1)
+        self.proj_rows = Form(stretch=1, lines=True)
         self.proj_card.lay.addWidget(self.proj_rows)
-        self.learn_card = Card("Learned by itself", "Only what Monday saw work; it forgets a lesson the first time it fails.")
+        self.learn_card = Card("Learned by itself", "Only what Monday saw work; it forgets a lesson the first time it fails.", out=True)
         self.learn_rows = Form(stretch=1)
         self.learn_card.lay.addWidget(self.learn_rows)
         for c in (self.mem_card, self.proj_card, self.learn_card):
@@ -6780,7 +7868,7 @@ class LibraryScreen(Screen):
 
 
 # -- lists whose rows can be chosen -------------------------------------------------------------------------------------------------
-class PickRow(K._Keyed, QAbstractButton):
+class PickRow(_Enter, K._Keyed, QAbstractButton):
     """A row that can be chosen (a workflow, a run, a routine): its words laid out inside, lit while it is the one chosen."""
 
     def __init__(self, name: str):
@@ -6789,6 +7877,9 @@ class PickRow(K._Keyed, QAbstractButton):
         self.setAccessibleName(name)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        may = self.sizePolicy()  # (a button never gives up width by itself: a long title then held its whole page wider than a small window)
+        may.setHorizontalPolicy(QSizePolicy.Policy.Preferred)
+        self.setSizePolicy(may)
         self.lay = QHBoxLayout(self)
         self.lay.setContentsMargins(10, 7, 10, 7)
         self.lay.setSpacing(10)
@@ -6847,13 +7938,14 @@ class TestsScreen(Screen):
     this computer through the executor (every step through router.permit) and checks each step against what it really sees. The
     workflows with their last result, a workflow's steps with ticks, its runs, and a run's checks with what was seen."""
     key, icon, name, section = "tests", "flask", "Tests", "Tools"
+    narrow_at = 784
 
     def build(self):
         self.recs, self.rec, self.shown, self.run_shown = [], None, None, None
         self.page.add(Hero("Tests", "Record a workflow once; Monday replays it here and checks every step against what it sees.", "amber",
                            ("yellow", "orange")))
         rec = Card("Record a workflow", "The window in front is watched while you work; passwords and secret-looking values are never "
-                                        "recorded.")
+                                        "recorded.", out=True)
         row = QHBoxLayout()
         row.setSpacing(8)
         self.name_box = field("The workflow's name", "Workflow name", width=260)
@@ -6876,7 +7968,7 @@ class TestsScreen(Screen):
         cols = QHBoxLayout()
         cols.setSpacing(16)
         self.list_card = Card("Your workflows")
-        self.list_card.setFixedWidth(340)
+        self.stack = (cols, self.list_card, 340)
         self.list_rows = QVBoxLayout()
         self.list_rows.setSpacing(2)
         self.list_card.lay.addLayout(self.list_rows)
@@ -7142,6 +8234,7 @@ class RoutinesScreen(Screen):
     """Routines (OpenMausBot's, the old window's tab): a bot's prompt on a schedule, every day at a time on chosen weekdays or once; this
     week's calendar and the runs' receipts. Every change goes through Core with Monday's window token."""
     key, icon, name, section = "routines", "clock", "Routines", "Tools"
+    narrow_at = 1015
 
     def build(self):
         from .native import ROUTINE_DAYS
@@ -7150,7 +8243,7 @@ class RoutinesScreen(Screen):
         cols = QHBoxLayout()
         cols.setSpacing(16)
         self.list_card = Card("Your routines")
-        self.list_card.setFixedWidth(360)
+        self.stack = (cols, self.list_card, 360)
         new = Button("New", "ghost", icon_name="plus", name="A new routine")
         new.clicked.connect(self.new)
         self.list_card.head.addWidget(new)
@@ -7218,7 +8311,7 @@ class RoutinesScreen(Screen):
         ed.lay.addWidget(self.note)
         cols.addWidget(ed, 1)
         self.page.lay.addLayout(cols)
-        week = Card("This week", "Each run as it went, the times still to come outlined; now is the red line.")
+        week = Card("This week", "Each run as it went, the times still to come outlined; now is the red line.", out=True)
         self.week = WeekView()
         week.lay.addWidget(self.week)
         self.receipts = QVBoxLayout()
@@ -7398,7 +8491,7 @@ class CameraScreen(Screen):
         self.pic = Picture("The camera, live, with what Monday sees boxed",
                            "The camera is off. Turn it on to see what Monday sees; it goes off when you leave this page.")
         self.page.add(self.pic)
-        self.known_card = Card("What Monday knows by sight", "Say “remember this is my mug” with it in view to teach it.")
+        self.known_card = Card("What Monday knows by sight", "Say “remember this is my mug” with it in view to teach it.", out=True)
         self.known_rows = Form(stretch=0)
         self.known_card.lay.addWidget(self.known_rows)
         self.page.add(self.known_card)
@@ -7517,6 +8610,7 @@ class BotsScreen(Screen):
     computer access, its face), asking it, the starting three, rooms (several bots in one conversation: who answers, instructions, say),
     and OpenMaus team files. Every change goes through Core with Monday's window token; Ctrl+N a new bot, Ctrl+1–9 the Nth."""
     key, icon, name, section = "bots", "bot", "Bots", "Tools"
+    narrow_at = 966
 
     def build(self):
         self.data, self.models, self.pick, self.room, self.show_hidden, self.room_seen = {}, [], None, None, False, set()
@@ -7525,7 +8619,7 @@ class BotsScreen(Screen):
         cols = QHBoxLayout()
         cols.setSpacing(16)
         ros = Card("Your bots")
-        ros.setFixedWidth(320)
+        self.stack = (cols, ros, 320)
         self.find = field("Search bots", "Search bots: name, role or instructions")
         self.find.textChanged.connect(lambda _t: self.show())
         ros.lay.addWidget(self.find)
@@ -8390,7 +9484,7 @@ class Tile(QFrame):
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setStyleSheet(f"#tile {{ background: {K.CARD}; border: 1px solid {EDGE}; border-radius: 12px; }}"
-                           f"#tile:hover, #tile:focus {{ background: {K.CARD_UP}; border-color: {K.FIELD_EDGE}; }}")
+                           f"#tile:hover, #tile:focus {{ background: {K.FIELD}; border-color: {K.FIELD_EDGE}; }}")
         self.lay = QHBoxLayout(self)
         self.lay.setContentsMargins(14, 12, 12, 12)
         self.lay.setSpacing(12)
@@ -8442,33 +9536,29 @@ class McpScreen(Screen):
     search, a + that adds one from Core's own copy. + Add: Add custom connector (a name and an address, Claude's dialog), a command on this
     PC, a pasted or saved config, or the builder for the owner's own servers (core/mcpbuild.py). Words from a registry or a server are
     plain text, never rich text."""
-    key, icon, name, section = "mcp", "puzzle", "Connectors", "Notch"
+    key, icon, name, section = "mcp", "plug", "Connectors", "Notch"
+    group, also = "Agents", "MCP servers services tools"
 
     def build(self):
         self.servers, self.roles, self.cats, self.open_id, self.detail_data = [], MCP_ROLES, {}, None, None
         self.mode, self.disc, self.x_mode, self.x_seq, self.shown_max = "yours", None, ("home", None), 0, DISCOVER_PAGE
         self.logos, self.logo_wait, self.last_dialog = {}, {}, None
-        head = QWidget()
-        hv = QVBoxLayout(head)
-        hv.setContentsMargins(0, 2, 0, 6)
-        hv.setSpacing(6)
-        hv.addWidget(label("Connectors", 24, 700))
-        hv.addWidget(label("Connect Monday to your apps and data through MCP servers: anyone's, or your own. You choose who may use each one "
-                           "and what it may do.", 13, 400, TEXT_2, wrap=True))
-        bar = QHBoxLayout()
-        bar.setSpacing(10)
+        head = QWidget()  # (over the banner's corner its pals stand in, at their left)
+        bar = QHBoxLayout(head)
+        bar.setContentsMargins(0, 0, 0, 0)
+        bar.setSpacing(8)
         self.view = Segmented([("yours", "Yours"), ("discover", "Discover")], "yours", "Your connectors, or the directory")
         self.view.changed.connect(self._view)
         bar.addWidget(self.view)
-        bar.addStretch(1)
-        self.search = field("Search your connectors", "Search connectors", width=280)
+        self.search = field("Search your connectors", "Search connectors", width=180)
+        self.search.addAction(K.icon("search", K.TEXT_HINT, 14), QLineEdit.ActionPosition.LeadingPosition).setText("Search")  # (its name)
         self.search.textChanged.connect(self._searching)
         bar.addWidget(self.search)
-        self.add_btn = Button("Add", "light", icon_name="plus", name="Add a connector")
+        self.add_btn = Button("Add", "primary", icon_name="plus", name="Add a connector")
         self.add_btn.clicked.connect(self._add_menu)
         bar.addWidget(self.add_btn)
-        hv.addLayout(bar)
-        self.page.add(head)
+        self.hero = Hero("Connectors", "Connect Monday to your apps and data through MCP servers: anyone's, or your own.", "magenta", ("pink", "cyan", "white"), action=head)
+        self.page.add(self.hero)
         self.search_wait = QTimer(self)
         self.search_wait.setSingleShot(True)
         self.search_wait.setInterval(450)
@@ -8479,7 +9569,13 @@ class McpScreen(Screen):
         yl.setContentsMargins(0, 0, 0, 0)
         yl.setSpacing(10)
         self.summary = label("N/A", 12.5, 400, TEXT_2)
-        yl.addWidget(self.summary)
+        line = QHBoxLayout()
+        line.setContentsMargins(2, 0, 2, 0)
+        line.addWidget(self.summary)
+        rule = label("You choose who may use each one and what it may do.", 12, 400, K.TEXT_HINT, wrap=True)
+        rule.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        line.addWidget(rule, 1)
+        yl.addLayout(line)
         self.rows = QWidget()
         self.rows_lay = QVBoxLayout(self.rows)
         self.rows_lay.setContentsMargins(0, 0, 0, 0)
@@ -8488,7 +9584,7 @@ class McpScreen(Screen):
         yl.addWidget(self.list_note)
         self.builder = bc = Card("Build your own", "Your own MCP servers, as projects in a folder of yours: each one a real MCP server any MCP "
                                                    "client can run (python server.py). Start from a template, change its tools, test it here, "
-                                                   "then add it to Monday.")
+                                                   "then add it to Monday.", out=True)
         self.b_where = label("N/A", 12, 400, TEXT_3, wrap=True, select=True)
         bc.lay.addWidget(self.b_where)
         nb = QHBoxLayout()
@@ -8669,12 +9765,20 @@ class McpScreen(Screen):
                              + (f" · {need} need you" if need else ""))
         self._show_list()
 
+    def reflow(self, narrow):
+        self.b_tpl.setMaximumWidth(150 if narrow else K.DROPDOWN_W[1])
+        self.search.setFixedWidth(140 if narrow else 180)
+        if self.servers:  # (before Core answered, "No connectors yet" would be a guess)
+            self._show_list()
+        if self.disc:
+            self._show_discover()
+
     def _show_list(self):
         clear_layout(self.rows_lay)
         q = self.search.text().strip().lower() if self.mode == "yours" else ""
         shown = [v for v in self.servers if not q or q in json_words(v).lower()]
         if shown:
-            self.rows_lay.addWidget(tiles([self._server_card(v) for v in shown], 2))
+            self.rows_lay.addWidget(tiles([self._server_card(v) for v in shown], 1 if self.narrow else 2))
         else:
             self.rows_lay.addWidget(label("No connector matches." if q else "No connectors yet: find one in Discover, or + Add your own.",
                                           12.5, 400, TEXT_3))
@@ -9002,7 +10106,7 @@ class McpScreen(Screen):
                 row.addWidget(all_)
                 self.x_lay.addLayout(row)
                 self.x_lay.addWidget(label(s.get("note") or "", 12, 400, TEXT_3, wrap=True))
-                self.x_lay.addWidget(tiles([self._entry_card(e) for e in s.get("entries") or []], 3))
+                self.x_lay.addWidget(tiles([self._entry_card(e) for e in s.get("entries") or []], 2 if self.narrow else 3))
             if not d.get("sections") and not d.get("reading"):
                 self.x_lay.addWidget(label("Nothing to show yet.", 12.5, 400, TEXT_3))
             return
@@ -9012,7 +10116,7 @@ class McpScreen(Screen):
         if d.get("note"):
             self.x_lay.addWidget(label(d["note"], 12, 400, TEXT_3, wrap=True))
         if entries:
-            self.x_lay.addWidget(tiles([self._entry_card(e) for e in entries[:self.shown_max]], 3))
+            self.x_lay.addWidget(tiles([self._entry_card(e) for e in entries[:self.shown_max]], 2 if self.narrow else 3))
         else:
             self.x_lay.addWidget(label("No connector matches. Or add one by its address: + Add, Add custom connector.", 12.5, 400, TEXT_3))
         self.x_more.setVisible(len(entries) > self.shown_max)
@@ -9052,7 +10156,7 @@ class McpScreen(Screen):
             t.lay.addWidget(K.Chip("Added", "lit", small=True), 0, Qt.AlignmentFlag.AlignTop)
             t.clicked.connect(lambda sid=e["added"]: self._open(sid))
         else:
-            plus = K.IconButton("plus", f"Add {e.get('title')}", 30)
+            plus = K.IconButton("plus", f"Add {e.get('title')}", 30, square=True)
             plus.clicked.connect(lambda _=False, entry=e: self._plus(entry))
             t.lay.addWidget(plus, 0, Qt.AlignmentFlag.AlignTop)
             t.clicked.connect(lambda entry=e: self._entry_dialog(entry))
@@ -9707,7 +10811,6 @@ class WhiteboardScreen(Screen):
         self._save.timeout.connect(self._write)
         self.page.add(Hero("Whiteboard", "Draw on it, or ask Monday to draw: boxes, arrows and notes. Each board is kept in your notes, under Whiteboards.",
                            "#7AA2F7"))
-        self.page.lay.addSpacing(18)
         c = Card("Board")
         top = QHBoxLayout()
         top.setSpacing(10)
@@ -9732,16 +10835,20 @@ class WhiteboardScreen(Screen):
         self.colors.activated.connect(lambda _i: self.set_color(self.colors.currentData()))
         self.del_btn = Button("Delete", "secondary", icon_name="trash", name="Delete what is selected on the whiteboard")
         self.del_btn.clicked.connect(self.delete_selected)
-        self.state = label("", 12, 400, TEXT_3)
+        self.state = label("", 12, 400, TEXT_3, wrap=True)
+        self.state.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         for w in (self.tools, self.colors, self.del_btn):
             tools.addWidget(w)
-        tools.addStretch(1)
-        tools.addWidget(self.state)
+        tools.addWidget(self.state, 1)
         c.lay.addLayout(tools)
         self.view = BoardView(self)
         c.lay.addWidget(self.view)
         self.page.add(c)
         self.new_board()
+
+    def reflow(self, narrow):
+        self.picker.setFixedWidth(200 if narrow else 260)
+        self.colors.setFixedWidth(96 if narrow else 120)
 
     def load(self):
         super().load()
@@ -9929,6 +11036,7 @@ def shots(folder, base=None, size=QSize(1534, 794)):
 def _check():
     app = make_app(["monday"])
     ok = True
+    guard_s, K.GUARD_S = K.GUARD_S, 0.0  # (the checks press at once; the guard's own puts it back)
 
     def check(name, cond, detail=""):
         nonlocal ok
@@ -9964,14 +11072,62 @@ def _check():
     bridge.settle()
     check("start: the owner's pet and “Starting…” over the pages until Core answers (2026-10-21)",
           not win.start_screen.isHidden() and not win.start_screen.leaving and win.start_screen.words.text() == "Starting…")
+    blue = win.start_screen.blue
+    lit = [blue.state() == QVariantAnimation.State.Running or blue.currentValue() > 0]  # (on its way, or there at once with motion off)
     win._online("ONLINE")
     check("start: Core answers: the dots stop, the start screen leaves", win.start_screen.leaving and win.start_screen.words.text() == "Ready.")
+    lit.append(blue.state() == QVariantAnimation.State.Running or blue.currentValue() > 0)
+    check("start: the light behind the pet turns blue only once Core answered", lit == [False, True], str(lit))
     home = win.screens["home"]
     check("home: today's numbers from /api/stats", home.n_asked.num.text() == "3" and home.n_done.num.text() == "1"
           and home.n_streak.num.text() == "4", f"{home.n_asked.num.text()} / {home.n_done.num.text()} / {home.n_streak.num.text()}")
     check("home: the history row from /api/activity", home.rows.count() == 1 and not home.empty.isVisible())
+    row, clip = home.findChild(ActivityRow), []
+    row._clip = clip.append
+    row.copy.click()
+    check("home: a history row's Copy takes its words, its icon a check for a moment", len(clip) == 1 and bool(clip[0])
+          and row.copy.icon_name == "check" and bool(row.copy.accessibleName()), str(clip))
+    row.copy.setFocus(Qt.FocusReason.TabFocusReason)
+    home._fill([dict(row.item)])
+    again, after = next(r for r in home.findChildren(ActivityRow) if r is not row), home.search.nextInFocusChain()
+    while not after.focusPolicy() & Qt.FocusPolicy.TabFocus:  # (the field's own little icon)
+        after = after.nextInFocusChain()
+    check("home: the history redrawn while the keyboard is on a row's Copy: it stays on that row, the first stop after the search",
+          win.focusWidget() is again.copy and after is again.copy, f"{win.focusWidget()} {after}")
+    long = ActivityRow({"ts": 1, "what": "<b>Task</b>", "detail": "<img src=x> " + "y " * 300}, clock=True)
+    check("home: a row's words are never markup, in its tooltip neither (the whole of them is in it)", all(
+        w.textFormat() == Qt.TextFormat.PlainText for w in long.findChildren(K.QLabel)) and any(
+        w.toolTip().startswith("&lt;img") for w in long.findChildren(K.QLabel)), "")
+    wide, ways, mic_at = home.size(), [], []
+    for w in (700, 1200):
+        home.resize(w, 600)
+        home._narrow()
+        ways.append((home.cols.direction() == QBoxLayout.Direction.TopToBottom, home.side.maximumWidth() == 270))
+        mic_at.append((home.page.lay.indexOf(home.talk_card), home.side.layout().indexOf(home.talk_card), home.talk_card.isVisibleTo(home)))
+    home.resize(wide)
+    home._narrow()
+    check("home: the history beside the numbers, over them in a small window", ways == [(True, False), (False, True)], str(ways))
+    check("home: the microphone's card beside the history, in a small window right under the banner", mic_at == [(1, -1, True), (-1, 1, True)], str(mic_at))
+    t0 = time.mktime((2026, 3, 1, 0, 30, 0, 0, 0, -1))  # (half past midnight, the first of a month)
+    check("home: the history's headings: today, yesterday, then the date", [day_words(t0 - s, t0) for s in (60, 3600, 86400 + 3600)] ==
+          ["Today", "Yesterday", "Fri 27 Feb"], str([day_words(t0 - s, t0) for s in (60, 3600, 86400 + 3600)]))
     check("home: the reader shown is Core's (local = Whisper)", home.reader.currentData() == "local"
           and home.reader_name.text().startswith("Whisper"))
+    went, was = [], win.store.get("pet")
+    win.rail.pet._go = lambda: went.append(K.PAL_MOTION)
+    for idle in ("still", "bob"):
+        win.keep("pet", {**(was or {}), "idle": idle})
+    win.keep("pet", was)
+    del win.rail.pet._go
+    check("pets: the owner's Still, and moving again, reach the rail's logo and the banners at once", went[:2] == [False, True], str(went))
+    win.show_page("voice")  # (what the chat's and the notch's voice menus ask for: the old window's page, its card on Settings since)
+    check("the voice menus' “Voice settings…” opens Settings", win.current == "settings", str(win.current))
+    win.show_page("home")
+    fresh = McpScreen(win)
+    fresh.ensure()
+    check("Connectors: nothing is said of the list before Core named it", not any("No connectors yet" in w.text() for w in fresh.rows.findChildren(K.QLabel)))
+    fresh.deleteLater()
+    bridge.settle()
     home._got_settings(None, "Monday Core is unreachable.")
     failed_shown = home.reader_note.isVisibleTo(home) and "couldn't be read" in home.reader_note.text_label.text()
     home._got_settings({"default_stt": "local"}, None)
@@ -10122,6 +11278,26 @@ def _check():
     check("chat: an empty box with a task running offers Stop", getattr(ch.send_btn, "stopping", False))
     ch.on_event({"type": "TASK_COMPLETED", "data": {"task": {**t, "status": "COMPLETED", "result": "Chrome is open."}}})
     check("chat: its end shows (Done, the result)", "Done" in ch.cards["t1"].state.text() and not ch._running())
+    # the owner's 👍 / 👎 (2026-12-01): only on a finished card, lit only after Core kept it, a refusal said
+    t1c = ch.cards["t1"]
+    check("chat: a finished task offers 👍 / 👎 (Stop gone)", t1c.stop.isHidden() and not any(b.isHidden() for b in t1c.thumbs.values()))
+    core.answers["/api/feedback"] = {"ok": True, "id": 1}
+    t1c.thumbs["bad"].click()
+    ch.cards.pop("t1").deleteLater()  # (the chat redrawn while the answer is on its way, as _clear does: never a deleted card touched)
+    bridge.settle()
+    check("chat: 👎 posts the verdict, kept once Core answers", any(c[1] == "/api/feedback" and c[2] == {"task_id": "t1", "verdict": "bad"}
+                                                                  for c in core.calls) and ch.tasks["t1"].get("verdict") == "bad")
+    t1d = TaskCard({**t, "status": "COMPLETED", "verdict": "bad"}, ch._stop, ch._rate)
+    t1d.fill({**t, "status": "COMPLETED", "verdict": "bad"})
+    check("chat: a card drawn with Core's verdict shows its thumb lit", t1d.verdict == "bad" and t1d.thumbs["bad"].kind == "secondary"
+          and t1d.thumbs["good"].kind == "ghost")
+    ch.cards["t1"] = t1d
+    core.answers["/api/feedback"] = (None, "No such task.")
+    t1d.thumbs["good"].click()
+    bridge.settle()
+    check("chat: a 👍 Core didn't keep stays dark and says why", t1d.verdict == "bad" and "No such task" in ch.note.text(), ch.note.text())
+    core.answers.pop("/api/feedback")
+    ch.cards.pop("t1")
     ch.on_event({"type": "PERMISSION_REQUIRED", "data": {"permission": {"id": 4, "status": "PENDING", "title": "Hermes wants to run a command",
                                                                          "risk": "medium", "always": True}}})
     check("chat: an approval waits above the box with Approve / Always allow / Deny", 4 in ch.perm_cards
@@ -10216,6 +11392,11 @@ def _check():
         while time.monotonic() < end:
             QApplication.processEvents()
             time.sleep(0.01)
+
+    def until(cond, most=10):  # (what a busy computer draws late is waited for, not missed)
+        end = time.monotonic() + most
+        while not cond() and time.monotonic() < end:
+            run_for(0.02)
     keep_sp, keep_notch, keep_partial = win.speaker, win.notch, win.last_partial
     win.speaker, win.notch, win.last_partial = Voice(), Pad(), 0.0
     look = {"task": "T-LOOK", "say": "A diagram and a table.", "at": [0.2, 0.6], "avoid": [], "front": 7, "hold": 9.0,
@@ -10423,6 +11604,11 @@ def _check():
           any("Reading the recording · 02:30 of 10:00 · 25%" in t and "50.0 MB" in t for t in texts(mo.up_rows)) and mo.up_rows.findChildren(Meter)[0].part == 0.25
           and any(t.startswith("a recording · not finished") and "1 part not transcribed" in t for t in texts(mo.past)), str(texts(mo.up_rows)))
     mo.on_event({"type": "MEETING_PROGRESS", "data": {**job3, "part": 0.5, "read_to": 300.0}})
+    jobs, mo.jobs = mo.jobs, {}
+    mo._show_jobs()
+    none, mo.jobs = mo.up_card.body.isHidden(), jobs
+    mo._show_jobs()
+    check("MOM: nothing being read: no empty card under Upload meeting; a recording being read brings it", none and not mo.up_card.body.isHidden())
     check("MOM: its progress comes as Core says it", any("05:00 of 10:00 · 50%" in t for t in texts(mo.up_rows)) and mo.up_rows.findChildren(Meter)[0].part == 0.5, str(texts(mo.up_rows)))
     calls0 = len(core.calls)
     next(b for b in mo.up_rows.findChildren(Button) if b.text() == "Cancel").click()
@@ -10568,13 +11754,15 @@ def _check():
     mo.doc_pick.setCurrentIndex(0)
     mo.doc_pick.activated.emit(0)
     bridge.settle()
-    calls0 = len(core.calls)
+    calls0, pace = len(core.calls), mo._follow.interval()
+    mo._follow.setInterval(60000)  # (a loaded PC takes over 4 s to settle: only the emit below may let it draw)
     for _ in range(3):  # three more lines read, a few seconds apart
         mo.on_event({"type": "MEETING_CHANGED", "data": {"id": "MOM-2", "reading": True}})
     bridge.settle()
     drawn = [c for c in core.calls[calls0:] if c[:2] == ("GET", "/api/meetings/MOM-2")]
-    waiting = mo._follow.isActive()
+    waiting = mo._follow.isActive() and pace == mo.FOLLOW_MS
     mo._follow.stop()
+    mo._follow.setInterval(pace)
     mo._follow.timeout.emit()
     bridge.settle()
     check("MOM: a recording being read: the open page draws its new lines at its own pace, not at each one", not drawn and waiting
@@ -10612,8 +11800,99 @@ def _check():
     bridge.settle()
     check("MOM: Pending actions: every open one, across the meetings", any(t == "Do the frontend" for t in texts(mo.found)) and any("Rahul · by Friday · Budget" in t for t in texts(mo.found)), str(texts(mo.found)))
     tab("over")
-    mo.read_card.hide()
-    mo.open_id = None
+    # the list beside the meeting (2026-12-03): only where things sit; a window too narrow for the meeting's tabs keeps them under each other
+    was_, sits, st_was = mo.size(), [], mo.st
+    mo.read_btns["MOM-1"].click()
+    bridge.settle()
+    for w in (1292, 1038, 655):
+        mo.resize(w, 700)
+        mo._narrow()
+        K.QApplication.instance().processEvents()
+        mo.page.layout().activate()
+        mo.cols.activate()
+        K.QApplication.instance().processEvents()
+        L_, R_ = mo.list_card.geometry(), mo.read_card.geometry()
+        mo._show({"on": True, "seconds": 5, "lines": 0, "sources": {}})
+        rec = not mo.pause_btn.isHidden() and mo.state_words.text() == "Recording" and mo.now_card.geometry().top() < R_.top()
+        mo._show({})
+        sits.append((mo.narrow, L_.right() < R_.left() and L_.top() <= R_.top() <= L_.bottom() + 600, R_.top() > L_.bottom(), mo.src_row.isHidden(), rec, mo.narrow or mo.widget().minimumSizeHint().width() <= max(mo.narrow_at, mo.LIST_W + 18 + mo.tabs.width() + 36 + 46),
+                     {x.isHidden() for x in mo.now_card.findChildren(K._Hairline)}))
+    lit_mom = [k for k, b in mo.read_btns.items() if b.isChecked()]
+    mo.w_close.click()
+    closed_ = (mo.read_card.isHidden(), mo.open_id, [k for k, b in mo.read_btns.items() if b.isChecked()], mo.src_row.isHidden(), mo.reader_row.isHidden())
+    mo.resize(was_)
+    mo._narrow()
+    mo._show(st_was)
+    check("MOM: the list beside the open meeting, its row lit, the state and Pause of one being recorded over it; under each other in a narrow window; nothing asks "
+          "for more room than the tabs; Close brings the choices back", sits == [(False, True, False, True, True, True, {True})] * 2 + [(True, False, True, False, True, True, {False})]
+          and lit_mom == ["MOM-1"] and closed_ == (True, None, [], False, False), f"{sits} {lit_mom} {closed_}")
+    # (the review of 2026-12-03) answers that come late, what is typed or said, the keyboard, a small window
+    late, get_ = {}, bridge.get
+    bridge.get = lambda path, done=None, *a_, **k_: late.__setitem__(path, done)
+    one_, two_ = ({"id": i, "title": t, "status": "complete", "mom": f"# {t}"} for i, t in (("MOM-8", "Eight"), ("MOM-9", "Nine")))
+    mo._open("MOM-8")
+    late["/api/meetings/MOM-8"](one_, None)  # (its head is there, its lines not yet)
+    mo._open("MOM-9")
+    late["/api/meetings/MOM-9"](two_, None)
+    late["/api/meetings/MOM-9/segments?gaps=1"]({"segments": []}, None)
+    late["/api/meetings/MOM-8/segments?gaps=1"]({"segments": [{"id": 1, "seq": 0, "t0": 0.0, "t1": 1.0, "text": "Eight's", "status": "final"}]}, None)
+    came = [mo.open_id, mo.w_title.text(), mo.segs]
+    mo._open("MOM-9", quiet=True)
+    mo._close()
+    late["/api/meetings/MOM-9"](two_, None)
+    came += [mo.open_id, mo.read_card.isHidden()]
+    check("MOM: the meeting asked for last is the one shown, with its own lines; a late answer neither mixes two nor opens a closed one again",
+          came == ["MOM-9", "Nine", [], None, True], str(came))
+    bridge.get = get_
+    mo.read_btns["MOM-2"].click()
+    bridge.settle()
+    mo._edit_doc()
+    mo.doc_edit.setPlainText("Typed, not saved yet")
+    calls0 = len(core.calls)
+    mo.w_close.click()
+    kept_ = [("PATCH", "/api/meetings/MOM-2", {"mom": "Typed, not saved yet"}) in core.calls[calls0:], mo.editing]
+    bridge.settle()
+    kept_[0] = ("PATCH", "/api/meetings/MOM-2", {"mom": "Typed, not saved yet"}) in core.calls[calls0:]
+    mo.read_btns["MOM-2"].click()
+    bridge.settle()
+    mo._say("Copied.", "green")
+    mo._draw()
+    kept_.append(mo.w_state.text_label.text())
+    mo.said_at = float("-inf")
+    mo._draw()
+    kept_.append(mo.w_state.text_label.text() == "Copied.")
+    check("MOM: a document being edited is kept when its meeting leaves the page; what was just said isn't wiped by the next drawing, and goes later",
+          kept_ == [True, False, "Copied.", False], str(kept_))
+    row_, loads = mo.read_btns["MOM-1"], []
+    row_.setFocus(Qt.FocusReason.TabFocusReason)
+    mo._load_past()
+    bridge.settle()
+    held_ = [mo.read_btns["MOM-1"] is row_, mo.window().focusWidget() is row_]
+    meets, notes_ = core.answers["/api/meetings"], core.answers["/api/notes?tag=minutes"]
+    core.answers["/api/meetings"] = {**meets, "meetings": [{**m_, "title": "A title as long as a sentence, " * 8} for m_ in meets["meetings"]]}
+    mo._load_past()
+    bridge.settle()
+    held_ += [mo.read_btns["MOM-1"] is row_, mo.window().focusWidget() is mo.read_btns["MOM-1"]]
+    mo.resize(655, 700)  # (the page's room in the smallest window)
+    mo._narrow()
+    app.processEvents()
+    held_.append(mo.list_card.minimumSizeHint().width() <= 602 and mo.tabs.minimumWidth() < mo.tabs.maximumWidth())
+    core.answers["/api/meetings"], core.answers["/api/notes?tag=minutes"] = {"meetings": []}, {"notes": []}
+    mo._load_past()
+    bridge.settle()
+    held_.append([x.wordWrap() for x in mo.past.findChildren(K.QLabel) if x.text().startswith("No MOM yet")])
+    core.answers["/api/meetings"], core.answers["/api/notes?tag=minutes"] = meets, notes_
+    mo._load_past()
+    mo.player.load = loads.append
+    mo._read("m1")
+    bridge.settle()
+    del mo.player.load
+    held_.append(loads)
+    check("MOM: its list is drawn again only when it changed, the keyboard stays on its row, a long title holds no small window open, an empty one folds its "
+          "words; an older note stops the recording that was open", held_ == [True, True, False, True, True, [True], [None]], str(held_))
+    mo.resize(was_)
+    mo._narrow()
+    mo._close()
     calls0 = len(core.calls)
     mo.btn.click()
     pressed = mo.btn.text(), mo.btn.isEnabled()
@@ -11000,6 +12279,24 @@ def _check():
     bridge.settle()
     check("settings: “Also answers to” posts the owner's other names for Monday (2026-11-20)",
           ("POST", "/api/voice/settings", {"names": "Jarvis,  Friday"}) in core.calls)
+    saved_answer, words_said = core.answers.get("/api/voice/settings"), []
+    for ans in ({"settings": {"words": ["Buddi", "Taiga"]}}, {"settings": {}}, (None, "no")):  # (a Core from before the setting keeps nothing: it says so)
+        core.answers = {"/api/voice/settings": ans, **{k: v for k, v in core.answers.items() if k != "/api/voice/settings"}}
+        se.words_box.setText("Buddi;  Taiga, taiga")
+        se._save_words()
+        bridge.settle()
+        words_said.append((se.words_box.text(), se.words_note.text_label.text()))
+    core.answers.pop("/api/voice/settings")
+    if saved_answer is not None:
+        core.answers["/api/voice/settings"] = saved_answer
+    check("settings: “Words Monday should know” posts the owner's words and shows what Core kept; not kept, it says so",
+          ("POST", "/api/voice/settings", {"words": "Buddi;  Taiga, taiga"}) in core.calls and words_said[0] == ("Buddi, Taiga", "The ear expects Buddi, Taiga.")
+          and all(t == "Buddi;  Taiga, taiga" and n.startswith("Not changed: ") for t, n in words_said[1:]), str(words_said))
+    se.one.click()
+    one_kept = win.store.get("one_settings"), "next start" in se.note.text_label.text(), win.rail.gear is None
+    se.one.click()
+    check("settings: “One Settings button” is kept for the next start, the side bar as it is until then", one_kept == (True, True, True) and win.store.get("one_settings") is False,
+          str(one_kept))
     check("settings: Who reads your words offers Wispr Flow, Google and Whisper here; Groq's Whisper and WhisperLiveKit are gone (the owner, 2026-11-26)",
           [se.reader.itemData(i) for i in range(se.reader.count())] == ["flow", "google", "local"], [se.reader.itemData(i) for i in range(se.reader.count())])
     # Wispr Flow as the reader (2026-11-21, core/flow.py, docs/adr/0040): the box hands on what Flow wrote; with no keyboard, nothing is pressed
@@ -11032,10 +12329,15 @@ def _check():
     ge = win.screens["general"]
     ge._pref("autoclose", 30)
     check("general: a notch choice kept in the window's store, checked by notch.prefs", win.store["pet"]["autoclose"] == 30)
-    ge.p = {**ge.p, "desk": False}
+    win.store["pet"]["rest"] = "time"  # (what the notch's own menu kept while this page was open)
+    ge._pref("autoclose", 15)
+    ge._draft("temper", win.store["pet"]["temper"])
+    check("general: a change here keeps what the notch set meanwhile (the choices are read when one is written, not when the page loaded)",
+          win.store["pet"]["rest"] == "time" and win.store["pet"]["autoclose"] == 15, str(win.store["pet"]["rest"]))
+    win.store["pet"]["desk"] = False
     ge._pref("visible", False)
     check("general: the notch can't go while the pet isn't on the desktop (one of them stays)", win.store["pet"]["visible"] is True)
-    ge.p = {**ge.p, "desk": True, "visible": False}
+    win.store["pet"].update(desk=True, visible=False)
     ge._pref("desk", False)
     check("general: the pet put away with the notch off brings the notch back", win.store["pet"]["desk"] is False
           and win.store["pet"]["visible"] is True and ge.visible.isChecked())
@@ -11098,7 +12400,7 @@ def _check():
           and lc.looks["classic"].text() == "In use" and not lc.looks["classic"].isEnabled() and lc.looks["island"].isEnabled())
     check("settings: the same card first on the main Settings page (the owner: \"how can i change the ui?\")",
           isinstance(getattr(win.screens["settings"], "looks_card", None), LooksCard)
-          and win.screens["settings"].page.lay.indexOf(win.screens["settings"].looks_card) == 1)
+          and win.screens["settings"].page.lay.indexOf(win.screens["settings"].looks_card) == 2)  # (1: its heading, over the card)
     asked = []
     keep_notch = win.notch
     win.notch = type("N", (), {"set_mode": lambda self, m: (asked.append(("use", m)), win.store.__setitem__(I.UI_KEY, {"mode": m})),
@@ -11144,6 +12446,13 @@ def _check():
     check("an agent's ask shows in the window too, above any page (the owner, 2026-10-20)", not bar.isHidden() and "run a command" in
           bar.title.text() and {"Allow", "Deny"} <= set(seen), ", ".join(seen))
     core.answers["/api/agents/ask/"] = {"ok": True}
+    long_ = "git status\nrm -rf ../shop <b>x</b>"
+    one_line = bar.whole.isHidden()
+    win.on_event({"type": "AGENT_ASK", "data": {"ask": {"id": "w0", "agent": "Claude Code", "what": "run a command", "detail": "git status", "full": long_}}})
+    shown_ = not bar.whole.isHidden() and bar.whole.toPlainText() == long_ and bar.whole.isReadOnly()
+    win.on_event({"type": "AGENT_ASK_DONE", "data": {"id": "w0"}})
+    check("a command of more lines than one is shown whole before Allow, as plain text; the next request doesn't keep it",
+          one_line and shown_ and bar.whole.isHidden())
     next(b for b in bar.findChildren(Button) if b.text() == "Allow" and not b.isHidden()).click()
     bridge.settle()
     win.on_event({"type": "AGENT_ASK_DONE", "data": {"id": "w1", "decision": "allow"}})
@@ -11166,11 +12475,389 @@ def _check():
     check("“Other” in the window too: the owner's own words are the answer (2026-10-20)", own is not None and ("POST", "/api/agents/ask/w3",
           {"decision": "allow", "answers": {"Reload now?": "after the build"}}) in core.calls)
     win.on_event({"type": "AGENT_ASK_DONE", "data": {"id": "w3"}})
+    # a press on its way to something else never answers what just came up there (2026-12-03, the reference app's 600 ms)
+    def asked_(aid, **more):
+        win.on_event({"type": "AGENT_ASK", "data": {"ask": {"id": aid, "agent": "Claude Code", "what": "run a command", "detail": "npm test", **more}}})
+
+    def press(text):
+        app.processEvents()
+        next(b for b in bar.findChildren(Button) if b.text() == text and not b.isHidden()).click()
+        bridge.settle()
+        return [c[2]["decision"] for c in core.calls if c[1].startswith("/api/agents/ask/g")]
+    K.GUARD_S = guard_s
+    two = [{"question": q, "header": "", "multi": m, "options": [{"label": o, "description": ""} for o in ("Red", "Blue")]} for q, m in
+           (("Which?", True), ("And then?", False))]
+    asked_("g1")
+    got = [press("Allow"), press("Deny")]
+    bar.guard.at -= 1
+    at = bar.guard.at
+    bar.draw()                       # (the same ask drawn again: its time goes on)
+    got += [bar.guard.at == at, press("Deny")]
+    asked_("g2")                     # another takes its place
+    got.append(press("Allow"))
+    for i in ("g1", "g2"):
+        win.on_event({"type": "AGENT_ASK_DONE", "data": {"id": i}})
+    check("guard: an agent's ask takes no answer for its first 0.6 s, Deny neither; a redraw doesn't start it again, another ask does",
+          guard_s == 0.6 and got == [[], [], True, ["deny"], ["deny"]], str(got))
+    K.GUARD_S = 0.0
+    bar.asks = {}
+    asked_("g3", questions=two)
+    from PySide6.QtTest import QTest
+    win.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+    win.show()
+    K.QApplication.setActiveWindow(win)
+    app.processEvents()
+    keys = [[b.accessibleName() for b in bar.options]]
+    win.screens["chat"].box.setFocus()
+    QTest.keyClick(win.screens["chat"].box, Qt.Key.Key_2)      # (typed elsewhere: never an answer)
+    keys.append(bar.picks.get(0) or [])
+    bar.options[0].setFocus(Qt.FocusReason.TabFocusReason)
+    QTest.keyClick(bar.options[0], Qt.Key.Key_2)
+    keys += [list(bar.picks.get(0) or []), win.focusWidget() is bar.options[0]]
+    press("Done")
+    K.GUARD_S, bar.guard.at = guard_s, time.monotonic()
+    QTest.keyClick(bar.options[0], Qt.Key.Key_1)               # (the second question just came up)
+    early, bar.guard.at = [c for c in core.calls if c[1] == "/api/agents/ask/g3"], 0.0
+    QTest.keyClick(bar.options[0], Qt.Key.Key_1)
+    bridge.settle()
+    K.GUARD_S = 0.0
+    win.on_event({"type": "AGENT_ASK_DONE", "data": {"id": "g3"}})
+    check("a question's options answer to 1 to 9 while the keyboard is on its card, guarded, and to no digit typed elsewhere",
+          keys == [["Red (press 1)", "Blue (press 2)"], [], ["Blue"], True] and not early
+          and ("POST", "/api/agents/ask/g3", {"decision": "allow", "answers": {"Which?": "Blue", "And then?": "Red"}}) in core.calls, f"{keys} {early}")
+    asked_("g4")
+    app.processEvents()
+    said_ = [b.text() for b in bar.findChildren(Button) if not b.isHidden()]
+    bar.findChildren(Button)[-1].setFocus()
+    QTest.keyClick(bar.findChildren(Button)[-1], Qt.Key.Key_1)  # (an approval has no digits)
+    asked_("g5", tool="ExitPlanMode", what="start on its plan", detail="Fix the notch", always=True)
+    app.processEvents()
+    plan_, title_, line_ = [b.text() for b in bar.findChildren(Button) if not b.isHidden()], bar.title.text(), bar.line.text()
+    press("Change plan")
+    check("a plan's card says so: Allow and Change plan (Claude stays in plan mode: a deny), never Always; an approval's buttons have no digits",
+          said_ == ["Allow", "Deny"] and plan_ == ["Allow", "Change plan"] and title_ == "Claude Code has a plan ready" and "Fix the notch" in line_
+          and not any(c[1] == "/api/agents/ask/g4" for c in core.calls) and core.calls[-1][1:] == ("/api/agents/ask/g5", {"decision": "deny"}),
+          f"{said_} {plan_} {title_} {core.calls[-1]}")
+    for i in ("g4", "g5"):
+        win.on_event({"type": "AGENT_ASK_DONE", "data": {"id": i}})
+    K.GUARD_S, got = guard_s, []
+    for pid in (71, 72):  # (a second approval moves the stack: both are guarded anew)
+        ch._perm({"id": pid, "status": "PENDING", "title": "Hermes wants to run a command"})
+        ch.perm_cards[71].buttons[0].click()
+        ch.perm_guard.at -= 1
+        if pid == 71:
+            ch._perm({"id": 71, "status": "PENDING", "title": "Hermes wants to run a command"})  # (the same one told again)
+            got.append(ch.perm_guard.early())
+    n = sum(c[1].startswith("/api/permissions/7") for c in core.calls)
+    ch.perm_cards[72].buttons[0].click()
+    bridge.settle()
+    K.GUARD_S = 0.0
+    check("guard: the chat's approval cards too, and the whole stack when one more comes", n == 0 and got == [False]
+          and [c[1] for c in core.calls if c[1].startswith("/api/permissions/7")] == ["/api/permissions/72/approve"], f"{n} {got}")
+    for pid in (71, 72):
+        ch._perm({"id": pid, "status": "DENIED", "title": "Hermes wants to run a command"})
+    # (the review of 2026-12-03) long words, options with no room, and what is typed or pressed while the card changes
+    word, was = "C:/" + "x" * 400, win.size()
+    win.resize(900, 600)
+    asked_("r1", detail=word)
+    app.processEvents()
+    piece = lambda lb: lb.minimumSizeHint().width() <= lb.fontMetrics().horizontalAdvance("x" * 60)  # noqa: E731  (its longest piece; off screen the font is a wide one)
+    fits = [bar.whole.toPlainText() == word, "…" in bar.line.text(), piece(bar.line)]
+    win.show_page("chat")
+    app.processEvents()
+    for pid, words_ in ((73, word), (74, "every line of it " * 30)):
+        pc = ch._perm({"id": pid, "status": "PENDING", "title": "Hermes wants to run a command", "detail": words_})
+        fits += [pc.whole.toPlainText() == words_, all(piece(lb) for lb in pc.findChildren(K.QLabel))]
+    check("approvals: a path with no space in it, or more than a few lines, is in a box whole, and the card stays inside the smallest window", all(fits), str(fits))
+    win.show_page("home")
+    ch.perm_guard.at -= 5
+    win.show_page("chat")
+    app.processEvents()
+    check("guard: an approval that was there already takes no press as Chat comes to the front", ch.perm_guard.at > time.monotonic() - 2)
+    for pid in (73, 74):
+        ch._perm({"id": pid, "status": "DENIED", "title": "Hermes wants to run a command"})
+    win.on_event({"type": "AGENT_ASK_DONE", "data": {"id": "r1"}})
+    long_ = [{"question": "Which?", "header": "", "multi": True, "options": [{"label": f"Option {i}, a longer one", "description": ""} for i in range(4)]}]
+    asked_("r2")
+    asked_("r3", questions=long_)
+    app.processEvents()
+    inside = [b.mapTo(bar, QPoint(b.width(), 0)).x() <= bar.width() and b.width() >= b.sizeHint().width() for b in bar.options]
+    win.resize(1534, 800)
+    asked_("r4", questions=two)
+    app.processEvents()
+    inside.append(bar.row.direction() == bar.opts.direction() == QBoxLayout.Direction.LeftToRight)
+    win.on_event({"type": "AGENT_ASK_DONE", "data": {"id": "r4"}})
+    check("a question's options are whole in the smallest window, under each other when they must; in one line with the rest where they fit", all(inside) and len(inside) == 5, str(inside))
+    own_ = lambda: next(e for e in bar.findChildren(QLineEdit) if not e.isHidden())  # noqa: E731
+    app.processEvents()
+    own_().setFocus(Qt.FocusReason.TabFocusReason)
+    own_().setText("after the build")
+    box_ = own_()
+    win.on_event({"type": "AGENT_ASK_DONE", "data": {"id": "r2"}})   # (an older one goes: nothing here changes)
+    stays = [own_() is box_, win.focusWidget() is box_, bar.more.text()]
+    asked_("r5")                                                     # (a new one takes its place: the keyboard goes to the page's row, not to the search)
+    stays += [win.focusWidget() is win.rail.items[win.current]]
+    win.on_event({"type": "AGENT_ASK_DONE", "data": {"id": "r5"}})
+    app.processEvents()
+    stays += [own_().text(), {s.autoRepeat() for s in bar.findChildren(QShortcut)}]
+    win.on_event({"type": "AGENT_ASK_DONE", "data": {"id": "r3"}})
+    win.show_page("minutes")
+    bridge.settle()
+    slim_, mo.player.slim, work_ = mo.player.slim, False, []
+    for w in (1534, 1290, 1534):  # (no drawing of the meeting in between)
+        win.resize(w, 800)
+        app.processEvents()
+        work_.append(mo.work.direction() == QBoxLayout.Direction.TopToBottom)
+    mo.player.slim = slim_
+    check("MOM: a window made smaller puts the recording over its transcript at once, a larger one beside it again", work_ == [False, True, False], str(work_))
+    n_calls = len(core.calls)
+    win.hide()
+    win._poll.timeout.emit()
+    bridge.settle()
+    quiet = len(core.calls) - n_calls
+    win.show()
+    K.QApplication.setActiveWindow(win)
+    win._poll.timeout.emit()
+    bridge.settle()
+    check("hidden, the window doesn't go on asking Core how it is; shown, it does", quiet == 0 and len(core.calls) > n_calls, str(core.calls[n_calls:]))
+    check("an agent's ask: another one coming or going takes neither the words being typed nor the keyboard to an answer; a held digit answers once",
+          stays == [True, True, "", True, "after the build", {False}], str(stays))
+    win.resize(was)
+    # a page opens at its top; the rail's sections fold, its search finds every page and setting, its state leads somewhere (2026-12-03)
+    was = win.size()
+    win.resize(900, 600)
+    win.show_page("settings")
+    app.processEvents()
+    top = win.screens["settings"].verticalScrollBar()
+    top.setValue(200)
+    kept = [top.value()]
+    win.show_page("settings")
+    kept.append(top.value())
+    win.show_page("home")
+    win.show_page("settings")
+    kept.append(top.value())
+    win.resize(was)
+    check("a page opens at its top; asked for again while it shows, it stays where it is", kept == [200, 200, 0], str(kept))
+    rail = win.rail
+    on_show = lambda: [k for k, i in rail.items.items() if i.isVisibleTo(rail)]  # noqa: E731
+    lit_ = lambda: [k for k, i in rail.items.items() if i.isChecked()]  # noqa: E731
+    win.show_page("home")
+    parts_ = {s.name: s for s in rail.sections}
+    mon, folds = parts_["Monday"], [len(on_show()) == len(SCREENS) and list(parts_) == ["Monday", "Tools", "Notch"]]
+    motion, K._REDUCED = K._REDUCED, True
+    mon.head.click()
+    folds += [[k for k in mon.rows if k in on_show()] == ["home"], "library" in on_show(), win.store.get("rail_folded") == ["Monday"]]
+    win._mom_mode(True)
+    folds += [mon.head.dot and "MOM is recording" in mon.head.accessibleName()]
+    win._mom_mode(False)
+    folds += [mon.head.dot]
+    win.show_page("library")
+    folds += [[k for k in mon.rows if k in on_show()] == [], lit_() == ["library"]]
+    win.show_page("minutes")
+    folds += [set(mon.rows) <= set(on_show()), lit_() == ["minutes"]]
+    parts_["Tools"].head.setFocus(Qt.FocusReason.TabFocusReason)
+    QTest.keyClick(parts_["Tools"].head, Qt.Key.Key_Return)
+    folds += ["library" in on_show()]
+    QTest.keyClick(parts_["Tools"].head, Qt.Key.Key_Return)
+    folds += ["library" in on_show(), win.store.get("rail_folded") is None]
+    K._REDUCED = motion
+    check("rail: every section starts open and folds by its name (a click, Enter); the page on show stays in sight, going to a page opens its section, "
+          "a folded MOM still says it records, the folds are kept", folds == [True, True, True, True, True, False, True, True, True, True, False, True, True],
+          str(folds))
+    win.show_page("home")
+    run_for(1.0)  # (the Whiteboard's own save, Home's reads)
+    bridge.settle()
+    asked_before, found_ = len(core.calls), lambda: [(h[1], h[2]) for h in rail.hits]
+    rail.find.setFocus()
+    QTest.keyClicks(rail.find, "mom")
+    mom_first = found_()[:1]
+    while any(s.group and not s.built for s in win.screens.values()):
+        app.processEvents()
+    hits = {}
+    for q in ("spoken", "approvals", "zzz", "forget", "wardrobe", "ACTIVE  Pílls"):
+        rail.find.setText(q)
+        hits[q] = found_()
+    rail.find.setText("zzz")
+    said_none = lambda: [w.text() for w in rail.results.findChildren(K.QLabel) if w.isVisibleTo(rail)]  # noqa: E731
+    until(said_none)
+    none_ = said_none()
+    check("rail: the search finds pages, cards and settings where they stand, MOM first for “mom”, nothing that is hidden now, and asks Core nothing",
+          mom_first == [("MOM", "Page")] and ("Spoken replies", "Settings › Voice") in hits["spoken"] and ("Approvals", "Settings") in hits["approvals"]
+          and not hits["zzz"] and none_ == ["No page or setting found"] and not any("Your voice" == t for t, _w in hits["forget"])
+          and hits["ACTIVE  Pílls"][:1] == [("Active pills", "Page")] and len(core.calls) == asked_before and not rail.deck.isVisibleTo(rail),
+          f"{mom_first} {hits} {none_} {core.calls[asked_before:]}")
+    rail.find.setText("voice")  # (Esc on a hit leaves the search, as Esc in its field: it was the window's, Stop everything)
+    rail.find.setFocus()
+    QTest.keyClick(rail.find, Qt.Key.Key_Down)
+    hit_ = win.focusWidget()
+    rail.hits = rail.hits[:-1]  # (as if a page made meanwhile had added one: the rows are drawn again)
+    rail._search()
+    keys = [isinstance(hit_, PickRow), win.focusWidget() is rail.found.itemAt(0).widget() is not hit_]
+    QTest.keyClick(win.focusWidget(), Qt.Key.Key_Escape)
+    bridge.settle()
+    keys += [rail.find.text(), win.focusWidget() is rail.find, [c for c in core.calls[asked_before:] if c[1].startswith("/api/tasks?status=RUNNING")]]
+    check("rail: the keyboard stays on its hit while the hits are drawn again; Esc there clears the search and stops nothing", keys == [True, True, "", True, []], str(keys))
+    s_ = win.screens["settings"]
+    for _ in range(3):
+        s_.glide(s_.page)
+    check("a page glides with one animation, however often it is asked", len(s_.findChildren(QVariantAnimation, options=Qt.FindChildOption.FindDirectChildrenOnly)) == 1)
+    rail.find.setText("spoken replies")
+    QTest.keyClick(rail.find, Qt.Key.Key_Return)
+    glow_on = lambda: win.screens["settings"].findChild(K.Glow)  # noqa: E731
+    until(lambda: top.value() > 0 and glow_on() is not None)
+    glow = glow_on()
+    went = [win.current, top.value() > 0, glow is not None and glow.parentWidget().title.text(), win.focusWidget() is win.screens["settings"].spoken,
+            lit_(), rail.find.text()]
+    until(lambda: glow_on() is None)
+    went.append(glow_on())
+    check("rail: Enter opens the first hit: its page scrolled to it, lit for a moment, the keyboard on its switch; the search stays", went ==
+          ["settings", True, "Spoken replies", True, ["settings"], "spoken replies", None], str(went))
+    rail.find.setFocus()
+    asked_before = len(core.calls)
+    QTest.keyClick(rail.find, Qt.Key.Key_Escape)
+    bridge.settle()
+    esc = [rail.find.text(), rail.deck.isVisibleTo(rail), len(core.calls) - asked_before]
+    QTest.keyClick(rail.find, Qt.Key.Key_Escape)
+    bridge.settle()
+    esc.append(any(c[1].startswith("/api/tasks?status=RUNNING") for c in core.calls[asked_before:]))
+    check("rail: Esc clears the search and stops nothing; with the search empty it is Stop everything again", esc == ["", True, 0, True], str(esc))
+    win.show_page("home")
+    win.reveal("settings", "Voice")  # (what the chat's voice menu asks for)
+    until(lambda: glow_on() is not None)
+    glow = glow_on()
+    check("reveal: a card by its name (the voice menu's “Voice settings…”)", win.current == "settings" and glow is not None
+          and glow.parentWidget().under == "Voice", f"{win.current} {glow}")
+    leads, state, status = [], bridge.state, win.status
+    asked_before = len(core.calls)
+    for state_, st in (("OFFLINE", {}), ("ONLINE", {"pending_permissions": [{"id": 1}], "running": [1]}), ("ONLINE", {"running": [1]}), ("ONLINE", {})):
+        win.show_page("activity")
+        bridge.state, win.status = state_, st
+        win._pill()
+        rail.pill.click()
+        leads.append((win.current, rail.pill.accessibleDescription()))
+    until(lambda: win.screens["home"].talk_card.findChild(K.Glow) is not None)
+    lit_card = win.screens["home"].talk_card.findChild(K.Glow) is not None
+    bridge.settle()
+    bridge.state, win.status = state, status
+    win._pill()
+    check("rail: the state's own click goes where it is looked after (approvals: Chat, work: Tasks, else the microphone's switch, lit; Core away: "
+          "nowhere) and posts nothing", leads == [("activity", ""), ("chat", "Opens Chat, where the approval waits"), ("tasks", "Opens Tasks"),
+                                                  ("home", "Opens the microphone's switch on Home")] and lit_card
+          and not any(c[0] == "POST" for c in core.calls[asked_before:]), f"{leads} {lit_card}")
+    # a new chat's words and suggestions leave as the conversation starts (2026-12-03, the owner's extra)
+    ch = win.screens["chat"]
+    win.show_page("chat")
+    bridge.settle()
+    motion, K._REDUCED, left = K._REDUCED, False, []
+    for still in (False, True):
+        K._REDUCED = still
+        ch._clear()
+        g_ = ch._greet()
+        bridge.settle()
+        run_for(0.2)
+        gone, tall = [], g_.height()
+        g_.destroyed.connect(lambda: gone.append(1))
+        ch.message({"id": 990001 + still, "role": "assistant", "text": "Hello.", "created_at": time.time()})
+        app.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        fades = not gone and not g_.isEnabled() and g_.graphicsEffect() is not None
+        if fades:
+            g_.findChild(QVariantAnimation).setCurrentTime(140)
+            fades = 0 < g_.height() < tall and 0 < g_.graphicsEffect().opacity() < 1
+        until(lambda: gone)
+        left.append((ch.greeting is None, tall > 60, fades, bool(gone)))
+    K._REDUCED = motion
+    check("chat: a new chat's suggestions fade and shrink away when the conversation starts, at once with motion off",
+          left == [(True, True, True, True), (True, True, False, True)], str(left))
+    # Home's banner and the owner's voice (2026-12-03): only Windows' own reading, only while Monday hears them and the banner moves
+    win.show_page("home")
+    bridge.settle()
+    home_ = win.screens["home"]
+    had, wanted, loud = (win.notch, home_.level, home_.hero._moving), [], [None]
+    home_.level = type("L", (), {"want": lambda s, w: wanted.append(w), "bars": lambda s: loud[0]})()
+    home_.hero._moving, felt, posts = (lambda: True), [], len(core.calls)
+    for st_, bars_ in (("idle", [0.9]), ("hearing", None), ("hearing", [0.1, 0.8]), ("working", [0.9])):
+        win.notch, loud[0] = type("N", (), {"shown": (st_, "", "")})(), bars_
+        home_.hero._step()
+        felt.append((home_.hero.ground.goal, wanted[-1]))
+    win.notch, loud[0] = type("N", (), {"shown": ("hearing", "", "")})(), [0.5]
+    home_.hero._step()
+    home_.hero._moving = lambda: False  # (the window went behind another)
+    home_.hero._step()
+    until(lambda: wanted[-1] is None)
+    felt.append((home_.hero.ground.goal, wanted[-1]))
+    (win.notch, home_.level, home_.hero._moving) = had
+    check("home: the banner answers the owner's voice by Windows' meter, only while Monday hears them; no reading, no motion; not looked at, it isn't read; "
+          "Core is asked nothing", felt == [(0.0, None), (0.0, "mic"), (0.8, "mic"), (0.0, None), (0.0, None)] and len(core.calls) == posts, f"{felt}")
+    # the notch's and the pet's choices: a row each, there only once the notch does it (BUILT_PREFS)
+    from . import notch as _N
+    pets_ = win.screens["pets"]
+    rows_as_built = (set(ge.more) | set(pets_.more)) == set(BUILT_PREFS)
+    was_built, was_pet = BUILT_PREFS, win.store.get("pet")
+    globals()["BUILT_PREFS"] = tuple(PREF_ROWS)
+    kept_, p0 = {}, _N.prefs(None)
+    try:
+        win.store["pet"] = {"desk": False, "sounds": False}
+        ge2, pe2 = GeneralScreen(win), PetsScreen(win)
+        for s_ in (ge2, pe2):
+            s_.ensure()
+            s_.load()
+        needs = [k for s_ in (ge2, pe2) for k, b in s_.more.items() if not b.isEnabled()]
+        ge2._pref("sounds", True)
+        needs += [ge2.more["taps"].isEnabled()]
+        win.keep_pet(desk=True)
+        pe2.load()
+        for s_ in (ge2, pe2):
+            for k, b in s_.more.items():
+                first = b.currentData() if isinstance(b, K.QComboBox) else b.isChecked()
+                if isinstance(b, K.QComboBox):
+                    b.setCurrentIndex(b.count() - 1)
+                    b.activated.emit(b.count() - 1)
+                else:
+                    b.click()
+                kept_[k] = first == p0[k] and win.store["pet"][k] != p0[k] and _N.prefs(win.store["pet"])[k] == win.store["pet"][k]
+        unnamed = named(ge2) + named(pe2)
+        bridge.settle()
+        pe2.leave()
+        for s_ in (ge2, pe2):
+            s_.deleteLater()
+    finally:
+        globals()["BUILT_PREFS"] = was_built
+        win.keep("pet", was_pet)
+    check("general, mini & pets: every choice of the notch has its row, kept where the notch reads it, off while what it needs is off; a row only once the notch does it",
+          rows_as_built and kept_ == {k: True for k in PREF_ROWS} and set(PREF_ROWS) == {"hover_open", "rest", "rest_small", "taps", "hush", "captions", "one_pet",
+          "desk_thin", "greet_card", "recap", "bar"} and needs == ["taps", "one_pet", "desk_thin", True] and not unnamed, f"{rows_as_built} {kept_} {needs} {unnamed}")
+    # the setting that starts off: every settings page behind one Settings button (2026-12-03)
+    core2 = Stub({})
+    two_ = Window(Bridge(core2), store={"one_settings": True, "rail_folded": ["Tools"]}, ear=False)
+    two_.bridge.settle()
+    r2, n2 = two_.rail, len(core2.calls)
+    sides = lambda: [[k for k in r2.items if r2.side_of[k] == i] for i in (0, 1)]  # noqa: E731
+    one_ = [set(r2.items) == set(two_.screens), [s.name for s in r2.sections], r2.sections[1].folded, r2.sections[0].folded,
+            set(sides()[1]) == {"settings", "shortcuts", "phone", "general", "pets", "pills", "agents", "integrations", "mcp"}, "minutes" in sides()[0]]
+    r2.find.setText("speak")
+    while any(s.group and not s.built for s in two_.screens.values()):
+        app.processEvents()
+    one_ += [not [c for c in core2.calls[n2:] if c[1] != "/api/minutes"], any(h[1] == "You speak" for h in r2.hits)]
+    r2.find.clear()
+    two_.show_page("tasks")
+    two_.show_page("general")
+    one_ += [r2.deck.at == 1 and r2.deck.sides[1].isVisibleTo(r2) and not r2.gear.isVisibleTo(r2) and r2.items["general"].isChecked()]
+    next(b for b in r2.findChildren(RailRow) if b.kind == "back").click()
+    one_ += [two_.current == "tasks" and r2.deck.at == 0 and r2.gear.isVisibleTo(r2)]
+    r2.gear.click()
+    one_ += [two_.current == "general", named(r2), rail.gear is None and rail.deck.sides == (rail.scroll,)]
+    check("rail: with “One Settings button” on, the nine settings pages stand behind it and back leads to the page before; off (as it starts), nothing moves; "
+          "the folds kept; the settings pages made for the search ask Core nothing", one_ ==
+          [True, ["Monday", "Tools"], True, False, True, True, True, True, True, True, True, [], True], str(one_))
+    two_.bridge.settle()
+    two_.bridge.stop()
+    two_.deleteLater()
+    app.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    win.hide()
     win.show_page("shortcuts")
     bridge.settle()
     sc = win.screens["shortcuts"]
     from PySide6.QtGui import QKeyEvent
-    from PySide6.QtCore import QEvent
     sc._capture("mic")
     sc.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_K, Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier))
     check("shortcuts: new keys pressed are kept (Ctrl+Alt+K)", win.store["keys"]["mic"] == {"keys": "Ctrl+Alt+K", "on": True})
@@ -11391,6 +13078,11 @@ def _check():
     gen._got_update({"state": "up_to_date", "current": "0.3.0", "checked_at": time.mktime((2026, 10, 29, 11, 10, 0, 0, 0, -1)),
                      "detail": "Monday 0.3.0 is the newest.", "channel": "E:/monday/releases", "action": None}, None)
     up, up_words = (gen.upd_state.text(), gen.upd_go.isVisibleTo(gen), gen.upd_folder.text()), gen.upd_words.text()
+    gen._got_update({"state": "up_to_date", "current": "0.3.0", "action": None, "latest": {"version": "0.3.0", "notes": "One <b>thing</b>.\nAnd another."}}, None)
+    whats_new = gen.upd_words.text(), gen.upd_words.textFormat() == Qt.TextFormat.PlainText, gen.upd_words.isVisibleTo(gen)
+    gen._got_update({"state": "up_to_date", "current": "0.3.1", "action": None, "latest": {"version": "0.3.0", "notes": "One thing."}}, None)
+    check("Settings → General → Updates: up to date, what this version brought, all of its notes as plain words; another version's notes never",
+          whats_new == ("New in 0.3.0:\nOne <b>thing</b>.\nAnd another.", True, True) and not gen.upd_words.text(), f"{whats_new} {gen.upd_words.text()}")
     gen._got_update({"state": "available", "current": "0.2.0", "action": "install", "detail": "Monday 0.3.0 is ready to install.",
                      "latest": {"version": "0.3.0", "notes": "Updates in the notch."}}, None)
     ready = (gen.upd_state.text(), gen.upd_words.text(), gen.upd_go.text(), gen.upd_go.isVisibleTo(gen))

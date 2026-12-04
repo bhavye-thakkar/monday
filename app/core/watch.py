@@ -13,6 +13,7 @@ Read only: nothing is written, nothing leaves this PC, and Monday Core keeps the
 """
 import base64
 import difflib
+import functools
 import glob
 import json
 import os
@@ -878,6 +879,15 @@ def why_stopped(s):
     return "Finished: the agent said it was done"
 
 
+def ended(it):
+    """How a session of scan() ended, for its pill's badge: "failed" (its own last test run, or a command it gave up on, says so), "done", or
+    None: at work, interrupted, or quiet without an end. Never guessed."""
+    s = it["summary"]
+    if it["state"] != "done" or s.get("cut_at"):
+        return None
+    return "failed" if _left_failing(s) or (s.get("test_runs") and s["test_runs"][-1] is False) else "done"
+
+
 def claims_of(s):
     """Dotpals' claim check of the request's closing words against its log: files, tests, a commit, a push (core/evidence.py)."""
     if not s.get("done_at") or not s.get("said"):
@@ -1192,19 +1202,47 @@ def codex_step(code):
     return "run", cmd.splitlines()[0] if cmd else "a command"
 
 
+@functools.lru_cache(maxsize=256)  # (the notch reads a session's chat again every second: a long edit is compared once)
+def _edit_counts(old, new):
+    minus, plus = _changed(old, new)
+    return len(plus), len(minus)
+
+
+def step_counts(call):
+    """(lines added, lines removed) of a Claude Code edit's input or a Codex patch, for its step's words ("Edited app.py  +3 −1"), or None where the log
+    doesn't hold both sides of it: no count rather than a wrong one (2026-12-03, Coucou 0.9.1's, MIT)."""
+    if isinstance(call, dict):
+        edits = call.get("edits") if isinstance(call.get("edits"), list) and call["edits"] else [call]
+        if not all(isinstance(e, dict) and isinstance(e.get("old_string"), str) and isinstance(e.get("new_string"), str) and not e.get("replace_all")
+                   for e in edits):  # (replace_all: as often as the file had it, which the log doesn't say)
+            return None
+        return tuple(map(sum, zip(*(_edit_counts(e["old_string"], e["new_string"]) for e in edits))))
+    if not isinstance(call, str) or "*** Begin Patch" not in call or "*** Delete File" in call:
+        return None
+    lines = call.split("*** Begin Patch", 1)[1].split("*** End Patch", 1)[0].splitlines()
+    got = sum(x.startswith("+") for x in lines), sum(x.startswith("-") for x in lines)
+    return got if any(got) else None
+
+
+def _counted(c):
+    return f"  +{c[0]} −{c[1]}" if c else ""
+
+
 def steps_head(items):
-    """A run of steps in one line, as the Claude app heads them: "Ran 3 commands, edited app.py, read 2 files"."""
-    n = lambda k: sum(1 for x, _ in items if x == k)  # noqa: E731
-    files = list(dict.fromkeys(w for k, w in items if k == "edit"))
+    """A run of steps in one line, as the Claude app heads them: "Ran 3 commands, edited app.py, read 2 files  +3 −1" (the lines its edits added and
+    removed, when every one of them says so: step_counts)."""
+    n = lambda k: sum(1 for x, *_ in items if x == k)  # noqa: E731
+    files = list(dict.fromkeys(w for k, w, _ in items if k == "edit"))
+    counts = [c for k, _, c in items if k == "edit"]
     parts = [f"ran {n('run')} command{'s' if n('run') != 1 else ''}" if n("run") else "",
              f"edited {', '.join(files[:2])}{f' and {len(files) - 2} more' if len(files) > 2 else ''}" if files else "",
-             (f"read {next(w for k, w in items if k == 'read')}" if n("read") == 1 else f"read {n('read')} files") if n("read") else "",
+             (f"read {next(w for k, w, _ in items if k == 'read')}" if n("read") == 1 else f"read {n('read')} files") if n("read") else "",
              f"searched {n('search')} time{'s' if n('search') != 1 else ''}" if n("search") else "",
              f"looked up {n('web')} page{'s' if n('web') != 1 else ''}" if n("web") else "",
              f"asked {n('agent')} helper{'s' if n('agent') != 1 else ''}" if n("agent") else "",
              f"used {n('tool')} tool{'s' if n('tool') != 1 else ''}" if n("tool") else ""]
     head = ", ".join(x for x in parts if x)
-    return head[:1].upper() + head[1:]
+    return head[:1].upper() + head[1:] + _counted(tuple(map(sum, zip(*counts))) if counts and all(counts) else None)
 NOTE_MARK ="A message from the user, typed in Monday's notch:"  # the owner's words Monday's hooks hand a session (Monday.take_notes)
 NOTE_MARKS = (NOTE_MARK, "A message from the user, typed in Monday's notch while you worked:")  # (and as it read until 2026-10-22)
 
@@ -1250,12 +1288,12 @@ def chat_view(path, agent, n=CHAT_TURNS, steps=True):
         seen.add("shown" if str(text or "").strip() else "hidden")
         add("thinking", text)
 
-    def step(got):  # a tool call: one run of steps between its words, opened and closed in the notch
+    def step(got, call=None):  # a tool call: one run of steps between its words, opened and closed in the notch
         if not got or not steps:
             return
         if not (out and out[-1]["who"] == "steps"):
             out.append({"who": "steps", "items": []})
-        out[-1]["items"].append((got[0], " ".join(str(got[1] or "").split())[:160]))
+        out[-1]["items"].append((got[0], " ".join(str(got[1] or "").split())[:160], step_counts(call) if got[0] == "edit" else None))
     for r in read_new(path, None)[0]:
         if isinstance(r, list) and agent == "Kilo Code":  # its task: the first words and "user_feedback" are the owner's
             for i, m in enumerate(x for x in r if isinstance(x, dict) and x.get("type") == "say"):
@@ -1290,11 +1328,12 @@ def chat_view(path, agent, n=CHAT_TURNS, steps=True):
                 elif b.get("type") == "text":
                     add(agent, b.get("text"))
                 elif b.get("type") == "tool_use":
-                    step(tool_step(b.get("name") or "", b.get("input")))
+                    step(tool_step(b.get("name") or "", b.get("input")), b.get("input"))
         elif agent == "Codex" and p.get("type") == "reasoning":  # (its summary's words; the rest of it is encrypted_content)
             thought("\n".join(str(x.get("text") or "") for x in p.get("summary") or [] if isinstance(x, dict)))
         elif agent == "Codex" and p.get("type") in ("custom_tool_call", "function_call", "local_shell_call") and p.get("name") != "update_plan":
-            step(codex_step(p.get("input") or p.get("arguments") or p.get("action") or ""))
+            call = p.get("input") or p.get("arguments") or p.get("action") or ""
+            step(codex_step(call), call)
         elif agent == "Codex" and p.get("type") == "message" and p.get("role") in ("user", "assistant"):
             kind = "input_text" if p["role"] == "user" else "output_text"
             text = [{"type": "text", "text": c.get("text") or ""} for c in p.get("content") or [] if c.get("type") == kind]
@@ -1302,7 +1341,7 @@ def chat_view(path, agent, n=CHAT_TURNS, steps=True):
     for t in out:  # (a run of steps: its head, then a line a step)
         if t["who"] == "steps":
             items = t.pop("items")
-            t["text"] = steps_head(items) + "\n" + "\n".join(f"{STEP_VERB[k]} {w}".strip() for k, w in items)
+            t["text"] = steps_head(items) + "\n" + "\n".join(f"{STEP_VERB[k]} {w}".strip() + _counted(c) for k, w, c in items)
     return {"turns": out[-n:], "thinking": "shown" if "shown" in seen else "hidden" if seen else None}
 
 
@@ -1410,6 +1449,22 @@ def ask_words(tool, inp):
     if tool.startswith("mcp__"):
         return f"use {tool.split('__')[-1].replace('_', ' ')}", _cut(json.dumps(inp, ensure_ascii=False), 160)
     return f"use {tool or 'a tool'}", _cut(json.dumps(inp, ensure_ascii=False), 160)
+
+
+ASK_FULL = 4000  # the most of a command or plan the notch and the window show; what is past it is said, never dropped silently
+
+
+def ask_full(tool, inp):
+    """All of what ask_words' detail shortens (a command's other lines, the whole plan, a tool's whole input), so the owner sees what they
+    allow; "" when the detail already has it all."""
+    tool, inp = str(tool or ""), inp if isinstance(inp, dict) else {}
+    if tool in ("Edit", "MultiEdit", "Write", "NotebookEdit", "WebFetch", "AskUserQuestion"):
+        return ""  # (a path or an address is always whole; a question is shown with its options)
+    text = {"Bash": "command", "PowerShell": "command", "WebSearch": "query", "ExitPlanMode": "plan"}.get(tool)
+    text = str(inp.get(text) or "").strip() if text else json.dumps(inp, ensure_ascii=False)
+    if " ".join(text.split()) == " ".join(ask_words(tool, inp)[1].split()):
+        return ""
+    return text if len(text) <= ASK_FULL else f"{text[:ASK_FULL]}\n… {len(text) - ASK_FULL:,} more characters, not shown here: read them in the agent's own window."
 
 
 HANDOFF_AGENTS = {"codex": ("Codex", ()), "claude_code": ("Claude Code", ()), "gemini_cli": ("Gemini CLI", ("-i",))}  # Dotpals' three
@@ -1792,7 +1847,14 @@ if __name__ == "__main__":
             {"who": "steps", "text": "Ran 2 commands, edited app.py\nRan Run the tests\nEdited app.py\nRan git status"}], "a run of steps: its head, a line each; its to-do isn't one"
         _call = lambda code: {"type": "response_item", "payload": {"type": "function_call", "name": "shell", "arguments": code}}  # noqa: E731
         assert chat_view(_lines(_call('{"cmd": "rg -n wake core"}'), _call("*** Begin Patch\n*** Update File: core/hear.py\n+x\n*** End Patch")), "Codex")["turns"] == [
-            {"who": "steps", "text": "Ran 1 command, edited hear.py\nRan rg -n wake core\nEdited hear.py"}], "Codex's commands and patches too"
+            {"who": "steps", "text": "Ran 1 command, edited hear.py  +1 −0\nRan rg -n wake core\nEdited hear.py  +1 −0"}], "Codex's commands and patches too"
+        _edit = lambda f, **kw: {"type": "tool_use", "id": f, "name": "MultiEdit" if "edits" in kw else "Edit", "input": {"file_path": f"E:/x/{f}", **kw}}  # noqa: E731
+        _two = [_edit("billing.ts", old_string="a\nb\nc", new_string="a\nx\ny\nz\nc"), _edit("tax.ts", edits=[{"old_string": "1", "new_string": "2"}, {"old_string": "", "new_string": "3"}])]
+        assert chat_view(_lines(_say(*_two)), "Claude Code")["turns"][0]["text"] == \
+            "Edited billing.ts, tax.ts  +5 −2\nEdited billing.ts  +3 −1\nEdited tax.ts  +2 −1", "the lines an edit added and removed, by its log's own words"
+        assert chat_view(_lines(_say(*_two, _edit("all.ts", old_string="a", new_string="b", replace_all=True))), "Claude Code")["turns"][0]["text"] == \
+            "Edited billing.ts, tax.ts and 1 more\nEdited billing.ts  +3 −1\nEdited tax.ts  +2 −1\nEdited all.ts", "one that can't be counted: no sum, no guess"
+        assert [step_counts(x) for x in ({"file_path": "x", "content": "a"}, None, "ls", "*** Begin Patch\n*** Delete File: a.py\n*** End Patch")] == [None] * 4
         assert chat_view(_lines(_say({"type": "thinking", "thinking": "", "signature": "x"}), _say({"type": "text", "text": "Done."})), "Claude Code") == {
             "thinking": "hidden", "turns": [{"who": "Claude Code", "text": "Done."}]}, "a signed block with no words: thinking, but none to read"
         assert chat_view(_lines(_say({"type": "text", "text": "Done."})), "Claude Code")["thinking"] is None, "none in its log"
@@ -2050,6 +2112,8 @@ if __name__ == "__main__":
     assert why_stopped(bad) == "Said it was done, but the tests are failing" and [c["rule"] for c in claims_of(bad)] == ["commit"]
     asked = claude([recs[0], {"type": "assistant", "timestamp": T("31:00"), "message": {"stop_reason": "end_turn", "content": [
         {"type": "text", "text": "I found two places that round. Which one should I change?"}]}}])
+    assert [ended({"summary": x, "state": st}) for x, st in ((bad, "done"), (asked, "done"), (bad, "working"), (asked, "idle"),
+                                                             ({**bad, "cut_at": 9}, "done"), ({**bad, "steps": [], "test_runs": [False, True]}, "done"))] ==         ["failed", "done", None, None, None, "done"], "a pill's badge: only what the session's own log says"
     assert why_stopped(asked) == "Finished with a question for you" and readiness(asked) is None and \
         words({"summary": asked, "state": "done"})[1][-1] == "Finished with a question for you", "no code changed: why it stopped instead"
     hp = claude([recs[0], tool("40:00", ("a1", "Agent", {"description": "Find the VAT code", "subagent_type": "Explore"}),
@@ -2147,6 +2211,11 @@ if __name__ == "__main__":
         and not answers_cover(qq, {"Which pills?": " ", "Reload now?": "Yes"}) and not answers_cover(qq, None), "every question answered"
     assert ask_words("AskUserQuestion", q2) == ("ask you 2 questions", "Which pills?") and ask_words("AskUserQuestion", {})[0] == "ask you"
     assert ask_words("ExitPlanMode", {"plan": "# Fix the notch\n\nsteps"}) == ("start on its plan", "Fix the notch")
+    assert ask_full("Bash", {"command": "git status\nrm -rf C:/shop"}) == "git status\nrm -rf C:/shop" and ask_full("Bash", {"command": " npm  test\n"}) == "", \
+        "every line of a command, and nothing when its one line is already shown"
+    assert ask_full("PowerShell", {"command": "x " * 200}).endswith("x") and ask_full("ExitPlanMode", {"plan": "# Fix\n\nsteps"}) == "# Fix\n\nsteps"
+    assert ask_full("mcp__m__t", {"a": "b " * 200}).startswith('{"a": "b b') and ask_full("mcp__m__t", {"a": 1}) == "" == ask_full("Edit", {"file_path": "x"}) == ask_full(None, None)
+    assert (_f := ask_full("Bash", {"command": "a" * 5000})).startswith("a" * ASK_FULL + "\n… 1,000 more characters"), _f[-90:]
     assert ask_words("Edit", {"file_path": r"C:\shop\billing.ts"}) == ("edit a file", r"C:\shop\billing.ts")
     assert ask_words("mcp__github__create_issue", {"title": "x"}) == ("use create issue", '{"title": "x"}') and ask_words(None, None)[0] == "use a tool"
     c1 = claude([{"type": "assistant", "timestamp": T("12:00"), "message": {"content": [], "usage": {

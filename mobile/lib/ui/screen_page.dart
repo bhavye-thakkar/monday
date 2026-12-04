@@ -115,7 +115,7 @@ class _ScreenLiveState extends State<ScreenLive> {
             child: Row(mainAxisSize: MainAxisSize.min, children: [
               Container(width: 7, height: 7, decoration: BoxDecoration(color: live ? Tokens.green : Tokens.amber, shape: BoxShape.circle)),
               const SizedBox(width: 6),
-              Text(words, style: const TextStyle(fontSize: 11.5, color: Tokens.text)),
+              Text(words, style: Theme.of(context).textTheme.labelSmall?.copyWith(color: Tokens.onBlack)),
             ]),
           ),
         ),
@@ -170,7 +170,8 @@ class _ScreenPageState extends State<ScreenPage> {
       appBar: AppBar(title: Text("$pc's screen"), actions: [
         IconButton(
           tooltip: 'Files on the PC',
-          icon: const Icon(Icons.folder_outlined),
+          padding: const EdgeInsets.all(4),
+          icon: const RoundIcon(Icons.folder_outlined),
           onPressed: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const FilesPage())),
         ),
       ]),
@@ -204,7 +205,7 @@ class _ScreenPageState extends State<ScreenPage> {
                 const SizedBox(width: 10),
                 FilledButton.icon(
                   onPressed: live.isEmpty ? null : () => _stopAll(context, s),
-                  style: FilledButton.styleFrom(backgroundColor: Tokens.red, foregroundColor: Colors.white),
+                  style: FilledButton.styleFrom(backgroundColor: Tokens.red, foregroundColor: Colors.white, iconColor: Colors.white),
                   icon: const Icon(Icons.stop_circle_outlined),
                   label: const Text('Stop Monday'),
                 ),
@@ -218,6 +219,7 @@ class _ScreenPageState extends State<ScreenPage> {
   }
 
   Future<void> _stopAll(BuildContext context, Session s) async {
+    HapticFeedback.mediumImpact();
     final errors = <String>[];
     for (final t in s.liveTasks) {
       final e = await s.stop(t.id);
@@ -550,7 +552,8 @@ class _ScreenHandsState extends State<_ScreenHands> {
 
 /// The small window over the pages: top right at first; touch and hold, then drag, to move it; a tap opens the page; ✕ hides it.
 class ScreenPip extends StatefulWidget {
-  const ScreenPip({super.key, required this.onHide});
+  const ScreenPip({super.key, required this.onHide, this.low = false});
+  final bool low; // on Home it begins over the tabs: at the top it would cover who is at work
   final VoidCallback onHide;
   @override
   State<ScreenPip> createState() => _ScreenPipState();
@@ -565,7 +568,7 @@ class _ScreenPipState extends State<ScreenPip> {
   @override
   Widget build(BuildContext context) {
     return LayoutBuilder(builder: (context, box) {
-      final pos = _pos ?? Offset(box.maxWidth - _w - 10, 10);
+      final pos = _pos ?? Offset(box.maxWidth - _w - 10, widget.low ? math.max(10, box.maxHeight - _h - 10) : 10);
       Offset clamp(Offset o) => Offset(o.dx.clamp(0.0, (box.maxWidth - _w).clamp(0.0, double.infinity)),
           o.dy.clamp(0.0, (box.maxHeight - _h).clamp(0.0, double.infinity)));
       return Stack(children: [
@@ -611,7 +614,7 @@ class _ScreenPipState extends State<ScreenPip> {
                           height: 26,
                           alignment: Alignment.center,
                           decoration: const BoxDecoration(color: Colors.black45, borderRadius: BorderRadius.only(bottomLeft: Radius.circular(8))),
-                          child: const Icon(Icons.close, size: 14, color: Tokens.text),
+                          child: const Icon(Icons.close, size: 14, color: Tokens.onBlack),
                         ),
                       ),
                     ),

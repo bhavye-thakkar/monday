@@ -6,8 +6,7 @@ state, one chat, one set of approvals: a look changes its outline, its closed fa
   Monday's state (working orange, waiting amber, done green, failed red)
 - the island's closed pill: the eyes; with something running, what it is and for how long; beside it a bubble for a running focus timer
   and one for music ("Three things at once")
-- the island's header over its views (the page, the eyes in the state's colour, the date and time), its tabs going to the bottom
-- each tile's glow ("Home got a glow-up"): its colour rising from the bottom while it has something to show
+- the island's one row over its views, Coucou 0.9.1's (MIT; the owner, 2026-12-02): its pages, the time, the plan, Settings, sound, fold, menu
 - the limits notch: its closed bar (the busiest real limit's ring at the left, its % at the right; core/usage.py busiest) and Home's
   usage cards, one per AI, each from the source that AI supports (core/usage.py), never a number made up
 
@@ -16,36 +15,30 @@ Checked by `python -m core.qtnotch --check` (_check_looks).
 from __future__ import annotations
 
 import math
+import random
 import time
 from datetime import datetime
 
 from . import island as I
 from . import qtkit as K
 from . import usage as U
-from .notch import OPEN_W, PAD, STATES
+from .notch import CARD_R, OPEN_W, PAD, STATES
 from .qtkit import TEXT, TEXT_2, TEXT_3, IconButton, font, mix
-from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QFontMetricsF, QLinearGradient, QPainter, QPainterPath, QPen, QRadialGradient
-from PySide6.QtWidgets import QAbstractButton, QDialog, QFrame, QGridLayout, QHBoxLayout, QLabel, QMenu, QScrollArea, QSizePolicy, QVBoxLayout, QWidget
+from PySide6.QtCore import QEasingCurve, QPoint, QPointF, QRectF, Qt, QTimer, QVariantAnimation, Signal
+from PySide6.QtGui import QColor, QFont, QFontMetricsF, QLinearGradient, QPainter, QPainterPath, QPen, QRadialGradient
+from PySide6.QtWidgets import QAbstractButton, QDialog, QFrame, QGridLayout, QHBoxLayout, QLabel, QMenu, QScrollArea, QSizePolicy, QSlider, QVBoxLayout, QWidget
 
 SHELL = "#000000"
 EDGE = "#2A2B30"              # the island's edge when the owner dragged it off the top (hanging, it has none: the recording's)
 EAR = 10                      # the recording's flared top corners where the island meets the screen's edge
 TINT = {"working": "#F2A24C", "asked": "#F2A24C", "waiting": "#F2C94C", "alert": "#F2C94C", "done": "#5FD38D", "verified": "#5FD38D",
-        "answer": "#5FD38D", "brief": "#5FD38D", "unverified": "#F2C94C", "failed": "#E5484D", "offline": "#7A7F87", "meeting": "#E5484D"}  # the eyes by state
+        "answer": "#5FD38D", "brief": "#5FD38D", "unverified": "#F2C94C", "failed": "#E5484D", "offline": "#7A7F87", "meeting": "#FF453A",
+        "hearing": "#F97316", "speaking": "#F97316", "sharing": "#FF453A"}  # the dots by state (the last four colours: Coucou 0.9.1's, MIT)
 HEAT = {"ok": "#E6E8EA", "high": "#F2A24C", "full": "#E5484D"}   # a limit's bar and %: white, then the recording's orange, then red
 TRACK = "#2A2D31"
-CARD_BG, BADGE_BG = "#17191B", "#2A2C30"
+CARD_BG, BADGE_BG = "#141518", "#2A2C30"  # (the notch's cards', qtnotch.CARD_BG)
 FOCUS_GLOW, BREAK_GLOW = "#7C4DDB", "#2FA58C"   # the focus tile's purple (the recording's), a break's teal
-GLOW_AI = {"working": "#C2603A", "asked": "#C2603A", "waiting": "#C8862E", "alert": "#C8862E", "done": "#2C9A78", "verified": "#2C9A78",
-           "answer": "#2C9A78", "failed": "#B5474B"}   # the AI tile's light by Monday's state (none while all is quiet)
 LOGO_COLOURS = {"claude_code": "#D97757", "codex": "#E6E8EA", "openrouter": "#6E7CF0", "ollama": "#E6E8EA", "jev": "#9E83F2"}
-VIEW_TITLES = {"home": ("", ""), "music": ("Music", "Player"), "focus": ("Focus", "Timer"), "chat": ("Monday", "Chat"), "drop": ("File", "Tray"), "settings": ("Island", "Settings"),
-               "agent": ("Agent", "View"), "note": ("Your", "Notes"), "clip": ("Clip", "board"), "wardrobe": ("Pet", "Wardrobe"),
-               "minutes": ("Meeting", "MOM")}
-VIEW_TINTS = {"home": "#C4E59A", "music": "#5AA9FF", "focus": "#B48CF2", "chat": "#5FD38D", "drop": "#5AA9FF", "settings": "#9E83F2", "agent": "#F2A24C", "note": "#F2C94C",
-              "clip": "#3FC1A4", "wardrobe": "#E26FA6", "minutes": "#F27D7D"}   # the second word of the header, as the recording colours "Claude Code"
-HEAD_H = 22                  # the island's header over its views
 BUBBLE_GAP = 6               # between the pill and each bubble beside it
 CARD_W = (OPEN_W - 2 * PAD - 8) / 2
 ROW_H, CARD_TOP, CARD_FOOT = 44, 38, 10   # a limit's row (its name and %, the bar, its reset), a card's head, its bottom margin
@@ -141,6 +134,75 @@ def elapsed(n, now=None):
     return f"{s // 3600}:{s % 3600 // 60:02d}:{s % 60:02d}" if s >= 3600 else f"{s // 60}:{s % 60:02d}"
 
 
+# what the closed notch says, in every look (2026-12-02, Coucou 0.9.1's, MIT)
+BARS, BAR_STEP, BAR_W = 9, 6.6, 3.4
+BARS_W = (BARS - 1) * BAR_STEP + BAR_W
+
+
+def paint_words(n, p, r, px=13):
+    """Monday's state in its words; while it hears the owner, theirs as the ear sends them, the start cut off so the newest stay in sight
+    ("Yes?", Monday's own answer to its name, in white like its state)."""
+    st, title, detail = n.shown
+    heard = detail if st == "hearing" and detail != "…" and not n.watched_by() else ""  # (private while the screen is shared or recorded)
+    theirs = heard not in ("", "Yes?")
+    p.setPen(K.alpha("#FFFFFF", 0.55) if theirs else QColor(TEXT))
+    p.setFont(font(12) if theirs else font(px, 600))
+    p.drawText(r, Qt.AlignmentFlag.AlignVCenter, p.fontMetrics().elidedText(
+        heard or title, Qt.TextElideMode.ElideLeft if theirs else Qt.TextElideMode.ElideRight, int(r.width())))
+
+
+def has_bars(n):
+    return n.shown[0] in ("hearing", "speaking", "asked")
+
+
+def bar_heights(n):
+    """The nine bars' heights now: the last nine readings of Windows' own meter, the newest at the right (the owner's microphone while it hears them,
+    Monday's own sound while it speaks: mixer.Level), each on its way to its reading; with none, the one fixed wave that only says that the state
+    is on. Flat with motion off."""
+    if not n.art.motion:
+        return [BAR_W] * BARS
+    got, now = n.level.bars() if n.level is not None and n.shown[0] != "asked" else None, time.monotonic()
+    if got is None:
+        n._bars = [4 + 4 * math.sin(n.clock() / 0.16 - i * 0.7) for i in range(BARS)]
+    else:
+        k = min(1.0, (now - n._bars_at) * 14) if n._bars_at else 1.0
+        n._bars = [a + (16 * b - a) * k for a, b in zip(n._bars or [0.0] * BARS, got)]
+    n._bars_at = now
+    return [BAR_W + b for b in n._bars]
+
+
+def paint_bars(n, p, x1, y):
+    """Nine bars up to x1 while Monday hears, thinks or speaks (bar_heights)."""
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(K.alpha("#FFFFFF", 0.94))
+    for i, s in enumerate(bar_heights(n)):
+        p.drawRoundedRect(QRectF(x1 - BARS_W + i * BAR_STEP, y - s / 2, BAR_W, s), BAR_W / 2, BAR_W / 2)
+
+
+def paint_red(n, p, at, r=4):
+    """The red light while the screen is watched or a MOM records, with its glow; dim and without one while the MOM is paused."""
+    on = bool(n.state.sharing or not (n.state.meeting or {}).get("paused"))
+    p.setPen(Qt.PenStyle.NoPen)
+    if on and r > 3:
+        g = QRadialGradient(at, 7)
+        g.setColorAt(0, K.alpha(TINT["meeting"], 0.6))
+        g.setColorAt(1, K.alpha(TINT["meeting"], 0.0))
+        p.setBrush(g)
+        p.drawEllipse(at, 7, 7)
+    p.setBrush(K.alpha(TINT["meeting"], 1.0 if on else 0.45))
+    p.drawEllipse(at, r, r)
+
+
+def paint_ring(p, path, hang, k):
+    """The orange edge inside the closed notch while it hears the owner (none along the screen's own edge); k: how far it is in."""
+    p.save()
+    if hang:
+        p.setClipRect(path.boundingRect().adjusted(0, 2.5, 0, 0))
+    p.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceAtop)  # (only where the shell is: the line's inner half, smooth)
+    p.strokePath(path, QPen(K.alpha(TINT["hearing"], 0.85 * k), 3.0))
+    p.restore()
+
+
 def pill_path(r):
     path = QPainterPath()
     path.addRoundedRect(r, r.height() / 2, r.height() / 2)
@@ -156,54 +218,47 @@ def ears_path(w, h, r, ear=EAR):
     path.lineTo(w, 0)
     path.quadTo(w - ear, 0, w - ear, ear)
     path.lineTo(w - ear, h - r)
-    path.quadTo(w - ear, h, w - ear - r, h)
-    path.lineTo(ear + r, h)
-    path.quadTo(ear, h, ear, h - r)
+    path.arcTo(w - ear - 2 * r, h - 2 * r, 2 * r, 2 * r, 0, -90)  # (true arcs: a quadTo corner looks sharper than its number)
+    path.arcTo(ear, h - 2 * r, 2 * r, 2 * r, 270, -90)
     path.lineTo(ear, ear)
     path.quadTo(ear, 0, 0, 0)
     path.closeSubpath()
     return path
 
 
+def bubbles_at(n, w, h):
+    """The bubbles drawn beside the closed island at w wide, and the pill's own width there. The pill has its width at rest (Notch.pill_rest)
+    first; what the window is wider by is the bubbles' room, so one that comes grows out of the pill as the window widens and one that went
+    closes into it (Coucou 0.9.1's, MIT), and the pill itself never jumps."""
+    bs, step, rest, went = bubbles(n), h + BUBBLE_GAP, n.pill_rest(), n._bubbles_were
+    if n._hov.value and len(went) == len(bs):  # (the pill alone grows under the pointer, and goes back: its bubbles stay beside it)
+        return bs, w - len(bs) * step
+    if len(went) > len(bs) and w <= rest + len(went) * step:
+        bs = went
+    elif abs(w - rest - len(bs) * step) < 1:
+        n._bubbles_were = bs
+    return bs, w - len(bs) * step if w >= rest + len(bs) * step else min(w, rest)
+
+
 def paint_island(n, p, w, h):
-    """The island closed (the recording's): hanging from the top edge with its flared corners (a pill when the owner dragged it off the
-    edge), Monday's own pet in its middle; with something going on, its words at the left and its time at the right; a bubble beside it
-    for each of bubbles()."""
-    bs = bubbles(n)
-    pw = w - len(bs) * (h + BUBBLE_GAP)
+    """The closed island's outline (the recording's): hanging from the top edge with its flared corners (a pill when the owner dragged it
+    off the edge), and a bubble beside it for each of bubbles_at(). -> the pill's path; what it says is island_face's, its pet the notch's."""
+    (bs, pw), step = bubbles_at(n, w, h), h + BUBBLE_GAP
     hang = n.hanging()
     path = ears_path(pw, h, h * 0.55) if hang else pill_path(QRectF(0.5, 0.5, pw - 1, h - 1))
     p.fillPath(path, QColor(SHELL))
     if not hang:
         p.setPen(QPen(QColor(EDGE), 1.0))
         p.drawPath(path)
-    st, title, _ = n.shown
-    now = n.clock()
-    colour = tint(n)
-    busy = st not in ("idle", "listening", "asleep") and not getattr(n, "booting", False)
-    x0, x1 = (EAR, pw - EAR) if hang else (0.0, pw)  # (the body between the flared corners)
-    k = h - 6
-    if busy:
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(colour)
-        p.drawEllipse(QPointF(x0 + 16, h / 2), 4, 4)
-        p.setPen(QColor(TEXT))
-        p.setFont(font(13, 600))
-        right = elapsed(n)
-        mid = (x0 + x1) / 2
-        room = mid - k / 2 - 8 - (x0 + 26)
-        p.drawText(QRectF(x0 + 26, 0, room, h), Qt.AlignmentFlag.AlignVCenter,
-                   p.fontMetrics().elidedText(title, Qt.TextElideMode.ElideRight, int(room)))
-        n.mascot().draw(p, QRectF(mid - k / 2, 2, k, k), now, n.mood)
-        if right:
-            p.setPen(QColor(TEXT_2))
-            p.setFont(font(13, 500))
-            p.drawText(QRectF(mid + k / 2 + 8, 0, x1 - 14 - (mid + k / 2 + 8), h), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight,
-                       right)
-    else:
-        n.mascot().draw(p, QRectF((x0 + x1) / 2 - k / 2, 2, k, k), now, n.mood)  # (Monday's own pet: never another app's mascot)
     for i, (kind, val, extra) in enumerate(bs):
-        r = QRectF(pw + BUBBLE_GAP + i * (h + BUBBLE_GAP) + 0.5, 0.5, h - 1, h - 1)
+        k = min(1.0, (w - pw - i * step) / step)
+        if k < 0.1:
+            break
+        p.save()
+        p.translate(pw + i * step + k * (BUBBLE_GAP + h / 2), h / 2)
+        p.scale(k, k)
+        p.setOpacity(k)
+        r = QRectF(0.5 - h / 2, 0.5 - h / 2, h - 1, h - 1)
         p.setPen(Qt.PenStyle.NoPen if hang else QPen(QColor(EDGE), 1.0))
         p.setBrush(QColor(SHELL))
         p.drawEllipse(r)
@@ -218,87 +273,189 @@ def paint_island(n, p, w, h):
             inner = r.adjusted(4, 4, -4, -4)
             clip = QPainterPath()
             clip.addEllipse(inner)
-            p.save()
             p.setClipPath(clip)
             if val is not None and not val.isNull():
-                p.drawPixmap(inner.toRect(), val)
+                p.drawPixmap(inner, val, QRectF(val.rect()))
             else:
                 p.fillRect(inner, QColor(I.WIDGETS["music"][1]))
                 s = inner.height() * 0.62
                 K.paint_icon(p, "music", QRectF(inner.center().x() - s / 2, inner.center().y() - s / 2, s, s), TEXT)
-            p.restore()
+        p.restore()
+    return path
 
 
-# -- the island's header (its tabs go under its views) ----------------------------------------------------------------------------------
-class IslandHead(QWidget):
-    """The recording's header: the page in two words (the second in its colour), two dots in Monday's state's colour, the date and the
-    time (its minutes bold) as this PC's clock writes them, and at the right the music's bars while something plays (its cover's colour)
-    and ⋯ (the notch's menu)."""
+# the owner's choice for the closed notch at rest, and the buttons on it (2026-12-03, Coucou 0.9.1's, MIT)
+def rest_w(words):
+    text, dot, note = words
+    return QFontMetricsF(font(12, 600)).horizontalAdvance(text) + (12 if dot else 17 if note else 0)
 
-    def __init__(self, notch):
-        super().__init__()
-        self.n = notch
-        self.setFixedHeight(HEAD_H)
-        self.setMouseTracking(True)
-        self.setAccessibleName("The island's header: its page, the date and time; ⋯ opens the notch's menu")
 
-    def dots_rect(self):
-        return QRectF(self.width() - 30, 0, 28, self.height())
-
-    def mousePressEvent(self, e):
-        if e.button() == Qt.MouseButton.LeftButton and self.dots_rect().contains(e.position()):
-            return self.n._context(e.globalPosition().toPoint())
-        e.ignore()  # (anywhere else: the notch's own, a drag moves it)
-
-    def words(self, now=None):
-        d = now or datetime.now()
-        from .qtisland import h24
-        hm = d.strftime("%H:%M") if h24() else d.strftime("%I:%M %p").lstrip("0")
-        return f"{I.WEEKDAYS[d.weekday()]} {d.day} {I.MONTHS[d.month - 1]} {d.year}", hm
-
-    def paintEvent(self, _e):
-        p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        h = self.height()
-        a, b = VIEW_TITLES.get(self.n.view, ("Monday", ""))
-        f = font(13, 700)
-        p.setFont(f)
-        p.setPen(QColor(TEXT))
-        aw = QFontMetricsF(f).horizontalAdvance(a + " ")
-        p.drawText(QRectF(6, 0, aw + 2, h), Qt.AlignmentFlag.AlignVCenter, a + " ")
-        p.setPen(QColor(VIEW_TINTS.get(self.n.view, TEXT)))
-        p.drawText(QRectF(6 + aw, 0, 200, h), Qt.AlignmentFlag.AlignVCenter, b)
-        day, hm = self.words()
-        fd, ft = font(12, 400), font(12, 700)
-        dw, tw = QFontMetricsF(fd).horizontalAdvance(day + " "), QFontMetricsF(ft).horizontalAdvance(hm)
-        x0 = self.width() / 2 - (dw + tw) / 2 + 10
+def paint_rest(p, r, words):
+    """What the owner chose for the closed notch at rest (Notch.rest_words), in the middle of r: a limit's dot or a note before it."""
+    text, dot, note = words
+    w, y = min(r.width(), rest_w(words)), r.center().y()
+    x = r.center().x() - w / 2
+    if dot:
         p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(tint(self.n))
-        for dx in (-22, -13):  # (Monday's state, as two small dots)
-            p.drawEllipse(QPointF(x0 + dx, h / 2), 2.6, 3.4)
-        p.setFont(fd)
-        p.setPen(QColor(TEXT_2))
-        p.drawText(QRectF(x0, 0, dw, h), Qt.AlignmentFlag.AlignVCenter, day + " ")
-        p.setFont(ft)
-        p.setPen(QColor(TEXT))
-        p.drawText(QRectF(x0 + dw, 0, tw + 2, h), Qt.AlignmentFlag.AlignVCenter, hm)
-        d = self.dots_rect()  # ⋯
+        p.setBrush(QColor(dot))
+        p.drawEllipse(QPointF(x + 3, y), 3, 3)
+    elif note:
+        K.paint_icon(p, "music", QRectF(x, y - 6, 12, 12), TEXT)
+    skip = 12 if dot else 17 if note else 0
+    f = font(12, 600)
+    f.setFeature(QFont.Tag("tnum"), 1)
+    p.setFont(f)
+    p.setPen(K.alpha(TEXT, 0.85))
+    p.drawText(QRectF(x + skip, r.y(), w - skip + 2, r.height()), Qt.AlignmentFlag.AlignVCenter,
+               p.fontMetrics().elidedText(text, Qt.TextElideMode.ElideRight, math.ceil(w - skip) + 1))
+
+
+def island_rest(n, p, w, h):
+    """The closed island with nothing going on, at w wide now: the owner's resting choice in its middle, or, as the pointer comes (Notch._hov), the
+    pet at its left, the session and its folder (else Monday's own line), and the owner's app logos, as the classic bar has them."""
+    face, k, o = n.closed_face(), n._hov.value, p.opacity()
+    if face == "busy":
+        return
+    pw = bubbles_at(n, w, h)[1]
+    x0, x1 = (EAR, pw - EAR) if n.hanging() else (0.0, pw)
+    words = n.rest_words() if face != "pet" else None
+    if words and k < 1:
+        p.setOpacity(o * (1 - k))
+        paint_rest(p, QRectF(x0 + 8, 0, x1 - x0 - 16, h), words)
+    pet = n._closed_pet(w, h) if k else None
+    if pet is not None:
+        p.setOpacity(o * k)
+        a, b = pet.right() + 8, n.paint_logos(p, x1 - (10 if n.watched_by() else 0), h) - 8
+        if b - a > 24:
+            p.setPen(QColor(TEXT_2))
+            p.setFont(font(11.5, 500))
+            p.drawText(QRectF(a, 0, b - a, h), Qt.AlignmentFlag.AlignVCenter,
+                       p.fontMetrics().elidedText(n.bar_words() or n.shown[2], Qt.TextElideMode.ElideMiddle, int(b - a)))
+    p.setOpacity(o)
+
+
+# the start's greeting, after Coucou 0.9.1's (MIT): streaks of light from the pet, a ring of dots, a halo from gold to blue; our own numbers inside its ranges
+_RND = random.Random(7)
+STREAKS = [(_RND.uniform(0, 0.35), _RND.uniform(0, math.tau), _RND.uniform(400, 700), _RND.uniform(6, 22), _RND.uniform(1, 1.5), _RND.uniform(0.25, 0.8))
+           for _ in range(70)]
+RING = [(_RND.uniform(-0.11, 0.11), _RND.uniform(0.7, 1.6), _RND.uniform(0.45, 1)) for _ in range(90)]
+GOLD, GLOW_BLUE = QColor(232, 195, 154), QColor(59, 158, 255)
+
+
+def seg(t, a, b):
+    return min(1.0, max(0.0, (t - a) / (b - a)))
+
+
+def paint_greeting(p, cx, cy, hw, t, k, streaks, dots, tint_at, end):
+    """t seconds into it, round the pet's middle, hw half its width; every length times k. Over by `end`."""
+    strength = (1 - (1 - seg(t, 0.3, 0.7)) ** 2) * (1 - seg(t, end - 0.3, end))
+    colour = K.mix(GOLD, GLOW_BLUE, seg(t, tint_at, tint_at + 0.3))
+    o = p.opacity()
+    p.setPen(Qt.PenStyle.NoPen)
+    for r, a in ((hw * 2.6, 0.18), (hw * 4.2, 0.07)):
+        g = QRadialGradient(QPointF(cx, cy), r)
+        g.setColorAt(0, K.alpha(colour, a * strength))
+        g.setColorAt(1, K.alpha(colour, 0.0))
+        p.setBrush(g)
+        p.drawEllipse(QPointF(cx, cy), r, r)
+    for t0, at, speed, length, width, a in STREAKS[:streaks] if t < 0.55 else ():
+        if t > t0:
+            d, c, s = hw + speed * k * (t - t0), math.cos(at), math.sin(at)
+            p.setPen(QPen(K.alpha(GOLD, a * (1 - seg(t, 0.4, 0.55))), width))
+            p.drawLine(QPointF(cx + c * d, cy + s * d), QPointF(cx + c * (d + length * k), cy + s * (d + length * k)))
+    u = seg(t, 0.45, 1.8)
+    if 0 < u < 1:
+        rx = (14 + 366 * (1 - (1 - u) ** 3)) * k
         p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor(TEXT))
-        for i in range(3):
-            p.drawEllipse(QPointF(d.center().x() - 6 + i * 6, h / 2), 1.8, 1.8)
-        m = getattr(getattr(self.n, "media", None), "now", None)
-        if m and m.get("status") == "playing":  # the music's bars, moving, in its cover's colour (the recording's)
-            col = cover_tint(getattr(self.n.media, "cover", None)) or QColor(I.WIDGETS["music"][1])
-            p.setBrush(col)
-            t = self.n.clock()
-            for i in range(4):
-                bh = 5 + 7 * abs(math.sin(t * 3.1 + i * 1.3))
-                p.drawRoundedRect(QRectF(d.left() - 26 + i * 5, h / 2 - bh / 2, 3, bh), 1.2, 1.2)
-        p.end()
+        for i, (off, size, a) in enumerate(RING[:dots]):
+            at = math.tau * i / dots + off
+            p.setBrush(K.alpha(GOLD, a * (1 - u)))
+            p.drawEllipse(QPointF(cx + math.cos(at) * rx, cy + math.sin(at) * rx * 0.34), size, size)
+    p.setOpacity(o)
 
 
-# -- the tiles' glow ---------------------------------------------------------------------------------------------------------------------
+CTL, CTL_IN, CTL_GAP = 22, 10, 6
+
+
+def controls(n, x1, h):
+    """The buttons at the closed notch's right end, inside x1: Drop these words and Send now while it hears the owner, Stop while a MOM records. Where
+    the painter draws them and where the mouse finds them are these same places."""
+    return {k: QRectF(x1 - CTL_IN - CTL - i * (CTL + CTL_GAP), (h - CTL) / 2, CTL, CTL) for i, k in enumerate(n.control_names())}
+
+
+def closed_right(n, x1, h, end):
+    """(the buttons, where what is left of them ends): `end` without any; clear of the red light when both are there (Notch.share_light_x)."""
+    ctl = controls(n, x1, h)
+    return ctl, min(r.x() for r in ctl.values()) - (20 if n.light_beside() else 8) if ctl else end
+
+
+def paint_controls(n, p, ctl):
+    for k, r in ctl.items():
+        over, armed = n._ctl_over == k, k == "stop" and n.stop_armed()
+        p.save()
+        if k == "stop" and n._minutes_busy:
+            p.setOpacity(p.opacity() * 0.4)
+        if n._ctl == k and over and not K.reduced_motion():
+            p.translate(r.center())
+            p.scale(n.PRESS, n.PRESS)
+            p.translate(-r.center())
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor("#FFFFFF") if k == "send" else QColor(TINT["meeting"]) if armed else K.alpha("#FFFFFF", 0.24 if over else 0.16))
+        p.drawEllipse(r)
+        c = r.center()
+        if k == "stop":
+            p.setBrush(QColor("#FFFFFF"))
+            p.drawRoundedRect(QRectF(c.x() - 4, c.y() - 4, 8, 8), 2, 2)
+        else:
+            p.setPen(QPen(QColor("#000000" if k == "send" else "#FFFFFF"), 2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            lines = ([(-4.2, 0.3), (-1.2, 3.2), (4.2, -3.0)],) if k == "send" else ([(-3.5, -3.5), (3.5, 3.5)], [(-3.5, 3.5), (3.5, -3.5)])
+            for pts in lines:
+                p.drawPolyline([QPointF(c.x() + x, c.y() + y) for x, y in pts])
+        p.restore()
+
+
+def island_face(n, p, w, h):
+    """What the closed island's pill says, on its own width at rest: with something going on, its words at the left of Monday's own pet
+    (Notch._paint_closed_pet) and its time, or the bars, at the right; each grows in its place as the resting pill opens (_face_pop)."""
+    st = n.shown[0]
+    busy = st not in ("idle", "listening", "asleep") and not getattr(n, "booting", False)
+    x0, x1 = (EAR, w - EAR) if n.hanging() else (0.0, w)  # (the body between the flared corners)
+    if busy:
+        k, mid = h - 6, (x0 + x1) / 2  # (the pet's width, its middle)
+        grow = 0.5 + 0.5 * n._face_k() if n._face_pop else 1.0
+
+        def slot(a, b):
+            p.save()
+            p.translate((a + b) / 2, h / 2)
+            p.scale(grow, grow)
+            p.translate(-(a + b) / 2, -h / 2)
+        slot(x0, mid - k / 2)
+        if st == "meeting":
+            paint_red(n, p, QPointF(x0 + 16, h / 2))
+        else:
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(tint(n))
+            p.drawEllipse(QPointF(x0 + 16, h / 2), 4, 4)
+        paint_words(n, p, QRectF(x0 + 26, 0, mid - k / 2 - 8 - (x0 + 26), h))
+        p.restore()
+        slot(mid + k / 2, x1)
+        ctl, end = closed_right(n, x1, h, x1 - (28 if n.watched_by() and st != "meeting" else 14))  # (left of the red light: share_light_x)
+        right = "Stop?" if n.stop_armed() else elapsed(n)
+        if right:
+            f = font(12, 600) if st == "meeting" else font(13, 500)
+            f.setFeature(QFont.Tag("tnum"), 1)  # (every digit as wide: the clock stands still)
+            p.setPen(QColor("#E8E9EC" if st == "meeting" else TEXT_2))
+            p.setFont(f)
+            p.drawText(QRectF(mid + k / 2 + 8, 0, (end if ctl else x1 - 14) - (mid + k / 2 + 8), h), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight,
+                       right)
+        elif has_bars(n):
+            paint_bars(n, p, end, h / 2)
+        paint_controls(n, p, ctl)
+        p.restore()
+
+
+# -- a cover's colour ----------------------------------------------------------------------------------------------------------------------
 _COVER_TINT = {}
 
 
@@ -311,38 +468,6 @@ def cover_tint(pix):
         c = pix.toImage().scaled(1, 1, Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation).pixelColor(0, 0)
         _COVER_TINT[k] = mix(c, "#ffffff", 0.12)
     return _COVER_TINT[k]
-
-
-def glow(tile):
-    """The light a tile rises in, on the floating island (the recording's): the AI tile in Monday's state's colour while something
-    happens; the music in its cover's colour while it plays; the focus timer purple (teal in a break), brighter while it runs. None:
-    dark, as the classic tile."""
-    n = tile.n
-    if getattr(n, "mode", "classic") != "island":
-        return None
-    if tile.key == "ai":
-        c = GLOW_AI.get(n.shown[0]) if getattr(n, "shown", None) else None
-        return (QColor(c), 1.0) if c else None
-    if tile.key == "music":
-        m = getattr(getattr(n, "media", None), "now", None)
-        if m and m.get("status") == "playing":
-            return cover_tint(getattr(n.media, "cover", None)) or QColor(I.WIDGETS["music"][1]), 1.0
-        return None
-    if tile.key == "focus":
-        f = I.focus_now(n.island.get("focus"))
-        return QColor(FOCUS_GLOW if f["kind"] == "focus" else BREAK_GLOW), (1.0 if f["phase"] == "running" else 0.55)
-    return None
-
-
-def paint_glow(p, r, radius, g):
-    colour, k = g
-    grad = QLinearGradient(r.topLeft(), r.bottomLeft())
-    grad.setColorAt(0.0, K.alpha(colour, 0.0))
-    grad.setColorAt(0.45, K.alpha(colour, 0.10 * k))
-    grad.setColorAt(1.0, K.alpha(colour, 0.62 * k))
-    p.setPen(Qt.PenStyle.NoPen)
-    p.setBrush(grad)
-    p.drawRoundedRect(r, radius, radius)
 
 
 # -- the limits notch: its closed bar --------------------------------------------------------------------------------------------------
@@ -360,6 +485,12 @@ def paint_logo(n, p, r, key):
 def logo_of(n, key):
     """The mark of a provider of limits (usage.NAMES' keys) in every look: K.app_mark, in its colour here."""
     return K.app_mark(key, color=LOGO_COLOURS.get(key, "#9AA0A6"))
+
+
+def limits_right(n, w, b):
+    """(where the limits notch's % begins at its right end, whether an old reading still has room to say so)."""
+    pw = QFontMetricsF(font(13.5, 700)).horizontalAdvance(f"{b[2]}%")
+    return w - 16 - pw - 8
 
 
 def paint_limits(n, p, w, h):
@@ -381,26 +512,30 @@ def paint_limits(n, p, w, h):
     p.setPen(colour)
     f = font(13.5, 700)
     p.setFont(f)
-    pw = QFontMetricsF(f).horizontalAdvance(f"{pct}%")
     p.drawText(QRectF(0, 0, w - 16, h), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight, f"{pct}%")
-    right = w - 16 - pw - 8
-    if card["status"] == "stale":  # an old reading says so even closed: a faint "last known" by the %
+    right = limits_right(n, w, b)
+    ctl, right = closed_right(n, right + CTL_IN, h, right)
+    if ctl:
+        paint_controls(n, p, ctl)
+    elif card["status"] == "stale" and right > ring.right() + 70:  # an old reading says so even closed: a faint "last known" by the %
         p.setPen(QColor(TEXT_3))
         p.setFont(font(10.5, 500))
         lw = QFontMetricsF(p.font()).horizontalAdvance("last known")
         p.drawText(QRectF(right - lw, 0, lw + 2, h), Qt.AlignmentFlag.AlignVCenter, "last known")
         right -= lw + 8
-    st, title, _ = n.shown
+    st = n.shown[0]
     if st not in ("idle", "listening", "asleep"):  # Monday's own state between the two ends: what it does stays in sight
         left = ring.right() + 12
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(QColor(K.Dot.COLORS.get({"waiting": "wait", "working": "wait", "asked": "wait", "failed": "bad", "offline": "off",
                                             "alert": "wait"}.get(st, "ok"), K.GREEN)))
         p.drawEllipse(QPointF(left + 4, h / 2), 4, 4)
-        p.setPen(QColor(TEXT))
-        p.setFont(font(12.5, 600))
-        p.drawText(QRectF(left + 14, 0, max(0.0, right - left - 14), h), Qt.AlignmentFlag.AlignVCenter,
-                   p.fontMetrics().elidedText(title, Qt.TextElideMode.ElideRight, int(max(0.0, right - left - 14))))
+        if n.stop_armed():
+            p.setPen(QColor(TEXT))
+            p.setFont(font(12, 600))
+            p.drawText(QRectF(left, 0, right - left, h), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight, "Stop?")
+            right -= 46
+        paint_words(n, p, QRectF(left + 14, 0, max(0.0, right - left - 14), h), 12.5)
     return True
 
 
@@ -459,11 +594,11 @@ class UsageCard(QFrame):
         r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(QColor(CARD_BG))
-        p.drawRoundedRect(r, 14, 14)
+        p.drawRoundedRect(r, CARD_R, CARD_R)
         if self.hasFocus():
             p.setBrush(Qt.BrushStyle.NoBrush)
             p.setPen(QPen(QColor(K.FOCUS), 2))
-            p.drawRoundedRect(r.adjusted(1, 1, -1, -1), 13, 13)
+            p.drawRoundedRect(r.adjusted(1, 1, -1, -1), CARD_R - 1, CARD_R - 1)
         w = self.width()
         paint_logo(self.n, p, QRectF(12, 11, 18, 18), c["key"])
         # the top right first: how old the reading is (anything but "up to date" in its own words and colour); the name and the plan take
@@ -658,11 +793,10 @@ class LimitsView(QWidget):
             self.n.menu_open = False
 
 
-# -- the island's own tabs and pages (the fidelity pass, 2026-10-29: "the ui doesnt match ... make it exactly same") ---------------------
+# -- the island's own tabs and pages (the fidelity pass, 2026-10-29: "the ui doesnt match ... make it exactly same"; one row on top,
+#    Coucou's, since 2026-12-02) ------------------------------------------------------------------------------------------------------------
 ISLAND_TABS = (("home", "home", "Home"), ("ai", "sparkles", "AI"), ("music", "music", "Music"), ("chat", "chat", "Chat"),
                ("focus", "timer", "Focus"), ("drop", "inbox", "Tray"), ("clip", "clipboard", "Clipboard"), ("note", "note", "Note"), ("minutes", "mic", "MOM"))
-TAB_TINTS = {"home": "#C4E59A", "ai": "#F2A24C", "music": "#5AA9FF", "chat": "#5FD38D", "focus": "#B48CF2", "drop": "#5AA9FF",
-             "clip": "#3FC1A4", "note": "#F2C94C", "minutes": "#F27D7D"}
 LIMITS_TABS = (("home", "stats", "AI limits"), ("music", "music", "Music"), ("chat", "chat", "Chat"), ("focus", "timer", "Focus"),
                ("drop", "inbox", "Tray"), ("clip", "clipboard", "Clipboard"), ("note", "note", "Note"), ("minutes", "mic", "MOM"))  # the limits look's top row
 CHIPS = (("explain", "Explain", "Explain this, briefly:"), ("spell", "Check spelling", "Check the spelling and grammar of this and give it back "
@@ -671,7 +805,8 @@ TAB_OF_VIEW = {"home": "home", "agent": "ai", "music": "music", "chat": "chat", 
                "note": "note", "minutes": "minutes"}
 TABS_H = 30
 TAB_W, TAB_GAP = 34, 4
-NARROW_TAB_W, NARROW_TAB_GAP = 20, 2
+PILL_TAB = (30, 5)          # the island's tabs: Coucou 0.9.1's 30 x 22 capsules, 5 apart
+NARROW_TAB_W, NARROW_TAB_GAP = 16, 2
 PAGE_H = 150      # the island's Music and Focus pages
 
 
@@ -681,32 +816,49 @@ def mmss(s):
 
 
 class IslandTabs(QWidget):
-    """The island's tabs under its views (the recording's): each page an icon, the one showing a pill with its name in its colour; the
-    sound switch at the right, and Done while the widgets are being arranged. AI is the session on the AI tile, else Monday's chat.
-    compact: the limits look's top row (the Glasswave recording's): icons only, the one showing on a round light, Settings at the right."""
+    """The row of pages over a look's views: icons only (MOM's has its name at every width), Settings, the sound and the fold at the right.
+    pill: the floating island's (Coucou 0.9.1's header, MIT, the owner's choice of 2026-12-02): the page showing in a neutral capsule, and at
+    the right the state's dot and the clock where they fit, the plan pill, ⋯ (the notch's menu), and Done instead of those while the widgets
+    are being arranged. Without: the limits look's, the one showing on a round light. AI is the session on the AI tile, else Monday's chat."""
 
-    def __init__(self, notch, tabs=ISLAND_TABS, compact=False):
+    def __init__(self, notch, tabs, pill=False):
         super().__init__()
         from . import qtisland as Q
-        self.n, self._hover, self.tabs, self.compact = notch, None, tabs, compact
+        self.n, self._hover, self.tabs, self.pill = notch, None, tabs, pill
         self._lit = {k: K.Hover(self, 150) for k, _i, _n in tabs}  # each tab's icon brightens over 150 ms under the mouse (2026-11-03)
+        self._was, self._last, self._cur = {}, {}, None  # where each tab was drawn, and how lit, before the change of page; last; the page
+        self._slide = QVariantAnimation(self)  # ...and the tabs glide from there to rects()
+        self._slide.setDuration(300)
+        self._slide.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._slide.setStartValue(0.0)
+        self._slide.setEndValue(1.0)
+        self._slide.valueChanged.connect(lambda _v: self.update())
         self.buttons = {k: _TabTarget(self, k) for k, _i, _n in tabs}  # real focusable buttons over the painted tabs, for keyboard and UIA
-        self.gear = None
-        if compact:
-            self.gear = IconButton("gear", "The notch's settings", size=26, parent=self)
-            self.gear.clicked.connect(lambda: self.n.show_view("settings"))
         self.setFixedHeight(TABS_H)
         self.setMouseTracking(True)
-        self.setAccessibleName("The island's pages: Home, AI, Music, Chat, Focus, Tray, Clipboard, Note, MOM")
-        self.sound = IconButton("volume", "Sounds: on or off", size=26, parent=self)
-        self.sound.clicked.connect(lambda: self.n.set_pref("sounds", not self.n.p["sounds"]))
-        # the classic look's ⌃ in these looks too (the owner, 2026-11-01: "the upward arrow should have in all the UIs in the notch"): it folds
-        # the whole notch to its line, as there (Notch.collapse_all)
-        self.fold = IconButton("collapse", "Fold the notch to its line", size=26, parent=self)
-        self.fold.clicked.connect(self.n.collapse_all)
+        self.setAccessibleName("The notch's pages: " + ", ".join(name for _k, _i, name in tabs))
+        self.plan = K.Chip("", "plan", dot=Q.PLAN_GREEN, parent=self)  # (the island's only: Notch._plan_pill fills it)
+        self.plan.clicked = self.n.show_plan
+        self.plan_on = False
+        self.plan.hide()
         self.done = Q.Lime("Done", "Done arranging your widgets", height=24, width=62, parent=self)
         self.done.clicked.connect(lambda: self.n.grid.edit(False))
         self.done.hide()
+        self.pin = IconButton("pin", "Let the notch close by itself", size=26, lit=True, parent=self, bare=pill)  # (only while it is kept open: Notch.pin)
+        self.pin.clicked.connect(lambda: self.n.pin(False))
+        self.pin.hide()
+        self.gear = IconButton("gear", "The notch's settings", size=26, parent=self, bare=pill)
+        self.gear.clicked.connect(lambda: self.n.show_view("settings"))
+        self.sound = IconButton("volume", "Sounds: on or off", size=26, parent=self, bare=pill)
+        self.sound.clicked.connect(lambda: self.n.set_pref("sounds", not self.n.p["sounds"]))
+        # the classic look's ⌃ in these looks too (the owner, 2026-11-01: "the upward arrow should have in all the UIs in the notch"): it folds
+        # the whole notch to its line, as there (Notch.collapse_all)
+        self.fold = IconButton("collapse", "Fold the notch to its line", size=26, parent=self, bare=pill)
+        self.fold.clicked.connect(self.n.collapse_all)
+        self.more = None
+        if pill:
+            self.more = IconButton("more", "The notch's menu", size=26, parent=self, bare=True)
+            self.more.clicked.connect(lambda: self.n._context(self.more.mapToGlobal(QPoint(self.more.width() // 2, self.more.height()))))
 
     def current(self):
         return TAB_OF_VIEW.get(self.n.view)
@@ -727,80 +879,135 @@ class IslandTabs(QWidget):
             button.setToolTip(words)
             button.setChecked(key == cur)
 
+    def _left(self):
+        """Where the controls at the right begin: the pin while there is one, else the gear."""
+        return (self.gear if self.pin.isHidden() else self.pin).x()
+
     def _tab_metrics(self):
-        """Keep the full row, including MOM, before the sound and fold controls on narrower displays."""
-        controls_left = self.width() - self.fold.width() - self.sound.width() - 6
-        if self.gear is not None:
-            controls_left -= self.gear.width() + 4
-        f = font(12.5, 650)
-        widths = {key: QFontMetricsF(f).horizontalAdvance(name) + 10 for key, _icon, name in self.tabs}
-        extra = widths.get("minutes", 0) + (widths.get(self.current(), 0) if not self.compact and self.current() != "minutes" else 0)
-        full_end = 4 + len(self.tabs) * TAB_W + max(0, len(self.tabs) - 1) * TAB_GAP + extra
-        narrow = full_end > controls_left
-        gap = NARROW_TAB_GAP if narrow else TAB_GAP
-        show_active = not narrow
-        if narrow:
-            extra = widths.get("minutes", 0)
-        available = controls_left - 4  # the row's 4 px left inset
-        gap_total = gap * max(0, len(self.tabs) - 1)
-        tab_w = min(TAB_W, (available - gap_total - extra) / max(1, len(self.tabs)))
-        return max(NARROW_TAB_W, tab_w) if narrow else TAB_W, gap, show_active
+        """(a tab's width, the gap): the full row, MOM's name included, kept clear of the controls at the right on narrower displays too (the
+        clock and the plan pill go first: clock_at, fit)."""
+        tab_w, gap = PILL_TAB if self.pill else (TAB_W, TAB_GAP)
+        named = QFontMetricsF(font(12.5, 650)).horizontalAdvance("MOM") + 10
+        room = self._left() - 4 - 4  # (the row's 4 px left inset, and 4 before the controls)
+        if len(self.tabs) * (tab_w + gap) - gap + named > room:
+            gap = NARROW_TAB_GAP
+            tab_w = max(NARROW_TAB_W, min(tab_w, (room - named - gap * (len(self.tabs) - 1)) / len(self.tabs)))
+        return tab_w, gap
 
     def rects(self):
-        """Each tab's place: an icon's width, and the one showing wide enough for its name too."""
-        out, x, cur = {}, 4.0, self.current()
+        """Each tab's place: an icon's width, and MOM's wide enough for its name too."""
+        out, x = {}, 4.0
         f = font(12.5, 650)
-        tab_w, gap, show_active = self._tab_metrics()
+        tab_w, gap = self._tab_metrics()
         for key, _icon, name in self.tabs:
-            label = key == "minutes" or (key == cur and not self.compact and show_active)
-            w = tab_w + (QFontMetricsF(f).horizontalAdvance(name) + 10 if label else 0)
+            w = tab_w + (QFontMetricsF(f).horizontalAdvance(name) + 10 if key == "minutes" else 0)
             out[key] = QRectF(x, 2, w, self.height() - 4)
             x += w + gap
         return out
 
+    def room(self):
+        """(left, right) of what is free between the tabs and the gear, 8 px clear of both."""
+        return max(r.right() for r in self.rects().values()) + 8, self._left() - 8
+
+    def fit(self):
+        """The plan pill where it fits, right before the gear (the clock gives way to it: clock_at); neither while Done stands there."""
+        a, b = self.room()
+        w = self.plan.sizeHint().width()
+        self.plan.setGeometry(round(b - w), (self.height() - self.plan.height()) // 2, w, self.plan.height())
+        self.plan.setVisible(self.pill and self.plan_on and self.done.isHidden() and b - w >= a)
+        self.update()
+
+    def clock_at(self, now=None):
+        """(the clock's rect with its dot, its words), the longest that fits left of the plan pill; None where none does."""
+        if not self.pill or not self.done.isHidden():
+            return None
+        from .qtisland import h24
+        hm, ap, day, _part = I.clock_words(now or datetime.now(), h24())
+        hm = f"{hm} {ap}".strip()
+        a, b = self.room()
+        if not self.plan.isHidden():
+            b = self.plan.x() - 10
+        for words in (f"{day} {hm}", hm):
+            w = QFontMetricsF(font(12, 400)).horizontalAdvance(words) + 12
+            if b - w >= a:
+                return QRectF(b - w, 0, w, self.height()), words
+        return None
+
+    def drawn(self):
+        """What is painted of each tab now: {key: (its rect, how much it is the page showing, 0..1)}, on its way to rects() after a change of
+        page. The real buttons (_TabTarget) are at rects() at once: a click never waits for the glide."""
+        cur = self.current()
+        if cur != self._cur:
+            if self._last and self.isVisible() and not K.reduced_motion():
+                self._was = self._last
+                self._slide.start()
+            self._cur = cur
+        t = float(self._slide.currentValue()) if self._slide.state() == QVariantAnimation.State.Running else 1.0
+        self._last = {}
+        for k, r in self.rects().items():
+            on = 1.0 if k == cur else 0.0
+            was, won = self._was.get(k, (r, on)) if t < 1.0 else (r, on)
+            self._last[k] = (QRectF(was.x() + (r.x() - was.x()) * t, r.y(), was.width() + (r.width() - was.width()) * t, r.height()),
+                             won + (on - won) * t)
+        return self._last
+
     def resizeEvent(self, e):
         super().resizeEvent(e)
-        self.fold.move(self.width() - self.fold.width() - 2, (self.height() - self.fold.height()) // 2)
-        self.sound.move(self.fold.x() - self.sound.width() - 4, self.fold.y())
-        if self.gear is not None:
-            self.gear.move(self.sound.x() - self.gear.width() - 4, self.sound.y())
-        self.done.move(self.sound.x() - self.done.width() - 8, (self.height() - self.done.height()) // 2)
+        self.place()
+
+    def place(self):
+        x = self.width() - 2
+        for b in filter(None, (self.more, self.fold, self.sound, self.gear, None if self.pin.isHidden() else self.pin)):  # (from the right edge)
+            x -= b.width()
+            b.move(x, (self.height() - b.height()) // 2)
+            x -= 4 if self.width() >= 360 else 0
+        self.done.move(self._left() - self.done.width() - 8, (self.height() - self.done.height()) // 2)
         self.sync_buttons()
+        self.fit()
 
     def paintEvent(self, _e):
         self.sound.icon_name = "volume" if self.n.p["sounds"] else "mute"
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         cur = self.current()
-        tab_w, _gap, show_active = self._tab_metrics()
+        tab_w, _gap = self._tab_metrics()
+        drawn = self.drawn()
         for key, icon_name, name in self.tabs:
-            r = self.rects()[key]
-            tint = TAB_TINTS.get(key, TEXT)
+            r, on = drawn[key]
             if key == "chat" and cur == "chat":
                 icon_name = "eye_off"
-            if key == cur and self.compact:  # the limits look's row: the page showing on a round light (the recording's)
-                p.setPen(Qt.PenStyle.NoPen)
-                p.setBrush(K.alpha("#FFFFFF", 0.14))
+            lit = self._lit[key].value
+            p.setPen(Qt.PenStyle.NoPen)
+            cap = r.adjusted(0, 2, 0, -2) if self.pill else r  # (Coucou's capsule, 22 tall in the tab's own height, which takes the click)
+            if lit and key != cur:  # the pointer's: a faint capsule under the tab
+                p.setBrush(K.alpha("#FFFFFF", 0.07 * lit))
+                p.drawRoundedRect(cap, cap.height() / 2, cap.height() / 2)
+            if on and not self.pill:  # the limits look's row: the page showing on a round light (the recording's)
+                p.setBrush(K.alpha("#FFFFFF", 0.14 * on))
                 radius = min(13, max(1, tab_w / 2 - 1))
                 p.drawEllipse(QPointF(r.left() + tab_w / 2, r.center().y()), radius, radius)
-                colour = TEXT
-            elif key == cur:  # the page showing: a pill in its colour, its icon and its name
-                p.setPen(Qt.PenStyle.NoPen)
-                p.setBrush(K.alpha(tint, 0.16))
-                p.drawRoundedRect(r, r.height() / 2, r.height() / 2)
-                colour = tint
-            else:
-                colour = mix(TEXT_2, TEXT, self._lit[key].value)
+            elif on:  # the page showing: a neutral capsule, as in Coucou
+                p.setBrush(K.alpha("#1D1F23", on))
+                p.drawRoundedRect(cap, cap.height() / 2, cap.height() / 2)
+            colour = mix(mix(TEXT_2, TEXT, lit), TEXT, on)
             px = K.ICON_PX  # (drawn as a vector at the tab's own place, never a pixmap: crisp at every scale, one stroke with the rest)
             K.paint_icon(p, icon_name, QRectF(round(r.left() + (tab_w - px) / 2), round(r.center().y() - px / 2), px, px), colour)
             if key == "minutes" and (getattr(self.n, "minutes", None) or {}).get("on"):  # MOM recording: a red light on its tab
                 p.setPen(Qt.PenStyle.NoPen)
                 p.setBrush(QColor(K.Dot.COLORS["bad"]))
                 p.drawEllipse(QPointF(r.left() + tab_w / 2 + px / 2, r.center().y() - px / 2), 3, 3)
-            if key == "minutes" or key == cur and not self.compact and show_active:
-                p.setPen(QColor(colour))
+            if key == "minutes":  # (its name at every width)
+                p.setPen(colour)
                 p.setFont(font(12.5, 650))
-                p.drawText(QRectF(r.left() + tab_w - 4, r.top(), r.width() - tab_w, r.height()), Qt.AlignmentFlag.AlignVCenter, name)
+                p.drawText(QRectF(r.left() + tab_w - 4, r.top(), 200, r.height()), Qt.AlignmentFlag.AlignVCenter, name)
+        if c := self.clock_at():  # Monday's state, as a dot, and the time
+            r, words = c
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(tint(self.n))
+            p.drawEllipse(QPointF(r.left() + 3, r.center().y()), 3, 3)
+            p.setPen(QColor(TEXT_2))
+            p.setFont(font(12, 400))
+            p.drawText(r.adjusted(12, 0, 2, 0), Qt.AlignmentFlag.AlignVCenter, words)
         p.end()
 
     def key_at(self, pos):
@@ -809,7 +1016,10 @@ class IslandTabs(QWidget):
     def mouseMoveEvent(self, e):
         k = self.key_at(e.position())
         self._hover_to(k)
-        self.setToolTip(self._words(k, dict((a, c) for a, _b, c in self.tabs).get(k, "")) if k else "")
+        c = self.clock_at()
+        d = datetime.now()
+        self.setToolTip(self._words(k, dict((a, c) for a, _b, c in self.tabs).get(k, "")) if k else
+                        f"{I.WEEKDAYS[d.weekday()]} {d.day} {I.MONTHS[d.month - 1]} {d.year}" if c and c[0].contains(e.position()) else "")
 
     def _hover_to(self, key):
         if key == self._hover:
@@ -906,6 +1116,9 @@ class MusicView(QWidget):
         row = QHBoxLayout()
         row.setSpacing(14)
         row.addStretch(1)
+        self.shuf = IconButton("shuffle", "Shuffle", size=26)  # (only with a player that lets Windows change it: most pages don't)
+        self.shuf.clicked.connect(lambda: self.n.media_control("shuffle"))
+        self.shuf.hide()
         self.back = IconButton("back", "Previous track", size=30)
         self.back.clicked.connect(lambda: self.n.media_control("previous"))
         self.rew = IconButton("rewind", f"Back {SEEK_S} seconds", size=26)
@@ -916,14 +1129,24 @@ class MusicView(QWidget):
         self.ff.clicked.connect(lambda: self.seek_by(SEEK_S))
         self.fwd = IconButton("forward", "Next track", size=30)
         self.fwd.clicked.connect(lambda: self.n.media_control("next"))
-        for b in (self.back, self.rew, self.play, self.ff, self.fwd):
+        for b in (self.shuf, self.back, self.rew, self.play, self.ff, self.fwd):
             row.addWidget(b)
         row.addStretch(1)
         v.addLayout(row)
         self.app = K.label("", 11.5, 600, TEXT_2)
         self.app.setParent(self)
         self.app.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.vol = K.slider(0, "The player's volume", 44)  # its own level in Windows' mixer, only while Windows gives one (core/mixer.py)
+        self.vol.setParent(self)
+        self.vol.wheelEvent = lambda e: (QSlider.wheelEvent(self.vol, e), e.accept())  # (never the track's)
+        self.vol.valueChanged.connect(self._vol_moved)
+        self.vol.hide()
+        self._vol_t = QTimer(self)
+        self._vol_t.setSingleShot(True)
+        self._vol_t.setInterval(SEEK_SEND_MS)
+        self._vol_t.timeout.connect(lambda: self.n.media.set_volume(self.vol.value() / 100))
         self.drag, self.hover, self._wheel = None, False, 0  # the part of the track dragged or scrolled to; the mouse on the bar; wheel left over
+        self._hover = K.Hover(self, 120)
         self.setMouseTracking(True)
         self._send = QTimer(self)
         self._send.setSingleShot(True)
@@ -939,6 +1162,11 @@ class MusicView(QWidget):
         on = playing is not None and not m.busy
         can = (m.now or {}).get("can") or {}  # what the player allows (Windows' session says it; a reading without it: as before)
         self.play.setEnabled(on)
+        self.shuf.setVisible(bool(can.get("shuffle")))
+        self.shuf.setEnabled(on)
+        self.shuf.set_lit(bool((m.now or {}).get("shuffle")))
+        self.shuf.setAccessibleName(f"Shuffle: {'on' if self.shuf.lit else 'off'}")
+        self.shuf.setToolTip(self.shuf.accessibleName())
         self.back.setEnabled(on and can.get("previous", True))
         self.fwd.setEnabled(on and can.get("next", True))
         for b in (self.rew, self.ff):
@@ -947,7 +1175,27 @@ class MusicView(QWidget):
         self.play.update()
         self.app.setText((m.now or {}).get("name") or (m.now or {}).get("app") or "")
         self.setAccessibleName(f"Music: {title}. {line}")
+        self._show_vol()
         self.update()
+
+    def _show_vol(self):
+        v = self.n.media.vol if self.n.media.now else None
+        self.vol.setVisible(v is not None)
+        if v is None:
+            return
+        if not (self.vol.isSliderDown() or self._vol_t.isActive()):  # (the owner's own move is never taken back under their hand)
+            self.vol.blockSignals(True)
+            self.vol.setValue(round(v[0] * 100))
+            self.vol.blockSignals(False)
+        words = f"Volume of {self.n.media.now.get('name') or 'the player'}: {self.vol.value()}%" + (" (all its tabs)" if v[1] else "")
+        self.vol.setToolTip(words)
+        self.vol.setAccessibleName(words)
+
+    def _vol_moved(self, _v):
+        """A drag, the wheel or an arrow key: to the player at most every SEEK_SEND_MS; then what Windows says is shown."""
+        if not self._vol_t.isActive():
+            self._vol_t.start()
+        self._show_vol()
 
     def tick(self):
         self.update()
@@ -1011,6 +1259,7 @@ class MusicView(QWidget):
         over = self._part_at(e.position()) is not None
         if over != self.hover:
             self.hover = over
+            self._hover.go(over)
             self.setCursor(Qt.CursorShape.PointingHandCursor if over else Qt.CursorShape.ArrowCursor)
             self.update()
         super().mouseMoveEvent(e)
@@ -1024,6 +1273,7 @@ class MusicView(QWidget):
     def leaveEvent(self, e):
         if self.hover:
             self.hover = False
+            self._hover.go(False)
             self.setCursor(Qt.CursorShape.ArrowCursor)
             self.update()
         super().leaveEvent(e)
@@ -1043,6 +1293,7 @@ class MusicView(QWidget):
     def resizeEvent(self, e):
         super().resizeEvent(e)
         self.app.setGeometry(self.width() - 136, self.height() - 40, 120, 26)
+        self.vol.setGeometry(37, self.height() - 38, 44, 22)
 
     def paintEvent(self, _e):
         m = self.n.media
@@ -1055,7 +1306,7 @@ class MusicView(QWidget):
         g.setColorAt(1.0, mix("#0E0F11", tint, 0.55) if tint else QColor("#141618"))
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(g)
-        p.drawRoundedRect(r, 18, 18)
+        p.drawRoundedRect(r, CARD_R, CARD_R)
         playing = bool(m.now and m.now.get("status") == "playing")
         if playing:  # its bars, moving (the recording's), in its cover's colour
             col = tint or QColor(I.WIDGETS["music"][1])
@@ -1064,6 +1315,8 @@ class MusicView(QWidget):
             for i in range(5):
                 bh = 6 + 12 * abs(math.sin(t * 2.7 + i * 1.1))
                 p.drawRoundedRect(QRectF(r.right() - 56 + i * 7, 32 - bh / 2, 4, bh), 1.6, 1.6)
+        if not self.vol.isHidden():
+            K.paint_icon(p, "volume", QRectF(16, self.height() - 35, 16, 16), TEXT_2)
         part = m.part() if m.now else None
         y = self.BAR_Y
         if part is not None and m.pos:  # where in the track it is: the time gone, the bar, the time left (only when the player says)
@@ -1075,13 +1328,15 @@ class MusicView(QWidget):
             p.drawText(QRectF(16, y - 8, 40, 16), Qt.AlignmentFlag.AlignVCenter, mmss(part * length))
             p.drawText(QRectF(r.right() - 60, y - 8, 44, 16), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight,
                        "-" + mmss(length - part * length))
-            bar = self.bar_rect()
+            on = 0.0 if not self.seekable() else 1.0 if self.drag is not None else self._hover.value
+            bar = self.bar_rect().adjusted(0, -on / 2, 0, on / 2)  # (a px thicker and in the cover's colour under the mouse: Coucou 0.9.1's, MIT)
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(K.alpha("#FFFFFF", 0.18))
-            p.drawRoundedRect(bar, 1.5, 1.5)
-            p.setBrush(QColor(TEXT))
-            p.drawRoundedRect(QRectF(bar.left(), bar.top(), max(3.0, bar.width() * part), bar.height()), 1.5, 1.5)
-            if (self.hover or self.drag is not None) and self.seekable():  # the knob while the mouse is on the bar or moving it
+            p.drawRoundedRect(bar, 2, 2)
+            p.setBrush(mix(TEXT, mix(tint, "#FFFFFF", 0.45), on) if tint else QColor(TEXT))
+            p.drawRoundedRect(QRectF(bar.left(), bar.top(), max(3.0, bar.width() * part), bar.height()), 2, 2)
+            if on:  # the knob while the mouse is on the bar or moving it
+                p.setBrush(K.alpha("#F5F6F8", on))
                 p.drawEllipse(QPointF(bar.left() + bar.width() * part, bar.center().y()), 5.0, 5.0)
         p.end()
 
@@ -1102,11 +1357,11 @@ class FocusView(QWidget):
         v.setSpacing(10)
         row = QHBoxLayout()
         row.setSpacing(10)
-        self.reset = K.Button("Reset", "secondary", icon_name="undo", height=34, name="Back to a pomodoro ready to start")
+        self.reset = K.Button("Reset", "glass", icon_name="undo", height=34, weight=500, name="Back to a pomodoro ready to start")
         self.reset.clicked.connect(self.n.focus_reset)
-        self.stop = K.Button("Stop", "secondary", height=34, name="Stop this pomodoro")
+        self.stop = K.Button("Stop", "glass", height=34, weight=500, name="Stop this pomodoro")
         self.stop.clicked.connect(self.n.focus_reset)
-        self.more = K.Button("+ 5 min", "secondary", height=34, name="Five more minutes")
+        self.more = K.Button("+ 5 min", "glass", height=34, weight=500, name="Five more minutes")
         self.more.clicked.connect(self.n.focus_more)
         self.field = _Minutes(self)
         self.big = K.label("", 30, 750)
@@ -1136,7 +1391,7 @@ class FocusView(QWidget):
         mode.addWidget(K.label("Focus mode", 13, 650))
         self.block_line = K.label("", 12.5, 500, TEXT_2)
         mode.addWidget(self.block_line, 1)
-        self.choose = K.Button("Choose apps", "secondary", height=30, name="Choose the apps focus mode blocks")
+        self.choose = K.Button("Choose apps", "glass", height=30, weight=500, name="Choose the apps focus mode blocks")
         self.choose.clicked.connect(lambda: self.n.focus_block_choose())
         mode.addWidget(self.choose)
         v.addLayout(mode)
@@ -1173,7 +1428,7 @@ class FocusView(QWidget):
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(QColor("#0E0F11"))
-        p.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), 18, 18)
+        p.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), CARD_R, CARD_R)
         p.end()
 
 

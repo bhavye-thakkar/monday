@@ -61,13 +61,13 @@ class Credentials {
   String get bearer => '$deviceId.$secret';
 }
 
+const kStorage = FlutterSecureStorage(
+  // Android: the plugin's own ciphers with a Keystore key (v10 default; its encryptedSharedPreferences flag is deprecated)
+  iOptions: IOSOptions(accessibility: KeychainAccessibility.first_unlock_this_device),
+);
+
 class CredentialStore {
-  CredentialStore([FlutterSecureStorage? storage])
-      : _s = storage ??
-            const FlutterSecureStorage(
-              // Android: the plugin's own ciphers with a Keystore key (v10 default; its encryptedSharedPreferences flag is deprecated)
-              iOptions: IOSOptions(accessibility: KeychainAccessibility.first_unlock_this_device),
-            );
+  CredentialStore([this._s = kStorage]);
   final FlutterSecureStorage _s;
 
   static const _keys = ('device_id', 'secret', 'pc_id', 'pc_name', 'pc_version', 'fingerprint', 'lan_url', 'public_url', 'lan_urls');
@@ -99,7 +99,16 @@ class CredentialStore {
     await _s.write(key: _keys.$9, value: jsonEncode(c.lanUrls));
   }
 
-  Future<void> clear() => _s.deleteAll();
+  /// The pairing gone, the owner's own choices on this phone ("pref_…", prefs.dart) kept. Whatever fails on the way: everything goes.
+  Future<void> clear() async {
+    try {
+      for (final k in (await _s.readAll()).keys.toList()) {
+        if (!k.startsWith('pref_')) await _s.delete(key: k);
+      }
+    } catch (_) {
+      await _s.deleteAll();
+    }
+  }
 
   static List<String> _list(String? raw) {
     if (raw == null || raw.isEmpty) return const [];

@@ -229,20 +229,24 @@ def thumb(layout):
 
 # -- the notch's three looks (the owner's brief of 2026-10-29, four recordings; docs/adr/0011) ----------------------------------------------
 # One notch, one Core: a look changes how the notch is drawn and what Home shows, never what Monday does (its chat, tasks, approvals).
-UI_KEY = "notch_ui"   # data/desktop.json: {"mode": the look chosen, "island": {"layout", "at"}, "limits": {"order", "hidden", "at"}}
+UI_KEY = "notch_ui"   # data/desktop.json: {"mode": the look chosen, "island": {"layout", "at", "before"}, "limits": {"order", "hidden", "at"}}
 MODES = {  # key -> (its name, one line on what it is): Settings → General's three choices, in this order
     "classic": ("Classic notch", "The bar under the top edge, Home's widget grid: as before"),
-    "island": ("Floating island", "A floating pill with your pet's eyes; Home's tiles glow while something happens"),
+    "island": ("Floating island", "A floating island: one row of tabs, flat cards, your pet at rest"),
     "limits": ("AI limits", "Your AIs' use and when it resets on Home; the busiest one on the closed bar"),
 }
-ISLAND_GRID = (3, 1)  # the floating island's Home: one row of three tall tiles (the TwoCode "Home got a glow-up" recording)
-ISLAND_LAYOUT = (("ai", "small", 0, 0), ("music", "small", 1, 0), ("focus", "small", 2, 0))   # ...its Claude Code, Music, Focus
+ISLAND_GRID = (3, 1)  # the floating island's Home: one row of three cells
+ISLAND_LAYOUT = (("ai", "wide", 0, 0), ("agents", "small", 2, 0))   # Coucou 0.9.1's overview (the owner, 2026-12-02): what is at work, the other
+#                       agents beside it. What the owner had until then is kept as "before" and offered in the widget menu
+
+
+CORNERS = {"tl": "Top left", "tr": "Top right", "bl": "Bottom left", "br": "Bottom right"}  # where the floating island can be parked
 
 
 def _at(v):
-    """A kept place {"cx", "y"} in logical px, or None (not one)."""
+    """A kept place {"cx", "y"} in logical px, with "corner" when it is parked there (CORNERS), or None (not one)."""
     if isinstance(v, dict) and all(isinstance(v.get(k), (int, float)) and not isinstance(v.get(k), bool) for k in ("cx", "y")):
-        return {"cx": float(v["cx"]), "y": float(v["y"])}
+        return {"cx": float(v["cx"]), "y": float(v["y"]), **({"corner": v["corner"]} if v.get("corner") in tuple(CORNERS) else {})}
     return None
 
 
@@ -255,16 +259,18 @@ def ui(stored):
 
     def keys(v):
         return list(dict.fromkeys(k for k in v if isinstance(k, str)))[:20] if isinstance(v, list) else []
+    old = isl.get("layout") if "before" not in isl else isl["before"]  # (kept before the overview was the island's Home: put by, once)
     return {"mode": s.get("mode") if s.get("mode") in MODES else "classic",
-            "island": {"layout": normal(isl.get("layout"), ISLAND_GRID, ISLAND_LAYOUT), "at": _at(isl.get("at"))},
+            "island": {"layout": normal(isl.get("layout") if "before" in isl else None, ISLAND_GRID, ISLAND_LAYOUT), "at": _at(isl.get("at")),
+                       "before": normal(old, ISLAND_GRID) if isinstance(old, list) else None},
             "limits": {"order": keys(lim.get("order")), "hidden": keys(lim.get("hidden")), "at": _at(lim.get("at"))}}
 
 
 def ui_reset(u, mode):
     """One look back to how it started (its layout and its place), the other looks as they are. Classic's are under their own keys
-    (the notch puts its grid and place back)."""
+    (the notch puts its grid and place back). The island's tiles from before its overview stay kept."""
     u = ui(u)
-    return u if mode == "classic" or mode not in MODES else {**u, mode: ui({})[mode]}
+    return u if mode == "classic" or mode not in MODES else {**u, mode: {**ui({})[mode], **({"before": u[mode]["before"]} if mode == "island" else {})}}
 
 
 # -- the focus timer: the Pomodoro technique (the owner, 2026-10-25: "the 25 is the pomodoro technique") ----------------------------------
@@ -717,6 +723,35 @@ def task_rows(tasks, steps=None, perms=None, most=AI_ROWS):
     return rows[:most] + ([f"(+{len(rows) - most} more)"] if len(rows) > most else [])
 
 
+# -- a session's steps, as the island's Home and its agent view list them (2026-12-02, Coucou 0.9.1's, MIT) --------------------------------
+STEP_KINDS = {"RUN": "terminal", "EDIT": "pencil", "READ": "file", "SEARCH": "search", "AGENT": "bot"}   # a step's kind -> its icon
+STEP_MARKS = {"✓": "done", "✗": "failed", "●": "now", "…": "now", "–": "", "·": ""}
+
+
+def step_parts(line):
+    """A step's line -> (its kind's icon, its words, "done" | "failed" | "now" | ""). From a log: "RUN · npm test · try 2 · 1s ✗ fixed on try 3"
+    (watch.steps_words); from a task of Monday's: "✓ Open the page" (chat.step_lines). Anything else is its own words, no state said."""
+    line = " ".join(str(line or "").split())
+    kind, sep, rest = line.partition(" · ")
+    if sep and kind in STEP_KINDS:
+        m = re.search(r" ([✓✗…])( fixed on try \d+)?$", rest)
+        return STEP_KINDS[kind], (rest[:m.start()] + (m.group(2) or "")) if m else rest, STEP_MARKS[m.group(1)] if m else ""
+    if line[:1] in STEP_MARKS and line[1:2] == " ":
+        return "", line[2:], STEP_MARKS[line[0]]
+    return "", line, ""
+
+
+def session_steps(w):
+    """A session's or a task's real steps, oldest first, then what its own to-do still has: [(icon, words, "done"|"failed"|"now"|"next"|"")].
+    No step read yet: its lines as they are. The newest is "now" while it works; nothing here is made up."""
+    from .chat import plan_lines
+    lines = next((v[2][1:] for v in w.get("steps") or [] if v and v[0] == "all"), None) or [x for x in w.get("lines") or [] if x] or ["Working…"]
+    out = [step_parts(x) for x in lines]
+    if w.get("state") == "working" and out[-1][2] != "failed":
+        out[-1] = (*out[-1][:2], "now")
+    return out + [("", words, "next") for mark, words in plan_lines(w.get("plan"), None) if mark == "○"]
+
+
 # -- check --------------------------------------------------------------------------------------------------------------------------------
 def _check():
     ok = True
@@ -799,13 +834,14 @@ def _check():
     # the floating island's own grid (3 x 1): the same rules at its size, classic's untouched
     G, isl = ISLAND_GRID, [item(*t) for t in ISLAND_LAYOUT]
     check("island grid: its default is valid there and fills it", normal(isl, G) == isl and not free(isl, G) and free(isl) == free(isl, GRID))
-    check("island grid: nothing stored -> its own three tiles, not classic's", normal(None, G, ISLAND_LAYOUT) == isl)
-    check("island grid: Big has no room in one row", add(remove(isl, "focus"), "note", "big", dims=G) is None
+    check("island grid: nothing stored -> its own overview, not classic's", normal(None, G, ISLAND_LAYOUT) == isl)
+    three = [item(k, "small", x, 0) for x, k in enumerate(("ai", "music", "focus"))]
+    check("island grid: Big has no room in one row", add(remove(three, "focus"), "note", "big", dims=G) is None
           and normal([item("ai", "big", 0, 0)], G) == [])
-    r, s = resize(remove(isl, "focus"), "music", G)
+    r, s = resize(remove(three, "focus"), "music", G)
     check("island grid: Small to Wide, then back (Big skipped)", s == "wide" and find(r, "music") == item("music", "wide", 1, 0)
           and resize(r, "music", G)[1] == "small")
-    check("island grid: a drag swaps two tiles", find(move(isl, "ai", 2, 0, G), "focus") == item("focus", "small", 0, 0))
+    check("island grid: a drag swaps two tiles", find(move(three, "ai", 2, 0, G), "focus") == item("focus", "small", 0, 0))
     check("island grid: off its edge, unchanged", move(isl, "ai", 3, 0, G) == isl and snap(900, 300, 150, 120, "small", G) == (2, 0))
     check("island grid: a classic layout keeps only what fits there (Big and column 3 out)", [it["w"] for it in normal(preset("default"), G)] == ["music"])
     # the looks
@@ -814,16 +850,27 @@ def _check():
           and u["island"]["at"] is None and u["limits"] == {"order": [], "hidden": [], "at": None})
     bad = ui({"mode": "neon", "island": {"layout": "x", "at": {"cx": "1", "y": 2}}, "limits": {"order": ["codex", 3, "codex"], "hidden": "x",
               "at": {"cx": 10, "y": True}}})
-    check("a hand-edited look made valid", bad["mode"] == "classic" and bad["island"] == {"layout": isl, "at": None}
+    check("a hand-edited look made valid", bad["mode"] == "classic" and bad["island"] == {"layout": isl, "at": None, "before": None}
           and bad["limits"] == {"order": ["codex"], "hidden": [], "at": None})
-    kept = ui({"mode": "limits", "island": {"layout": [item("music", "wide", 0, 0)], "at": {"cx": 900, "y": 48}},
+    parked = [ui({"island": {"at": {"cx": 9, "y": 8, "corner": c}}})["island"]["at"] for c in ("br", "middle", ["tl"], None)]
+    check("a corner it is parked in is kept; any other word for one is dropped, and a place without one is as it was",
+          parked == [{"cx": 9.0, "y": 8.0, "corner": "br"}] + [{"cx": 9.0, "y": 8.0}] * 3)
+    old = ui({"mode": "island", "island": {"layout": three, "at": {"cx": 900, "y": 48}}})
+    check("the island's tiles of before its overview: put by once, kept through every save after", old["island"] == {"layout": isl, "at": {"cx": 900.0, "y": 48.0}, "before": three}
+          and ui(old) == old and ui({**old, "island": {**old["island"], "layout": three}})["island"]["layout"] == three)
+    kept = ui({"mode": "limits", "island": {"layout": [item("music", "wide", 0, 0)], "at": {"cx": 900, "y": 48}, "before": three},
                "limits": {"order": ["openrouter"], "hidden": ["jev"], "at": {"cx": 400.5, "y": 0}}})
     check("each look keeps its own layout and place", kept["mode"] == "limits" and kept["island"]["layout"] == [item("music", "wide", 0, 0)]
           and kept["island"]["at"] == {"cx": 900.0, "y": 48.0} and kept["limits"]["hidden"] == ["jev"])
     back = ui_reset(kept, "island")
-    check("a reset puts back one look only", back["island"] == {"layout": isl, "at": None} and back["limits"] == kept["limits"]
+    check("a reset puts back one look only", back["island"] == {"layout": isl, "at": None, "before": three} and back["limits"] == kept["limits"]
           and back["mode"] == "limits" and ui_reset(kept, "limits")["island"] == kept["island"] and ui_reset(kept, "classic") == kept)
     check("three looks, each named", list(MODES) == ["classic", "island", "limits"] and all(len(v) == 2 and v[0] for v in MODES.values()))
+    check("a step's line: its kind, its words, its state", step_parts("RUN · npm test · try 2 · 1s ✗ fixed on try 3") == ("terminal", "npm test · try 2 · 1s fixed on try 3", "failed")
+          and step_parts("READ · a.ts ✓") == ("file", "a.ts", "done") and step_parts("✓ Open the page") == ("", "Open the page", "done") and step_parts("Reading · it") == ("", "Reading · it", ""))
+    w = {"state": "working", "steps": [["all", "All 2", ["2 steps", "READ · a.ts ✓", "EDIT · a.ts ✓"]]], "plan": [{"label": "x", "status": "completed"}, {"label": "y", "status": "pending"}]}
+    check("a session's steps: its own, the newest now while it works, then what its to-do still has; none read: its line", [s[1:] for s in session_steps(w)]
+          == [("a.ts", "done"), ("a.ts", "now"), ("y", "next")] and session_steps({**w, "state": "done", "plan": []})[-1][2] == "done" and session_steps({"lines": ["Thinking"]}) == [("", "Thinking", "")])
     # the focus timer: the Pomodoro technique (25 minutes, a 5-minute break, a 15-minute one after every fourth)
     t0 = 1_800_000_000.0
     f = focus_start({}, t0)

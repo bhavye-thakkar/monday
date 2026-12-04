@@ -26,6 +26,7 @@ Check: `python -m core.qtnotch --check`. Pictures of each view: `python -m core.
 """
 from __future__ import annotations
 
+import html
 import math
 import os
 import re
@@ -34,37 +35,47 @@ import tempfile
 import threading
 import time
 import urllib.parse
+from datetime import datetime
 
 from . import clips as C
 from . import island as I
+from . import mixer as X
 from . import qtisland as Q
 from . import qtkit as K
 from . import qtlooks as L
 from . import qtnotes as N
 from . import usage as U
-from .chat import PLAN_SHOWN
+from .chat import _SPAN, PLAN_SHOWN, md_blocks, web_link
 from .notch import (ACCENT, ACTIONS, AGENT_TAIL, AGENT_TURNS, ANSWER_MAX, AUTOCLOSE, CARD_R, CHAT_EVERY_S, CHUNK, CIRCLE_ACTIONS, CLOSE_CURVE,
-                    CLOSE_MS, CORNER, DASH_S, DROP_CHIPS, HOOKS, HOVER_S, KIND_WORDS, NOTIFY_WAIT_S, OPEN_W, PAD, PILL_COLOURS, RESULT_S,
-                    STATES, THREAD_STATES, TURN_CHARS, Spring, State, _head, _plain, _tail, agent_actions, agent_words, ask_words, chat_turns,
-                    breakable, code_card, dock_pills, examine, folder_words, meter_rows, perm_words, prefs, rewind_button, rewind_words,
-                    said_elsewhere, say_words, size_words, steps_view, think_words, THINK_TAIL, plan_view, tone_wav, wear_now, dragging)
-from .notch import HATS as WEAR_HATS, WEAR  # noqa: E402  (the wardrobe's outfits)
+                    CLOSE_MS, CORNER, DASH_S, DROP_CHIPS, GRACE_PX, HEARD_S, HOOKS, HOVER_S, KIND_WORDS, NOTIFY_WAIT_S, OPEN_W, PAD, PEEK_CLOSE_MS, PILL_COLOURS, RESULT_S,
+                    STATES, THREAD_STATES, TURN_CHARS, WATCH_SHOWN_S, Spring, State, _head, _plain, _tail, agent_actions, agent_words, ask_words, chat_turns,
+                    breakable, code_card, dock_pills, recap_words, examine, folder_words, meter_rows, perm_words, prefs, rewind_button, rewind_words,
+                    said_elsewhere, say_words, size_words, steps_view, think_words, THINK_TAIL, plan_view, tone_wav, wear_now, dragging, bezier)
+from .notch import HATS as WEAR_HATS, MD_TABLE_RULE, WEAR  # noqa: E402  (the wardrobe's outfits; a table's line of dashes)
 from .qtkit import (EDGE, GREEN, ICON, PALS, RED, TEXT, TEXT_2, TEXT_3, Button, Chip, IconButton, PetArt, Toggle, font, label, mix,
                     reduced_motion)
-from PySide6.QtCore import (QEasingCurve, QEvent, QMimeData, QPoint, QPointF, QPropertyAnimation, QRectF, QSize, Qt, QTimer, QUrl,
+import shiboken6
+from PySide6.QtCore import (QEasingCurve, QEvent, QMimeData, QPoint, QPointF, QPropertyAnimation, QRect, QRectF, QSize, Qt, QTimer, QUrl,
                             QVariantAnimation, Signal)
-from PySide6.QtGui import (QColor, QCursor, QDesktopServices, QFontMetricsF, QGuiApplication, QImage, QInputDevice, QPainter, QPainterPath,
-                           QPen, QRadialGradient, QTextCursor, QTextLayout, QTextOption)
-from PySide6.QtWidgets import (QAbstractScrollArea, QApplication, QDialog, QFileDialog, QFrame, QGraphicsOpacityEffect, QHBoxLayout, QLabel, QMenu,
-                               QPlainTextEdit, QScrollArea, QSizePolicy, QStackedWidget, QVBoxLayout, QWidget)
+from PySide6.QtGui import (QColor, QCursor, QDesktopServices, QFontMetricsF, QGuiApplication, QImage, QInputDevice, QKeySequence, QLinearGradient, QPainter,
+                           QPainterPath, QPen, QPixmap, QRadialGradient, QShortcut, QTextCursor, QTextLayout, QTextOption)
+from PySide6.QtWidgets import (QAbstractScrollArea, QApplication, QDialog, QFileDialog, QFrame, QGraphicsEffect, QGraphicsOpacityEffect, QHBoxLayout,
+                               QLabel, QMenu, QPlainTextEdit, QScrollArea, QSizePolicy, QStackedWidget, QVBoxLayout, QWidget)
 
 CLOSED = (288, 32)          # the closed bar at rest: the recording's (360 x 40 px at 125 %)
 ISLAND_CLOSED = (196, 40)   # the island at rest: hanging from the top edge with Monday's pet (the TwoCode recordings', measured 208 x 45)
 ISLAND_LIVE = (380, 40)     # ...with something going on: its words, the pet, how long it has run
-ISLAND_CELL_H = 150         # its Home: one row of three tiles, about 4:3 (the "Home got a glow-up" recording's)
-ISLAND_R = 26               # its open panel's bottom corners
+ISLAND_CELL_H = 108         # its Home: one row, with its chrome the 160 of Coucou 0.9.1's overview (150 until 2026-12-02: three 4:3 tiles)
+ISLAND_R = 22               # its open panel's bottom corners (26 until 2026-12-02, as a quad curve: true arcs of 22 look the same); its top is
+#                             square to the screen's edge (Coucou 0.9.1's, MIT; the flared corners are the closed pill's: outline)
+ISLAND_TOP, ISLAND_GAP = 8, 4  # its row 8 under the top, the cards 4 under the row (so they start 42 down, as Coucou's)
 LIMITS_CLOSED = (300, 32)   # the limits notch at rest: the busiest limit's ring at its left, its % at its right
 USAGE_CLOSED_S = 300.0      # the limits notch reads every AI's limits at most this often while closed (open: usage.EVERY_S)
+ISLAND_HOVER = (288, 40)    # ...with the pointer on it: its pet at the left, the session and its folder, the owner's app logos (2026-12-03)
+SMALL, LIMITS_SMALL, REST_MAX, SMALL_AFTER_MS = (80, 24), 92, 280, 60_000  # "Smaller at rest": this size after a minute of calm (the limits look's wider, for its
+#                             %); the widest the owner's resting words make it
+CALM = ("idle", "listening", "asleep")
+STOP_ARMED_S, STOP_AGAIN_S = 3.0, 0.6   # the closed notch's Stop of a MOM: its second press counts this long, and not within the first .6 s of it
 CLAWD_ART = K.Clawd()       # Claude Code's mascot, in the pet's place while it asks (Notch.mascot)
 CLOSED_PET_X = 22           # its pet's box from the bar's left (the recording's brim starts 23 in)
 SWIPE_PX = 40               # a drag on Home's card this far sideways moves to the next or previous chat (2026-10-21)
@@ -90,7 +101,7 @@ LINE_PET = (64, 30)         # the line while one of the owner's apps is at work 
 QUIET_SCREEN = (2, 3, 4)    # SHQueryUserNotificationState: busy (a full-screen app), a full-screen D3D game, presentation mode
 TOP_IN = 10                 # the open shell's tabs sit this far under its top (the recording's: their middle 24 down)
 TAB_GAP = 6                 # between the tabs and the cards (so the cards still start 44 down, as in the recording)
-CARD_H = {"home": I.ROWS * Q.CELL_H + (I.ROWS - 1) * Q.GAP, "settings": 145, "drop": 123, "note": Q.NOTE_H, "wardrobe": 112}  # each view's cards (Chat
+CARD_H = {"home": I.ROWS * Q.CELL_H + (I.ROWS - 1) * Q.GAP, "settings": 160, "drop": 123, "note": Q.NOTE_H, "wardrobe": 112}  # each view's cards (Chat
 #                             grows with its thread; Home is the island's grid of widgets since 2026-10-24, its two rows)
 ISLAND_KEY = "island"       # data/desktop.json: the island's widgets {"layout", "note", "focus", "block"} (core/island.py; docs/adr/0006)
 BLOCK_TICK_MS = 400         # focus mode: how often the blocked apps' windows are looked for and grayed over
@@ -106,15 +117,33 @@ WARM_DATA_MS = 1500         # after Core answers: Chat's and Home's data read wh
 WARM_SIGNS = "▾ ▸ ✓ ✗ … · — → ← ↗ • ★ ₹ ° ×"  # signs the cards and Monday's words use that Segoe UI may lack (a fallback font, loaded once)
 OLDER_AT_PX = 60            # scrolled this close to the top of what is loaded: the page before it is read (GET /api/messages?before=)
 LIVE_FLUSH_MS = 50          # a reply being written (MESSAGE_DELTA, every 80 ms from Core): its new words drawn at most this often
-CHAT_W = OPEN_W - 2 * PAD - 20 - 84 - 8 - 24 - 4  # Chat's thread's width before it was ever laid out: the inner card, less the pet and margins
+CHAT_PET = 56              # the pet beside the thread (84 until 2026-12-02: its 28 px went to the words)
+CHAT_W = OPEN_W - 2 * PAD - 20 - CHAT_PET - 8 - 4 - 4  # Chat's thread's width before it was ever laid out: the card, less the pet and margins
 LONG_TURN, LONG_SHOWN = 1200, 600  # a stored turn longer than this (a paste, a report) shows this much and "Show all", which shows the rest
 #                                    (3500 / 1500 until 2026-10-24: laying out the long answers was most of the first opening's stop)
 AGENT_MIN, AGENT_MAX = 150, 540   # Home's agent view grows with what it shows, to this (its middle scrolls past it)
+AGENT_ISLAND_MIN = 252            # ...on the island its pet, names and a few steps stand beside it (Coucou 0.9.1's session page: 270 of 640)
 AGENT_FOLLOW_PX = 24              # read within this of its end, the agent view follows its newest words; scrolled further up, it stays where the owner is reading
 FRAME_MS = 33               # the pet's frames while the notch shows something moving (30 a second); 15 at rest
+FAST_MS = 16                # and open while its pet itself moves (60 a second: the owner, 2026-12-02)
 ANIM_MS = 15                # the outline's frames while it opens, grows or closes
 ANIM_MAX_DT = 0.1           # one frame moves the spring at most this much time (a frame late by more: the motion skips ahead, not on)
+# what is in the notch while its shell moves (2026-12-02, Coucou 0.9.1's times and curves, MIT): one picture comes in, one goes (Stage, _leave)
+OPEN_FADE_MS = CLOSE_FADE_MS = 200      # opening: the cards come in at once, not once the shell has grown (1.1 s until then); closing: they go
+FACE_OUT_MS, FACE_IN_WAIT_MS, FACE_IN_MS = 180, 120, 300   # the closed notch's words as it opens, and back as it closes
+WORDS_WAIT_MS, WORDS_IN_MS = 70, 200     # ...and the island's out of its resting pill, growing in their place (qtlooks.island_face)
+VIEW_OUT_MS, VIEW_IN_MS, VIEW_SMALL = 160, 300, 0.97       # another view: the old one goes, then the new one comes in, grown from this
+CARD_IN_MS = 200                        # ...Home's card coming (an approval): no wait first
+RETAKE_S = 0.06                         # a Stage's picture is taken again this often while it shows (2-6 ms each)
+GREET_FX_S, GREET_CARD_S, GREET_CARD_H, GREET_HOLD_S = 1.8, 4.9, 150, 10.0  # the start's greeting in the closed notch; as a card (General's), its
+#                                    height, the longest the pointer on it keeps it (Coucou 0.9.1's times, MIT)
+POP = QEasingCurve(QEasingCurve.Type.OutBack)
+THIN_CURVE = QEasingCurve(QEasingCurve.Type.BezierSpline)  # the desk pet's thin bar opening (Coucou 0.9.1's, MIT)
+THIN_CURVE.addCubicBezierSegment(QPointF(0.34, 1.36), QPointF(0.64, 1), QPointF(1, 1))
+EASE, EASE_IN, EASE_OUT, EASE_VIEW = bezier(0.42, 0, 0.58, 1), bezier(0.42, 0, 1, 1), bezier(0, 0, 0.58, 1), bezier(0.3, 1.2, 0.4, 1)
+PARK_IN, PARK_NEAR = 10, 180  # the floating island parked: from the screen's edges; let go this near a corner, it parks there
 SAVE_AFTER_MS = 400         # a drag ended this long ago: its place is kept
+HUSH_S, HUSH_WAIT_MS = 8.0, 150   # other apps quiet (pref hush): this long after the owner's last words at most; after "Yes?"'s own tone
 NOTCH_KEY = "notch_at"      # data/desktop.json: {"cx", "y", "screen"} in logical px (the WinForms notch's "notch" is in its own px)
 DOCK_SHOWN = 4
 LIVE_ROWS = 2               # a live session's last steps on Home's card (with its head and links: what the card's 87 px hold)
@@ -124,21 +153,42 @@ PILL_H = 26                # a pill's height (the recording's 33 px at 125 %), t
 FILE_ROW = 3               # a dropped file's actions on the first row; more go on a second, and the drop card grows by FILE_ROW2_H
 FILE_ROW2_H = 30
 HOME_ASK_H = 140           # Home's card while one of the owner's agents asks (its words, up to four lines, and Deny / Always / Allow)
-QUESTION_H, QUESTION_ROW_H = 112, 30  # Home's card for one of Claude Code's questions: its words and footer, and each row of options
+HOME_CARD_MIN = 112        # ...and the lowest of the others (a finished task, the plan, an update): its pet and margins (_card_h)
+PLAN_GAUGES = 3            # the plan card's windows at most (no agent's log has had more than two)
+CARD_LINES = {"question": (13, 600, TEXT), "update": (12, 400, TEXT_2), "": (10.5, 400, TEXT_2)}   # the card's small words, by its kind
+QUESTION_H, QUESTION_ROW_H = 84, 30  # Home's card for one of Claude Code's questions: its head and footer, and each row of options (its words
+#                                      are measured: _card_h)
 QUESTION_W = OPEN_W - 2 * PAD - 8 - 12 - HOME_PET - 8  # ...its options' width: the card, less its margins and the pet beside them
+PIN_OFF = "Let the notch close by itself"   # the pin's button, in each look's header while the notch is kept open
 OTHER_CHARS = 500           # the owner's own answer to one of them, at most (Core keeps as many: monday.ANSWER_CHARS)
-NOTCH_QSS = ("QScrollBar:vertical { background: transparent; width: 6px; margin: 2px 0; } "  # the notch's own scrollbars: thin and dark
-             "QScrollBar::handle:vertical { background: #3a3e43; border-radius: 3px; min-height: 24px; } "  # (the window's are the
-             "QScrollBar::add-line, QScrollBar::sub-line { height: 0; width: 0; } "  # recording's grey ones; the recording's notch
-             "QScrollBar::add-page, QScrollBar::sub-page { background: transparent; }")  # shows none)
+NOTCH_QSS = ("QScrollBar:vertical { background: transparent; width: 8px; margin: 2px 0; } "  # the notch's own scrollbars: 4 px of white
+             "QScrollBar::handle:vertical { background: rgba(255,255,255,41); margin: 0 2px; border-radius: 2px; min-height: 36px; } "  # .16,
+             "QScrollBar::handle:vertical:hover { background: rgba(255,255,255,77); } "  # .3 under the pointer (2026-12-02, Coucou 0.9.1's)
+             "QScrollBar::add-line, QScrollBar::sub-line { height: 0; width: 0; } "
+             "QScrollBar::add-page, QScrollBar::sub-page { background: transparent; }")
+PROMPT_QSS = ("QPlainTextEdit { background: rgba(255,255,255,18); border: 1px solid rgba(255,255,255,10); border-radius: 12px; "  # the
+              f"padding: 6px 40px 6px 10px; font-size: 13px; color: {TEXT}; }} "  # notch's own prompts, flat on white .07 (2026-12-02; the
+              "QPlainTextEdit:focus { border-color: rgba(255,255,255,56); }")   # window's composer keeps Prompt's)
+BUBBLE_QSS = "background: rgba(255,255,255,%d); border-radius: 12px; padding: 6px 10px;"   # the owner's words, in Chat and in an agent's chat
+SAID = "#B0B5BE"                                # Monday's words in Chat
 UPLOAD_TIMEOUT_S = 300      # a 100 MB file copied to Core on this computer takes seconds; this is only the ceiling
 SEEK_SEND_WAIT_MS = 450     # (checks: a burst of seek steps has gone to the player by then: qtlooks.SEEK_SEND_MS and a margin)
 CLIP_SETTLE_MS, CLIP_RETRIES = 120, 4  # the clipboard read this long after it changed (the app that copied may still be writing it, and
 #                             Windows' own history service reads it the same instant), and again this many times while it reads empty
 SHELL = "#000000"
-CARD_BG, CARD_EDGE = "#121316", "#1F2024"      # notch.py's measured cards
-INNER_BG, INNER_EDGE = "#141818", "#202428"     # a card in a card (the recording's chat: its providers' card, sampled)
-GLOW = QColor(46, 47, 97)                       # the indigo light under the prompt
+CARD_BG, CARD_EDGE = "#141518", "#1C1D20"      # the notch's cards, on a hairline (white 3.5 % over it), 2026-12-02: Coucou 0.9.1's
+ZONE_BG, ZONE_OVER, ZONE_BREATH_S = "#0E0F11", "#22C55E", 7.0   # the drop zone's ground, its frame with a file held over it, its dashes' breath
+ZONE_TINTS = {"over": "#2122C55E", "copying": "#2434D399", "ready": "#4734D399"}   # ...and the light under it
+GLOW = "#806366F1"                              # the indigo light under the prompt, as a card's wash (CARD_TINTS)
+WASH = (1.2, 0.9, 1.3)                          # a card's wash: a flat light, its radii in the card's widths and heights, centred under its floor (1.3 its
+#                                                 height), clear at .7: Coucou's pictures (120% 90% at 50% 130%); its app's round 280 filled a low card
+HALO = {"working": "#A63B9EFF", "asked": "#A63B9EFF", "waiting": "#A6F5A524", "alert": "#A6F5A524", "failed": "#A6F4505E", "done": "#A634D399",
+        "verified": "#A634D399", "answer": "#A634D399", "dizzy": "#00FFFFFF"}  # the soft light behind the pet in a card, by the state Monday is
+QUESTION_HALO = "#A622D3EE"                     # ...and behind the pet of a question's card, cyan as its badge and its wash
+HALO_REST, HALO_MS = "#26FFFFFF", 400           # really in (notch.STATES; .65 of its colour), any other a faint white; from one to the next over .4 s
+LAST_W, LAST_S = 160, 10.0                      # the line shrinking over the last seconds before the open notch folds by itself (_last_part)
+CARD_PILL = {"height": 28, "size": 12.5, "weight": 500}   # the answers on Home's card (Coucou 0.9.1's pills, MIT)
+ROW_PILL = {"height": 24, "size": 11.5, "weight": 500}    # ...and in rows of them (a question's options, a file's actions)
 CODE_BG, TRACK = "#0B0C0E", "#2C2F35"           # the code card's ground; a bar's track (the retired notch's LINE)
 
 
@@ -236,12 +286,80 @@ def shell_path(w, h, hanging, radius) -> QPainterPath:
     r = min(radius, h / 2, w / 2)
     path.moveTo(0, 0)
     path.lineTo(w, 0)
-    path.lineTo(w, h - r)
-    path.quadTo(w, h, w - r, h)
-    path.lineTo(r, h)
-    path.quadTo(0, h, 0, h - r)
+    path.arcTo(w - 2 * r, h - 2 * r, 2 * r, 2 * r, 0, -90)  # (true arcs: a quadTo corner looks sharper than its number)
+    path.arcTo(0, h - 2 * r, 2 * r, 2 * r, 270, -90)
     path.closeSubpath()
     return path
+
+
+class Stage(QGraphicsEffect):
+    """What comes into the notch (its cards as it opens, another view, Home's card), drawn as one picture: faded, scaled and clipped to the
+    shell by the notch's own frames. The widgets under it are live and laid out at the size they will have, so they take a click from the
+    first frame, and a frame while the shell moves costs a blit, not their layout and painting (the 2026-10-24 lag). Off, it is disabled:
+    the widgets draw themselves."""
+
+    def __init__(self, notch, widget):
+        super().__init__(widget)
+        self.n, self.w, self.on, self.pix = notch, widget, False, None
+        self.setEnabled(False)
+        widget.setGraphicsEffect(self)
+
+    def play(self, wait, ms, small=1.0):
+        self.t0, self.ms, self.small = time.monotonic() + wait / 1000, ms, small
+        self.on, self.pix = True, None
+        self.setEnabled(True)
+
+    def stop(self):
+        if self.on:
+            self.on, self.pix = False, None
+            self.setEnabled(False)
+
+    def part(self):
+        """How far it is in, 0..1 in time (1: off, the widgets themselves)."""
+        return min(1.0, max(0.0, (time.monotonic() - self.t0) * 1000 / self.ms)) if self.on else 1.0
+
+    def draw(self, p):
+        t, now = self.part(), time.monotonic()
+        if t > 0 and (self.pix is None or now - self.at >= RETAKE_S):  # (Qt keeps no picture of a widget's effect by itself)
+            self.pix, self.at = self.sourcePixmap(Qt.CoordinateSystem.LogicalCoordinates, None, QGraphicsEffect.PixmapPadMode.NoPad), now
+        at = self.w.mapTo(self.n, QPoint(0, 0))
+        if t > 0:
+            p.save()
+            if self.w is self.n.body:
+                p.setClipPath(self.n.outline().translated(-at.x(), -at.y()), Qt.ClipOperation.IntersectClip)
+            else:
+                p.setClipRect(QRectF(0, 0, self.w.width(), self.n.height() - self.n.foot() - at.y()), Qt.ClipOperation.IntersectClip)
+            p.setOpacity(EASE(t))
+            k = self.small + (1 - self.small) * EASE_VIEW(t)
+            if k != 1.0:
+                c = QRectF(self.w.rect()).center()
+                p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+                p.translate(c)
+                p.scale(k, k)
+                p.translate(-c)
+            p.drawPixmap(0, 0, self.pix)
+            p.restore()
+        self.n.paint_flight(p, -at.x(), -at.y())
+
+
+class Flight:
+    """The pet on its way between its place on the closed notch and its place in a view, or from view to view: its middle and its size on
+    the shell's own spring, from the window's middle (the window grows both ways). While it flies, nothing else draws it."""
+
+    def __init__(self, r):
+        self.x, self.y, self.s = Spring(r.center().x()), Spring(r.center().y()), Spring(r.width())
+
+    def rect(self):
+        s = max(2.0, self.s.value)
+        return QRectF(self.x.value - s / 2, self.y.value - s / 2, s, s)
+
+    def step(self, dt, to):
+        for sp, v in ((self.x, to.center().x()), (self.y, to.center().y()), (self.s, to.width())):
+            sp.target = v
+            sp.step(dt)
+
+    def settled(self):
+        return self.x.settled() and self.y.settled() and self.s.settled()
 
 
 UPLOAD_CHOOSE_MS = 250    # Upload meeting from the notch: the window's page is up this long before its file chooser opens over it
@@ -249,12 +367,14 @@ UPLOAD_CHOOSE_MS = 250    # Upload meeting from the notch: the window's page is 
 
 class NCard(QFrame):
     """One of the open notch's cards: near-black on a faint edge (notch.py's CARD / EDGE). glow: the recording's indigo light rising from
-    its floor (Chat's prompt sits in it); inner: a card in a card, a shade lighter on a firmer edge (Chat's providers)."""
+    its floor (Chat's prompt sits in it); inner: a card in a card, no ground of its own (Chat's thread sits straight on its card since
+    2026-12-02); dashed: the drop zone, `over` while a file is held over it."""
 
     def __init__(self, parent=None, dashed=False, glow=False, inner=False):
         super().__init__(parent)
-        self.dashed, self.dash, self.glow, self.inner = dashed, 0.0, glow, inner
+        self.dashed, self.dash, self.glow, self.inner, self.over = dashed, 0.0, glow, inner, False
         self.tint = None  # a state's own light under the card (the 2026-10-26 recording: amber while an agent asks, green once it's done)
+        self.pet = None   # the PetView a halo is drawn behind
         self.lay = QVBoxLayout(self)
         self.lay.setContentsMargins(14, 10, 14, 10)
         self.lay.setSpacing(4)
@@ -264,44 +384,49 @@ class NCard(QFrame):
             self.tint = color
             self.update()
 
+    @staticmethod
+    def _light(p, at, radius, colour, clear):
+        """A round light of one colour, its alpha at the middle, gone at `clear` of its radius."""
+        g = QRadialGradient(at, radius)
+        g.setColorAt(0.0, QColor(colour))
+        g.setColorAt(clear, K.alpha(colour, 0.0))
+        p.setBrush(g)
+        p.drawEllipse(at, radius, radius)
+
     def paintEvent(self, _e):
+        if self.inner:
+            return
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         r = QRectF(self.rect()).adjusted(1, 1, -1, -1)
-        p.setBrush(QColor(INNER_BG if self.inner else CARD_BG))
-        if self.dashed:  # the drop zone's dashes marching round it (Coucou's dash-march)
-            pen = QPen(QColor("#3E3F45"), 1.6, Qt.PenStyle.CustomDashLine)
-            pen.setDashPattern([5, 4])
+        p.setBrush(QColor(ZONE_BG if self.dashed else CARD_BG))
+        if self.dashed:  # the drop zone's dashes marching round it, breathing; green with a file held over it (Coucou 0.9.1's, MIT)
+            breath = 0.0 if reduced_motion() else math.sin(time.monotonic() * 2 * math.pi / ZONE_BREATH_S)
+            pen = QPen(K.alpha(ZONE_OVER, 0.65) if self.over else K.alpha("#FFFFFF", 0.13 + 0.02 * breath), 1.5, Qt.PenStyle.CustomDashLine)
+            pen.setDashPattern([4, 3.33])
             pen.setDashOffset(-self.dash)
             p.setPen(pen)
         else:
-            p.setPen(QPen(QColor(INNER_EDGE if self.inner else CARD_EDGE), 1))
+            p.setPen(QPen(QColor(CARD_EDGE), 1))
         p.drawRoundedRect(r, CARD_R, CARD_R)
-        if self.glow:  # a wide, flat light on the floor (sampled at 125 %: #2c2c5c under the prompt, #1c1c30 above it, none in the corners)
+        if self.tint or self.glow or self.pet is not None:
             clip = QPainterPath()
             clip.addRoundedRect(r, CARD_R, CARD_R)
             p.setClipPath(clip)
-            rad = r.width() * 0.46
-            p.translate(r.width() * 0.56, r.bottom() + 4)
-            p.scale(1.0, 0.42)
-            g = QRadialGradient(QPointF(0, 0), rad)
-            for at, a in ((0.0, 210), (0.6, 70), (1.0, 0)):
-                g.setColorAt(at, QColor(GLOW.red(), GLOW.green(), GLOW.blue(), a))
-            p.fillRect(QRectF(-rad, -rad, 2 * rad, 2 * rad), g)
-        if self.tint:  # (sampled from the recording: #503515 at the amber light's heart, #17483D at the green's, on the card's #111215)
-            p.resetTransform()
-            clip = QPainterPath()
-            clip.addRoundedRect(r, CARD_R, CARD_R)
-            p.setClipPath(clip)
-            rad, c = r.width() * 0.36, QColor(self.tint)
-            p.translate(r.width() * 0.56, r.bottom() + 8)
-            p.scale(1.0, 0.62)
-            g = QRadialGradient(QPointF(0, 0), rad)
-            for at, a in ((0.0, 150), (0.5, 60), (1.0, 0)):
-                c.setAlpha(a)
-                g.setColorAt(at, QColor(c))
-            p.fillRect(QRectF(-rad, -rad, 2 * rad, 2 * rad), g)
+            p.setPen(Qt.PenStyle.NoPen)
+        if self.tint or self.glow:  # (Coucou 0.9.1's washes, MIT: one light from under the card's middle, in the state's colour)
+            p.save()
+            p.translate(r.center().x(), r.top() + r.height() * WASH[2])
+            p.scale(r.width() * WASH[0], r.height() * WASH[1])
+            self._light(p, QPointF(0, 0), 1.0, self.tint or GLOW, 0.7)
+            p.restore()
+        if self.pet is not None:  # the halo behind the pet
+            self._light(p, QPointF(self.pet.mapTo(self, self.pet.rect().center())), self.pet.width() * 1.1,
+                        QUESTION_HALO if self.tint == CARD_TINTS["question"] else self.pet.notch.halo_colour(), 0.62)
         p.end()
+
+
+DRIVE_PATH = re.compile(r"[A-Za-z]:[\\/]")  # a file on one of this PC's drives, never a share; looked at before any file call
 
 
 class CodeCard(QWidget):
@@ -311,11 +436,12 @@ class CodeCard(QWidget):
     that hue, the lines around them plain; a long line wraps under its own text (at a word, else anywhere); hunks apart by a hairline
     (the numbers' jump says what lies between); the rows Core didn't send, counted. Monospace for the code only."""
     HEAD, PAD, HUNK, MORE = 30, 2, 13, 22     # the header, a row's air above and below, the gap between hunks, the "N more lines" row
-    copied = Signal(str)
+    copied, opened = Signal(str), Signal(str, int)  # the file's path; that path and the line its first change is on
 
     def __init__(self):
         super().__init__()
         self.card, self.cwd, self._laid = None, "", None
+        self.tab = self.live = False  # the island's: its file as a tab on the card's grey, its path at the right (live: its agent still at work)
         self.setAccessibleName("The last edit")
         sp = self.sizePolicy()
         sp.setHeightForWidth(True)  # (its wrapped rows: the agent view measures it at the width it has, _agent_height)
@@ -323,18 +449,25 @@ class CodeCard(QWidget):
         self.copy_btn = IconButton("copy", "Copy the file's path", size=22)
         self.copy_btn.setParent(self)
         self.copy_btn.clicked.connect(lambda: self.copied.emit(self.card["path"]) if self.card else None)
+        self.open_btn = IconButton("open", "Open in VS Code (Ctrl+O)", size=22)  # (Coucou 0.9.1's, MIT; 2026-12-03)
+        self.open_btn.setParent(self)
+        self.open_btn.clicked.connect(lambda: self.opened.emit(self.card["path"], self.first_change()) if self.card else None)
         self.hide()
 
     def set_card(self, card, cwd=""):
         self.card, self.cwd, self._laid = card, cwd or "", None
         self.setVisible(bool(card))
+        self.open_btn.setVisible(bool(card and DRIVE_PATH.match(card["path"]) and K.app_program("vscode")))
         if card:
             counts = f": +{card['added']} −{card['removed']}" if card["added"] is not None else ""
-            self.copy_btn.setToolTip(f"Copy {card['path']}")
-            self.setToolTip(card["path"])
+            self.copy_btn.setToolTip(K.tip(f"Copy {card['path']}"))
+            self.setToolTip(K.tip(card["path"]))
             self.setAccessibleDescription("\n".join([self.shown_path() + counts] + [f"{s} {t}" for s, _o, _n, t in card["rows"] if s != "@"]))
         self.updateGeometry()
         self.update()
+
+    def first_change(self):
+        return next((n or o for s, o, n, _t in self.card["rows"] if s in "+-" and (n or o)), 1)
 
     def shown_path(self):
         """The file from its project ("core/qtnotch.py" style, the OS's own separators); outside it, the whole path."""
@@ -352,6 +485,7 @@ class CodeCard(QWidget):
 
     def resizeEvent(self, e):
         self.copy_btn.move(self.width() - self.copy_btn.width() - 6, (self.HEAD - self.copy_btn.height()) // 2)
+        self.open_btn.move(self.copy_btn.x() - self.open_btn.width() - 4, self.copy_btn.y())
         super().resizeEvent(e)
 
     def _fonts(self):
@@ -412,8 +546,10 @@ class CodeCard(QWidget):
         p.setBrush(QColor(CODE_BG))
         p.drawPath(frame)
         p.setClipPath(frame)  # (the tints keep to the card's rounded corners)
+        if self.tab:
+            p.fillRect(QRectF(1, 1, w - 2, self.HEAD - 1), QColor(CARD_BG))
         left = Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft
-        right = w - self.copy_btn.width() - 14
+        right = (self.copy_btn if self.open_btn.isHidden() else self.open_btn).x() - 8
         p.setFont(font(12, 700))
         hm = p.fontMetrics()
         if c["added"] is not None:
@@ -422,11 +558,14 @@ class CodeCard(QWidget):
                 p.setPen(QColor(color))
                 p.drawText(QRectF(right, 0, hm.horizontalAdvance(text) + 2, self.HEAD), left, text)
                 right -= 8
-        p.setFont(font(12, 600))
-        p.setPen(QColor(TEXT))
-        p.drawText(QRectF(10, 0, right - 14, self.HEAD), left, p.fontMetrics().elidedText(self.shown_path(), Qt.TextElideMode.ElideMiddle,
-                                                                                           int(right - 18)))
-        p.fillRect(QRectF(1, self.HEAD - 1, w - 2, 1), QColor(CARD_EDGE))
+        if self.tab:
+            self._paint_tab(p, right)
+        else:
+            p.setFont(font(12, 600))
+            p.setPen(QColor(TEXT))
+            p.drawText(QRectF(10, 0, right - 14, self.HEAD), left, p.fontMetrics().elidedText(self.shown_path(), Qt.TextElideMode.ElideMiddle,
+                                                                                               int(right - 18)))
+            p.fillRect(QRectF(1, self.HEAD - 1, w - 2, 1), QColor(CARD_EDGE))
         tint = {"-": K.RED_TEXT, "+": K.GREEN_TEXT}
         for sign, top, h, words, lay in rows:
             if sign == "@":  # (where the next hunk starts: lines skipped between)
@@ -440,6 +579,8 @@ class CodeCard(QWidget):
             hue = tint.get(sign)
             if hue:
                 p.fillRect(QRectF(1, top, w - 2, h), K.alpha(hue, 0.16))
+                if self.tab:
+                    p.fillRect(QRectF(1, top, 2.5, h), QColor(hue))
             p.setFont(mono)
             p.setPen(K.alpha(hue, 0.78) if hue else QColor(TEXT_3))  # (a number on a tint takes its hue: never grey on colour)
             p.drawText(QRectF(4, top + self.PAD, gutter - 10, fm.lineSpacing()), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight, words)
@@ -450,13 +591,158 @@ class CodeCard(QWidget):
             lay.draw(p, QPointF(text_x, top + self.PAD))
         p.end()
 
+    def _paint_tab(self, p, right):
+        """The island's header (Coucou 0.9.1's, MIT): the file's name in a tab on the code's own ground, an amber dot while its agent works;
+        its path dim at the right, left of the counts."""
+        p.save()
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setFont(font(11.5, mono=True))
+        fm = QFontMetricsF(p.font())
+        path = self.shown_path()
+        name = fm.elidedText(os.path.basename(path), Qt.TextElideMode.ElideMiddle, right * 0.6)
+        r = QRectF(7, 4, 30 + fm.horizontalAdvance(name) + (22 if self.live else 12), self.HEAD + 8)  # (its foot under the code: round above only)
+        p.save()
+        p.setClipRect(QRectF(0, 0, self.width(), self.HEAD), Qt.ClipOperation.IntersectClip)
+        p.setBrush(QColor(CODE_BG))
+        p.drawRoundedRect(r, 8, 8)
+        p.restore()
+        mid = (4 + self.HEAD) / 2
+        K.paint_icon(p, "file", QRectF(r.x() + 10, mid - 6.5, 13, 13), ACCENT)
+        p.setPen(QColor(TEXT))
+        left = Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft
+        p.drawText(QRectF(r.x() + 28, 4, fm.horizontalAdvance(name) + 2, self.HEAD - 4), left, name)
+        if self.live:
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(K.AMBER))
+            p.drawEllipse(QPointF(r.right() - 12, mid), 3, 3)
+        room = right - 6 - r.right() - 12
+        if room > 40 and os.path.dirname(path):
+            p.setPen(QColor(TEXT_3))
+            p.drawText(QRectF(r.right() + 12, 4, room, self.HEAD - 4), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight,
+                       fm.elidedText(path, Qt.TextElideMode.ElideMiddle, room))
+        p.restore()
+
+
+class AgentSteps(QWidget):
+    """The agent view's steps on the island, a line each (Coucou 0.9.1's left column, MIT): what it did (✓, or ✗), what it is on (a turning arc),
+    what its own to-do still has. The session's real steps only (I.session_steps); as many as fit, round the one it is on; whole in the tooltip."""
+    ROW = 22
+    VERBS = {"terminal": "Run", "pencil": "Edit", "file": "Read", "search": "Search", "bot": "Agent"}
+
+    def __init__(self):
+        super().__init__()
+        self.steps = []
+        self.setAccessibleName("Its steps")
+
+    def set_steps(self, steps):
+        if steps == self.steps:
+            return
+        self.steps = list(steps)
+        said = {"done": "done", "failed": "failed", "now": "now", "next": "to come"}
+        whole = "\n".join(self.words(s, True) + (f" ({said[s[2]]})" if s[2] else "") for s in self.steps)
+        self.setAccessibleDescription(whole)
+        self.setToolTip(K.tip(_tail(whole, 900)))
+        self.update()
+
+    def words(self, s, whole=False):
+        verb = self.VERBS.get(s[0], "")
+        text = s[1] if whole or not verb else s[1].partition(" · ")[0]  # (its time and tries: the tooltip's)
+        return f"{verb} {text}".strip()
+
+    def rows(self):
+        n, steps = max(1, self.height() // self.ROW), self.steps
+        at = next((k for k in range(len(steps) - 1, -1, -1) if steps[k][2] != "next"), 0)
+        ahead = min(len(steps) - 1 - at, n // 3)
+        start = max(0, min(at + ahead - n + 1, len(steps) - n))
+        return steps[start:start + n]
+
+    def moving(self):
+        return not reduced_motion() and any(s[2] == "now" for s in self.rows())
+
+    def paintEvent(self, _e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        for i, s in enumerate(self.rows()):
+            how, y = s[2], i * self.ROW + self.ROW / 2
+            c = QPointF(6, y)
+            if how in ("done", "failed"):
+                paint_badge(p, c, how, 5.5, ring=False)
+            elif how == "now":
+                r = QRectF(c.x() - 5, c.y() - 5, 10, 10)
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.setPen(QPen(K.alpha("#FFFFFF", 0.16), 1.6))
+                p.drawEllipse(r)
+                p.setPen(QPen(QColor("#FFFFFF"), 1.6, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+                turn = 0.0 if reduced_motion() else (time.monotonic() % 0.9) / 0.9
+                p.drawArc(r, int(-turn * 360 * 16), int(-100 * 16))
+            elif s[0]:
+                K.paint_icon(p, s[0], QRectF(c.x() - 6, c.y() - 6, 12, 12), "#5B6068")
+            else:
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.setPen(QPen(QColor("#4A4E55"), 1.3))
+                p.drawEllipse(c, 4, 4)
+            p.setFont(font(12, 600 if how == "now" else 500))
+            p.setPen(QColor("#FFFFFF" if how == "now" else FAILED_INK if how == "failed" else TEXT_3 if how == "next" else TEXT_2))
+            room = self.width() - 20
+            p.drawText(QRectF(20, i * self.ROW, room, self.ROW), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                       p.fontMetrics().elidedText(self.words(s), Qt.TextElideMode.ElideRight, int(room)))
+        p.end()
+
+
+class AgentCard(NCard):
+    """The agent view's card. On the island it is Coucou 0.9.1's (MIT): who works at its left (the pet, the session, its agent, its steps), and
+    all the view shows on a darker panel beside it. The other looks: the one card it was."""
+    SIDE, EDGE = 146, 9   # the column; the panel's distance from the card's top, right and foot
+
+    def __init__(self, notch):
+        super().__init__()
+        self.side = QWidget(self)
+        v = QVBoxLayout(self.side)
+        v.setContentsMargins(14, 22, 8, 12)
+        v.setSpacing(0)
+        self.who = PetView(notch, 72)
+        v.addWidget(self.who, 0, Qt.AlignmentFlag.AlignLeft)
+        v.addSpacing(14)
+        self.name = K.Elided("", 13.5, 600)
+        self.agent = K.Elided("", 11.5, 400, TEXT_2)
+        v.addWidget(self.name)
+        v.addWidget(self.agent)
+        v.addSpacing(10)
+        self.steps = AgentSteps()
+        v.addWidget(self.steps, 1)
+        self.set_side(False)
+
+    def set_side(self, on):
+        self.side.setVisible(on)
+        self.pet = self.who if on else None
+        self.lay.setContentsMargins(*(self.SIDE + 12, self.EDGE + 8, self.EDGE + 12, self.EDGE + 10) if on else (12, 8, 12, 10))
+        self.update()
+
+    def resizeEvent(self, e):
+        self.side.setGeometry(0, 0, self.SIDE, self.height())
+        super().resizeEvent(e)
+
+    def paintEvent(self, e):
+        super().paintEvent(e)
+        if self.side.isHidden():
+            return
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(CODE_BG))
+        p.drawRoundedRect(QRectF(self.rect()).adjusted(self.SIDE, self.EDGE, -self.EDGE, -self.EDGE), 12, 12)
+        p.end()
+
+
+COUNTED = re.compile(r"  \+(\d+) −(\d+)$")   # watch._counted: the lines a step's edits added and removed, at the end of its words
+
 
 class FoldHead(K._Keyed, K.QAbstractButton):
     """A Fold's one line: its words on one line (cut with … to the width) and a chevron after them, pointing down when it is open."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.words, self.on = "", False
+        self.words, self.on, self.live = "", False, False  # live: what its agent is on now (a light passes over it; Notch._tick moves it)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setFixedHeight(20)
@@ -475,11 +761,21 @@ class FoldHead(K._Keyed, K.QAbstractButton):
         f = font(11.5, 500)
         p.setFont(f)
         fm = QFontMetricsF(f)
-        room = max(10.0, self.width() - 20)
-        words = fm.elidedText(self.words, Qt.TextElideMode.ElideRight, room)
-        p.setPen(QColor(TEXT_2 if self.underMouse() or self.hasFocus() else TEXT_3))
+        said = COUNTED.search(self.words)  # (a run's edits' lines, in their own colours after its words: Coucou 0.9.1's, MIT)
+        counts = [(f"+{said[1]}", K.GREEN_TEXT), (f"−{said[2]}", K.RED_TEXT)] if said else []
+        small = QFontMetricsF(font(10, 500, mono=True))
+        room = max(10.0, self.width() - 20 - sum(small.horizontalAdvance(c) + 6 for c, _ in counts))
+        words = fm.elidedText(self.words[:said.start()] if said else self.words, Qt.TextElideMode.ElideRight, room)
+        over = self.underMouse() or self.hasFocus()
+        p.setPen(Q.shimmer(0, fm.horizontalAdvance(words)) if self.live and not over and not reduced_motion() else QColor(TEXT_2 if over else TEXT_3))
         p.drawText(QRectF(0, 0, room, self.height()), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, words)
-        x, c = fm.horizontalAdvance(words) + 4, QPointF(fm.horizontalAdvance(words) + 10, self.height() / 2)
+        x = fm.horizontalAdvance(words)
+        for c, colour in counts:
+            p.setPen(QColor(colour))
+            p.setFont(font(10, 500, mono=True))
+            p.drawText(QRectF(x + 6, 0, small.horizontalAdvance(c) + 2, self.height()), Qt.AlignmentFlag.AlignVCenter, c)
+            x += small.horizontalAdvance(c) + 6
+        x, c = x + 4, QPointF(x + 10, self.height() / 2)
         p.translate(c)
         p.rotate(90 if self.on else 0)
         p.translate(-c)
@@ -635,10 +931,17 @@ class PetView(QWidget):
     def __init__(self, notch, size):
         super().__init__()
         self.notch = notch
-        self.badge = None  # "ask" | "done" | "failed": the 2026-10-26 recording's corner badge on Home's card
+        self.badge = None  # "ask" | "done" | "failed" | "working": the 2026-10-26 recording's corner badge on Home's card
         self.setFixedSize(size, size)
         self.setAccessibleName("Monday's pet")
         self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def mousePressEvent(self, e):
+        """A click pokes it (until 2026-12-03 this sat on the command's field, which has no notch). The press goes on to the card under it: the
+        AI tile's tap and its swipe stay, and a drag still moves the notch."""
+        if e.button() == Qt.MouseButton.LeftButton:
+            self.notch.poke()
+        super().mousePressEvent(e)
 
     def set_badge(self, badge):
         if badge != self.badge:
@@ -646,30 +949,56 @@ class PetView(QWidget):
             self.update()
 
     def paintEvent(self, _e):
+        if self.notch.pet_away(self):
+            return
         p = QPainter(self)
-        self.notch.mascot().draw(p, QRectF(self.rect()), self.notch.clock(), self.notch.mood)
-        if self.badge:
-            paint_badge(p, QPointF(self.width() * 0.14, self.height() * 0.2), self.badge)
+        self.paint_pet(p, QRectF(self.rect()))
         p.end()
 
+    def paint_pet(self, p, r):
+        """The pet as this place shows it, in r (its own rect, or where it is on its way here: Flight)."""
+        self.notch.mascot().draw(p, r, self.notch.clock(), self.notch.mood)
+        if self.badge:
+            paint_badge(p, QPointF(r.x() + max(r.width() * 0.14, 13.0 if self.badge == "working" else 0.0), r.y() + r.height() * 0.2), self.badge)  # (its pill of dots whole)
 
-BADGES = {"ask": "#F2A33A", "done": "#2FB36B", "failed": "#E5484D"}   # (the recording's orange "!" and green ✓; red for a failure)
+
+def hug(lb):
+    """One of the owner's bubbles no wider than its words (a label that wraps takes all the room it is given)."""
+    fm = QFontMetricsF(lb.font())
+    lb.setMaximumWidth(math.ceil(max(fm.horizontalAdvance(ln) for ln in lb.text().splitlines() or [""])) + 30)  # (its padding, and the indent Qt adds)
 
 
-def paint_badge(p, at, kind, r=7.5):
+BADGES = {"ask": "#F2A33A", "question": "#22D3EE", "done": "#2FB36B", "failed": "#E5484D", "working": "#3B9EFF"}   # (the recording's orange "!" and green ✓; red for a
+#                                                                                       failure; Coucou 0.9.1's three dots for one at work)
+
+
+def paint_badge(p, at, kind, r=7.5, ring=True):
     """A round badge drawn, not typed: an exclamation mark, a check or a cross on the state's colour, ringed in the card's black."""
     p.save()
     p.setRenderHint(QPainter.RenderHint.Antialiasing)
-    p.setPen(QPen(QColor(CARD_BG), 2.0))
+    p.setPen(QPen(QColor(CARD_BG), 2.0) if ring else Qt.PenStyle.NoPen)
     p.setBrush(QColor(BADGES[kind]))
+    if kind == "working":  # (a pill of three dots)
+        p.drawRoundedRect(QRectF(at.x() - r * 1.6, at.y() - r, r * 3.2, r * 2), r, r)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor("#FFFFFF"))
+        for dx in (-0.8, 0.0, 0.8):
+            p.drawEllipse(QPointF(at.x() + dx * r, at.y()), r * 0.27, r * 0.27)
+        return p.restore()
     p.drawEllipse(at, r, r)
-    ink = QPen(QColor("#1B1206" if kind == "ask" else "#FFFFFF"), 1.9, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+    ink = QPen(QColor("#1B1206" if kind in ("ask", "question") else "#FFFFFF"), 1.9 if ring else 1.4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
     p.setPen(ink)
     p.setBrush(Qt.BrushStyle.NoBrush)
     x, y = at.x(), at.y()
     if kind == "ask":
         p.drawLine(QPointF(x, y - r * 0.5), QPointF(x, y + r * 0.08))
         p.drawPoint(QPointF(x, y + r * 0.48))
+    elif kind == "question":  # (Coucou 0.9.1's cyan "?", drawn: a hook, its stem, its dot)
+        path = QPainterPath(QPointF(x - r * 0.3, y - r * 0.26))
+        path.arcTo(QRectF(x - r * 0.3, y - r * 0.58, r * 0.6, r * 0.6), 170, -215)
+        path.lineTo(QPointF(x, y + r * 0.16))
+        p.drawPath(path)
+        p.drawPoint(QPointF(x, y + r * 0.52))
     elif kind == "done":
         path = QPainterPath(QPointF(x - r * 0.42, y + r * 0.02))
         path.lineTo(QPointF(x - r * 0.1, y + r * 0.34))
@@ -682,8 +1011,13 @@ def paint_badge(p, at, kind, r=7.5):
     p.restore()
 
 
-CMD_BG, CMD_INK = "#2A2622", "#ECE7E1"   # the command's field (the recording's warm dark grey, #2E2924 sampled) and its words
-CARD_TINTS = {"ask": "#C8862E", "done": "#2C9A78", "failed": "#B5474B"}  # the light under Home's card for each badge
+CMD_INK, FAILED_INK = "#E8E9EC", "#FF8D97"   # a command's words, on white .07; what went wrong, on a failed task's card
+CMD_FULL_H = 96             # a command longer than its line, opened on its card: five lines of it, the rest a scroll away
+CMD_FULL_QSS = (f"QPlainTextEdit {{ background: rgba(255,255,255,18); border: 1px solid rgba(255,255,255,15); border-radius: 10px; padding: 4px 6px; color: {CMD_INK}; }} "
+                "QPlainTextEdit:focus { border-color: rgba(255,255,255,56); }")
+PLAN_LINE = "Allow starts it; its edits still ask as Claude Code is set"   # an agent's plan waiting for the owner's go (Claude Code's ExitPlanMode)
+CARD_TINTS = {"ask": "#6BF5A524", "done": "#8034D399", "failed": "#8CF4505E", "question": "#6122D3EE"}  # the light under Home's card (#AARRGGBB) for
+#                                  each badge, and for a question (cyan, 2026-12-02: told from an approval's amber at a glance)
 
 
 def boot_time():
@@ -695,44 +1029,73 @@ def boot_time():
         return time.time() - time.monotonic()
 
 
+def use_colour(used):
+    """A plan window's bar by how much of it is used: green, amber from half, red from 80 %."""
+    return "#22C55E" if used < 50 else "#F59E0B" if used < 80 else "#F4505E"
+
+
 def agent_colour(name):
     """An agent's own colour (its pill's) for the dot by its name on Home's card, else the waiting amber."""
     return PILL_COLOURS.get(str(name or "").strip().lower().replace(" ", "_"), "wait")
 
 
-class CmdLine(QWidget):
-    """The command an agent asks to run, as the 2026-10-26 recording shows it: one line of monospace in a warm dark field (its whole text
-    in the tooltip and for a screen reader)."""
+def cmd_more(cmd, full):
+    """How much more of a command there is than its line on the card says ("+3 lines"), or "" when the line has it all."""
+    full = str(full or "").strip()
+    n = len(full.splitlines()) - 1
+    if not full or " ".join(full.split()) == " ".join(str(cmd or "").split()):
+        return ""
+    return f"+{n} line{'s' * (n != 1)}" if n > 0 else "+ the rest"
+
+
+class CmdLine(K._Keyed, K.QAbstractButton):
+    """The command an agent asks to run, as the 2026-10-26 recording shows it: one line of monospace in a field as wide as it (its whole
+    text in the tooltip and for a screen reader); on glass since 2026-12-02 (Coucou 0.9.1's). `full`: a command longer than its line (Core's):
+    the field says how much more there is, and a click, Enter or Space opens all of it under the line (Notch.cmd_full)."""
 
     def __init__(self):
         super().__init__()
-        self.text = ""
+        self.text, self.more = "", ""
         self.setFixedHeight(26)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.set("")
 
-    def set(self, text):
-        self.text = " ".join(str(text or "").split())
-        self.setToolTip(self.text if len(self.text) > 60 else "")
-        self.setAccessibleName(f"The command: {self.text}")
+    def set(self, text, full="", opened=False):
+        self.text, self.more = " ".join(str(text or "").split()), cmd_more(text, full)
+        self.setToolTip(K.tip(str(full).strip() if self.more else self.text))  # (always: whether its end shows depends on the field's width)
+        self.setAccessibleName(f"The command: {self.text}" + (f" ({self.more}: press to {'close' if opened else 'read'} the whole of it)" if self.more else ""))
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus if self.more else Qt.FocusPolicy.NoFocus)
+        self.setCursor(Qt.CursorShape.PointingHandCursor if self.more else Qt.CursorShape.ArrowCursor)
         self.update()
 
     def paintEvent(self, _e):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setFont(font(12, 500, mono=True))
         r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor(CMD_BG))
-        p.drawRoundedRect(r, 7, 7)
-        p.setFont(font(11.5, 500, mono=True))
+        tail = math.ceil(QFontMetricsF(font(10.5, 600)).horizontalAdvance(self.more)) + 10 if self.more else 0
+        r.setWidth(min(r.width(), QFontMetricsF(p.font()).horizontalAdvance(self.text) + 22 + tail))
+        p.setPen(QPen(K.alpha("#FFFFFF", 0.06), 1))
+        p.setBrush(K.alpha("#FFFFFF", 0.07))
+        p.drawRoundedRect(r, 10, 10)
         p.setPen(QColor(CMD_INK))
-        room = r.adjusted(10, 0, -10, 0)
+        room = r.adjusted(10, 0, -10 - tail, 0)
         p.drawText(room, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
                    p.fontMetrics().elidedText(self.text, Qt.TextElideMode.ElideRight, int(room.width())))
+        if self.more:
+            p.setFont(font(10.5, 600))
+            p.setPen(QColor(K.AMBER))
+            p.drawText(r.adjusted(0, 0, -10, 0), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight, self.more)
+            self._ring(p, r, 10)
         p.end()
 
     def mousePressEvent(self, e):
-        if e.button() == Qt.MouseButton.LeftButton:
-            self.notch.poke()
+        super().mousePressEvent(e) if self.more else e.ignore()  # (its line has it all: the press is the notch's, as a label's)
+
+    def keyPressEvent(self, e):
+        if self.more and e.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            return self.click()
+        super().keyPressEvent(e)
 
 
 WARDROBE_STARS_S = 1.2   # the burst of stars round the pet as it puts an outfit on (the recording's); none with reduced motion
@@ -794,11 +1157,10 @@ class Dressed(PetView):
         super().__init__(notch, size)
         self.setAccessibleName("Your pet, as it's dressed")
 
-    def paintEvent(self, _e):
-        p = QPainter(self)
+    def paint_pet(self, p, r):
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         t = time.monotonic() - self.notch.dressed_at
-        self.notch.art.draw(p, QRectF(self.rect()), self.notch.clock(), "happy" if t < WARDROBE_STARS_S else "idle", scale=WARDROBE_PET)
+        self.notch.art.draw(p, r, self.notch.clock(), "happy" if t < WARDROBE_STARS_S else "idle", scale=WARDROBE_PET)
         if t < WARDROBE_STARS_S and not reduced_motion():  # (Coucou's: stars fly out and fade)
             p.setPen(Qt.PenStyle.NoPen)
             for i in range(7):
@@ -807,9 +1169,8 @@ class Dressed(PetView):
                 c = QColor("#FFC93C")
                 c.setAlphaF(max(0.0, 1 - t / WARDROBE_STARS_S))
                 p.setBrush(c)
-                x, y = self.width() / 2 + math.cos(a) * d, self.height() / 2 - 6 + math.sin(a) * d * 0.8
+                x, y = r.center().x() + math.cos(a) * d, r.center().y() - 6 + math.sin(a) * d * 0.8
                 p.drawPolygon(K._star_points(x, y, 3.6))
-        p.end()
 
 
 class Handle(QWidget):
@@ -828,10 +1189,12 @@ class Handle(QWidget):
         self.hide()
 
     def paintEvent(self, _e):
+        if self.n._last:  # (the last seconds' line is in its place)
+            return
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(K.alpha("#9AA0A6", 0.6 if self._over else 0.35))
+        p.setBrush(K.alpha("#9AA0A6", (0.6 if self._over else 0.35) * EASE(self.n.stage_b.part())))
         p.drawRoundedRect(QRectF((self.W - HANDLE_W) / 2, (self.H - HANDLE_H) / 2, HANDLE_W, HANDLE_H), HANDLE_H / 2, HANDLE_H / 2)
         p.end()
 
@@ -903,17 +1266,30 @@ class Pill(QWidget):
         # 2026-10-30: a pal stood in for another app until then)
         more = bool(re.fullmatch(r"\d+ more", str(name)))  # ("4 more": the dock's rest, its outline the "more" one)
         self.name, self.art, self.logo, self.color, self.state = name, K.app_mark(name, color=color, glyph="more" if more else None), None, color, state
-        self.alert = False  # its agent asks the owner now: the 2026-10-26 recording's orange "!" on the pill's corner
+        self.badge = None  # Notch.pill_badge: "ask" (the 2026-10-26 recording's orange "!"), or how its session ended, "done" or "failed"
         self.logo = K.program_icon(exe) if exe else None
         self.setFixedHeight(PILL_H)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         words = detail or (state[1] if state else "")
         self.setAccessibleName(f"{name}{': ' + words if words else ''}")
-        self.setToolTip(f"{name}: {words}" if words else name)
+        self.setToolTip(K.tip(f"{name}: {words}" if words else name))
         self._hover = K.Hover(self)
 
+    @property
+    def alert(self):
+        """Its agent asks the owner now."""
+        return self.badge == "ask"
+
+    def set_badge(self, badge):
+        """Notch.pill_badge's (kind, words), or None: on the pill, in its tip and in its name."""
+        self.badge, words = badge or (None, "")
+        if words:
+            self.setAccessibleName(f"{self.accessibleName()}; {words}")
+            self.setToolTip(K.tip(f"{self.accessibleName()}"))
+        self.update()
+
     def sizeHint(self):  # (its logo, its whole name, its dot: what paintEvent draws)
-        return QSize(int(40 + QFontMetricsF(font(10.5)).horizontalAdvance(self.name) + (12 if self.state else 0) + 8), PILL_H)
+        return QSize(int(40 + QFontMetricsF(font(10, 600)).horizontalAdvance(self.name) + (12 if self.state or self.badge else 0) + 11), PILL_H)
 
     def enterEvent(self, e):
         self._hover.go(True)
@@ -928,26 +1304,134 @@ class Pill(QWidget):
     def paintEvent(self, _e):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
-        p.setPen(QPen(K.alpha(self.color, 0.36 + 0.3 * self._hover.value), 1))
-        p.setBrush(mix("#0C0C10", "#1D1E23", self._hover.value))
+        r, over = QRectF(self.rect()).adjusted(2, 1, -2, -1), self._hover.value
+        if over:  # (it lifts in its agent's own colour: Coucou 0.9.1's pills, MIT; the margin keeps it whole)
+            p.translate(r.center())
+            p.scale(1 + 0.04 * over * (1 if r.width() < 90 else 90 / r.width()), 1 + 0.04 * over)
+            p.translate(-r.center())
+        p.setPen(QPen(K.alpha(self.color, 0.14 + 0.41 * over), 1))
+        p.setBrush(mix("#0E0F11", self.color, 0.18 * over))
         p.drawRoundedRect(r, r.height() / 2, r.height() / 2)
         if self.logo is not None:
             self.logo.paint(p, int(r.left() + 9), int(r.center().y() - 8), 16, 16)
         else:
-            self.art.draw(p, QRectF(r.left() + 3, r.top() - 4, 32, 32), 1.0, "idle")
+            self.art.draw(p, QRectF(r.left() + 3, r.center().y() - 16, 32, 32), 1.0, "idle")
         dot = 12 if self.state else 0
-        if self.state:
+        if self.state and not self.badge:
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(QColor(K.Dot.COLORS.get(self.state[0], self.state[0])))
             p.drawEllipse(QPointF(r.right() - 9, r.center().y()), 2.5, 2.5)
-        p.setPen(QColor(TEXT_2 if not self._hover.value else TEXT))
-        p.setFont(font(10.5))
+        p.setPen(mix(TEXT_2, mix(self.color, "#FFFFFF", 0.3), over))
+        p.setFont(font(10, 600))
         room = QRectF(r.left() + 36, r.top(), r.width() - 40 - dot, r.height())
+        if self.badge and p.fontMetrics().horizontalAdvance(self.name) < r.width() - 52:  # (clear of its badge when its whole name still fits)
+            room.setRight(r.right() - 16)
         p.drawText(room, Qt.AlignmentFlag.AlignCenter, p.fontMetrics().elidedText(self.name, Qt.TextElideMode.ElideRight, int(room.width())))
-        if self.alert:
-            paint_badge(p, QPointF(r.right() - 7, r.top() + 4), "ask", 5.5)
+        if self.badge:  # (inside its corner, in a soft glow: Coucou 0.9.1's, MIT)
+            at = QPointF(r.right() - 7, r.top() + 7)
+            glow = QRadialGradient(at, 10)
+            glow.setColorAt(0.5, K.alpha(BADGES[self.badge], 0.6))
+            glow.setColorAt(1, K.alpha(BADGES[self.badge], 0.0))
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(glow)
+            p.drawEllipse(at, 10, 10)
+            paint_badge(p, at, self.badge, 6, ring=False)
         p.end()
+
+
+class Logo(K.IconButton):
+    """One of the other agents as its own logo alone (Others)."""
+
+    def __init__(self, pl, color):
+        super().__init__("more" if pl.get("more") else "", (pl.get("name") or "?") + (f": {pl['folder']}" if pl.get("folder") else ""), size=24, bare=True)
+        self.logo = K.program_icon(pl["exe"]) if pl.get("exe") else None
+        self.art = None if pl.get("more") else K.app_mark(pl.get("name") or "?", color=color)
+
+    def paintEvent(self, e):
+        if self.art is None:
+            return super().paintEvent(e)
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setOpacity(0.8 + 0.2 * self._hover.value)
+        if self.logo is not None:
+            self.logo.paint(p, 3, 3, 18, 18)
+        else:
+            self.art.draw(p, QRectF(-2.5, -3, 29, 29), 1.0, "idle")
+        p.setOpacity(1.0)
+        self._ring(p, QRectF(self.rect()).adjusted(1, 1, -1, -1), 11)
+        p.end()
+
+
+class IntoRow(QWidget):
+    """One of the owner's sessions in the drop zone: a file let go on it goes to Write to, as its path (Notch._to_agent)."""
+
+    def __init__(self, notch, s):
+        super().__init__()
+        self.key, self.title, self.over = s.get("key"), str(s.get("title") or s.get("agent") or "A session"), False
+        self.art = notch._logo((notch._place_of(s) or {}).get("exe")) or K.app_mark(str(s.get("agent") or "?"), color=PILL_COLOURS.get(
+            str(s.get("agent") or "").lower().replace(" ", "_"), PALS["purple"]))
+        self.setFixedHeight(22)
+        self.setAccessibleName(f"Put it into {self.title}")
+
+    def set_over(self, on):
+        if on != self.over:
+            self.over = on
+            self.update()
+
+    def paintEvent(self, _e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor("#26292E" if self.over else "#14ffffff"))
+        p.drawRoundedRect(QRectF(self.rect()), 6, 6)
+        self.art.draw(p, QRectF(2, 0, 22, 22), 1.0, "idle")
+        p.setFont(font(11.5, 500))
+        p.setPen(QColor(TEXT if self.over else TEXT_2))
+        p.drawText(QRectF(26, 0, self.width() - 32, 22), Qt.AlignmentFlag.AlignVCenter,
+                   p.fontMetrics().elidedText(self.title, Qt.TextElideMode.ElideRight, self.width() - 32))
+        p.end()
+
+
+class Others(QWidget):
+    """On the island, the other agents outside a card that takes the panel's width (an approval, a question, a result, a file, the chat), as
+    Coucou 0.9.1 has them (MIT): a small column of their logos at the right (the dock's, _dock_items), a click goes to one. The one the card is
+    about isn't said twice."""
+    W, TOP, STEP, MOST = 42, 8, 25, 4  # (four in a card of ISLAND_CELL_H)
+
+    def __init__(self, notch):
+        super().__init__()
+        self.n, self._sig, self.logos = notch, None, []
+        self.setFixedWidth(self.W)
+        self.setAccessibleName("Your other agents")
+        self.hide()
+
+    def items(self):
+        n = self.n
+        card = n.home_card_now() if n.view == "home" and n.mode == "island" else None
+        if n.mode != "island" or not (card or n.view in ("chat", "drop")):
+            return []
+        mine = str(list(n.state.asks.values())[-1].get("agent") or "").lower() if card and card["kind"] in ("ask", "question") and n.state.asks else ""
+        return [pl for pl in n._dock_items() if not mine or str(pl.get("name") or "").lower() not in (mine, mine.split(" ")[0])]
+
+    def fill(self):
+        items = self.items()
+        self.setVisible(bool(items))
+        shown = items[:self.MOST] if len(items) <= self.MOST else items[:self.MOST - 1] + [{"name": f"{len(items) - self.MOST + 1} more", "more": True}]
+        sig = [(pl.get("name"), pl.get("session"), pl.get("hwnd"), pl.get("exe"), pl.get("folder")) for pl in shown]
+        if sig == self._sig:
+            return
+        self._sig = sig
+        for b in self.logos:
+            b.hide()
+            b.deleteLater()
+        self.logos = []
+        for i, pl in enumerate(shown):
+            b = Logo(pl, self.n._colour(pl))
+            b.setParent(self)
+            b.clicked.connect(lambda _=False, pl=pl: self.n._go_place(pl))
+            b.move((self.W - b.width()) // 2 + 2, self.TOP + i * self.STEP)
+            b.show()
+            self.logos.append(b)
 
 
 # The chat's providers in the 2026-10-26 recording's order, each with its dot (Core's GET /api/models names them; one Core doesn't list isn't
@@ -995,10 +1479,11 @@ class ModelRow(K._Keyed, K.QAbstractButton):
         r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
         if self.on or self._hover.value:
             p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(mix("#17191c", self.color, 0.26) if self.on else mix("#17191c", "#26292e", self._hover.value))
+            p.setBrush(K.alpha(self.color, 0.1 + 0.05 * self._hover.value) if self.on else K.alpha("#FFFFFF", 0.07 * self._hover.value))
             p.drawRoundedRect(r, 6, 6)
-        p.setFont(font(12, 500))
-        p.setPen(QColor(TEXT if self.on or self._hover.value else TEXT_2))
+        ink = mix(self.color, "#FFFFFF", 0.35).name() if self.on else TEXT if self._hover.value else TEXT_2  # (a dark colour lightened to read)
+        p.setFont(font(12))
+        p.setPen(QColor(ink))
         right = r.right() - (22 if self.on else 8)
         if self.local or self.now:
             p.setFont(font(10, 500))
@@ -1007,13 +1492,13 @@ class ModelRow(K._Keyed, K.QAbstractButton):
             p.setPen(QColor(TEXT_3))
             p.drawText(QRectF(right - tw, r.top(), tw, r.height()), Qt.AlignmentFlag.AlignVCenter, tag)
             right -= tw + 10
-            p.setFont(font(12, 500))
-            p.setPen(QColor(TEXT if self.on or self._hover.value else TEXT_2))
+            p.setFont(font(12))
+            p.setPen(QColor(ink))
         room = QRectF(r.left() + 9, r.top(), right - r.left() - 9, r.height())
         p.drawText(room, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
                    p.fontMetrics().elidedText(self.text(), Qt.TextElideMode.ElideRight, int(room.width())))
         if self.on:  # its check, drawn
-            pen = QPen(QColor(TEXT), 1.6, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+            pen = QPen(QColor(ink), 1.6, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
             p.setPen(pen)
             x, y = r.right() - 13, r.center().y()
             path = QPainterPath(QPointF(x - 4, y))
@@ -1072,6 +1557,10 @@ class ModelPanel(QWidget):
         v.setSpacing(6)
         self.chips = ChipFlow()
         v.addWidget(self.chips)
+        rule = QFrame()
+        rule.setFixedHeight(1)
+        rule.setStyleSheet("background: rgba(255,255,255,15);")
+        v.addWidget(rule)
         self.rows_box = QWidget()
         self.rows = QVBoxLayout(self.rows_box)
         self.rows.setContentsMargins(0, 0, 0, 0)
@@ -1110,7 +1599,7 @@ class ModelPanel(QWidget):
         chips = []
         for k in ready + (["_unset"] if unset else []):
             name, color = (f"{len(unset)} not set up", "#6b6f75") if k == "_unset" else provider_of(by[k])
-            c = Chip(name, "lit" if k == self.provider else "dark", dot=color)
+            c = Chip(name, "lit" if k == self.provider else "glass", dot=color)
             c.setCursor(Qt.CursorShape.PointingHandCursor)
             c.setAccessibleName((f"Providers with no key in Monday: {unset_names}" if k == "_unset"
                                  else f"{name}'s models") + (" (shown)" if k == self.provider else ""))
@@ -1179,12 +1668,205 @@ class SendButton(K._Keyed, K.QAbstractButton):
         r = QRectF(self.rect()).adjusted(1, 1, -1, -1)
         p.setPen(Qt.PenStyle.NoPen)
         stop = getattr(self, "stopping", False)  # the window's composer: Stop while a task of this chat runs and the box is empty
+        p.save()
+        K.give(p, self, r)  # (it gives under the press, as the buttons do)
         p.setBrush(QColor(K.RED if stop else "#f4f4f5" if self.isEnabled() else "#5a5b60"))
         p.drawEllipse(r)
         K.paint_icon(p, "stop" if stop else "up", QRectF(r.center().x() - 7, r.center().y() - 7, 14, 14), "#ffffff" if stop else "#111214",
                      2.6)
+        p.restore()
         self._ring(p, r, r.height() / 2)
         p.end()
+
+
+class Live(QLabel):
+    """Monday's words while they come (Chat's tail): until there are any, three dots rising in turn where "…" would be read; then a caret
+    after the newest one (2026-12-02, Coucou 0.9.1's, MIT). The notch's frames move it (Notch._tick asks `beat`); reduced motion: it stands
+    still. What Core said only: the dots while it has the owner's words and no answer, the caret while the reply's words arrive."""
+    DOT, GAP, DOTS_S, STEP_S, CARET_S = 5, 4, 0.9, 0.14, 0.5
+
+    def __init__(self, text, caret):
+        super().__init__()
+        self.caret, self._shown = caret, None
+        self.setTextFormat(Qt.TextFormat.PlainText)
+        self.setFont(font(12.5))
+        self.setStyleSheet(f"color: {SAID}; background: transparent;")
+        self.setWordWrap(True)
+        self.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.setText(text)
+
+    def setText(self, text):
+        super().setText(text)
+        self.setAccessibleName("Monday is thinking" if text == "…" else "")
+
+    def beat(self):
+        """Is there another frame to draw? The dots: every one; the caret: as it comes and goes."""
+        if reduced_motion():
+            return False
+        now = True if self.text() == "…" else self.caret and int(time.monotonic() / self.CARET_S) % 2
+        was, self._shown = self._shown, now
+        return now is True or now != was
+
+    def paintEvent(self, e):
+        dots, still = self.text() == "…", reduced_motion()
+        if not dots:
+            super().paintEvent(e)
+        if not dots and (not self.caret or (not still and int(time.monotonic() / self.CARET_S) % 2)):
+            return
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setPen(Qt.PenStyle.NoPen)
+        if dots:
+            p.setBrush(QColor("#6B7079"))
+            for i in range(3):
+                up = 0.5 if still else 0.5 - 0.5 * math.cos(2 * math.pi * (time.monotonic() - i * self.STEP_S) / self.DOTS_S)
+                p.drawEllipse(QPointF(5 + i * (self.DOT + self.GAP), self.height() / 2), *[self.DOT / 2 * (0.6 + 0.6 * up)] * 2)
+        else:  # (the last paragraph's last line, wrapped as the label wraps it)
+            lay = QTextLayout(self.text().rsplit("\n", 1)[-1], self.font())
+            lay.beginLayout()
+            end, high = 0.0, QFontMetricsF(self.font()).height()
+            while (ln := lay.createLine()).isValid():
+                ln.setLineWidth(self.width())
+                end = ln.naturalTextWidth()
+            lay.endLayout()
+            p.setBrush(QColor(TEXT))
+            p.drawRoundedRect(QRectF(min(end + 3, self.width() - 6.0), self.height() - high + 2, 6, high - 4), 1, 1)
+        p.end()
+
+
+def _md_font(px, mono=False):
+    """A font of the kit's, as a style in the label's tags (its sizes are points there too: a px size would be rounded)."""
+    f = font(px, mono=mono)
+    return (f"font-family: '{f.family()}'; " if mono else "") + f"font-size: {f.pointSizeF():g}pt;"
+
+
+def _md_line(text):
+    """A line's inline markdown in the label's own tags: every word of it escaped, a link to a web address only (chat.web_link: a reply's
+    words are a model's), a picture as its words and link, never loaded."""
+    out = []
+    for i, part in enumerate(_SPAN.split(re.sub(r"!(\[[^\]\n]+\]\([^)\s]+\))", r"\1", text or ""))):
+        if i % 2 == 0:
+            out.append(html.escape(breakable(part)))
+        elif part[0] == "`":
+            out.append(f'<span style="{_md_font(11.5, True)} color: #C8CDD4; background-color: #26282C;">&nbsp;'
+                       f'{html.escape(breakable(part[1:-1]))}&nbsp;</span>')
+        elif part[0] == "[":
+            m = re.match(r"\[([^\]]+)\]\((\S+)\)", part)
+            url, words = web_link(m.group(2)), html.escape(breakable(m.group(1)))
+            out.append(f'<a href="{html.escape(url)}" style="color: #60A5FA;">{words}</a>' if url else words)
+        elif part[:2] in ("**", "__"):
+            out.append(f'<b style="color: #E8E9EC;">{html.escape(breakable(part[2:-2]))}</b>')
+        else:
+            out.append(f"<i>{html.escape(breakable(part[1:-1]))}</i>")
+    return "".join(out)
+
+
+def marked(text):
+    """Has this reply any markdown to draw? (One without stays a plain label.)"""
+    return any(b[0] != "p" or _SPAN.search(b[1]) or re.search(r"(?m)^\|.*\|$", b[1]) for b in md_blocks(text))
+
+
+def md_html(text):
+    """A finished reply of Monday's as Chat draws it (2026-12-02; flattened to plain words until then), from the window's own blocks
+    (chat.md_blocks): headings, lists, code, quotes; a table's rows as "a · b". The notch's tags round escaped words, nothing a model wrote
+    as markup."""
+    out = []
+    for b in md_blocks(text):
+        top = 6 if out else 0
+        if b[0] == "h":
+            out.append(f'<p style="margin: {top}px 0 0 0; {_md_font(14 if b[1] < 3 else 13)} font-weight: {700 if b[1] < 3 else 600}; '
+                       f'color: #F1F2F4;">{_md_line(b[2])}</p>')
+        elif b[0] == "li":
+            mark, words = (b[1] if b[1][0].isdigit() else "•"), re.sub(r"^\[[ xX]\]\s+", "", b[2])
+            out.append(f'<table style="margin: {3 if out else 0}px 0 0 {14 * min(b[3], 4)}px;" cellspacing="0" cellpadding="0"><tr><td width="{18 if mark != "•" else 13}" '
+                       f'style="color: #7F858F;">{html.escape(mark)}</td><td>{_md_line(words)}</td></tr></table>')
+        elif b[0] == "code":
+            out.append(f'<table style="margin-top: {top}px;" width="100%" cellspacing="0" cellpadding="8" bgcolor="#0D0E12"><tr><td style="{_md_font(11, True)} '
+                       f'color: #C8CDD4; white-space: pre-wrap;">{html.escape(breakable(b[2], 60))}</td></tr></table>')
+        elif b[0] == "quote":
+            out.append(f'<table style="margin-top: {top}px;" cellspacing="0" cellpadding="0"><tr><td width="2" bgcolor="#4B5563"></td>'
+                       f'<td style="padding-left: 8px; color: #8A8F98;">{_md_line(b[1])}</td></tr></table>')
+        elif b[0] == "p":
+            rows = [" · ".join(c.strip() for c in ln.strip("|").split("|")) if ln[0] == ln[-1] == "|" else ln
+                    for ln in b[1].split("\n") if not MD_TABLE_RULE.fullmatch(ln)]
+            out.append(f'<p style="margin: {top}px 0 0 0;">{"<br>".join(_md_line(ln) for ln in rows)}</p>')
+        else:
+            out.append(f'<table style="margin-top: {top}px;" width="100%" cellspacing="0" cellpadding="0"><tr><td bgcolor="#2A2C30" height="1"></td></tr></table>')
+    return "".join(out)
+
+
+def md_start(text, n):
+    """The first n characters or so of a reply's markdown, to a line's end (a mark cut in two would show as itself), then "…"."""
+    t = str(text or "").strip()
+    cut = t[:n].rfind("\n")
+    return t if len(t) <= n else t[:cut].rstrip() + "\n…" if cut > n // 2 else _head(t, n)
+
+
+class CopyBar(Q.Progress):
+    """A file's copy to Core, as far as it is really sent: 6 px, green, a soft light at its head (Coucou 0.9.1's, MIT); on the island the pet rides it."""
+
+    def __init__(self):
+        super().__init__()
+        self.notch = None  # whose pet rides
+        self.setFixedHeight(14)
+        self.setMinimumWidth(240)
+
+    def ride(self, notch):
+        if notch is not self.notch:
+            self.notch = notch
+            self.setFixedHeight(14 if notch is None else 30)
+
+    def paintEvent(self, _e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setPen(Qt.PenStyle.NoPen)
+        r = QRectF(0, self.height() / 2 - 3, self.width(), 6)
+        p.setBrush(K.alpha("#FFFFFF", 0.09))
+        p.drawRoundedRect(r, 3, 3)
+        if self.part:
+            r.setWidth(max(6.0, r.width() * self.part))
+            g = QLinearGradient(r.topLeft(), r.topRight())
+            g.setColorAt(0, QColor("#1FA87A"))
+            g.setColorAt(1, QColor("#34D399"))
+            NCard._light(p, QPointF(r.right() - 3, r.center().y()), 7, "#8C34D399", 1.0)
+            p.setBrush(g)
+            p.drawRoundedRect(r, 3, 3)
+        if self.notch is not None:
+            self.notch.mascot().draw(p, QRectF(max(0.0, min(self.width() - 30.0, r.right() - 15 if self.part else 0.0)), 0, 30, 30), self.notch.clock(), self.notch.mood)
+        p.end()
+
+
+class Attached(Chip):
+    """The file going with the next prompt, over it (until 2026-12-02 only the prompt's grey words said so): its edge lit as it comes, then
+    gone (Coucou 0.9.1's .45 s and .3 s). Nothing to press: what is attached goes with the prompt, as before."""
+    HOLD_S, GO_S = 0.45, 0.3
+
+    def __init__(self):
+        super().__init__("", "glass")
+        self._at = 0.0
+        self.hide()
+
+    def set(self, name, n):
+        words = "" if not n else _head(name, 44) + (f" and {n - 1} more" if n > 1 else "")
+        if words != self.text():
+            self.setText(words)
+            self.setAccessibleName(f"Going with your next message: {words}")
+            self._at = time.monotonic()
+        self.setVisible(bool(words))
+
+    def lit(self):
+        """How lit its edge is now (1 as it comes, 0 at rest)."""
+        return 0.0 if reduced_motion() else max(0.0, min(1.0, 1 - (time.monotonic() - self._at - self.HOLD_S) / self.GO_S))
+
+    def paintEvent(self, e):
+        super().paintEvent(e)
+        if k := self.lit():
+            p = QPainter(self)
+            p.setRenderHint(QPainter.RenderHint.Antialiasing)
+            p.setPen(QPen(K.alpha("#FFFFFF", 0.75 * k), 1))
+            r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+            p.drawRoundedRect(r, r.height() / 2, r.height() / 2)
+            p.end()
 
 
 class Prompt(QPlainTextEdit):
@@ -1230,6 +1912,7 @@ class Prompt(QPlainTextEdit):
 
 class Notch(QWidget):
     """The notch. win: Monday's window (its Bridge, store, ear, hotkeys, pages); it lives as long as the desktop app."""
+    PRESS = 0.94                        # its buttons give this much under a press (qtkit.give; the window's: .96), Coucou's two numbers
     uploaded = Signal(object, object)   # (the file's state, Core's answer or None, its error)
     progress = Signal(int)
     places_read = Signal(object)        # the open IDE windows, read on a thread
@@ -1258,8 +1941,15 @@ class Notch(QWidget):
         self.places: list[dict] = []
         self.hooks, self.hooks_asking = None, False   # Monday's hooks in Claude Code as Core said them; asked and not answered yet
         self._asks_drawn = None                # the agent ask Home's Deny / Always / Allow were built for
+        self.card_guard, self.chat_guard, self.key_guard = K.Guard(), K.Guard(), K.Guard()  # a press in the first 600 ms of a new request answers
+        #                                        nothing: on Home's card, in Chat, and by the global allow / deny keys (Coucou 0.9.1's, MIT; 2026-12-03)
+        self.q_opts: list = []                 # the question on show's option buttons, in order: 1 to 9 press them (keyPressEvent)
+        self._full_for = None                  # the ask whose whole command is open on its card (cmd_full)
+        self._reline = False                   # Later unfolded the owner's line: it is the line again once nothing waits (_back_to_line)
         self._card_seen = None                 # the finished card the owner put away with its OK (home_card_now)
         self.update_offer = None               # a newer Monday Core found in the update channel (docs/adr/0010): Home's card until Later
+        self._tone_at = -1e9                   # when a tone last told the owner something (_sound)
+        self.news, self.recap = None, None     # what this version brought, once after an update ({"version", "notes"}); Monday's 7 days ({"week", "stats"})
         self._update_words = ""                # what the card's Update is doing, or why it couldn't (said on the card)
         self._flow, self._flow_agents = set(), []  # what the owner allowed here: Monday's task ids; (agent, folder, when) of their agents'
         self._finished = None                  # ...and its end, as Core reported it: Home's "finished" card (the 2026-10-26 recording)
@@ -1279,6 +1969,7 @@ class Notch(QWidget):
         self._app_exes: dict = {}              # an app's process names -> (its running program, when looked) (_app_exe)
         self._pid_names: dict = {}             # a process id -> its program's name, for the app in front (_front_key)
         self.attach: list[str] = []            # file ids going with the next prompt ("Continue in chat")
+        self._attached = ""                    # ...and the newest one's name (the chip over the prompt)
         self.uploading = False
         self.menu_open = False
         self.prev_fg = None
@@ -1298,10 +1989,28 @@ class Notch(QWidget):
         self.mode = self.ui["mode"]
         self.booting = bool(show_on_start)      # the start: Core hasn't said it is ready yet (the eyes sleepy, no greeting before it)
         self._core_phase, self._greet_until, self._boot_t0 = None, 0.0, time.monotonic()
+        self._fx_at, self._card_on, self._card_said = -1e9, False, ""  # the start's greeting since when (_greet); as a card, on show, and its words
+        self._card_t = QTimer(self)
+        self._card_t.setSingleShot(True)
+        self._card_t.timeout.connect(self._card_over)
         at = self._mode_at() or {}
         self.cx, self.top = at.get("cx"), at.get("y")
         self.w_spring, self.h_spring = Spring(CLOSED[0]), Spring(CLOSED[1])
         self.closing = None                    # (from (w, h), started) while it closes on the curve
+        self._goal = CLOSED                    # the size it goes to (_go): its cards are laid out at it while the shell grows (_staged)
+        self._staged, self._was_open = False, False  # something comes in on a Stage; closing from open (the closed face at its own size)
+        self._leave = None                     # the picture that goes: (pix, x from the middle, y, started, ms, curve, foot, opacity at first)
+        self._flight, self._absent = None, None  # the pet on its way (Flight); the PetView left out of a picture being taken
+        self._face_at = None                   # when the closed notch's words began to come in (_face_k); None: simply there
+        self._face_pop = False                 # ...out of the resting island, where none were (WORDS_IN_MS)
+        self._halo = QVariantAnimation(self)   # the light behind the pet, from one state's colour to the next (halo_colour)
+        self._halo.setDuration(HALO_MS)
+        self._halo.setEasingCurve(QEasingCurve.Type.InOutQuad)
+        self._halo.setStartValue(QColor(HALO_REST))
+        self._halo.setEndValue(QColor(HALO_REST))
+        self._halo.valueChanged.connect(lambda _v: [pv.parentWidget().update() for pv in self._pets if shiboken6.isValid(pv) and pv.isVisible()])
+        self._last = 0.0                       # _last_part(), as painted
+        self._bubbles_were: list = []          # the closed island's bubbles as last drawn at rest, for one that closes (qtlooks.paint_island)
         stored = win.store.get(ISLAND_KEY)
         self.island = dict(stored) if isinstance(stored, dict) else {}  # the island's widgets: their layout, the note, the focus timer
         self.clips: list[dict] = self._clips_load()  # every copy since the PC started (island.clips_load), for the clipboard tile and view
@@ -1330,10 +2039,31 @@ class Notch(QWidget):
         self._anim.timeout.connect(self._step)
         self._frames = QTimer(self)
         self._frames.timeout.connect(self._tick)
+        self._drag_at = float("-inf")  # when the owner last moved the notch by hand
+        self._pet_seen, self._eyes_on, self._eyes_at = False, None, float("-inf")  # a pet on the open view; where its eyes look, and since when (_pace)
         self._hover_t = QTimer(self)
         self._hover_t.setSingleShot(True)
-        self._hover_t.timeout.connect(lambda: self.open(peek=True) if not self.opened and self.underMouse() else None)
+        self._hover_t.timeout.connect(self._hover_open)
+        self._left_at = -1e9                   # when the pointer last left it (a peek's grace: _auto_close)
+        self.pinned = False                    # "Keep the notch open": until it is closed by hand; never kept for the next start
+        pin = QShortcut(QKeySequence("Ctrl+P"), self)  # (while the notch has the keyboard, wherever on it)
+        pin.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        pin.activated.connect(lambda: self.pin(not self.pinned))
         self._over = False  # the mouse on the closed bar: it says which session and folder (bar_words)
+        self._hov = K.Hover(self, 260)         # ...and how far the closed island is in saying so, 0 to 1 (island_rest)
+        self._hov_on = False
+        self.small = False                     # "Smaller at rest": shrunk after a minute of calm (_rest_arm)
+        self._rest_t = QTimer(self)
+        self._rest_t.setSingleShot(True)
+        self._rest_t.setInterval(SMALL_AFTER_MS)
+        self._rest_t.timeout.connect(self._shrink)
+        self._ctl = self._ctl_over = self._point = None  # the closed notch's buttons (qtlooks.controls): the one pressed, the one under the pointer; where that is
+        self._ctl_sid = None                   # the sentence those buttons were for when the pointer came onto one
+        self._stop_armed = -1e9                # when Stop was pressed once
+        self._seen_ends = set()                # the ended sessions the owner looked at, (key, when it ended): no badge on their pills (pill_badge)
+        self._badge_t = QTimer(self)
+        self._badge_t.setSingleShot(True)
+        self._badge_t.timeout.connect(lambda: self._fill_dock())
         self._close_t = QTimer(self)
         self._close_t.setSingleShot(True)
         self._close_t.timeout.connect(self._auto_close)
@@ -1341,6 +2071,16 @@ class Notch(QWidget):
         self._waits_t.setInterval(2000)
         self._waits_t.timeout.connect(self._waits_due)
         self._waits_t.start()
+        # the bars' real loudness, and other apps quiet while the owner speaks: the app's own notch only (a check's reads and mutes nothing here)
+        self.level, self.quieter = (X.Level(), X.Hush()) if show_on_start else (None, None)
+        self._bars, self._bars_at = [], 0.0    # the nine bars as drawn (qtlooks.bar_heights)
+        self._hushed, self._hush_words, self._hush_text = None, False, ""  # since when other apps are quiet; words were heard since; the last of them
+        self._hush_t = QTimer(self)
+        self._hush_t.setInterval(250)
+        self._hush_t.timeout.connect(self._hush_look)
+        if self.quieter is not None:  # what a crash left quiet is given back now, whatever the setting says; and at the end
+            self.quieter.restore()
+            QApplication.instance().aboutToQuit.connect(lambda: self.quieter.restore(2))
         self._save_t = QTimer(self)
         self._save_t.setSingleShot(True)
         self._save_t.setInterval(SAVE_AFTER_MS)
@@ -1363,7 +2103,7 @@ class Notch(QWidget):
         self._block_arm()
         self._usage_t = QTimer(self)  # the limits look reads every AI's limits while closed too (at most every USAGE_CLOSED_S)
         self._usage_t.setInterval(60_000)
-        self._usage_t.timeout.connect(lambda: self._load_sources(only="usage") if self.mode == "limits" else None)
+        self._usage_t.timeout.connect(lambda: self._load_sources(only="usage"))  # (only while the closed notch shows it: _usage_arm)
         self._apply_mode(first=True)  # Home's widgets as the owner left them, in the look they chose (the recording's Default at first)
         self._pets = self.findChildren(PetView)  # (made in _build and again when the tiles change: the frames never walk the whole tree)
         self._watch_clip(True)  # (every copy until the PC shuts down, whether the Clipboard widget is on Home or not: the owner, 2026-10-26)
@@ -1382,7 +2122,10 @@ class Notch(QWidget):
         self.bridge.online.connect(self._online)
         if win.hotkeys is not None:
             win.hotkeys.fired.connect(self._hotkey)
-        self._place(*self.target_size())
+        self._goal = self.target_size()
+        self._place(*self._goal)
+        self.bar = None                        # the bar at the bottom of the screen (qtpill.BarPill), made when a side is first picked
+        self.caption = None                    # what Monday heard and answers, under the notch (qtpill.Caption), made when its pref is first on
         self.refresh()
         self.desk = None                       # the pet on the desktop (DeskPet), made when it is first shown
         if show_on_start and self.p["visible"] and self.p["on_start"]:
@@ -1401,11 +2144,11 @@ class Notch(QWidget):
         v.setContentsMargins(PAD, TOP_IN, PAD, PAD)
         v.setSpacing(TAB_GAP)
         tabs = QHBoxLayout()
-        tabs.setSpacing(4)
+        tabs.setSpacing(5)
         self.tab_btns = {}
         for key, icon_name, name in (("home", "home", "Home"), ("chat", "chat", "Chat"), ("drop", "plus", "Drop a file"), ("minutes", "mic", "MOM: the minutes of a meeting")):
-            b = IconButton(icon_name, name, size=28)
-            b.setFixedSize(34, 26)  # (the recording's chosen tab is a pill, not a circle)
+            b = IconButton(icon_name, name, size=28, pill=(30, 22))  # (Coucou 0.9.1's capsule; the whole header's height takes the click)
+            b.setFixedWidth(30)
             b.clicked.connect(self.toggle_chat if key == "chat" else lambda _=False, k=key: self.show_view(k))
             self.tab_btns[key] = b
             if key == "chat":
@@ -1422,32 +2165,35 @@ class Notch(QWidget):
         tabs.addSpacing(4)
         tabs.addWidget(self.edit_hint)
         tabs.addStretch(1)
-        self.plan_btn = Chip("", "dark", dot=Q.PLAN_GREEN)  # the 2026-10-26 recording's "● Codex 22%": only when an agent's own log said it
+        self.plan_btn = Chip("", "glass", dot=Q.PLAN_GREEN)  # the 2026-10-26 recording's "● Codex 22%": only when an agent's own log said it
         self.plan_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.plan_btn.mousePressEvent = lambda e: self.show_plan()
         self.plan_btn.hide()
         tabs.addWidget(self.plan_btn, 0, Qt.AlignmentFlag.AlignVCenter)
-        tabs.addSpacing(4)
-        self.sound = IconButton("volume", "Sounds: on or off", size=28)  # the recording's right side: Sound, Settings, Collapse, Power
+        self.sound = IconButton("volume", "Sounds: on or off", size=28, bare=True)  # the recording's right side: Sound, Settings, Collapse, Power
         self.sound.clicked.connect(lambda: self.set_pref("sounds", not self.p["sounds"]))
-        self.gear = IconButton("gear", "The notch's settings", size=28)
+        self.gear = IconButton("gear", "The notch's settings", size=28, bare=True)
         self.gear.clicked.connect(lambda: self.show_view("settings"))
         self.tab_btns["settings"] = self.gear
-        self.collapse = IconButton("collapse", "Fold the notch to its line", size=28)
+        self.pin_btn = IconButton("pin", PIN_OFF, size=28, lit=True, bare=True)  # (there only while it is kept open: pin)
+        self.pin_btn.clicked.connect(lambda: self.pin(False))
+        self.pin_btn.hide()
+        self.collapse = IconButton("collapse", "Fold the notch to its line", size=28, bare=True)
         self.collapse.clicked.connect(self.collapse_all)
-        self.power = IconButton("power", "Quit Monday…", size=28)
+        self.power = IconButton("power", "Quit Monday…", size=28, bare=True)
         self.power.clicked.connect(self._power)
         self.power.hide()  # (shown once the app gives it the tray's Quit: core/desktop.py)
-        for b in (self.sound, self.gear, self.collapse, self.power):
+        for b in (self.pin_btn, self.sound, self.gear, self.collapse, self.power):
+            tabs.addSpacing(3)
             tabs.addWidget(b)
-        self.head = L.IslandHead(self)  # the floating island's header: its page, the eyes, the date and time (hidden in the other looks)
-        self.head.hide()
-        v.addWidget(self.head)
-        self.limit_tabs = L.IslandTabs(self, L.LIMITS_TABS, compact=True)  # the limits look's row over its cards (the recording's)
+        self.island_tabs = L.IslandTabs(self, L.ISLAND_TABS, pill=True)  # the floating island's one row over its views (Coucou's header)
+        self.island_tabs.hide()
+        v.addWidget(self.island_tabs)
+        self.limit_tabs = L.IslandTabs(self, L.LIMITS_TABS)  # the limits look's row over its cards (the recording's)
         self.limit_tabs.hide()
         v.addWidget(self.limit_tabs)
-        self.tabs_box = QWidget()  # the classic and limits looks' tabs over the views (the island has its own under them: L.IslandTabs)
-        tabs.setContentsMargins(0, 0, 0, 0)
+        self.tabs_box = QWidget()  # the classic look's tabs over the views (the others have their own: L.IslandTabs)
+        tabs.setContentsMargins(4, 0, 0, 0)
         self.tabs_box.setLayout(tabs)
         v.addWidget(self.tabs_box)
         self.body_lay, self.tabs_lay = v, tabs
@@ -1468,16 +2214,15 @@ class Notch(QWidget):
         self._minutes_busy = False  # a press of MOM's button on its way
         self.minutes, self.minutes_view = {}, Q.MinutesView(self)  # the minutes of a meeting (core/minutes.py, 2026-11-03): GET /api/minutes
         self.views.addWidget(self.minutes_view)
-        v.addWidget(self.views, 1)
-        self.island_tabs = L.IslandTabs(self)  # the island's tabs, under its views (the recording's)
-        self.island_tabs.hide()
-        v.addWidget(self.island_tabs)
+        row = QHBoxLayout()
+        row.setSpacing(0)
+        row.addWidget(self.views, 1)
+        self.others = Others(self)  # (the island's: outside its card)
+        row.addWidget(self.others)
+        v.addLayout(row, 1)
         self.view_index = {"home": 0, "chat": 1, "drop": 2, "settings": 3, "agent": 4, "note": 5, "clip": 6, "wardrobe": 7, "music": 8,
                            "focus": 9, "minutes": 10}
-        self.fade = QGraphicsOpacityEffect(self.views)
-        self.fade.setOpacity(1.0)
-        self.views.setGraphicsEffect(self.fade)
-        self._fade_at = None
+        self.stage_b, self.stage_v = Stage(self, self.body), Stage(self, self.views)  # opening; another view, or Home's card
         self.body.hide()
         self.handle = Handle(self)  # (above the body: the strip under the cards is the notch's own)
         self._sync_chat_control()
@@ -1498,11 +2243,12 @@ class Notch(QWidget):
         h.addWidget(self.limits_view)
         left = NCard()
         left.lay.setContentsMargins(8, 10, 12, 10)
-        lh = QHBoxLayout()
+        lh = self._card_row = QHBoxLayout()
         lh.setSpacing(8)
         left.lay.addLayout(lh)
         self.card_pet = PetView(self, HOME_PET)  # (its corner badge: "!" while it asks, a check once it's done: the 2026-10-26 recording)
         lh.addWidget(self.card_pet, 0, Qt.AlignmentFlag.AlignVCenter)
+        left.pet = self.card_pet
         col = QVBoxLayout()
         col.setSpacing(5)
         col.addStretch(1)  # (its words in the card's middle, as the pet is: the recording's cards)
@@ -1514,15 +2260,36 @@ class Notch(QWidget):
         head.addWidget(self.agent_title)
         self.agent_verb = label("", 12, 400, TEXT_2)  # "needs permission", "finished", "asks you"
         head.addWidget(self.agent_verb)
+        self.agent_more = label("", 12, 600, "#8E939C")  # "+2 waiting": the other approvals and questions behind this one
+        self.agent_more.hide()
+        head.addWidget(self.agent_more)
         head.addStretch(1)
         col.addLayout(head)
         self.agent_cmd = CmdLine()  # the command or act itself, in its field
+        self.agent_cmd.clicked.connect(self._show_full)
         self.agent_cmd.hide()
         col.addWidget(self.agent_cmd)
+        self.cmd_full = QPlainTextEdit()  # ...the whole of one longer than its line, as plain text, while the owner has it open
+        self.cmd_full.setReadOnly(True)
+        self.cmd_full.setFont(font(11.5, 500, mono=True))
+        self.cmd_full.setStyleSheet(CMD_FULL_QSS)
+        self.cmd_full.setFixedHeight(CMD_FULL_H)
+        self.cmd_full.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.cmd_full.setContextMenuPolicy(Qt.ContextMenuPolicy.NoContextMenu)
+        self.cmd_full.setAccessibleName("The whole command")
+        self.cmd_full.hide()
+        col.addWidget(self.cmd_full)
         self.card_result = K.Elided("", 14, 700)  # what it did, in white ("Pushed to main · 48 tests passed")
         self.card_result.hide()
         col.addWidget(self.card_result)
-        self.agent_line = label("", 10.5, 400, TEXT_2, wrap=True)
+        self.plan_gauges = []  # the plan card's windows, each with its bar (the Plan widget's own rows)
+        for _ in range(PLAN_GAUGES):
+            row, gauge = Q.plan_gauge()
+            Q.fill_gauge(gauge, None, None)
+            col.addLayout(row)
+            self.plan_gauges.append(gauge)
+        self.agent_line, self._line_look = label("", 10.5, 400, TEXT_2, wrap=True), ""
+        self.agent_line.setTextFormat(Qt.TextFormat.PlainText)  # (an agent's words are never markup)
         col.addWidget(self.agent_line)
         from PySide6.QtWidgets import QGridLayout
         self.ask_grid = QGridLayout()  # a question's options, two a row (Claude Code's AskUserQuestion)
@@ -1531,7 +2298,14 @@ class Notch(QWidget):
         col.addLayout(self.ask_grid)
         self.ask_buttons = QHBoxLayout()
         self.ask_buttons.setSpacing(6)
-        col.addLayout(self.ask_buttons)
+        foot = QHBoxLayout()  # (its fold at the other end of the answers' row: the head keeps its width for who asks what)
+        foot.setSpacing(6)
+        foot.addLayout(self.ask_buttons, 1)
+        self.card_later = IconButton("collapse", "Later: keep it waiting", size=22, pill=(22, 22))  # (folds the notch; nothing is answered)
+        self.card_later.clicked.connect(self.later)
+        self.card_later.hide()
+        foot.addWidget(self.card_later)
+        col.addLayout(foot)
         col.addStretch(1)
         lh.addLayout(col, 1)
         left.hide()
@@ -1543,7 +2317,7 @@ class Notch(QWidget):
         return w
 
     def _chat(self):
-        """The recording's chat (frame 03): one card with the pet at its left; in it a card with what Monday is doing and Monday's thread;
+        """The recording's chat (frame 03): one card with the pet at its left; what Monday is doing and Monday's thread straight on it;
         under that the voice chip and the model chip (the owner, 2026-10-20: the row of provider chips over the thread went, "we have the
         selector below"; the voice joined it) and the prompt with its round send button, an indigo light rising behind them."""
         w = NCard(glow=True)
@@ -1551,12 +2325,15 @@ class Notch(QWidget):
         h = QHBoxLayout()
         h.setSpacing(8)
         w.lay.addLayout(h)
-        h.addWidget(PetView(self, 84), 0, Qt.AlignmentFlag.AlignVCenter)
-        col = QVBoxLayout()
+        self.chat_pet = PetView(self, CHAT_PET)
+        h.addWidget(self.chat_pet, 0, Qt.AlignmentFlag.AlignVCenter)
+        w.pet = self.chat_pet
+        self.chat_card = w
+        col = self._chat_col = QVBoxLayout()
         col.setSpacing(8)
         h.addLayout(col, 1)
         card = NCard(inner=True)
-        card.lay.setContentsMargins(12, 10, 12, 10)
+        card.lay.setContentsMargins(4, 2, 0, 0)
         card.lay.setSpacing(6)
         top = QHBoxLayout()
         top.setSpacing(6)
@@ -1570,6 +2347,7 @@ class Notch(QWidget):
         top.addStretch(1)
         card.lay.addLayout(top)
         self.state_line = label("", 12, 400, TEXT_2, wrap=True, select=True)
+        self.state_line.setTextFormat(Qt.TextFormat.PlainText)  # (a task's words, an approval's: never markup)
         card.lay.addWidget(self.state_line)
         self.buttons = QHBoxLayout()
         self.buttons.setSpacing(6)
@@ -1604,13 +2382,20 @@ class Notch(QWidget):
         col.addWidget(card, 1)
         chip_row = QHBoxLayout()
         chip_row.setSpacing(6)
+        self.task_btn = Button("New coding task", "quiet", "code", height=24, size=11.5, name="New coding task: pick a project")  # (Coucou 0.9.1's, MIT; 2026-12-03)
+        self.task_btn.clicked.connect(lambda: self.new_coding_task())
+        chip_row.addWidget(self.task_btn)
         chip_row.addStretch(1)
-        self.voice_chip = Chip("…", "dark", dot=ICON)
+        self.mic_btn = IconButton("mic", "Microphone", size=24)
+        self.mic_btn.clicked.connect(lambda: (self.win.toggle_mic(), self.refresh()))
+        chip_row.addWidget(self.mic_btn)
+        self.voice_chip = Chip("…", "glass", dot=ICON)
         self.voice_chip.setCursor(Qt.CursorShape.PointingHandCursor)
         self.voice_chip.setAccessibleName("Whose voice speaks the replies: click to pick another")
         self.voice_chip.mousePressEvent = lambda e: self._voice_menu()
         chip_row.addWidget(self.voice_chip)
-        self.model_chip = Chip("…", "dark", dot=ICON)
+        self._model_name = ""
+        self.model_chip = Chip("…", "glass", dot=ICON)
         self.model_chip.setCursor(Qt.CursorShape.PointingHandCursor)
         self.model_chip.setAccessibleName("The chat model: click to pick another")
         self.model_chip.mousePressEvent = lambda e: self._model_menu()
@@ -1621,43 +2406,69 @@ class Notch(QWidget):
         ch.setContentsMargins(0, 0, 0, 0)
         ch.setSpacing(6)
         for key, words, _ask in L.CHIPS:
-            b = Button(words, "ghost", height=26, name=f"{words} your latest copy")
+            b = Button(words, "glass", height=24, size=11.5, weight=500, name=f"{words} your latest copy")  # (Coucou 0.9.1's chips, MIT)
             b.clicked.connect(lambda _=False, k=key: self.chip_ask(k))
             ch.addWidget(b)
         ch.addStretch(1)
+        bs = [self.state_link.previousInFocusChain(), *self.chat_chips.findChildren(Button), self.state_link]  # (they stand at the card's top:
+        for a, b in zip(bs, bs[1:]):                                                                            # the keyboard finds them first)
+            QWidget.setTabOrder(a, b)
         self.chat_chips.hide()
         col.addWidget(self.chat_chips)
+        self.attached = Attached()
+        col.addWidget(self.attached, 0, Qt.AlignmentFlag.AlignLeft)
         self.prompt = Prompt()
+        self.prompt.setStyleSheet(PROMPT_QSS)
         self.prompt.send.connect(self.send)
         self.prompt.escape.connect(self._escape)
         self.prompt.clicked.connect(self.take_keys)
         col.addWidget(self.prompt)
         self.send_btn = SendButton(self.prompt)
+        self.send_btn.setFixedSize(28, 28)
         self.send_btn.clicked.connect(self.send)
         return w
+
+    def _lay_chat(self, island):
+        """Chat's card on the island as Coucou 0.9.1's (MIT): its chips and the file going with the prompt at the top left, the pet at the foot
+        beside the prompt, the words 84 in; in the other looks as they stood."""
+        col = self._chat_col
+        for w in (self.chat_chips, self.attached):
+            col.removeWidget(w)
+        at = 0 if island else col.indexOf(self.prompt)
+        col.insertWidget(at, self.chat_chips)
+        col.insertWidget(at + 1, self.attached, 0, Qt.AlignmentFlag.AlignLeft)
+        row = self.chat_card.lay.itemAt(0).layout()
+        row.setAlignment(self.chat_pet, Qt.AlignmentFlag.AlignBottom if island else Qt.AlignmentFlag.AlignVCenter)
+        row.setSpacing(14 if island else 8)
+        self.chat_card.lay.setContentsMargins(*(14, 12, 16, 14) if island else (8, 12, 12, 12))
 
     def _drop(self):
         self.zone = NCard(dashed=True)
         self.zone.setCursor(Qt.CursorShape.PointingHandCursor)
         self.zone.setAccessibleName("Drop your files here, or click to choose one")
-        zh = QHBoxLayout()
+        zh = self._zone_row = QHBoxLayout()
         zh.setSpacing(14)
         self.zone.lay.addLayout(zh)
         zh.addStretch(1)
-        zh.addWidget(PetView(self, 100), 0, Qt.AlignmentFlag.AlignVCenter)
+        self.drop_pet = PetView(self, 100)
+        zh.addWidget(self.drop_pet, 0, Qt.AlignmentFlag.AlignVCenter)
+        self.zone.pet = self.drop_pet
         col = QVBoxLayout()
         col.setSpacing(8)
-        self.drop_title = K.Elided("Drop your files here", 12.5, 700)  # (a long file name ends in …)
+        self.drop_title = K.Elided("Drop your files here", 13, 500)  # (a long file name ends in …)
         col.addStretch(1)
         col.addWidget(self.drop_title)
         self.chips = QHBoxLayout()
         self.chips.setSpacing(6)
         for c in DROP_CHIPS:
-            self.chips.addWidget(Chip(c, "dark"))
+            self.chips.addWidget(Chip(c, "glass"))
         self.chips.addStretch(1)
         col.addLayout(self.chips)
         self.drop_line = label("", 12, 400, TEXT_2, wrap=True)
         col.addWidget(self.drop_line)
+        self.copy_bar = CopyBar()
+        self.copy_bar.hide()
+        col.addWidget(self.copy_bar)
         self.file_btns, self.file_btns2 = QHBoxLayout(), QHBoxLayout()  # a file's actions: FILE_ROW on the first row, the rest below
         for row in (self.file_btns, self.file_btns2):
             row.setSpacing(6)
@@ -1665,6 +2476,14 @@ class Notch(QWidget):
         col.addStretch(1)
         zh.addLayout(col)
         zh.addStretch(2)
+        self.into = QWidget()  # with a file over the notch: the agents at work it can go to instead (Coucou 0.9.1's, MIT; 2026-12-03)
+        self.into.setFixedWidth(150)
+        iv = QVBoxLayout(self.into)
+        iv.setContentsMargins(0, 0, 0, 0)
+        iv.setSpacing(5)
+        iv.addWidget(K.Elided("Or into a session", 11, 600, TEXT_3))
+        zh.addWidget(self.into, 0, Qt.AlignmentFlag.AlignVCenter)
+        self.into.hide()
         self.zone.mouseReleaseEvent = lambda e: self._choose_file() if e.button() == Qt.MouseButton.LeftButton else None
         return self.zone
 
@@ -1688,15 +2507,17 @@ class Notch(QWidget):
         self.look_seg.changed.connect(self.set_mode)
         r0.addWidget(self.look_seg)
         r0.addStretch(1)
-        # the owner's connectors (MCP servers, docs/adr/0016, 0017): their state here in every look, managed in the window's Connectors page
-        self.mcp_dot = K.Dot("off", 8)
-        r0.addWidget(self.mcp_dot)
+        card.lay.addLayout(r0)
+        rm = QHBoxLayout()  # the owner's connectors (MCP servers, docs/adr/0016, 0017): their state here in every look, managed in the window's
+        self.mcp_dot = K.Dot("off", 8)  # Connectors page; on their own line since 2026-12-02 (beside the look their words were cut)
+        rm.addWidget(self.mcp_dot)
         self.mcp_words = label("Connectors: …", 12.5, 400, TEXT_2)
-        r0.addWidget(self.mcp_words)
+        rm.addWidget(self.mcp_words)
+        rm.addStretch(1)
         mcp = Button("Connectors…", "ghost", height=26, name="Your connectors in Monday's window")
         mcp.clicked.connect(lambda: self.open_window("mcp"))
-        r0.addWidget(mcp)
-        card.lay.addLayout(r0)
+        rm.addWidget(mcp)
+        card.lay.addLayout(rm)
         r1 = QHBoxLayout()
         r1.addWidget(label("Sound", 13, 600))
         self.sw = Toggle("The notch's sounds: on or off")
@@ -1794,6 +2615,7 @@ class Notch(QWidget):
         if not self.outfits[key].wearable():
             return self._said(f"{self.p['name']} keeps its own witch hat: pick something else, or another pet in Settings.")
         self.dressed_at = time.monotonic()
+        self._tap("blip")
         self.set_pref("wear", key)
         self._fill_wardrobe()
 
@@ -1802,8 +2624,7 @@ class Notch(QWidget):
         as a code card, its plan / context / limits bars, its buttons (Next agent, Story, Rewind…, Steps), its chat with its thinking, its
         to-do under them, and the prompt writing to it (Write to). No Stop: it isn't Monday's work. Since 2026-11-04 the AI tile's whole view:
         one of Monday's own tasks too (`ag_task`: its agent's words as they come, its Stop, no Write to). Filled by _show_agent from State."""
-        card = NCard()
-        card.lay.setContentsMargins(12, 8, 12, 10)
+        card = self.ag_card = AgentCard(self)
         card.lay.setSpacing(6)
         head = QHBoxLayout()
         head.setSpacing(6)
@@ -1825,8 +2646,11 @@ class Notch(QWidget):
         self.ag_body.setSpacing(6)
         self.ag_note = label("", 12, 600, TEXT, wrap=True, select=True)   # an agent's own line: Write to's answer, an alert, Copied
         self.ag_line = label("", 12, 400, TEXT_2, wrap=True, select=True)  # its words, or its Story or Steps
+        for lb in (self.ag_note, self.ag_line):
+            lb.setTextFormat(Qt.TextFormat.PlainText)  # (an agent's words are never markup)
         self.code = CodeCard()
         self.code.copied.connect(self._copy_path)
+        self.code.opened.connect(self._open_in_code)
         self.meters = Meters()
         for w in (self.ag_note, self.ag_line, self.code, self.meters):
             self.ag_body.addWidget(w)
@@ -1848,37 +2672,43 @@ class Notch(QWidget):
         self.ag_buttons.setSpacing(6)
         card.lay.addLayout(self.ag_buttons)
         self.say_box = Prompt()
+        self.say_box.setStyleSheet(PROMPT_QSS)
         self.say_box.send.connect(self.say)
         self.say_box.escape.connect(lambda: self._escape(self.say_box))
         self.say_box.clicked.connect(lambda: self.take_keys(self.say_box))
+        self.say_box.setAcceptDrops(False)  # (a file dropped on it is the notch's to take, as its path: _to_agent)
+        self.say_box.viewport().setAcceptDrops(False)
         card.lay.addWidget(self.say_box)
         self.say_btn = SendButton(self.say_box)
+        self.say_btn.setFixedSize(28, 28)
         self.say_btn.setAccessibleName("Send to your agent")
         self.say_btn.setToolTip("Send to your agent (Enter)")
         self.say_btn.clicked.connect(self.say)
         return card
 
     # -- size, shape and place ---------------------------------------------------------------------------------------------------------
-    def target_size(self):
+    def target_size(self, card=True):
         if not self.opened:
+            if card and self._card_on:
+                return OPEN_W + (2 * L.EAR if self.mode == "island" else 0), GREET_CARD_H
             if self.lined:  # slid up: only the line, whatever Monday is doing ("nothing else"), but an app of the owner's at work wears its
                 return LINE_PET if self._at_work() and not self.full_screen() else LINE  # mascot there (2026-10-26), not over a
                 # full-screen video or game; what waits on the owner opens the notch itself
-            busy = self.shown[0] not in ("idle", "listening", "asleep")
+            busy = self.shown[0] not in CALM
             if self.mode == "island":  # the pill, wider with something going on, and a bubble beside it for a timer, for music
-                w, h = ISLAND_LIVE if busy else ISLAND_CLOSED
-                return w + 2 * L.EAR + L.bubbles_w(self, h), h  # (its flared corners outside its body)
+                h = SMALL[1] if self.small else ISLAND_CLOSED[1]
+                return self.pill_rest() + L.bubbles_w(self, h), h
+            if self.small:
+                return self._small_w(), SMALL[1]
             if self.mode == "limits" and U.busiest(self.usage or []):  # the busiest limit at its ends, Monday's state between them
                 return CLOSED_LINE if busy else LIMITS_CLOSED
-            return CLOSED_LINE if busy else CLOSED
+            return CLOSED_LINE if busy else (max(CLOSED[0], self._bar_w()), CLOSED[1])
         if self.view == "chat":
             card = min(CHAT_MAX, max(CHAT_MIN, self._chat_height() + 8))
         elif self.view == "agent":
-            card = min(AGENT_MAX, max(AGENT_MIN, self._agent_height() + 8))
+            card = min(AGENT_MAX, max(AGENT_MIN if self.mode != "island" else AGENT_ISLAND_MIN, self._agent_height() + 8))
         elif self.view == "home" and self.home_card_now() is not None:  # (Home's card: an approval, an agent asking, a question's options,
-            c = self.home_card_now()                                     # a finished card, the plan: the 2026-10-26 recording's)
-            qs = list(self.state.asks.values())[-1].get("questions") if c["kind"] == "question" and self.state.asks else None
-            card = QUESTION_H + self._options_h(qs[min(self._q_at, len(qs) - 1)]) if qs else HOME_ASK_H
+            card = self._card_h(self.home_card_now())                    # a finished card, the plan: the 2026-10-26 recording's)
         elif self.view == "home":  # the look's own Home: the grid at its size, or every AI's limits
             card = self.limits_view.height_for() if self.mode == "limits" else self.grid.height()
         elif self.view in ("music", "focus"):  # the island's own pages
@@ -1893,7 +2723,39 @@ class Notch(QWidget):
             card = self.note_view.height_for()
         else:  # (a file with more actions than one row holds: its second row)
             card = CARD_H[self.view] + (FILE_ROW2_H if self.view == "drop" and self.file_btns2.count() > 1 else 0)
-        return OPEN_W + (2 * L.EAR if self.mode == "island" else 0), self._chrome_h() + card
+            card += (self.mode == "island" and self.view == "drop")  # (176 in all, as Coucou 0.9.1's)
+        return OPEN_W, self._chrome_h() + card
+
+    def _question_words(self, q):
+        return _head(q["question"], 300) + (" (pick any)" if q["multi"] else "")
+
+    def _card_w(self):
+        """Home's card's words' width: on the island less its wider margins and the other agents beside it."""
+        return QUESTION_W - (14 + (Others.W if self.others.items() else 0) if self.mode == "island" else 0)
+
+    def _card_line(self, kind):
+        """The look of the card's small words, by its kind; on the island a question is Coucou 0.9.1's title."""
+        return (15, 600, TEXT) if kind == "question" and self.mode == "island" else CARD_LINES.get(kind, CARD_LINES[""])
+
+    def _card_h(self, c):
+        """Home's card as tall as what it says: an approval's always HOME_ASK_H; a question's its words and options; a finished task's, the
+        plan's, an update's its own lines (until 2026-12-02 half of those stood empty). On the island an approval's too, never under its Home."""
+        full = CMD_FULL_H + 5 if self._full_shown(c) else 0
+        if c["kind"] in ("perm", "ask") and self.mode != "island":
+            return HOME_ASK_H + full
+        px, weight, _ink = self._card_line(c["kind"])
+        f = font(px, weight)
+        qs = list(self.state.asks.values())[-1].get("questions") if c["kind"] == "question" and self.state.asks else None
+        if qs:
+            q = qs[min(self._q_at, len(qs) - 1)]
+            rows = Q.fit_lines(self._question_words(q), f, self._card_w() - 12, 99).count("\n") + 1
+            return math.ceil(QUESTION_H + rows * QFontMetricsF(f).lineSpacing() + self._options_h(q))
+        rows = Q.fit_lines(c.get("line") or "", f, self._card_w() - 20, 2)
+        h = full + (5 + 26 if c.get("cmd") else 0)
+        h += 20 + 20 + 5 + CARD_PILL["height"]  # its margins, its head, its buttons
+        h += 5 + (rows.count("\n") + 1) * QFontMetricsF(f).lineSpacing() if rows else 0
+        h += 22 * len(c["rows"]) if c.get("rows") else 5 + 20 if c.get("result") else 0
+        return max(HOME_CARD_MIN if self.mode != "island" else ISLAND_CELL_H, math.ceil(h) + (8 if self.mode != "island" else 0))
 
     def _options_h(self, q):
         """Home's question card: its options' height, "Other…" with them. With a description under an option, a row each, as tall as its
@@ -1901,8 +2763,23 @@ class Notch(QWidget):
         if self._q_typing:
             return QUESTION_ROW_H
         if any(o["description"] for o in q["options"]):
-            return QUESTION_ROW_H + sum(K.OptionRow.measure(o["description"], QUESTION_W) + self.ask_grid.verticalSpacing() for o in q["options"])
+            return QUESTION_ROW_H + sum(K.OptionRow.measure(o["description"], self._card_w(), 12) + self.ask_grid.verticalSpacing() for o in q["options"])
+        if self.mode == "island":
+            return (CARD_PILL["height"] + self.ask_grid.verticalSpacing()) * len(self._option_rows(q))
         return QUESTION_ROW_H * math.ceil((len(q["options"]) + 1) / 2)
+
+    def _option_rows(self, q):
+        """A question's short answers on the island, "Other…" last: pills as wide as their words, as many a row as fit (Coucou 0.9.1's, MIT) ->
+        rows of (place in the options, width)."""
+        fm, room, rows, x = QFontMetricsF(font(CARD_PILL["size"], CARD_PILL["weight"])), self._card_w(), [[]], 0
+        for i, words in enumerate([o["label"] for o in q["options"]] + ["Other…"]):
+            w = min(room, math.ceil(fm.horizontalAdvance(words)) + 33 + (22 if q["multi"] and i < len(q["options"]) else 0))
+            if rows[-1] and x + w > room:
+                rows.append([])
+                x = 0
+            rows[-1].append((i, w))
+            x += w + 8
+        return rows
 
     def _chat_height(self):
         """Chat's natural height: its thread measured at the width it has (QScrollArea keeps its first size hint: the notch stayed two
@@ -1923,7 +2800,8 @@ class Notch(QWidget):
         page, mid = self.views.widget(4), self.ag_scroll.widget().layout()
         mid.invalidate()  # (a turn just added to its chat leaves the middle's cached height stale until Qt lays it out)
         vw = self.ag_scroll.viewport().width()
-        width = vw if vw > 100 else OPEN_W - 2 * PAD - 24 - 14  # (not laid out yet: the open notch's card, less its margins and bar)
+        m = page.lay.contentsMargins()
+        width = vw if vw > 100 else OPEN_W - 2 * PAD - m.left() - m.right() - 14  # (not laid out yet: the open notch's card, less its margins and bar)
         need = mid.totalHeightForWidth(width) if mid.hasHeightForWidth() else mid.totalSizeHint().height()
         held = page.lay.itemAt(page.lay.indexOf(self.ag_scroll)).sizeHint().height()  # what the card's layout counts for the middle
         return page.sizeHint().height() - held + max(need, self.ag_scroll.minimumSizeHint().height())
@@ -1942,13 +2820,32 @@ class Notch(QWidget):
             self.cx, self.top = a.center().x(), a.top()  # the top centre of the main screen, hanging from its edge (every look's)
         x = int(round(self.cx - w / 2))
         x = max(a.left(), min(a.right() - int(w) + 1, x))
+        y = max(a.top(), min(int(self.top), a.bottom() - int(round(h)) - 10))  # (dragged low and taller now: drawn higher, so it stays on the screen)
+        if corner := self.corner():  # parked: that corner of it stays where it is, so it opens down or up, leftwards or rightwards
+            w, h = int(round(w)), int(round(h))
+            x = min(a.left() + PARK_IN, max(a.left(), a.right() + 1 - w)) if corner[1] == "l" else max(a.left(), a.right() + 1 - PARK_IN - w)
+            y = a.top() + PARK_IN if corner[0] == "t" else max(a.top(), a.bottom() + 1 - PARK_IN - h)
+            self.cx, self.top = x + w / 2, y
         self._placing = True
         if self._arriving:  # on its way down from the top edge (the start): its size now, its place when it lands (_arrived)
             self.resize(int(round(w)), int(round(h)))
         else:
-            self.setGeometry(x, int(self.top), int(round(w)), int(round(h)))
+            self.setGeometry(x, y, int(round(w)), int(round(h)))
         self._placing = False
         self._lay_body()
+
+    def corner(self):
+        """Where the floating island is parked: one of I.CORNERS, or None (free, as it always was; the other looks never are)."""
+        return (self.ui["island"]["at"] or {}).get("corner") if self.mode == "island" else None
+
+    def park(self, corner):
+        """The menu's Park: a corner of the screen it is on, or None: the top centre (Coucou 0.9.1's idea, MIT)."""
+        a = self.screen_area()
+        self._keep_place({"cx": round(a.center().x()), "y": round(a.top()), "corner": corner})
+        self.cx, self.top = a.center().x(), a.top()
+        self.line(False)
+        self._place(self.width(), self.height())
+        self.update()
 
     def _arrive(self):
         """The start (the owner, 2026-10-21: "a starting animation like the video"): the closed bar comes down from above the screen's
@@ -1973,7 +2870,8 @@ class Notch(QWidget):
 
     def _arrived(self):
         self._arriving = False
-        self._place(*self.target_size())
+        self._goal = self.target_size()
+        self._place(*self._goal)
 
     def _arrive_island(self):
         """The floating island's start (the TwoCode recording: the eyes first, the pill forming round them): it fades in where it floats,
@@ -2024,7 +2922,8 @@ class Notch(QWidget):
             self.art.blink_at = self._greet_until + 0.25  # (a blink after the greeting, as the recordings' Robo does)
             print(f"notch: Core said {d.get('state')}: the greeting ({time.monotonic() - self._boot_t0:.1f} s after the notch came)", flush=True)
             QTimer.singleShot(int(GREET_S * 1000) + 40, self.refresh)
-            return self.refresh()
+            self.refresh()
+            return self._greet(d.get("missing") if d["state"] == "degraded" else [])
         if time.monotonic() - self._boot_t0 > BOOT_MAX_S:
             self.booting = False  # (Core never said ready: the bar shows what State says, offline or not, never a greeting)
             info = d if isinstance(d, dict) else {}
@@ -2033,17 +2932,74 @@ class Notch(QWidget):
             return self.refresh()
         QTimer.singleShot(BOOT_POLL_MS, self._hello)
 
+    def _greet(self, missing):
+        """Core said it is ready: the start's short greeting round the closed pet (after Coucou 0.9.1's, MIT; the owner's own pet, no sound), or, with
+        General's choice on, its card. Never over a full screen, the line, or something that waits; none with motion off."""
+        if reduced_motion() or self.opened or self.lined or not self.isVisible() or self.full_screen() or self.state.perms or self.state.asks or self.watched_by():
+            return
+        self._fx_at = time.monotonic()
+        if self.p["greet_card"]:
+            self._card_on, self._was_open = True, False
+            self._card_said = "Ready." if not missing else f"Ready, with something missing: {', '.join(map(str, missing))}"
+            self._greet_until = self._fx_at + GREET_CARD_S
+            self._card_t.start(int(GREET_CARD_S * 1000))
+            QTimer.singleShot(1300, lambda: self._card_on and self.art.__dict__.update(reaction="wave", react_at=time.monotonic()))
+            self.refresh()
+        self._frames.setInterval(FRAME_MS)
+        QTimer.singleShot(int(GREET_FX_S * 1000) + 40, self.refresh)
+
+    def _card_over(self):
+        """The card's end, by itself; with the pointer on it once that leaves, GREET_HOLD_S more at most."""
+        if self._card_on and self._over and time.monotonic() - self._fx_at < GREET_CARD_S + GREET_HOLD_S:
+            return self._card_t.start(200)
+        self._card_t.stop()
+        if self._card_on:
+            self._card_on, self._greet_until = False, 0.0
+            self.refresh()
+
+    def _paint_greeting(self, p, w, h):
+        """The greeting card at w x h now (it folds into the closed notch at its end): the pet pops up in a burst of light, then goes to its place there."""
+        t, gone = time.monotonic() - self._fx_at, min(1.0, max(0.0, (h - CLOSED_LINE[1]) / (GREET_CARD_H - CLOSED_LINE[1])))
+        seg = L.seg
+        card, cx = QPainterPath(), w / 2
+        card.addRoundedRect(QRectF(10, 36, w - 20, h - 46), 20, 20)
+        p.save()
+        p.setOpacity(seg(t, 0.18, 0.45) * gone)
+        p.fillPath(card, QColor("#141518"))
+        p.setClipPath(card)
+        L.paint_greeting(p, cx, 78, 29, t, 1.0, 70, 90, 3.85, GREET_CARD_S)
+        p.setOpacity(seg(t, 0.35, 0.6) * gone)
+        p.setPen(QColor(TEXT))
+        p.setFont(font(14, 600))
+        fm = p.fontMetrics()
+        p.drawText(QRectF(30, 112, w - 60, 22), Qt.AlignmentFlag.AlignCenter, fm.elidedText(f"{self.p['name']} · {self._card_said}", Qt.TextElideMode.ElideRight, int(w - 60)))
+        p.restore()
+        gw, gh = self.target_size(card=False)
+        rest, k = self._closed_pet(gw, gh), 58 * (0.15 + 0.85 * POP.valueForProgress(seg(t, 0.2, 0.6)))
+        r = QRectF(cx - k / 2, 78 - k / 2, k, k)
+        if rest is not None and (u := EASE(seg(t, 2.85, 3.45))):
+            to = rest.translated((w - gw) / 2, 0)
+            r = QRectF(r.x() + (to.x() - r.x()) * u, r.y() + (to.y() - r.y()) * u, r.width() + (to.width() - r.width()) * u, r.height() + (to.height() - r.height()) * u)
+        if t > 0.2:
+            self.art.draw(p, r, self.clock(), self.mood)
+
     def _lay_body(self):
-        self.body.setGeometry(0, 0, self.width(), self.height())
+        if self.opened and self._staged:  # (its cards at the size they will have, from the first frame; the shell grows over them)
+            self.body.setGeometry(round((self.width() - self._goal[0]) / 2), 0, *self._goal)
+        elif self.opened:
+            self.body.setGeometry(0, 0, self.width(), self.height())
         if getattr(self, "handle", None) is not None:  # (the open notch's handle rides its bottom edge as it opens and grows)
             self.handle.move(int(self.width() / 2 - Handle.W / 2), int(self.height() - PAD / 2 - Handle.H / 2))
             self.handle.setVisible(self.opened and self.height() > CLOSED_LINE[1] + 40)
             self.handle.raise_()
 
+    def _moves(self):
+        return self.isVisible() and not reduced_motion()
+
     def _go(self):
         """Animate to the size it should have now: the spring opening or growing, the curve closing (none when motion is off)."""
-        w, h = self.target_size()
-        if reduced_motion() or not self.isVisible():
+        self._goal = w, h = self.target_size()
+        if not self._moves():
             self.w_spring = Spring(w)
             self.h_spring = Spring(h)
             self.closing = None
@@ -2057,31 +3013,283 @@ class Notch(QWidget):
             self.closing = None
             self.w_spring.value, self.h_spring.value = float(self.width()), float(self.height())
             self.w_spring.target, self.h_spring.target = float(w), float(h)
+        if self._staged:
+            self._lay_body()
         self._stepped = None
         self._anim.start()
 
     def _step(self):
-        if self.closing:
-            (w0, h0), (w1, h1), t0 = self.closing
-            t = min(1.0, (time.monotonic() - t0) * 1000 / CLOSE_MS)
-            k = CLOSE_CURVE(t)
-            self._place(w0 + (w1 - w0) * k, h0 + (h1 - h0) * k)
-            if t >= 1.0:
-                self.closing = None
-                self._anim.stop()
-                self._after_size()
-            return
         # the time that really passed, not a frame's worth: a frame that took 50 ms (a translucent window repainted whole) used to move the
         # spring 15 ms, and the opening's 0.7 s took 5 s (2026-10-24, the owner: "it lags too much")
         now = time.monotonic()
         dt, self._stepped = min(ANIM_MAX_DT, now - (self._stepped or now - ANIM_MS / 1000)), now
-        self.w_spring.step(dt)
-        self.h_spring.step(dt)
-        self._place(self.w_spring.value, self.h_spring.value)
-        if self.w_spring.settled() and self.h_spring.settled():
+        if self.closing:
+            (w0, h0), (w1, h1), t0 = self.closing
+            t = min(1.0, (now - t0) * 1000 / CLOSE_MS)
+            k = CLOSE_CURVE(t)
+            self._place(w0 + (w1 - w0) * k, h0 + (h1 - h0) * k)
+            still = t >= 1.0
+            if still:
+                self.closing = None
+                self.w_spring, self.h_spring = Spring(w1), Spring(h1)
+        else:
+            self.w_spring.step(dt)
+            self.h_spring.step(dt)
+            still = self.w_spring.settled() and self.h_spring.settled()
+            self._place(*((self.w_spring.target, self.h_spring.target) if still else (self.w_spring.value, self.h_spring.value)))
+        if self._flight is not None:
+            self._flight.step(dt, self._pet_home())
+            still = still and self._flight.settled()
+        if self._leave and (now - self._leave[3]) * 1000 >= self._leave[4]:
+            self._leave = None
+            self.update()
+        for stage in (self.stage_b, self.stage_v):
+            if stage.on:
+                still = still and stage.part() >= 1.0
+                stage.update()
+        if not self.opened or self._leave:
+            self.update()
+        if still and not self._leave and (self._face_at is None or (now - self._face_at) * 1000 >= FACE_IN_MS):
             self._anim.stop()
-            self._place(self.w_spring.target, self.h_spring.target)
             self._after_size()
+
+    # what comes in and what goes while the shell moves (2026-12-02): every change of what the notch shows is one Stage, one leaving picture
+    # and, when both ends have a pet, one Flight
+    def _let_go(self, w, ms, curve, foot=0, absent=None):
+        """A widget's picture as it is now goes (body: closing; views: another view), without the pet that flies (absent)."""
+        k = EASE(self.stage_b.part()) * EASE(self.stage_v.part())
+        self.stage_b.stop()
+        self.stage_v.stop()
+        pix, at = self._blank(w.width(), w.height()), w.mapTo(self, QPoint(0, 0))
+        self._absent = absent
+        w.render(pix, QPoint(0, 0), renderFlags=QWidget.RenderFlag.DrawChildren)  # (grab() would paint the palette's ground too)
+        self._absent = None
+        if w is self.body and self.handle.isVisible():
+            self.handle.render(pix, self.handle.pos() - at, renderFlags=QWidget.RenderFlag.DrawChildren)
+        self._leave = (pix, at.x() - self.width() / 2, at.y(), time.monotonic(), ms, curve, foot, k)
+
+    def _blank(self, w, h):
+        d = self.devicePixelRatioF()
+        pix = QPixmap(QSize(round(w * d), round(h * d)))
+        pix.setDevicePixelRatio(d)
+        pix.fill(Qt.GlobalColor.transparent)
+        return pix
+
+    def _let_face_go(self, pet=False):
+        """The closed notch's words go (opening, folding, other words). pet: its pet too (nothing takes it on)."""
+        w, h = self._goal if self._was_open else (self.width(), self.height())
+        pix = self._blank(w, h)
+        p = QPainter(pix)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        self._paint_face(p, w, h)
+        if pet:
+            self._paint_closed_pet(p, w, h)
+        p.end()
+        self._leave = (pix, -w / 2, 0, time.monotonic(), FACE_OUT_MS, EASE_IN, 0, self._face_k())
+
+    def _come_in(self, was, stage, wait, ms, small=1.0):
+        """What the notch shows now comes in on its stage; the pet flies there from `was`, when this view has one too."""
+        self._staged = True
+        stage.play(wait, ms, small)
+        self._flight = (self._flight or Flight(was)) if was is not None and self._pet_view() is not None else None
+        self._begin()
+        QTimer.singleShot(0, self._to_end)  # (Chat comes in on its newest words)
+
+    def _begin(self):
+        """The motion's frames, when no change of size has started them (_go)."""
+        if not self._anim.isActive():
+            self._goal = (self.width(), self.height())
+            self.closing = None
+            self.w_spring, self.h_spring = Spring(self.width()), Spring(self.height())
+            self._stepped = None
+            self._anim.start()
+
+    def _still(self):
+        """Nothing moves: the widgets and the closed notch draw themselves."""
+        self.stage_b.stop()
+        self.stage_v.stop()
+        self._leave = self._flight = self._face_at = None
+        self._was_open = self._face_pop = False
+        if self._staged:
+            self._staged = False
+            self.body_lay.invalidate()  # (the island's tabs back under its layout)
+            self._lay_body()
+            self.body_lay.activate()
+
+    def _face_k(self):
+        """How much of the closed notch's words shows, 0..1."""
+        if self._face_at is None:
+            return 1.0
+        t = (time.monotonic() - self._face_at) * 1000
+        return EASE_OUT(min(1.0, max(0.0, t / WORDS_IN_MS))) if self._face_pop else EASE(min(1.0, max(0.0, t / FACE_IN_MS)))
+
+    def _pet_view(self, view=None):
+        """The pet's place in a view (the view showing), or None."""
+        view = view or self.view
+        if view == "home":
+            if not self.home_card.isHidden():
+                return self.card_pet
+            return getattr(self.grid.tiles.get("ai"), "pet", None) if self.mode != "limits" else None
+        return {"chat": self.chat_pet, "drop": self.drop_pet, "wardrobe": self.dressed, "agent": self.ag_card.who if self.mode == "island" else None}.get(view)
+
+    def _closed_pet(self, w, h):
+        """Where the closed notch draws the pet at w x h, or None (the line, the limits look with a limit to show)."""
+        if self.lined:
+            k = h - 4  # (an app of the owner's at work: its mascot alone where the line was, 2026-10-26)
+            return QRectF(w / 2 - k / 2, 1, k, k) if h > LINE[1] + 4 and self._at_work() else None
+        if self.mode == "limits" and U.busiest(self.usage or []):
+            return None
+        if not self.pet_k():
+            return None
+        pw = L.bubbles_at(self, w, h)[1] if self.mode == "island" else w
+        if self.small:
+            return QRectF(pw / 2 - 9, (h - 18) / 2, 18, 18)
+        if self.mode == "island":  # in its middle; at its left under the pointer
+            k = h - 6
+            left = (L.EAR if self.hanging() else 0) + 6
+            return QRectF(pw / 2 - k / 2 + (left - pw / 2 + k / 2) * self._hov.value, 2, k, k)
+        return QRectF(CLOSED_PET_X, -1, h + 1, h + 1)  # (the recording's starts 23 in, its brim 33 wide, its hat at the top edge)
+
+    def _pet_at(self):
+        """Where the pet is drawn now, from the window's middle, or None."""
+        if self._flight is not None:
+            return self._flight.rect()
+        if not self.opened:
+            w, h = self._goal if self._was_open else (self.width(), self.height())
+            r = self._closed_pet(w, h)
+            return None if r is None else r.translated(-w / 2, 0)
+        pv = self._pet_view()
+        if pv is None or not pv.isVisible():
+            return None
+        return QRectF(QPointF(pv.mapTo(self, QPoint(0, 0))), pv.size()).translated(-self.width() / 2, 0)
+
+    def _pet_home(self):
+        """Where the pet's flight goes: its place in the view, its place on the closed notch, or into the line."""
+        flight, self._flight = self._flight, None
+        if self.opened:
+            to = self._pet_at()
+        else:
+            to = self._closed_pet(*self._goal)
+            to = QRectF(-2, 0, 4, 4) if to is None else to.translated(-self._goal[0] / 2, 0)
+        self._flight = flight
+        return to or flight.rect()
+
+    def pet_away(self, pv):
+        """Not drawn at its place now: on its way here, or left out of the picture that goes (never two pets)."""
+        return pv is self._absent or (self._flight is not None and self.opened and pv is self._pet_view())
+
+    def paint_flight(self, p, dx=0.0, dy=0.0):
+        """The pet on its way, in a painter whose origin is (-dx, -dy) in the window."""
+        if self._flight is None:
+            return
+        r, pv = self._flight.rect().translated(self.width() / 2 + dx, dy), self._pet_view() if self.opened else None
+        if pv is not None:
+            pv.paint_pet(p, r)
+        else:
+            self.mascot().draw(p, r, self.clock(), self.mood)
+
+    def pill_rest(self):
+        """The closed island's pill at rest: its body and its flared corners, wider with something going on, under the pointer, or for the owner's
+        resting words (the bubbles are beside it)."""
+        face = self.closed_face()
+        return (ISLAND_LIVE[0] if face == "busy" else ISLAND_HOVER[0] if face == "hover" else self._small_w() if self.small else self._rest_w(ISLAND_CLOSED[0])) \
+            + 2 * L.EAR
+
+    def closed_face(self):
+        """What the closed notch shows now, the first that holds: what is going on (an approval that waits is that, so nothing the owner chose for rest
+        ever stands over it), Monday's start and greeting, the pointer's, the owner's resting choice, the pet. Every size, painter and hit test asks
+        here."""
+        if self._card_on:
+            return "pet"
+        if self.shown[0] not in CALM:
+            return "busy"
+        if self.booting or time.monotonic() < self._greet_until:
+            return "pet"
+        if self._over:
+            return "hover"
+        return "empty" if self.p["rest"] == "empty" and self.mode != "limits" else "words" if self.rest_words() else "pet"
+
+    def rest_parts(self, now=None):
+        """The owner's resting choice (General's "At rest, the notch shows") as (the time's words, (an AI's use, its colour), what plays), each or
+        None; nothing played, no number: the time. None for the pet, for nothing, and on the limits look (its bar says the use already)."""
+        r = self.p["rest"]
+        if r in ("pet", "empty") or self.mode == "limits":
+            return None
+        m = self.media.now if r == "music" else None
+        if m and m.get("status") == "playing" and m.get("title"):
+            return None, None, " · ".join(x for x in (m["title"], m.get("artist")) if x)
+        hm, ap, day, _part = I.clock_words(now or datetime.now(), Q.h24())
+        hm = f"{hm} {ap}".strip()
+        b = U.busiest(self.usage or []) if "usage" in r else None
+        use = (f"{b[0]['name']} {b[2]}%" + (" · last known" if b[0]["status"] == "stale" else ""), L.heat_colour(b[2])) if b else None
+        return None if r == "usage" and use else f"{day} {hm}" if r == "datetime" else hm, use, None
+
+    def rest_words(self):
+        """...in one line: (words, a dot's colour or None, a note before it), or None."""
+        parts = self.rest_parts()
+        if parts is None:
+            return None
+        clock, use, plays = parts
+        return " · ".join(x for x in (clock, use and use[0], plays) if x), use and use[1], bool(plays)
+
+    def _rest_w(self, least):
+        words = self.rest_words() if self.closed_face() == "words" else None
+        return min(REST_MAX, max(least, math.ceil(L.rest_w(words)) + 32)) if words else least
+
+    def _bar_w(self):
+        """The classic bar with both the time and an AI's use at rest: wide enough for the two of them, whole."""
+        parts = self.rest_parts() if self.mode == "classic" and self.closed_face() in ("words", "hover") else None
+        if not (parts and parts[0] and parts[1]):
+            return 0
+        return math.ceil(CLOSED_PET_X + CLOSED[1] + 7 + L.rest_w((parts[0], None, False)) + 16 + self._use_w(parts[1][0]) + 8 + CLOSED[0] - self._logos_x(CLOSED[0]))
+
+    @staticmethod
+    def _use_w(words):
+        return QFontMetricsF(font(10, 600)).horizontalAdvance(words) + 25  # (its dot, the pill's padding)
+
+    def _small_w(self):
+        return LIMITS_SMALL if self.mode == "limits" and U.busiest(self.usage or []) else self._rest_w(SMALL[0])
+
+    def pet_k(self):
+        """How much of the pet the closed notch shows, 0 to 1: the owner's resting choice takes its place, the pointer brings it back (the classic
+        bar keeps it beside its words)."""
+        face = self.closed_face()
+        if self.mode == "island":
+            return self._hov.value if face in ("words", "empty", "hover") and (self.p["rest"] == "empty" or self.rest_words()) else 1.0
+        return 0.0 if face == "empty" or face == "words" and self.small else 1.0
+
+    def _hov_to(self):
+        on = self.closed_face() == "hover" and self.mode == "island" and not (self.opened or self.lined)
+        if on != self._hov_on:
+            self._hov_on = on
+            self._hov.go(on)
+
+    def _rest_arm(self):
+        """A minute of calm with the pointer away: smaller, when the owner wants it. Anything else: its own size again, at once."""
+        calm = self.p["rest_small"] and self.isVisible() and not (self.opened or self.lined or self._over or self.booting or self._arriving) \
+            and self.shown[0] in CALM
+        if not calm:
+            self._rest_t.stop()
+            self.small = False
+        elif not self.small and not self._rest_t.isActive():
+            self._rest_t.start()
+
+    def _shrink(self):
+        self._rest_arm()
+        if self._rest_t.isActive():  # (still calm)
+            self._rest_t.stop()
+            self.small = True
+            self._go()
+
+    def _closed_look(self):
+        """The closed notch after the pointer, the state or a choice changed: its size, its pet's place, its minute of calm."""
+        self._rest_arm()
+        self._hov_to()
+        self._fit_closed()
+
+    def foot(self):
+        """What is under the views in the open notch: no view is drawn over it."""
+        return PAD
 
     def _warm_fonts(self):
         """The fonts the open notch's cards use, loaded while it is closed: each distinct font measured once with the cards' own words and
@@ -2103,16 +3311,18 @@ class Notch(QWidget):
         one()
 
     def _after_size(self):
-        if self.opened and not self.body.isVisible() and not reduced_motion():  # just opened: the cards fade in over the grown shell
-            self._fade_at = time.monotonic()
-            self.fade.setOpacity(0.0)
+        self._still()
         self.body.setVisible(self.opened)
+        self._back_to_line()
         if self.opened and self.view == "chat":  # (grown or not, the newest words in sight: unless the owner scrolled up to read)
-            bar = self.thread_scroll.verticalScrollBar()
-            if self._follow_thread:
-                QTimer.singleShot(0, lambda: bar.setValue(bar.maximum()))
+            QTimer.singleShot(0, self._to_end)
             QTimer.singleShot(0, self._settle_chat)
         self.update()
+
+    def _to_end(self):
+        bar = self.thread_scroll.verticalScrollBar()
+        if self._follow_thread and self.opened and self.view == "chat":
+            bar.setValue(bar.maximum())
 
     def _settle_chat(self):
         """Laid out at its new size, Chat's words can take a line more or less (its scrollbar went or came): sized again, at most
@@ -2128,12 +3338,29 @@ class Notch(QWidget):
     def open(self, view=None, peek=False):
         if not self.isVisible():
             self.show()
+        self._card_t.stop()
+        self._fx_at, self._card_on = -1e9, False  # (the greeting gives way at once)
+        opening = not self.opened and self._moves()
+        if opening:
+            was = self._pet_at()
+            self._let_face_go(pet=was is not None and self._pet_view(view) is None)
         if view or not self.opened:  # (opened by a click, a hover or a key with no view named: what it shows is read now too, 2026-10-20)
             self._switch(view or self.view)
-        self.peek = peek and not self.opened
+        self._stay()
+        self._point_at(None)
+        if peek and not self.opened:  # (only looked at: until a press or a key on it, or something that asks)
+            self.peek = True
+            if self.windowHandle() is not None:
+                self.windowHandle().installEventFilter(self)
         if not self.opened:
-            self.opened = True  # (its cards come in once the shell has grown, _after_size: each frame then repaints the shell alone)
+            self.opened, self._was_open, self._face_at, self._bubbles_were = True, False, None, []
             self.refresh()
+            self._guard_again()
+        if opening:  # its cards are there at once, at the size they will have, and come in as the shell grows (2026-12-02)
+            self._goal = self.target_size()
+            self._come_in(was, self.stage_b, 0, OPEN_FADE_MS)
+            self._lay_body()
+            self.body.show()
         self._go()  # (also when it was open: another view has its own height)
         self._frames.start(FRAME_MS)
         self._island_t.start()
@@ -2143,17 +3370,32 @@ class Notch(QWidget):
         if not self.underMouse():
             self._arm_close()
 
-    def close_notch(self):
+    def close_notch(self, quiet=False):
         if not self.opened:
             return
-        self.opened, self.peek = False, False
+        if not quiet:
+            self._tap("close")
+        card = self.home_card_now() if self.view == "home" and not self.peek else None
+        closing, was = self._moves() and self.body.isVisible(), None
+        if closing:  # (its cards go as one picture while the shell closes; the pet flies back to its place on the bar)
+            was = self._pet_at() if self._closed_pet(*CLOSED) is not None else None
+            self._let_go(self.body, CLOSE_FADE_MS, EASE, absent=self._pet_view() if was is not None else None)
+        self.opened = False
+        if card:
+            self._told(card)
+        self._stay()
+        self.pin(False)
+        self._staged, self._flight = False, None if was is None else self._flight or Flight(was)
+        if closing:
+            self._was_open, self._face_at, self._face_pop = True, time.monotonic() + FACE_IN_WAIT_MS / 1000, False
         self.grid.edit(False)  # (closing is Done: every change was kept as it was made)
         if self.note_view.box.hasFocus() or self.note_view._save.isActive():
             self.note_view.keep()
         self.give_keys()
         self.body.hide()
         self._island_t.stop()
-        self.media.watch(False)
+        self._badge_t.stop()
+        self._watch_media()  # (the closed island's music bubble, or the song at rest, goes on; else nothing is read)
         self.refresh()
         self._go()
 
@@ -2164,12 +3406,18 @@ class Notch(QWidget):
         self.line(True)
 
     def toggle(self):
-        self.close_notch() if self.opened else self.open()
+        self.close_notch() if self.opened else self.tap_open()
+
+    def tap_open(self, view=None):
+        """Opened by the owner's own click, swipe or key."""
+        self._tap("open")
+        self.open(view)
 
     def show_view(self, view):
         if not self.opened:
-            return self.open(view)
+            return self.tap_open(view)
         if view != self.view:
+            self._tap("blip")
             self._switch(view)
             self._go()
 
@@ -2195,6 +3443,10 @@ class Notch(QWidget):
 
     def _switch(self, view):
         old = self.view
+        moving, was = old != view and self.opened and self.body.isVisible() and self._moves(), None
+        if moving:  # (the old view goes as one picture, then the new one comes in, the pet flying across when both have one)
+            was = self._pet_at() if self._pet_view(view) is not None else None
+            self._let_go(self.views, VIEW_OUT_MS, EASE_IN, self.foot(), self._pet_view() if was is not None else None)
         if view == "chat" and old != "chat":
             self._chat_return_view = old if old in self.view_index else "home"
             self.win.keep("chat_visible", True)
@@ -2215,7 +3467,8 @@ class Notch(QWidget):
         for k, b in self.tab_btns.items():
             b.set_lit(k == tab)
         self.views.setCurrentIndex(self.view_index[view])
-        self.head.update()
+        self.others.fill()
+        self.island_tabs.update()
         self._sync_chat_control()
         if view == "home":
             self._load_home()
@@ -2244,34 +3497,88 @@ class Notch(QWidget):
         elif view == "focus":
             self.focus_view.fill()
         self._watch_media()
-        if old != view and not reduced_motion():
-            self._fade_at = time.monotonic()  # (Coucou's .view / .view.on: the new view comes in over ~460 ms)
-            self.fade.setOpacity(0.0)
+        if moving:
+            self._come_in(was, self.stage_v, VIEW_OUT_MS, VIEW_IN_MS, VIEW_SMALL)
         self.refresh()
+        if old != view:
+            self._guard_again()
+
+    def _guard_again(self):
+        """What asks came into view anew (the notch opened, another view, shown again): its 600 ms start over."""
+        self.card_guard.again()
+        self.chat_guard.again()
+
+    def _hover_open(self):
+        if not self.opened and not self.lined and self.p["hover_open"] and self.underMouse():
+            self.open(peek=not self.state.needs_owner())
+
+    def _stay(self):
+        """No peek any more: it closes as the owner's own opening does."""
+        if self.peek and self.windowHandle() is not None:
+            self.windowHandle().removeEventFilter(self)
+        self.peek = False
+
+    def eventFilter(self, o, e):
+        """Only while it is peeked at, on its own window: a press or a key anywhere on it makes it stay. Nothing is kept from it."""
+        if self.peek and e.type() in (QEvent.Type.MouseButtonPress, QEvent.Type.KeyPress):
+            self._stay()
+        return False
+
+    def pin(self, on):
+        """The open notch kept open until the owner closes it or lets it go (its menu, Ctrl+P, the pin in its header: Coucou 0.9.1's, MIT). It only
+        stops the closing by itself: sharing, a lock and Hide do what they did."""
+        on = bool(on) and self.opened
+        if on == self.pinned:
+            return
+        self.pinned = on
+        if on:
+            self._stay()
+        elif self.opened and not self.underMouse():
+            self._arm_close()
+        self.pin_btn.setVisible(on)
+        for tabs in (self.island_tabs, self.limit_tabs):
+            tabs.pin.setVisible(on)
+            tabs.place()
 
     def _held(self):
-        """Something keeps the open notch open: an approval or a file's choice waits, words are being typed (to Monday or to an agent), a
+        """Something keeps the open notch open: the owner's pin, an approval or a file's choice waits, words are being typed (to Monday or to an agent), a
         file is copying, a menu is open, an agent's Story or Steps shows, or one of Monday's own tasks runs (notch.py's _keep_open)."""
-        return (self.state.needs_owner() or self.uploading or self.menu_open or any(bool(b.toPlainText().strip()) or b.hasFocus()
+        return (self.pinned or self.state.needs_owner() or self.uploading or self.menu_open or any(bool(b.toPlainText().strip()) or b.hasFocus()
                                                                                      for b in (self.prompt, self.say_box))
                 or (self.story is not None and self.view == "agent") or bool(self.state.tasks)
                 or (self.view == "note" and self.note_view.box.hasFocus()) or self.grid.over.drag is not None)
 
     def _arm_close(self):
         if self.opened:
-            self._close_t.start(int(self.p["autoclose"] * 1000) if not self.peek else 1500)
+            self._close_t.start(int(self.p["autoclose"] * 1000) if not self.peek else PEEK_CLOSE_MS)
+
+    def _last_part(self):
+        """How much is left of the last seconds before the notch folds by itself, 1 to 0: 0 when it won't (the mouse is over it, something
+        holds it, the timer would only start again), or while there is longer to go."""
+        if not (self.opened and self._close_t.isActive()) or self.peek:
+            return 0.0
+        part = self._close_t.remainingTime() / 1000 / min(LAST_S, 0.6 * self.p["autoclose"])
+        return 0.0 if part > 1 or self.underMouse() or K.reduced_motion() or self._held() else part
 
     def _auto_close(self):
         if self.underMouse() or self._held():
             return self._arm_close()
-        self.close_notch()
+        if self.peek and time.monotonic() - self._left_at < self.p["autoclose"] and \
+                self.geometry().adjusted(-GRACE_PX, -GRACE_PX, GRACE_PX, GRACE_PX).contains(QCursor.pos()):
+            return self._arm_close()  # (the pointer went just over its edge: it has not left yet, for as long as an opened notch would wait)
+        self.close_notch(quiet=True)
 
     def enterEvent(self, e):
         self._close_t.stop()
         self._over = True
         if not self.opened:
-            if not self.lined:  # (the line stays a line under a mouse passing on its way to a tab: 2026-10-21, "i cant actually see the tabs")
+            if not self.lined and self.p["hover_open"] and not self._card_on:  # (the line stays a line under a mouse passing on its way to a tab: 2026-10-21, "i cant actually
+                #                                          see the tabs"; General's "Open on hover" off: only a click opens it)
                 self._hover_t.start(int(HOVER_S * 1000))
+            self.art.blink_at = time.monotonic()  # (the pointer comes: one blink, as Coucou 0.9.1's)
+            self._point_at(e.position())
+            if not self._arriving:
+                self._closed_look()
             self.update()  # (the bar says which session and folder while the mouse rests on it; the line brightens)
         super().enterEvent(e)
 
@@ -2279,17 +3586,28 @@ class Notch(QWidget):
         """The third of the notch's three steps (the owner, 2026-10-21: "three steps collapse … when we slide up it'll have a small line
         that is nothing else"): the closed bar folded to a thin line at the top edge (LINE), so the tabs under it show; a click on it or
         a swipe down: the bar again."""
-        if self.opened or on == self.lined:
+        self._reline = False
+        if self.opened or on == self.lined or on and self.corner():  # (parked, it covers no tabs: never a line)
             return
         self.lined = on
+        self._rest_arm()
+        self._hov_to()
         self.p = prefs({**self.p, "lined": on})  # (kept: a restart starts as the owner left it, 2026-10-26)
         self.win.keep("pet", self.p)
+        self._watch_media()
+        if self._moves() and not self._anim.isActive():  # (the bar's face goes with its pet, the line's thread comes in: and back)
+            self.lined = not on
+            self._let_face_go(pet=True)
+            self.lined, self._face_at, self._face_pop = on, time.monotonic(), False
         self._go()
         self.update()
 
     def leaveEvent(self, e):
         self._hover_t.stop()
-        self._over = False
+        self._over, self._left_at = False, time.monotonic()
+        self._point_at(None)
+        if not self.opened and not self._arriving:
+            self._closed_look()
         self._arm_close()
         self.update()
         super().leaveEvent(e)
@@ -2298,10 +3616,17 @@ class Notch(QWidget):
     def showEvent(self, e):
         super().showEvent(e)
         self._quiet(True)
-        self._frames.start(FRAME_MS if self.opened else FRAME_MS * 2)
+        self._guard_again()
+        self._frames.start(self._pace())
 
     def hideEvent(self, e):
+        if self.level is not None:
+            self.level.want(None)
         self._frames.stop()
+        self._hover_t.stop()
+        self._rest_t.stop()
+        self._hov._a.stop()
+        self._hov.value, self._hov_on, self._over, self.small = 0.0, False, False, False
         super().hideEvent(e)
 
     def _quiet(self, on):
@@ -2328,7 +3653,7 @@ class Notch(QWidget):
             self._quiet(False)
             ctypes.windll.user32.SetForegroundWindow(int(self.winId()))
         self.activateWindow()
-        (box or self.prompt).setFocus(Qt.FocusReason.MouseFocusReason)
+        (box or self.prompt).setFocus(Qt.FocusReason.ShortcutFocusReason if isinstance(box, K._Keyed) else Qt.FocusReason.MouseFocusReason)
 
     def give_keys(self):
         try:
@@ -2336,6 +3661,9 @@ class Notch(QWidget):
         except RuntimeError:  # (its card was rebuilt: the line is gone; 2026-10-20 this broke the notch's auto-close)
             self.q_field, typed = None, False
         had = self.prompt.hasFocus() or self.say_box.hasFocus() or self.note_view.box.hasFocus() or typed
+        if self._card_keys() is not None:  # (one of Home's card's answers)
+            had = True
+            QApplication.focusWidget().clearFocus()
         self.prompt.clearFocus()
         self.say_box.clearFocus()
         self.note_view.box.clearFocus()
@@ -2348,12 +3676,20 @@ class Notch(QWidget):
     # -- the mouse: a click opens, a drag moves (the OS's own move), the pet is poked ----------------------------------------------------
     def mousePressEvent(self, e):
         if e.button() == Qt.MouseButton.LeftButton:
+            self._ctl = self._control_at(e.position())
+            if self._ctl != "stop":
+                self._stop_armed = -1e9  # (a press anywhere else: not the MOM's end after all)
+            if self._ctl:  # (a button's press is only its own: no drag, fold, poke or opening begins)
+                return self.update()
             self._press, self._press_t = e.globalPosition().toPoint(), time.monotonic()
             self._swipe_from = e.position().toPoint() if self._on_sessions(e.position().toPoint()) else None  # a drag there swipes chats
         elif e.button() == Qt.MouseButton.RightButton:
             self._context(e.globalPosition().toPoint())
 
     def mouseMoveEvent(self, e):
+        if self._ctl:
+            self._point_at(e.position(), moved=True)
+            return self.update()
         if self._swipe_from is not None:
             return  # Home's card with sessions on it: a drag is a swipe between chats, not a move of the notch (its edges still move it)
         if self._press is not None and e.buttons() & Qt.MouseButton.LeftButton and dragging(  # (a click's drift isn't a drag: 2026-10-29)
@@ -2367,9 +3703,79 @@ class Notch(QWidget):
                 return  # (not far enough yet to know: a sideways drag moves the notch, an up or down one folds or unfolds it)
             self._press = None
             self._close_t.stop()
+            self._drag_at = time.monotonic()
             self.windowHandle().startSystemMove()
         elif not self.opened:
+            self._point_at(e.position(), moved=True)
             self.update()
+
+    def control_names(self):
+        """The closed notch's buttons now, from its right end: a sentence being heard can be sent now or dropped, a MOM stopped (Coucou 0.9.1's, MIT)."""
+        if self.opened or self.lined:
+            return ()
+        return ("send", "cancel") if self.shown[0] == "hearing" and self._ear_sid() else ("stop",) if self.shown[0] == "meeting" and self.minutes.get("on") else ()
+
+    def controls(self, w=None, h=None):
+        """{name: where}, on the closed notch at its size now (qtlooks.controls: the painter's own places)."""
+        w, h = w or self.width(), h or self.height()
+        if not self.control_names() or h > CLOSED_LINE[1] + 8:
+            return {}
+        b = U.busiest(self.usage or []) if self.mode == "limits" else None
+        x1 = L.bubbles_at(self, w, h)[1] - (L.EAR if self.hanging() else 0) if self.mode == "island" else L.limits_right(self, w, b) + L.CTL_IN if b else w
+        return L.controls(self, x1, h)
+
+    def _control_at(self, pos):
+        return next((k for k, r in self.controls().items() if r.contains(pos)), None)
+
+    def _ear_sid(self):
+        """The sentence being heard (native.Ear's session: push-to-talk's first), or None."""
+        ear = self.win.ear
+        return (getattr(ear, "ptt_sid", None) or getattr(ear, "sid", None)) if ear else None
+
+    def stop_armed(self):
+        return time.monotonic() - self._stop_armed < STOP_ARMED_S
+
+    def _point_at(self, pos, moved=False):
+        """The pointer at pos on the closed notch (None: away): a button under it has its hand and its tip, and no peek opens over it."""
+        self._point, was = pos, self._ctl_over
+        self._ctl_over = k = self._control_at(pos) if pos is not None else None
+        if k and (moved or k != was):
+            self._ctl_sid = self._ear_sid()
+        if k:
+            self._hover_t.stop()
+            self.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.setToolTip({"send": "Send now", "cancel": "Drop these words", "stop": "Press again to stop the MOM" if self.stop_armed() else "Stop the MOM"}[k])
+        elif was:
+            self.unsetCursor()
+            self.setToolTip("")
+            if moved and self.p["hover_open"] and not (self.opened or self.lined):
+                self._hover_t.start(int(HOVER_S * 1000))
+
+    def _control(self, name):
+        """One of the closed notch's buttons, pressed and let go on it."""
+        if name == "stop":
+            since = time.monotonic() - self._stop_armed
+            if self._minutes_busy or (since < STOP_AGAIN_S):
+                return
+            if since < STOP_ARMED_S:  # (the second press of two: one stray click, or a double click, never ends a meeting)
+                self._stop_armed = -1e9
+                return self.minutes_toggle()
+            self._stop_armed = time.monotonic()
+            self._point_at(self._point)
+            return QTimer.singleShot(int(STOP_ARMED_S * 1000) + 50, self.refresh)
+        sid = self._ear_sid()
+        if not sid:
+            return
+        not_done = "Not sent" if name == "send" else "Not dropped"
+        self.bridge.post(f"/api/stt/{'finish' if name == 'send' else 'stop'}", {"session": sid}, lambda _d, err: self._ctl_failed(f"{not_done}: {err}") if err else None)
+        if name == "cancel":
+            self.state.heard, self.state.heard_at = "", float("-inf")
+            self._point_at(None)
+            self.refresh()
+
+    def _ctl_failed(self, words):
+        self.win._mic_say(words)
+        self._said(words)
 
     def _on_sessions(self, pos):
         """Is this point on the AI tile while one of the owner's sessions is on it (where a swipe moves between chats)?"""
@@ -2421,7 +3827,7 @@ class Notch(QWidget):
         elif self.lined:
             self.line(False)
         elif not self.opened:
-            self.open()
+            self.tap_open()
 
     def _in_list(self, pos):
         """Is this point over something that scrolls (Chat's thread, the agent view, a long prompt)? A swipe there scrolls it, and a
@@ -2481,6 +3887,11 @@ class Notch(QWidget):
               f"first {g['first']}; touchpad {g['pad']}, natural {self._natural}, inverted {g['inv']})", flush=True)
 
     def mouseReleaseEvent(self, e):
+        if self._ctl and e.button() == Qt.MouseButton.LeftButton:
+            name, self._ctl = self._ctl, None
+            if self._control_at(e.position()) == name:
+                self._control(name)
+            return self.update()
         if self._swipe_from is not None and e.button() == Qt.MouseButton.LeftButton:
             d = e.position().toPoint() - self._swipe_from
             self._swipe_from = None
@@ -2496,15 +3907,19 @@ class Notch(QWidget):
             if not self.opened and self.lined:
                 self.line(False)  # the line clicked: the bar (the next of the three steps)
             elif not self.opened:
+                if self._use_hit(e.position()):
+                    return self.show_plan()
                 if self._pet_rect().contains(e.position()):
                     self.poke()
-                self.open()
+                self.tap_open()
             else:
-                self.peek = False  # (a tile's tap is its own: the AI tile's session opens its view, Grid.released)
+                self._stay()  # (a tile's tap is its own: the AI tile's session opens its view, Grid.released)
 
     def moveEvent(self, e):
         if not self._placing:
             self._save_t.start()
+            if (now := time.monotonic()) - self._drag_at < 3:  # (the owner's hand, not a screen that changed)
+                self._drag_at = now
         super().moveEvent(e)
 
     def _moved(self):
@@ -2516,8 +3931,12 @@ class Notch(QWidget):
         self.top = max(a.top(), min(a.bottom() - g.height(), g.top()))
         if abs(self.top - a.top()) <= 12:  # near the top: it hangs from the edge again
             self.top = a.top()
+        at, c = QCursor.pos(), self.corner()
+        if self.mode == "island" and time.monotonic() - self._drag_at < 3:  # let go within PARK_NEAR of a corner: parked there; anywhere else: free
+            c = next((k for k in I.CORNERS if math.hypot(at.x() - (a.left() if k[1] == "l" else a.right()),
+                                                         at.y() - (a.top() if k[0] == "t" else a.bottom())) < PARK_NEAR), None)
+        self._keep_place({"cx": round(self.cx), "y": round(self.top), "screen": scr.name(), **({"corner": c} if c else {})})
         self._place(self.width(), self.height())
-        self._keep_place({"cx": round(self.cx), "y": round(self.top), "screen": scr.name()})
         self.update()
 
     def reset_place(self):
@@ -2525,18 +3944,37 @@ class Notch(QWidget):
         self._keep_place(None)
         self._place(self.width(), self.height())
 
-    def _context(self, at):
+    def menu_items(self):
+        """The notch's own menu, as _context shows it."""
         m = QMenu(self)
+
+        def ticked(words, on, fn):
+            act = m.addAction(words, lambda: fn(not on))
+            act.setCheckable(True)
+            act.setChecked(on)
         m.addAction(K.icon("open"), "Open Monday", lambda: self.open_window("home"))
         m.addAction(K.icon("grid"), "Arrange the widgets", self.arrange)
-        m.addAction("Reset the notch's place", self.reset_place)
+        if self.opened:
+            ticked("Keep the notch open\tCtrl+P", self.pinned, self.pin)
+        ticked("Open on hover", self.p["hover_open"], lambda on: self.set_pref("hover_open", on))
         looks = m.addMenu("Look")  # the three looks (Settings → General has them too; docs/adr/0011)
         for k, (name, _line) in I.MODES.items():
             act = looks.addAction(name, lambda k_=k: self.set_mode(k_))
             act.setCheckable(True)
             act.setChecked(k == self.mode)
+        if self.mode == "island":
+            parks, g, a = m.addMenu("Park"), self.geometry(), self.screen_area()
+            for k, words in ((None, "Top centre"), *I.CORNERS.items()):
+                act = parks.addAction(words, lambda k_=k: self.park(k_))
+                act.setCheckable(True)
+                act.setChecked(k == self.corner() and (k is not None or self.hanging() and abs(g.center().x() - a.center().x()) <= 2))
+        m.addAction("Reset the notch's place", self.reset_place)
         m.addAction("Hide the notch", lambda: self.set_pref("visible", False))
         m.addAction(K.icon("sun"), "Pets and the notch…", lambda: self.open_window("general"))
+        return m
+
+    def _context(self, at):
+        m = self.menu_items()
         self.menu_open = True
         m.exec(at)
         self.menu_open = False
@@ -2544,6 +3982,20 @@ class Notch(QWidget):
     # -- the pet ---------------------------------------------------------------------------------------------------------------------------
     def clock(self):
         return time.monotonic() if self.art.motion else 1.0
+
+    def halo_colour(self):
+        return self._halo.currentValue() if self._halo.state() == QVariantAnimation.State.Running else self._halo.endValue()
+
+    def _halo_to(self, st):
+        """The light behind the pet goes to the colour of the state Monday is in."""
+        c = QColor(HALO.get(st, HALO_REST))
+        if c != self._halo.endValue():
+            was = self.halo_colour()
+            self._halo.stop()
+            self._halo.setStartValue(was)
+            self._halo.setEndValue(c)
+            if self.opened and self._moves():
+                self._halo.start()
 
     def mascot(self):
         """Who stands in the pet's place: while an agent asks, its own mascot (the owner, 2026-10-20): Claude Code's (Clawd) for Claude
@@ -2555,7 +4007,7 @@ class Notch(QWidget):
         a = list(self.state.asks.values())[-1] if self.state.asks else None
         w = None
         if not a:  # Home's card: its session; the closed bar: the chat of the app in front, else the session it watches (the owner,
-            w = self.state.agent if self.opened and self.view == "home" else None if self.opened else \
+            w = self.state.agent if self.opened and self.view in ("home", "agent") else None if self.opened else \
                 self._at_work() if self.lined else self._bar_session()  # 2026-10-20 night); the line: the app at work (2026-10-26)
         who = str((a or {}).get("agent") or (w or {}).get("agent") or "").lower()
         if not who:
@@ -2673,35 +4125,80 @@ class Notch(QWidget):
             self.desk.show_pet()
         elif self.desk is not None:
             self.desk.hide_pet()
+        if self.p["bar"] != "off" and self.bar is None:  # (General: "Bar at the bottom")
+            from .qtpill import BarPill
+            self.bar = BarPill(self)
+        if self.bar is not None:
+            (self.bar.stop if self.p["bar"] == "off" else self.bar.start)()
 
-    def _pet_rect(self):  # (drawn 4 px larger, 3 up: the recording's pet starts 23 in, its brim 33 wide, its hat at the top edge)
-        if self.mode == "island" and not self.opened:  # the floating island's eyes, in its pill's middle
-            h = self.height()
-            return QRectF((self.width() - L.bubbles_w(self, h)) / 2 - h / 2, 0, h, h)
+    def _pet_rect(self):
+        if not self.opened:  # (where it is drawn)
+            return self._closed_pet(self.width(), self.height()) or QRectF()
         return QRectF(CLOSED_PET_X, 2, self.height() - 3, self.height() - 3)
 
+    def pet_moves(self, now):
+        """A poke's reaction, dizzy, eating, or Monday at work, speaking or hearing."""
+        from .notch import EAT_S, REACT_S
+        a = self.art
+        return now - a.react_at < REACT_S or a.dizzy(now) or now - a.eat_at < EAT_S or self.shown[0] in ("working", "speaking", "hearing")
+
+    def _pace(self):
+        """The pet's frames: FRAME_MS open (FAST_MS while its pet there moves or its eyes follow the pointer; a pixel pet's few frames don't need it), or
+        closed with Monday at work, hearing or speaking; half as many at rest (2026-12-02: once opened, it kept the open notch's pace for good)."""
+        now = time.monotonic()
+        if self.opened:
+            return FAST_MS if self._pet_seen and self.art.motion and self.art.px is None and (self.pet_moves(now) or now - self._eyes_at < 0.2) else FRAME_MS
+        return FRAME_MS if self.shown[0] in ("hearing", "speaking", "asked", "working") \
+            or now < max(self._greet_until, self._fx_at + GREET_FX_S) else FRAME_MS * 2
+
+    def _line_still(self):
+        """Closed and folded to its line, with nothing on it that moves (no mascot, no red light, nothing coming or going): what changes it draws it."""
+        return self.lined and not self.opened and self.height() <= LINE[1] + 4 and not (self._leave or self.watched_by()) and self._face_k() >= 1
+
     def _tick(self):
-        if self._fade_at is not None:
-            u = (time.monotonic() - self._fade_at) * 1000
-            self.fade.setOpacity(min(1.0, max(0.0, (u - 120) / 300)))
-            if u >= 460:
-                self._fade_at = None
-                self.fade.setOpacity(1.0)
+        if self.stage_b.on or self.stage_v.on:  # (_step draws what moves)
+            return
         if self.opened and self.view == "drop" and self.zone.isVisible():
-            self.zone.dash = (time.monotonic() % DASH_S) / DASH_S * 9
+            self.zone.dash = (self.clock() % DASH_S) / DASH_S * 7.33  # (one dash and its gap, in pens of 1.5 px: 11 px)
             self.zone.update()
+        was, self._last = self._last, self._last_part()
+        if was or self._last:
+            self.update(QRect(int((self.width() - LAST_W) / 2) - 1, int(self.height() - PAD), LAST_W + 2, int(PAD)))
         if self.isVisible():  # its eyes on the pointer (Coucou's Mochi does it)
             c = self.mapToGlobal(QPoint(int(self._pet_rect().center().x()), int(self._pet_rect().center().y())))
-            d = QCursor.pos() - c
+            at = QCursor.pos()
+            if at != self._eyes_on:
+                self._eyes_on, self._eyes_at = at, time.monotonic()
+            d = at - c
             self.art.look_at(d.x(), d.y())
-        if not self.opened or self.closing:  # the bar's own pet and line; open, only the pet views move (2026-10-20 night: a whole-window
+        if (not self.opened or self.closing) and not self._line_still():  # the bar's own pet and line; open, only the pet views move (2026-10-20 night: a whole-window
             self.update()                    # repaint 30 times a second made the chat's scrolling lag, the shell being a layered window)
+        self._pet_seen = False
         for pv in self._pets[:]:
             try:
                 if pv.isVisible():
+                    self._pet_seen = True
                     pv.update()
             except RuntimeError:  # its tile was replaced and Qt freed it before tiles_changed listed the pets again (desktop.log
                 self._pets.remove(pv)  # 2026-10-26: 259 "Internal C++ object already deleted" in one session)
+        if not self.opened:
+            return
+        if self._frames.interval() != self._pace():
+            self._frames.setInterval(self._pace())
+        if self.view == "home" and isinstance(ai := self.grid.tiles.get("ai"), Q.AiTile) and ai.isVisible():
+            for ln in ai.moving():
+                ln.update()
+        elif self.view == "agent":
+            if self._ag_labels and isinstance(f := self._ag_labels[-1], Fold) and f.head.live:
+                f.head.update()
+            if self.ag_card.steps.isVisible() and self.ag_card.steps.moving():
+                self.ag_card.steps.update()
+        elif self.view == "chat":
+            for b in self._tail:
+                if isinstance(b[3], Live) and b[3].beat():
+                    b[3].update()
+            if time.monotonic() - self.attached._at < Attached.HOLD_S + Attached.GO_S + 0.2:  # (and a frame or two more: at rest)
+                self.attached.update()
 
     # -- what Core says ------------------------------------------------------------------------------------------------------------------
     def _online(self, s):
@@ -2812,12 +4309,16 @@ class Notch(QWidget):
             else:
                 self.note_view.load(done=self.note_typed)
         waiting = bool(self.state.asks or self.state.perms)
+        self.key_guard.show(("perm", list(self.state.perms)[-1]) if self.state.perms else ("ask", list(self.state.asks)[-1]) if waiting else None)
         if (set(self.state.asks) != was_asks or waiting != was_waiting) and self.win.hotkeys is not None:  # Ctrl+Alt+Y / N taken only
             for a in ("allow", "deny"):                                                                  # while something asks
                 self.win.hotkeys.set_live(a, waiting)
         self.refresh()
+        self._back_to_line()
 
     def _hotkey(self, action):
+        if action in ("allow", "deny") and self.key_guard.early():
+            return  # (meant for what was asked before this one)
         if action == "notch":
             self.toggle()
         elif action == "chat":
@@ -2825,6 +4326,8 @@ class Notch(QWidget):
             self.take_keys()
         elif action == "waiting":
             self.open("home" if self.state.asks or self.state.perms else "chat")
+            if self.view == "home" and self.q_opts:  # (a question: its options by the keyboard, 1 to 9; an approval never takes it)
+                self.take_keys(self.q_opts[0])
         elif action in ("allow", "deny") and self.state.perms:  # what Home's card shows first: Monday's own approval
             self.decide(list(self.state.perms)[-1], "approve" if action == "allow" else "deny")
         elif action in ("allow", "deny") and self.state.asks:
@@ -2832,7 +4335,9 @@ class Notch(QWidget):
             if action == "allow" and a.get("questions"):  # (a question is answered with a pick, not Allow: Home shows its options)
                 return self.open("home")
             self.answer_ask(a, action)
-        elif action == "pets":  # the 2026-11-02 "Mini & Pets" recording: the pet on the desktop, shown and waving (the wardrobe: Settings' Dress…)
+        elif action == "pets":  # the 2026-11-02 "Mini & Pets" recording: the pet on the desktop, shown and waving (the wardrobe: Settings' Dress…);
+            if self.p["desk"] and self.desk is not None and self.desk.isVisible() and not self.desk._leaving:  # pressed again, away (2026-12-03)
+                return self.set_pref("desk", False)
             if not self.p["desk"]:
                 self.set_pref("desk", True)
             if self.desk is not None:
@@ -2846,6 +4351,8 @@ class Notch(QWidget):
             self.win.toggle_mic()
         elif action == "circle":
             self.circle()
+        elif action == "talk":  # (the ear's own: core/desktop.py; the key is down for it right after this)
+            QTimer.singleShot(0, self._hush_look)
         elif action == "mom":  # start or stop MOM from any app, its page open so the owner sees it record (2026-11-26)
             self.open("minutes")
             self.minutes_toggle()
@@ -2855,10 +4362,7 @@ class Notch(QWidget):
         a note (Monday made or found one, core/executor._notes): the notch open on it."""
         if page == "note":
             nid = (d or {}).get("id")
-            if self.opened:
-                self.show_view("note")
-            else:
-                self.open("note")
+            self.open("note")
             if nid:
                 self.note_view.open_note(nid)
             return
@@ -2926,8 +4430,41 @@ class Notch(QWidget):
         if getattr(self, "marks", None) is not None:
             self.marks.fade()
 
+    def _hush_look(self):
+        """Other programs muted while the owner speaks to Monday (pref hush; Coucou 0.9.1's, MIT): from its name, or the talk key, until the sentence is
+        sent or dropped, or HUSH_S bring no more words. Never while a MOM records (it would lose the meeting). With the wake phrase on, the ear sends no
+        words before it, so room talk quiets nothing; with it off, only the key does."""
+        if self.quieter is None:
+            return
+        ear, st, now = self.win.ear, self.state, time.monotonic()
+        held, sentence = bool(ear and ear.held), bool(ear and ear.ptt_sid)
+        may = self.p["hush"] and ear and (held or sentence or ear.on) and not (self.win.mom_on or st.meeting)
+        new = st.heard if st.heard != self._hush_text and now - st.heard_at < HEARD_S and (held or sentence or self.win.voice.get("wake", True)) else ""
+        self._hush_text = new or (self._hush_text if st.heard else "")  # (words said once count once: the room's later sounds keep nothing quiet)
+        if self._hushed is None:
+            if may and (held or new):
+                self._hushed, self._hush_words = now, st.heard_at > float("-inf")
+                self._hush_t.start()
+                QTimer.singleShot(HUSH_WAIT_MS, lambda: self._hushed is not None and self.quieter.hush())
+            return
+        self._hushed, self._hush_words = now if new else self._hushed, self._hush_words or st.heard_at > float("-inf")
+        over = st.heard_at == float("-inf") if self._hush_words else not (held or sentence)
+        if not may or over or (not held and now - self._hushed > HUSH_S):
+            self._hushed = None
+            self._hush_t.stop()
+            self.quieter.restore()
+
     def _sound(self, tone):
         if self.p["sounds"]:
+            self._tone_at = time.monotonic()
+            play_tone(tone, self.p["volume"])
+
+    def _tap(self, tone):
+        """A press of the owner's, with General's "Sounds when I press" on too: never just after a tone that tells them something (Windows would cut that
+        off), nor into a microphone that hears them, nor in a MOM's recording."""
+        ear = self.win.ear
+        if self.p["sounds"] and self.p["taps"] and not (time.monotonic() - self._tone_at < 0.4 or self.shown[0] == "hearing" or self.win.mom_on
+                                                        or ear is not None and (ear.held or ear.ptt_sid)):
             play_tone(tone, self.p["volume"])
 
     # notifications (Dotpals'), for when the owner may not be looking: an agent alert at once, an approval still waiting NOTIFY_WAIT_S (at
@@ -2971,8 +4508,36 @@ class Notch(QWidget):
     def refresh(self):
         """What it shows now, from State: the closed bar's line and the pet's face; the open views' words and buttons."""
         self.state.mic = bool(self.win.ear and self.win.ear.on)
+        hk = self.win.hotkeys
+        name = f"Microphone: {'on' if self.state.mic else 'off'}" + (f" ({hk.km['mic']['keys']})" if hk is not None and hk.status("mic")[0] == "on" else "")
+        self.mic_btn.set_lit(self.state.mic)
+        self.mic_btn.setVisible(self.win.ear is not None)
+        if self.mic_btn.accessibleName() != name:
+            self.mic_btn.setAccessibleName(name)
+            self.mic_btn.setToolTip(K.tip(name))
+        if self._ctl_over in ("send", "cancel") and self.state.heard_at > float("-inf") and (sid := self._ear_sid()) and sid == self._ctl_sid:
+            self.state.heard_at = time.monotonic()  # (the pointer on one of its buttons: they stay to be pressed, as long as that sentence is open)
         mine = self.opened and self.view in ("chat", "drop")
-        self.shown = self.state.view(mine=mine)
+        shown = self.state.view(mine=mine)
+        said = ["" if s[0] in ("idle", "listening", "asleep") else s[1] for s in (self.shown, shown)]
+        if said[0] != said[1] and not (self.opened or self.lined or self.booting):
+            if self.state.needs_owner():  # (what waits for the owner is simply there, over nothing)
+                self._face_at, self._leave = None, self._leave if self._was_open else None
+            elif not self._leave and self._moves():  # the closed notch's old words go as the new ones come
+                self._let_face_go()
+                self._face_pop = self.mode == "island" and not said[0]
+                self._face_at = time.monotonic() + (WORDS_WAIT_MS if self._face_pop else FACE_IN_WAIT_MS) / 1000
+                self._begin()
+        self.shown = shown
+        self._hush_look()
+        if self.p["captions"] and self.caption is None:
+            from .qtpill import Caption
+            self.caption = Caption(self)
+        if self.caption is not None:
+            self.caption.look()
+        if self.level is not None:
+            live = self.art.motion and self.isVisible() and not (self.opened or self.lined)
+            self.level.want({"hearing": "mic", "speaking": "voice"}.get(shown[0]) if live else None)
         st, title, detail = self.shown
         self.mood = STATES.get(st, STATES["idle"])[0]
         if self.booting and st in ("idle", "listening", "asleep"):
@@ -2980,7 +4545,9 @@ class Notch(QWidget):
             #                     "sleepy": its z's say Monday is asleep, which it isn't)
         elif time.monotonic() < self._greet_until and st in ("idle", "listening"):
             self.mood = "happy"   # the greeting, once, when Core said it is ready (the recordings' ^ ^)
-        self.setAccessibleDescription(f"{title}. {detail}".strip())
+        self._halo_to(st)
+        ends = {"send": " Drop these words and Send now are at its right end.", "stop": " Stop the MOM is at its right end: press it twice."}
+        self.setAccessibleDescription(f"{title}. {detail}".strip() + ("" if self.opened else next((ends[k] for k in self.control_names() if k in ends), "")))
         self.sound.icon_name = "volume" if self.p["sounds"] else "mute"
         self.sound.setAccessibleName(f"Sounds: {'on' if self.p['sounds'] else 'off'} (click to turn them {'off' if self.p['sounds'] else 'on'})")
         self.sound.update()
@@ -2999,11 +4566,24 @@ class Notch(QWidget):
                 self._show_file()
             elif self.view == "settings":
                 self.menu.fill()
-            if self.view in ("home", "drop") and abs(self.height() - self.target_size()[1]) > 1 and not self._anim.isActive():
-                self._go()  # (an agent's ask, a file's second row of actions: came or went)
-        if not self.opened and self.isVisible() and abs(self.width() - self.target_size()[0]) > 1:
-            self._go()
+            self.others.fill()
+            self._rest_t.stop()
+            if self.view in ("home", "drop") and abs(self._bound()[1] - self.target_size()[1]) > 1:
+                self._go()  # (an agent's ask, a file's second row of actions: came or went; on its way elsewhere, it goes there at once)
+        if not self.opened and self._point is not None:
+            self._point_at(self._point)  # (a button came or went under the pointer)
+        self._closed_look()
+        if self._frames.interval() != self._pace():
+            self._frames.setInterval(self._pace())
         self.update()
+
+    def _bound(self):
+        """The size it has, or goes to."""
+        return self._goal if self._anim.isActive() else (self.width(), self.height())
+
+    def _fit_closed(self):
+        if not self.opened and self.isVisible() and any(abs(a - b) > 1 for a, b in zip(self._bound(), self.target_size())):
+            self._go()
 
     # -- Home: Monday's hooks in Claude Code, an agent asking, the dock ----------------------------------------------------------------
     def _load_sources(self, force=False, only=None):
@@ -3064,10 +4644,14 @@ class Notch(QWidget):
         self.plan_btn.setVisible(bool(p))
         if p:
             name, used, when = max(p["rows"], key=lambda r: r[1])
-            self.plan_btn.setText(f"{p['agent']} {used}%")
-            self.plan_btn.setAccessibleName(f"{p['agent']} plan: {name} {used}% used" + (f", resets {when}" if when else "") + f" ({p['head']}). "
-                                            "Click for the plan")
-            self.plan_btn.setToolTip(self.plan_btn.accessibleName())
+            for b in (self.plan_btn, self.island_tabs.plan):
+                b.dot_color = L.HEAT[U.heat(used)] if U.heat(used) in ("high", "full") else Q.PLAN_GREEN
+                b.setText(f"{p['agent']} {used}%")
+                b.setAccessibleName(f"{p['agent']} plan: {name} {used}% used" + (f", resets {when}" if when else "") + f" ({p['head']}). "
+                                    "Click for the plan")
+                b.setToolTip(K.tip(b.accessibleName()))
+        self.island_tabs.plan_on = bool(p)
+        self.island_tabs.fit()
 
     def show_plan(self):
         """The plan pill clicked: the plan on Home's card (the recording put it where the session was), until its OK."""
@@ -3105,6 +4689,8 @@ class Notch(QWidget):
         self.bridge.get("/api/ai-tools", self._got_tools)  # (the pills' states: what Core last found for each agent and tool)
         self.bridge.get("/api/tasks?status=COMPLETED,FAILED,CANCELLED&limit=1", self._got_last)  # (the AI tile's "Last: …")
         self.bridge.get("/api/update", self._got_update)  # (a newer Monday Core found before this notch started: its card)
+        if self._recap_due():
+            self.bridge.get("/api/stats?span=week", self._got_recap)
         # the owner's own sessions as Core has them now: Core sends AGENT_WATCH only when they change, so a window that just connected
         # would show none until the next change (2026-10-20: the code card missing after a reload)
         self.bridge.get("/api/agents/watch", lambda d, err: None if err or not isinstance(d, dict) else self.on_event({"type": "AGENT_WATCH", "data": d}))
@@ -3117,7 +4703,41 @@ class Notch(QWidget):
         """The update channel's state (docs/adr/0010): a card when there is something to do (install or restart), else none."""
         if not err and isinstance(d, dict):
             self.update_offer = d if d.get("action") in ("install", "restart") and (d.get("latest") or {}).get("version") else None
+            if d.get("current"):
+                self._look_news(str(d["current"]), d.get("latest") or {})
             self.refresh()
+
+    def _look_news(self, cur, latest):
+        """After an update, once: what this version brought, from its own signed notes (Coucou 0.9.1's, MIT; 2026-12-03). The first version seen, an older
+        one, or one without notes: only remembered."""
+        from .update import version_tuple
+        seen = self.win.store.get("version_seen")
+        if cur == seen:
+            return
+        notes = " ".join(str(latest.get("notes") or "").split()) if latest.get("version") == cur else ""
+        if seen and notes and (version_tuple(cur) or ()) > (version_tuple(seen) or ()):
+            self.news = {"version": cur, "notes": notes}
+        else:
+            self.news = None
+            self.win.keep("version_seen", cur)
+
+    def _recap_due(self, t=None):
+        """General's weekly recap (off at first): Mondays from 8:00, once a week, read as Home opens."""
+        t = t or time.localtime()
+        if t.tm_wday or not self.p["recap"]:
+            self.recap = None
+            return False
+        return t.tm_hour >= 8 and self.recap is None and self.win.store.get("recap_week") != time.strftime("%G-W%V", t)
+
+    def _got_recap(self, d, err):
+        from .qtwindow import duration
+        if err or not isinstance(d, dict):
+            return  # (tried again as Home opens next)
+        week, words = time.strftime("%G-W%V"), recap_words(d, self.agent_name, duration)
+        if any(words):
+            self.recap = {"week": week, "words": words}
+            return self.refresh()
+        self.win.keep("recap_week", week)
 
     def _update_go(self, card):
         """The update card's Update / Restart: the window asks Core for the checked package and opens Windows' installer, or restarts
@@ -3185,6 +4805,8 @@ class Notch(QWidget):
             self.places = []
         self.places_pending = False
         self._fill_dock()
+        if self.opened and self.mode == "island":  # (the agents beside its cards, and the cards' width with them)
+            self.refresh()
         self.update()
 
     def _fill_dock(self):
@@ -3196,6 +4818,11 @@ class Notch(QWidget):
         if agents is not None:
             agents.fill()
         live = self.state.live()
+        ends = [s["done_at"] + WATCH_SHOWN_S - time.time() for s in live if s.get("state") == "done"]
+        if ends and self.opened:  # (the first badge that runs out, on the pills while the notch stays open)
+            self._badge_t.start(int(max(1.0, min(ends)) * 1000) + 500)
+        else:
+            self._badge_t.stop()
         if live:
             w = self.state.agent if self.state.agent in live else next((s for s in live if s.get("key") == self.state.pick), live[0])
             host = next((pl for pl in self.places or [] if pl.get("session") and pl.get("session") == w.get("key")), {})
@@ -3207,8 +4834,8 @@ class Notch(QWidget):
             items = self._dock_items()
             n = Q.PILLS_ON_AI
             shown = items[:n] if len(items) <= n else items[:n - 1] + [{"name": f"{len(items) - n + 1} more", "more": True}]
-        sig = (id(self.dock_grid), bool(live), tuple((pl.get("name"), pl.get("session"), pl.get("exe"), pl.get("folder"), str(pl.get("state")))
-                                                      for pl in shown))
+        sig = (id(self.dock_grid), bool(live), tuple((pl.get("name"), pl.get("session"), pl.get("exe"), pl.get("folder"), str(pl.get("state")),
+                                                       self.pill_badge(pl)) for pl in shown))
         if sig == getattr(self, "_dock_sig", None) and self.dock_grid.count():
             return None
         self._dock_sig = sig
@@ -3222,6 +4849,7 @@ class Notch(QWidget):
             pill = Pill(pl.get("name") or "?", self._colour(pl), pl.get("folder") or "", pl.get("exe"), pl.get("state"))
             if pl.get("session"):
                 pill.setAccessibleName(f"{pl['name']}: this session's agent (its view)")
+            pill.set_badge(self.pill_badge(pl))
             pill.clicked.connect(lambda pl=pl: self._go_place(pl))
             self.dock_grid.addWidget(pill, 0 if live else 1)  # (the session's own: as wide as its name, never "Claude Co…", 2026-10-26)
         if live:
@@ -3287,6 +4915,7 @@ class Notch(QWidget):
         w = w if isinstance(w, dict) else (self.state.watched() or (None, None))[1]  # (a button's click passes False)
         if not w:
             return self.open_window("home")
+        self._saw_end(w.get("key"))
         link = self._links.get(w.get("key")) or chat_link(w)  # the Claude app or the Codex app: that very chat by its own link (its
         # window is usually in front already, so bringing it forward did nothing: 2026-10-20, "when we click on the notch it should work")
         if link:
@@ -3304,6 +4933,29 @@ class Notch(QWidget):
         places = self.places or [{"name": s.get("agent") or "Agent", "folder": os.path.basename(str((s.get("where") or {}).get("cwd") or "")),
                                   "session": s.get("key"), "app": "claude"} for s in self.state.live()]  # (agent_places' shape: the key)
         return places + dock_pills(self.p.get("pills"), self.tools, places)
+
+    def pill_badge(self, pl):
+        """The badge of an agent's pill (Coucou 0.9.1's, MIT): (kind, its words) or None. "ask" while that agent asks the owner; else how its session
+        ended, by its own log (core/watch.py ended, as Core sends it: "failed" is its own last test run's word or the command it gave up on, never a
+        guess; an older Core says only that it is done), while the notch still has that session and until the owner looked at it. A pill with no session
+        of its own has its agent's: one at work wins over one that ended."""
+        n = str(pl.get("name") or "").lower()
+
+        def its(agent):
+            return bool(agent) and str(agent).lower() in (n, n.split(" ")[0])
+        if any(its(a.get("agent")) for a in self.state.asks.values()):
+            return "ask", "asks you"
+        mine = [s for s in self.state.live() if (s.get("key") == pl["session"] if pl.get("session") else its(s.get("agent")))]
+        s = max(mine, key=lambda s: s.get("done_at") or 0, default=None)
+        if s is None or any(x.get("state") == "working" for x in mine) or (s.get("key"), s["done_at"]) in self._seen_ends:
+            return None
+        end = s["end"] if "end" in s else "done"
+        return {"failed": ("failed", s.get("end_why") or "stopped: its last tests failed"), "done": ("done", "finished")}.get(end)
+
+    def _saw_end(self, key):
+        """The owner looked at that session: its badge goes (not kept for the next start)."""
+        self._seen_ends |= {(s.get("key"), s.get("done_at")) for s in self.state.watch if s.get("key") == key and s.get("done_at")}
+        self._fill_dock()
 
     @staticmethod
     def _colour(pl):
@@ -3349,14 +5001,25 @@ class Notch(QWidget):
         a = list(self.state.asks.values())[-1] if self.state.asks else None
         if a:
             if a.get("questions"):
-                return {"kind": "question", "id": a["id"], "who": a.get("agent") or "An agent", "verb": "asks you", "badge": "ask",
+                on = self.mode == "island" and a.get("project")  # (Coucou 0.9.1's line, MIT: the project, then who asks)
+                return {"kind": "question", "id": a["id"], "who": on or a.get("agent") or "An agent",
+                        "verb": f"{a.get('agent') or 'An agent'} asks you" if on else "asks you", "badge": "question",
                         "dot": agent_colour(a.get("agent"))}
             detail = [x.strip() for x in str(a.get("detail") or "").split("\n") if x.strip()]
             left = max(0, int((a.get("until") or 0) - wall)) if a.get("until") else None
-            words = [f"Wants to {a.get('what') or 'act'}"] + ([f"worth a second look: {', '.join(a['flags'])}"] if a.get("flags") else []) + \
+            plan, full = a.get("tool") == "ExitPlanMode", str(a.get("full") or "").strip()  # (full: the whole command, when its detail is shortened)
+            cmd = detail[0] if detail else full.split("\n")[0] or None
+            wants = "has a plan ready" if plan else f"wants to {a.get('what') or 'act'}"
+            more = {"full": full if cmd_more(cmd, full) else "", "plan": plan}
+            words = [PLAN_LINE if plan else wants[:1].upper() + wants[1:]] + ([f"worth a second look: {', '.join(a['flags'])}"] if a.get("flags") else []) + \
                 ([f"in {a['project']}"] if a.get("project") else []) + ([f"{left // 60}:{left % 60:02d} left here"] if left is not None else [])
-            return {"kind": "ask", "id": a["id"], "who": a.get("agent") or "An agent", "verb": "needs permission", "badge": "ask",
-                    "dot": agent_colour(a.get("agent")), "cmd": detail[0] if detail else None, "line": " · ".join(words),
+            if self.mode == "island":  # (Coucou 0.9.1's line, MIT: the project, then who wants what; the rest under the command)
+                on, agent = a.get("project"), a.get("agent") or "An agent"
+                return {"kind": "ask", "id": a["id"], "who": on or agent, "verb": f"{agent} {wants}" if on else wants,
+                        "badge": "ask", "dot": agent_colour(a.get("agent")), "cmd": cmd, **more,
+                        "line": (said := " · ".join(w for w in words[not plan:] if w != f"in {on}"))[:1].upper() + said[1:], "always": bool(a.get("always"))}
+            return {"kind": "ask", "id": a["id"], "who": a.get("agent") or "An agent", "verb": wants if plan else "needs permission", "badge": "ask",
+                    "dot": agent_colour(a.get("agent")), "cmd": cmd, **more, "line": " · ".join(words),
                     "always": bool(a.get("always"))}
         f = self._finished  # the end of what the owner just allowed from this card (decide / answer_ask), as Core reported it
         if f and now - f["at"] < RESULT_S and self._card_seen != f["id"]:
@@ -3374,6 +5037,7 @@ class Notch(QWidget):
             p = rows[0] if rows else None
             return {"kind": "plan", "id": ("plan", self._plan_card_at), "who": f"{p['agent']} plan" if p else "Plan",
                     "verb": p["head"] if p else "nothing read yet", "dot": Q.PLAN_GREEN, "badge": None, "tint": CARD_TINTS["done"],
+                    "rows": p["rows"][:PLAN_GAUGES] if p else [],
                     "result": "  ·  ".join(f"{r[0]} {r[1]}%" + (f" ↻ {r[2]}" if r[2] else "") for r in p["rows"]) if p else
                     "No plan use in any agent's log", "line": "Claude plan: N/A (Claude Code's log doesn't say its limits)"}
         u = self.update_offer  # last: a newer Monday (docs/adr/0010) never stands in front of an approval, an ask or a result
@@ -3382,9 +5046,16 @@ class Notch(QWidget):
             install = u.get("action") == "install"
             note = next((x.strip() for x in str(u["latest"].get("notes") or "").split("\n") if x.strip()), "")
             return {"kind": "update", "id": ("update", v), "who": "Monday", "verb": f"{v} is ready" if install else f"{v} is on this PC",
-                    "dot": self.p["body"], "badge": None, "action": u.get("action"),
+                    "dot": self.p["body"], "badge": None, "tint": CARD_TINTS["done"], "action": u.get("action"),
                     "line": self._update_words or note or ("Update opens Windows' installer; Monday starts again when it finishes." if install
                                                            else "Restart Monday to load it. It's back in about a minute.")}
+        if self.news:  # (the two that only tell, last of all; neither opens the notch or makes a sound)
+            first, _, rest = re.sub(r"(?<=[.!?]) ", "\n", self.news["notes"], count=1).partition("\n")
+            return {"kind": "new", "id": ("new", self.news["version"]), "who": "Monday", "verb": f"updated to {self.news['version']}", "dot": self.p["body"],
+                    "badge": None, "result": _head(first, 140), "line": rest, "go": "Read all"}
+        if self.recap:
+            return {"kind": "recap", "id": ("recap", self.recap["week"]), "who": "Monday", "verb": "your last 7 days", "dot": self.p["body"], "badge": None,
+                    "result": self.recap["words"][0], "line": self.recap["words"][1], "go": "Statistics"}
         return None
 
     def _show_home_state(self):
@@ -3393,14 +5064,23 @@ class Notch(QWidget):
         qs = (a or {}).get("questions") if card and card["kind"] == "question" else None
         if qs and self._q_for != a["id"]:
             self._q_for, self._q_at, self._q_picks, self._q_typing = a["id"], 0, {}, False
+        self.card_guard.show((card["kind"], str(card["id"]), self._q_at) if card and card["kind"] in ("perm", "ask", "question", "update") else None)
         keyed = {d: not (self.win.hotkeys is not None and self.win.hotkeys.status(d)[0] != "on") for d in ("allow", "deny")}
         from . import hotkeys as hk_mod
         km = self.win.hotkeys.km if self.win.hotkeys is not None else hk_mod.defaults()  # the keys as they are on this keyboard (2026-10-20 night)
         key_of = {d: (km.get(d, {}).get("keys") or "") if keyed[d] else "" for d in ("allow", "deny")}  # (a key Windows didn't give Monday isn't shown)
+        flip, was = bool(card) == self.home_card.isHidden() and self.body.isVisible() and self._moves() and not (self.stage_b.on or self.stage_v.on), None
+        if flip:  # (the card comes over Home, or Home is back, as another view does: the old one goes as one picture)
+            was = self._pet_at()
+            self._let_go(self.views, VIEW_OUT_MS, EASE_IN, self.foot(), self._pet_view())
         sig = (card["kind"], str(card["id"]), bool(card.get("always")), key_of["allow"], key_of["deny"], self._q_at,
-               tuple(self._q_picks.get(self._q_at) or ()), self._q_typing) if card else None
+               tuple(self._q_picks.get(self._q_at) or ()), self._q_typing, self._card_w() if qs and not self._q_typing else 0) if card else None
         if sig != self._asks_drawn:  # (rebuilt only when the card changes: a Core event mid-click mustn't swap Allow under the pointer)
-            self._asks_drawn, self.q_field = sig, None  # ("Other…"'s line goes with the card it was on)
+            at = self._card_keys()  # (the keyboard on the old card: on its next question it stays, anywhere else the owner's app has it back)
+            if at is not None and not qs:
+                self.give_keys()
+            same = bool(sig and self._asks_drawn and (sig[1], sig[5]) == (self._asks_drawn[1], self._asks_drawn[5]))
+            self._asks_drawn, self.q_field, self.q_opts = sig, None, []  # ("Other…"'s line goes with the card it was on)
             for lay in (self.ask_buttons, self.ask_grid):
                 while lay.count():
                     w = lay.takeAt(0).widget()
@@ -3409,11 +5089,15 @@ class Notch(QWidget):
                         w.deleteLater()
             if card:
                 self._card_buttons(card, a, key_of)
+            if at is not None and self.q_opts:
+                self.q_opts[at if same and at < len(self.q_opts) else 0].setFocus(Qt.FocusReason.OtherFocusReason)
             if card and card.get("until"):  # a finished card goes once its time is up, without an event to say so
                 QTimer.singleShot(int(max(0.0, card["until"] - time.monotonic()) * 1000) + 60, self.refresh)
         self.home_card.setVisible(bool(card))  # it takes Home's whole width (its answers and their keys fit); else the grid, or in the
         self.grid.setVisible(not card and self.mode != "limits")  # limits look every AI's limits (docs/adr/0011)
         self.limits_view.setVisible(not card and self.mode == "limits")
+        if flip:
+            self._come_in(was, self.stage_v, 0 if card else VIEW_OUT_MS, CARD_IN_MS if card else VIEW_IN_MS, VIEW_SMALL)
         self._card_who = card and card["who"]  # (whose card: Monday's own shows Monday's pet, not the watched session's mascot: mascot)
         self.card_pet.set_badge(card and card["badge"])
         self.home_card.set_tint(None if not card else card.get("tint") or CARD_TINTS.get(card.get("badge")))
@@ -3429,19 +5113,83 @@ class Notch(QWidget):
         if qs:  # Claude Code's question on show: its words, then its options (built above) as the answers
             q = qs[self._q_at]
             verb += f" ({self._q_at + 1} of {len(qs)})" if len(qs) > 1 else ""
-            line = _head(q["question"], 300) + (" (pick any)" if q["multi"] else "")
-        self.agent_verb.setText(verb)
-        self.agent_cmd.set(card.get("cmd") or "")
+            line = self._question_words(q)
+        asks = card["kind"] in ("perm", "ask", "question")
+        waits = len(self.state.perms) + len(self.state.asks) - 1 if asks else 0
+        self.card_later.setVisible(asks)
+        self.agent_more.setText(f"+{waits} waiting")
+        self.agent_more.setVisible(waits > 0)
+        if self._line_look != (look := (card["kind"] if card["kind"] in CARD_LINES else "", self.mode)):  # (a question's words loud, an update's a little)
+            self._line_look = look
+            px, weight, ink = self._card_line(card["kind"])
+            self.agent_line.setFont(font(px, weight))
+            self.agent_line.setStyleSheet(f"color: {ink}; background: transparent;")
+            self.agent_verb.setFont(font(*(14, 600) if look[0] == "update" else (12, 400)))
+            self.agent_verb.setStyleSheet(f"color: {TEXT if look[0] == 'update' else TEXT_2}; background: transparent;")
+        room = self._card_w() - 20 - min(110, self.agent_title.sizeHint().width()) - (6 + self.agent_more.sizeHint().width() if waits > 0 else 0)
+        short = self.agent_verb.fontMetrics().elidedText(verb, Qt.TextElideMode.ElideRight, room)
+        self.agent_verb.setText(short)  # (a tool's long name: who asks keeps its room beside it; whole in the tip)
+        self.agent_verb.setToolTip(K.tip(verb) if short != verb else "")
+        full = self._full_shown(card)
+        self.agent_cmd.set(card.get("cmd") or "", card.get("full") or "", full)
         self.agent_cmd.setVisible(bool(card.get("cmd")))
+        if full and self.cmd_full.toPlainText() != card["full"]:
+            self.cmd_full.setPlainText(card["full"])
+        self.cmd_full.setVisible(full)
         self.card_result.set(card.get("result") or "")
-        self.card_result.setVisible(bool(card.get("result")))
+        self.card_result.setVisible(bool(card.get("result")) and not card.get("rows"))
+        ink = f"color: {FAILED_INK if card['badge'] == 'failed' else TEXT}; background: transparent;"
+        if self.card_result.styleSheet() != ink:
+            self.card_result.setStyleSheet(ink)
+        for i, gauge in enumerate(self.plan_gauges):
+            r = (card.get("rows") or [])[i:i + 1]
+            Q.fill_gauge(gauge, r[0] if r else None, use_colour(r[0][1]) if r else None)
         two = not qs  # an ask's words on two lines at most (what it means is safety text: whole, its tip has all); a question's wrap
         self.agent_line.setWordWrap(True)
-        room = max(120, self.home_card.width() - HOME_PET - 48)
-        self.agent_line.setText(Q.fit_lines(line, self.agent_line.font(), room, 2) if two else _head(line, 300))
-        self.agent_line.setToolTip(line if two and len(line) > 60 else "")
+        self.agent_line.setText(Q.fit_lines(line, self.agent_line.font(), self._card_w() - 20, 2) if two else line)  # (as _card_h measures them)
+        self.agent_line.setToolTip(K.tip(line) if two and len(line) > 60 else "")
         self.agent_line.setVisible(bool(line))
         self.home_card.setAccessibleName(f"{card['who']} {verb}. {card.get('cmd') or card.get('result') or ''}. {line}".strip())
+
+    def _full_shown(self, c):
+        """Whether this card's whole command is open on it: the owner's own click, for that request only."""
+        return bool(c.get("full")) and self._full_for == c["id"]
+
+    def _show_full(self):
+        card = self.home_card_now()
+        if card and card.get("full"):
+            self._full_for = None if self._full_shown(card) else card["id"]
+            self.refresh()
+
+    def later(self):
+        """The card's fold: what asks goes on waiting, unanswered, its keys live; the closed notch says so, the owner's line too, until it is over."""
+        self.close_notch()
+        if self.lined:
+            self.line(False)
+            self._reline = True
+
+    def _back_to_line(self):
+        if self._reline and not self.opened and not self.state.needs_owner():
+            self.line(True)
+
+    def _card_keys(self):
+        """The keyboard is on Home's card: which of a question's options has it (0 for anything else there), or None."""
+        f = QApplication.focusWidget()
+        if f is None or not self.home_card.isAncestorOf(f):
+            return None
+        return self.q_opts.index(f) if f in self.q_opts else 0
+
+    def keyPressEvent(self, e):
+        """A question's options by their number, 1 to 9, while the notch has the keyboard and no text box does (Coucou 0.9.1's, MIT). Options only, never
+        Allow, Always or Deny; a key held down isn't a second answer; a question just come up is guarded as its buttons are."""
+        i = e.key() - Qt.Key.Key_1
+        if 0 <= i < min(9, len(self.q_opts)) and self.opened and self.view == "home" and not (self._q_typing or e.isAutoRepeat()) \
+                and not (e.modifiers() & ~Qt.KeyboardModifier.KeypadModifier) and self.q_opts[i].isVisible() \
+                and not isinstance(QApplication.focusWidget(), (K.QLineEdit, QPlainTextEdit)):
+            return self.q_opts[i].click()
+        if e.matches(QKeySequence.StandardKey.Open) and self.opened and self.view == "agent" and self.code.open_btn.isVisible():
+            return self.code.open_btn.click()
+        super().keyPressEvent(e)
 
     def _card_buttons(self, card, a, key_of):
         """The card's answers: Deny / Always (when the owner's mode offers it) / Allow, each with its key as this PC holds it; a question's
@@ -3449,39 +5197,41 @@ class Notch(QWidget):
         if card["kind"] == "question":
             self._question_buttons(a)
         elif card["kind"] == "update":  # (Deny / Allow's places: Later the quiet one, the act the light one)
-            later = Button("Later", "secondary", height=26, size=12, name="Later: put the update away")
+            later = Button("Later", "glass", **CARD_PILL, name="Later: put the update away")
             later.clicked.connect(lambda _=False, c=card: self._card_ok(c))
             install = card.get("action") == "install"
-            go = Button("Update" if install else "Restart", "light", height=26, size=12,
+            go = Button("Update" if install else "Restart", "light", **CARD_PILL,
                         name="Update: Windows' installer opens and Monday closes" if install else "Restart: Monday starts again on the new code")
-            go.clicked.connect(lambda _=False, c=card: self._update_go(c))
+            self.card_guard.wire(go, lambda c=card: self._update_go(c))
             self.ask_buttons.addWidget(later)
             self.ask_buttons.addWidget(go)
         elif card["kind"] == "share":  # (Hide: the card goes until the next session; the red dot stays while it lasts)
-            hide = Button("Hide", "secondary", height=26, size=12, name="Hide: put this card away while I keep watching")
+            hide = Button("Hide", "glass", **CARD_PILL, name="Hide: put this card away while I keep watching")
             hide.clicked.connect(lambda _=False, c=card: self._card_ok(c))
-            stop = Button("Stop sharing", "light", height=26, size=12, name="Stop sharing: Monday stops watching your screen")
+            stop = Button("Stop sharing", "light", **CARD_PILL, name="Stop sharing: Monday stops watching your screen")
             stop.clicked.connect(lambda _=False: self.bridge.post("/api/screen/share", {"on": False}, lambda _d, err: (
                 self._said(f"It didn't stop: {err}") if err else None)))
             self.ask_buttons.addWidget(hide)
             self.ask_buttons.addWidget(stop)
         elif card["kind"] in ("perm", "ask"):
-            for words, decision, kind in (("Deny", "deny", "secondary"), ("Always", "always", "secondary"), ("Allow", "allow", "light")):
-                if decision == "always" and not card.get("always"):
+            for words, decision, kind in (("Deny", "deny", "glass"), ("Always", "always", "glass"), ("Allow", "allow", "light")):
+                if decision == "always" and (not card.get("always") or card.get("plan")):
                     continue
-                key = key_of.get(decision, "")
-                b = Button(words, kind, height=26, size=12, key=key, name=f"{words}" + (f" ({key})" if key else ""))
+                key, name = key_of.get(decision, ""), words
+                if card.get("plan") and decision == "deny":  # (a plan's no: Claude Code stays in plan mode and asks what to change, approve_hook.py)
+                    words, name = "Change plan", "Change plan: Claude stays in plan mode"
+                b = Button(words, kind, **CARD_PILL, key=key, name=name + (f" ({key})" if key else ""))
                 if card["kind"] == "perm":  # Monday's own: Core's permission (approve / deny / always)
-                    b.clicked.connect(lambda _=False, pid=card["id"], d={"allow": "approve"}.get(decision, decision): self.decide(pid, d))
+                    self.card_guard.wire(b, lambda pid=card["id"], d={"allow": "approve"}.get(decision, decision): self.decide(pid, d))
                 else:
-                    b.clicked.connect(lambda _=False, a=a, d=decision: self.answer_ask(a, d))
+                    self.card_guard.wire(b, lambda a=a, d=decision: self.answer_ask(a, d))
                 self.ask_buttons.addWidget(b)
         else:
             if card.get("go"):  # (the plan card has nowhere to go: its OK only)
-                go = Button(card["go"], "light", height=26, size=12)
+                go = Button(card["go"], "light", **CARD_PILL)
                 go.clicked.connect(lambda _=False, c=card: self._card_go(c))
                 self.ask_buttons.addWidget(go)
-            ok = Button("OK", "secondary", height=26, size=12, name="OK: put this away")
+            ok = Button("OK", "glass", **CARD_PILL, name="OK: put this away")
             ok.clicked.connect(lambda _=False, c=card: self._card_ok(c))
             self.ask_buttons.addWidget(ok)
         self.ask_buttons.addStretch(1)
@@ -3491,11 +5241,21 @@ class Notch(QWidget):
         self._card_ok(card)
         if card.get("session"):
             return self._to_chat(card["session"])
-        self.open_window("tasks")
+        self.open_window({"new": "general", "recap": "stats"}.get(card["kind"], "tasks"))
 
     def _card_ok(self, card):
         self._card_seen = card["id"]
+        self._told(card)
         self.refresh()
+
+    def _told(self, card):
+        """What's new and the weekly recap come once: their OK, their way on, or the notch closed after showing one."""
+        if card["kind"] == "new":
+            self.news = None
+            self.win.keep("version_seen", card["id"][1])
+        elif card["kind"] == "recap":
+            self.recap = None
+            self.win.keep("recap_week", card["id"][1])
 
     def _finish_card(self, k, d):
         """The end of what the owner allowed from Home's card, as Core reports it (TASK_COMPLETED / FAILED for Monday's task; a session of
@@ -3522,6 +5282,7 @@ class Notch(QWidget):
                     break
 
     def answer_ask(self, a, decision, answers=None):
+        self._tap("blip" if decision == "deny" else "approve")
         if decision in ("allow", "always") and not a.get("questions"):  # its end, once Core sees the session done, is Home's next card
             self._flow_agents = [*self._flow_agents[-3:], (a.get("agent"), a.get("project"), time.time())]
         self.bridge.post(f"/api/agents/ask/{a['id']}", {"decision": decision, **({"answers": answers} if answers else {})},
@@ -3548,25 +5309,45 @@ class Notch(QWidget):
             QTimer.singleShot(0, lambda: self.q_field is f and self.take_keys(f))
             return
         lines = any(o["description"] for o in q["options"])
+        rows, pill = {}, ROW_PILL
+        if self.mode == "island" and not lines:
+            pill = CARD_PILL
+            for r, row in enumerate(self._option_rows(q)):
+                box = QWidget()
+                h = QHBoxLayout(box)
+                h.setContentsMargins(0, 0, 0, 0)
+                h.setSpacing(8)
+                h.addStretch(1)
+                self.ask_grid.addWidget(box, r, 0, 1, 2)
+                rows.update({i: (h, w) for i, w in row})
+
+        def put(b, i):
+            if i in rows:
+                b.setFixedWidth(rows[i][1])
+                return rows[i][0].insertWidget(rows[i][0].count() - 1, b)
+            return self.ask_grid.addWidget(b, i, 0, 1, 2) if lines else self.ask_grid.addWidget(b, i // 2, i % 2)
         for i, o in enumerate(q["options"]):
             on = o["label"] in picks
             name = o["label"] + (f": {o['description']}" if o["description"] else "")
-            b = K.OptionRow(o["label"], o["description"], on, name=name) if lines else \
-                Button(o["label"], "light" if on else "secondary", icon_name="check" if on else None, height=24, size=11.5, name=name)
-            b.clicked.connect(lambda _=False, lab=o["label"]: self._pick(a, lab))
-            self.ask_grid.addWidget(b, i, 0, 1, 2) if lines else self.ask_grid.addWidget(b, i // 2, i % 2)
+            b = K.OptionRow(o["label"], o["description"], on, name=name, size=12) if lines else \
+                Button(o["label"], "picked" if on else "glass", icon_name="check" if on else None, **pill, name=name)
+            b.setAccessibleDescription(f"press {i + 1}" if i < 9 else "")
+            b.setToolTip(K.tip(name + (f" (press {i + 1})" if i < 9 else "")))
+            self.card_guard.wire(b, lambda lab=o["label"]: self._pick(a, lab))
+            self.q_opts.append(b)
+            put(b, i)
         n = len(q["options"])
-        other = Button("Other…", "secondary", height=24, size=11.5, name="Other: type your own answer")
+        other = Button("Other…", "glass", **pill, name="Other: type your own answer")
         other.setToolTip("Type your own answer")
         other.clicked.connect(lambda: self._typing(True))
-        self.ask_grid.addWidget(other, n, 0, 1, 2) if lines else self.ask_grid.addWidget(other, n // 2, n % 2)
+        put(other, n)
         if q["multi"]:
-            done = Button("Done", "light", height=24, size=11.5, name="Done: send these picks")
+            done = Button("Done", "light", **ROW_PILL, name="Done: send these picks")
             done.setEnabled(bool(picks))
-            done.clicked.connect(lambda: self._next_question(a))
+            self.card_guard.wire(done, lambda: self._next_question(a))
             self.ask_buttons.addWidget(done)
         later = Button("Answer in Claude Code", "quiet", height=24, size=11.5, name="Answer this in Claude Code instead")
-        later.clicked.connect(lambda: self.answer_ask(a, "gone"))
+        self.card_guard.wire(later, lambda: self.answer_ask(a, "gone"))
         self.ask_buttons.addWidget(later)
 
     def _pick(self, a, label_):
@@ -3614,6 +5395,7 @@ class Notch(QWidget):
         """Home's agent view on one of the owner's sessions (a pal in the dock, Home's Details): that one, else the one Home shows."""
         if key:
             self.state.pick = key
+        self._saw_end(key or (self.state.agent or {}).get("key"))
         self.story, self.ag_task = None, None
         self.show_view("agent")
 
@@ -3688,6 +5470,7 @@ class Notch(QWidget):
             return True
         self._agent_drawn = sig
         self.ag_dot.set("bad" if w.get("failed") else "wait" if st == "working" else "ok")
+        self._show_side(w, st, title)
         self.ag_plan.set_plan(*todo, no_think)
         self.ag_plan.setVisible(not mode)
         self.say_box.setVisible(not mine)
@@ -3726,12 +5509,27 @@ class Notch(QWidget):
         elif mode == "story" and self.story.get("text"):
             add(Button("Copy today", "light", height=24, name="Copy today's story"), self.story_copy)
         for act, words_, name in acts:
-            add(Button(words_, "secondary", height=24, name=name), lambda _=False, a=act: self._agent_act(a))
+            add(Button(words_, "glass", **ROW_PILL, name=name), lambda _=False, a=act: self._agent_act(a))
         self.ag_buttons.addStretch(1)
         self._fill_agent_thread([] if mode else turns, w.get("key"))
+        for lb in self._ag_labels:
+            if isinstance(lb, Fold) and lb.head.live != (on := st == "working" and lb is self._ag_labels[-1]):  # (its newest steps, while it works)
+                lb.head.live = on
+                lb.head.update()
         if self.opened and self.view == "agent":
             self._go()
         return True
+
+    def _show_side(self, w, st, title):
+        """The island's column beside the agent view: the pet in its state, the session's name (its folder), its agent, its steps."""
+        c = self.ag_card
+        self.code.live = st == "working"
+        who = w.get("agent") or "Agent"
+        name = os.path.basename(str((w.get("where") or {}).get("cwd") or "").rstrip("\\/")) or title.partition(" · ")[2] or who
+        c.name.set(name)
+        c.agent.set(who if name != who else "")
+        c.who.set_badge("failed" if w.get("failed") else "working" if st == "working" else "done" if st == "done" else None)
+        c.steps.set_steps(I.session_steps({**w, "state": st}))
 
     def _fill_agent_thread(self, turns, key=None):
         """The agent's chat, its last turns (Core's, from its log; a task of Monday's as they come): the owner's words on the right in a
@@ -3757,6 +5555,8 @@ class Notch(QWidget):
             for lb, r in zip(self._ag_labels, rows):
                 if lb.text() != r[2]:
                     lb.setText(r[2])
+                    if r[0] == "you":
+                        hug(lb)
         else:
             self._ag_rows, self._ag_labels = [r[:2] for r in rows], []
             while self.ag_thread.count():
@@ -3782,7 +5582,8 @@ class Notch(QWidget):
         row = (QHBoxLayout if who == "you" else QVBoxLayout)(holder)
         row.setContentsMargins(0, 0, 0, 0)
         if who == "you":
-            lb.setStyleSheet(f"color: {TEXT_3 if faint else TEXT}; background: #1D1E23; border-radius: 10px; padding: 5px 9px;")
+            lb.setStyleSheet(f"color: {'#8E939C' if faint else '#F1F2F4'}; {BUBBLE_QSS % (15 if faint else 33)}")
+            hug(lb)
             row.addStretch(1)
             row.addWidget(lb, 4)
         elif who == "thinking":  # (dim, under its small heading, a thin rule at its side)
@@ -3871,6 +5672,37 @@ class Notch(QWidget):
         self.state.agent_result = ("done", "Copied", f"{path} is on the clipboard.", time.monotonic(), RESULT_S)
         self.refresh()
 
+    def _open_in_code(self, path, line):
+        """The code card's "Open in VS Code" (Coucou 0.9.1's, MIT): the edited file at its first change. The path is an agent's word: a file on this
+        PC's own drives only, handed to Code.exe itself as one argument (no shell, nothing run)."""
+        exe, why = K.app_program("vscode"), None
+        if not (exe and DRIVE_PATH.match(path)):
+            return
+        if not os.path.isfile(path):
+            why = f"{path} is not there any more."
+        else:
+            import subprocess
+            try:
+                subprocess.Popen([exe, "--goto", f"{path}:{line}"], close_fds=True)
+            except OSError as e:
+                why = f"VS Code didn't start ({e.strerror or e})."
+        if why:
+            self.state.agent_result = ("failed", "Not opened", why, time.monotonic(), RESULT_S)
+            self.refresh()
+
+    def _to_agent(self, path):
+        """A file for the agent shown (Coucou 0.9.1's, MIT): its path, quoted, at the caret of Write to, the words there kept. Nothing is sent, copied or
+        read: the owner's Enter sends it."""
+        box = self.say_box
+        c = box.textCursor()
+        c.clearSelection()
+        text, at = box.toPlainText(), c.position()
+        c.insertText((" " if text[:at] and not text[at - 1].isspace() else "") + f'"{os.path.normpath(path)}"' + ("" if text[at:at + 1].isspace() else " "))
+        box.setTextCursor(c)
+        self.state.agent_result = ("done", "Added to your message", "Press Enter to send it.", time.monotonic(), RESULT_S)
+        self.refresh()
+        self.take_keys(box)
+
     def story_close(self):
         self.story = None
         self.refresh()
@@ -3935,6 +5767,7 @@ class Notch(QWidget):
         self.voice_state = d or {}
         cur = next(((short, st) for _pid, short, st, chosen in voice_choices(d) if chosen), None)
         self.voice_chip.setText("Voice: N/A  ▾" if err or not cur else f"{cur[0]}  ▾")
+        self._fit_chat_row()
         self.voice_chip.dot_color = K.GREEN_TEXT if cur and cur[1] in ("available", "ready") else RED
         self.voice_chip.updateGeometry()
         self.voice_chip.update()
@@ -3956,6 +5789,27 @@ class Notch(QWidget):
         self.menu_open = True
         m.exec(QCursor.pos())
         self.menu_open = False
+
+    def new_coding_task(self, project=None):
+        """Chat's "New coding task": a project picked from Core's own list starts the sentence the phone's does too, before the words already there.
+        Nothing is sent: the owner writes the task and sends it like any other."""
+        if project is None:
+            return self.bridge.get("/api/projects", self._projects_menu)
+        words = self.prompt.toPlainText()
+        self.prompt.setPlainText(f"Ask Claude Code to work on {project}: {words}")
+        self.prompt.moveCursor(QTextCursor.MoveOperation.End)
+        self.take_keys()
+
+    def _projects_menu(self, d, err):
+        m = QMenu(self)
+        for pr in ((d or {}).get("projects") or [])[:10]:
+            m.addAction(str(pr.get("name") or "").replace("&", "&&")).triggered.connect(lambda _=False, name=pr.get("name"): self.new_coding_task(name))
+        if m.isEmpty():
+            m.addAction(f"The projects couldn't be read: {err}" if err else "No projects yet").setEnabled(False)
+        if self.opened and self.view == "chat":
+            self.menu_open = True
+            m.exec(self.task_btn.mapToGlobal(QPoint(0, self.task_btn.height())))
+            self.menu_open = False
 
     def _got_messages(self, d, err):
         """The newest page, each time Chat opens: what isn't here yet joins the thread (the older pages the owner scrolled back to stay);
@@ -3998,12 +5852,30 @@ class Notch(QWidget):
         self._messages = sorted(mine.values(), key=lambda m: m["id"])
         self.talk = chat_turns(self._messages, len(self._messages))
 
+    def _fit_chat_row(self):
+        """The row under the thread on one line: a long model or voice name takes the room of New coding task's words (its icon and its name stay), and the
+        model's own is shortened only when that isn't enough (its whole name is in its tip)."""
+        name, fm = self._model_name, self.model_chip.fontMetrics()
+        room = (self.thread_scroll.width() if self.thread_scroll.width() > 100 else CHAT_W) - 8
+        self.model_chip.setText(f"{name}  ▾" if name else "…")
+        for words in ("New coding task", ""):
+            self.task_btn.setText(words)
+            self.task_btn.setMinimumWidth(0 if words else 24)
+            over = sum(max(w.sizeHint().width(), w.minimumWidth()) + 6 for w in (self.task_btn, self.mic_btn, self.voice_chip, self.model_chip) if not w.isHidden()) - room
+            if over <= 0:
+                break
+        if over > 0 and name:
+            self.model_chip.setText(f"{fm.elidedText(name, Qt.TextElideMode.ElideMiddle, max(60, int(fm.horizontalAdvance(name) - over)))}  ▾")
+        self.task_btn.setToolTip("" if self.task_btn.text() else K.tip("New coding task: pick a project"))
+        self.model_chip.setToolTip(K.tip(name) if name and over > 0 else "")
+
     def _got_models(self, d, err):
         self.models = d or {}
         sel = next((m for m in (d or {}).get("models") or [] if m.get("selected")), None)
         eff = (d or {}).get("effective")
         name = "N/A" if err or not sel else (f"auto · {eff}" if sel.get("id") == "auto" and eff else sel.get("name") or sel.get("id"))
-        self.model_chip.setText(f"{name}  ▾")
+        self._model_name = name
+        self._fit_chat_row()
         # its provider's own dot (the recording's "● claude-opus-5" in Anthropic's orange); red when Core says it can't answer
         self.model_chip.dot_color = provider_of(sel)[1] if sel and sel.get("available") else RED
         self.model_chip.updateGeometry()
@@ -4028,7 +5900,7 @@ class Notch(QWidget):
         self._show_chat_state()
         if self.opened and self.view == "chat":
             QTimer.singleShot(0, self._go)  # (the card to the menu's height, and back to the thread's, once laid out)
-        self.model_chip.tone = "lit" if on else "dark"
+        self.model_chip.tone = "lit" if on else "glass"
         self.model_chip.update()
 
     def pick_model(self, model_id):
@@ -4056,7 +5928,7 @@ class Notch(QWidget):
         return turns, tail
 
     def _bubble(self, t, fold=False):
-        """One turn's words: the owner's in a bubble at the right, Monday's as plain words. fold (a stored turn): one longer than LONG_TURN
+        """One turn's words: the owner's in a bubble at the right, Monday's straight on the card (finished: its markdown drawn). fold (a stored turn): one longer than LONG_TURN
         shows its first LONG_SHOWN characters and "Show all", the rest in place when clicked (laid out whole, the five 16,000-character
         pastes in the owner's last page held the notch's first opening ~0.75 s, 2026-10-23). -> (its widget, its label)."""
         if t["who"] == "hint":
@@ -4065,11 +5937,23 @@ class Notch(QWidget):
         if t["who"] == "thinking":
             return self._agent_turn("thinking", False, breakable(t["text"]))
         mine = t["who"] == "you"
-        words = t["text"][:TURN_CHARS] if mine else _head(_plain(t["text"]), TURN_CHARS)
-        shown = _head(words, LONG_SHOWN) if fold and len(words) > LONG_TURN else words
-        lb = label(breakable(shown), 12.5, 400, TEXT if mine else TEXT_2, wrap=True, select=True)  # (a long path wraps too)
+        if not mine and not fold and (t["key"] == "waiting" or t["key"][0] == "live"):
+            lb = Live(breakable(_head(_plain(t["text"]), TURN_CHARS)), t["key"] != "waiting")
+            return lb, lb
+        rich = not mine and marked(t["text"])  # (a finished reply with markdown in it: the notch's own rich text, 2026-12-02)
+        words = t["text"][:TURN_CHARS] if mine else md_start(t["text"], TURN_CHARS) if rich else _head(_plain(t["text"]), TURN_CHARS)
+        shown = (md_start if rich else _head)(words, LONG_SHOWN) if fold and len(words) > LONG_TURN else words
+        draw = md_html if rich else breakable  # (a long path wraps too)
+        lb = label("", 12.5, 400, TEXT if mine else SAID, wrap=True, select=True)
+        lb.setTextFormat(Qt.TextFormat.RichText if rich else Qt.TextFormat.PlainText)
+        if rich and "](http" in t["text"]:  # (a link: by the mouse, and by Tab and Enter)
+            lb.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse | Qt.TextInteractionFlag.LinksAccessibleByMouse
+                                       | Qt.TextInteractionFlag.LinksAccessibleByKeyboard)
+            lb.linkActivated.connect(lambda u: web_link(u) and self._open_url(web_link(u)))  # (as the window's chat: web addresses only)
+        lb.setText(draw(shown))
         if mine:
-            lb.setStyleSheet(f"color: {TEXT}; background: #1D1E23; border-radius: 10px; padding: 5px 9px;")
+            lb.setStyleSheet(f"color: #F1F2F4; {BUBBLE_QSS % 33}")
+            hug(lb)
         if not mine and shown is words:
             return lb, lb
         box = QWidget()
@@ -4088,7 +5972,7 @@ class Notch(QWidget):
         if shown is not words:
             more = Button(f"Show all · {len(words) - len(shown):,} more characters", "ghost", height=22, name="Show the whole of this turn")
             more.kind = "link"
-            more.clicked.connect(lambda: (lb.setText(breakable(words)), more.hide()))
+            more.clicked.connect(lambda: (lb.setText(draw(words)), hug(lb) if mine else None, more.hide()))
             col.addWidget(more, 0, side)
         return box, lb
 
@@ -4100,7 +5984,7 @@ class Notch(QWidget):
         kept = {}
         for b in have:
             t = keys.get(b[0])
-            if t is not None and (t["text"] == b[1] or t["who"] in ("Monday", "thinking")):
+            if t is not None and (t["text"] == b[1] or (not fold and t["who"] in ("Monday", "thinking"))):  # (a stored one is drawn afresh)
                 kept[b[0]] = b
             else:
                 lay.removeWidget(b[2])
@@ -4128,6 +6012,9 @@ class Notch(QWidget):
         place), a reply's words so far, nothing for an event that changed nothing in it (2026-10-23: every Core event rebuilt the whole
         thread, 12 times a second while a reply streamed, and the notch lagged ~220 ms behind the owner and jumped to the newest words
         while they read older ones). ponytail: every loaded turn is a label; a virtual list if the owner scrolls back thousands."""
+        hint = "Continue…" if self.talk else "Ask me anything…"
+        if not self.attach and self.prompt.placeholderText() != hint:  # (with a file going: its own words, file_action)
+            self.prompt.setPlaceholderText(hint)
         hist, tail = self._thread_turns()
         if [(t["key"], t["text"]) for t in hist] == [b[:2] for b in self._bubbles] and \
                 [(t["key"], t["text"]) for t in tail] == [b[:2] for b in self._tail]:
@@ -4148,7 +6035,7 @@ class Notch(QWidget):
             QTimer.singleShot(0, lambda: bar.setValue(bar.maximum()))
         # (sized on the loop's next turn, once Qt has laid the new words out: measured now, the notch kept its old height). At its tallest
         # with the thread overflowing, more words can't make it taller: no measuring the whole thread again for them
-        full = self.height() >= TOP_IN + 28 + TAB_GAP + CHAT_MAX + PAD - 1 and bar.maximum() > 0
+        full = self.height() >= self._chrome_h() + CHAT_MAX - 1 and bar.maximum() > 0
         if not (full and len(drawn) >= before):
             self._chat_settles = CHAT_SETTLES
             QTimer.singleShot(0, lambda: self._go() if self.opened and self.view == "chat" else None)
@@ -4164,10 +6051,11 @@ class Notch(QWidget):
             line = (f"{(p.get('risk') or 'N/A').capitalize()} risk. Nothing runs until you answer." +
                     (f"\n{_head(p.get('detail') or '', 300)}" if p.get("detail") else ""))
         else:
-            title_ = title if st in card_states or st in THREAD_STATES else ""
+            title_ = title if (st in card_states or st in THREAD_STATES) and st != "idle" else ""  # (at rest there is nothing to say)
             line = _head(_plain(detail), ANSWER_MAX) if st in card_states and st != "answer" else ""
         if self.model_panel.isVisible():  # the model menu has the card: no status over it (the review)
             title_, line, p = "", "", None
+        self.chat_guard.show(("perm", str(p["id"])) if p else None)
         drawn = (st, title_, line, p and (p["id"], bool(p.get("always"))), st == "working" and bool(self.state.tasks))
         if drawn != self._chat_drawn:
             self._chat_drawn = drawn
@@ -4182,17 +6070,18 @@ class Notch(QWidget):
             self.state_line.setText(line)
             self.state_line.setVisible(bool(line))
             if p:
-                for words_, decision, kind in (("Deny", "deny", "secondary"), ("Always allow", "always", "secondary"), ("Allow", "approve", "light")):
+                for words_, decision, kind in (("Deny", "deny", "glass"), ("Always allow", "always", "glass"), ("Allow", "approve", "light")):
                     if decision == "always" and not p.get("always"):
                         continue
-                    b = Button(words_, kind, height=26)
-                    b.clicked.connect(lambda _=False, pid=p["id"], dcs=decision: self.decide(pid, dcs))
+                    b = Button(words_, kind, **CARD_PILL)
+                    self.chat_guard.wire(b, lambda pid=p["id"], dcs=decision: self.decide(pid, dcs))
                     self.buttons.addWidget(b)
             elif st == "working" and self.state.tasks:
                 b = Button("Stop", "danger", icon_name="stop", height=26, name="Stop Monday's work")
                 b.clicked.connect(self.stop_all)
                 self.buttons.addWidget(b)
             self.buttons.addStretch(1)
+        self.attached.set(self._attached, len(self.attach))
         self._fill_thread()
 
     def chip_ask(self, key):
@@ -4224,11 +6113,13 @@ class Notch(QWidget):
                 if m.get("id") is not None:
                     self.state.asked.add(m["id"])
                 self.attach.clear()
+                self._tap("send")
             self.refresh()
         self.win.command(text, atts, done=done)  # the window's one pipeline: its answer may be said out loud
         self.refresh()
 
     def decide(self, pid, decision):
+        self._tap("blip" if decision == "deny" else "approve")
         tid = (self.state.perms.get(pid) or {}).get("task_id")
         if decision in ("approve", "always") and tid:  # its task's end is Home's next card ("finished", the 2026-10-26 recording)
             self._flow.add(tid)
@@ -4264,7 +6155,7 @@ class Notch(QWidget):
         ai = self.grid.tiles.get("ai")
         big = ai is not None and ai.size == "big"
         self.dock, self.dock_grid = (ai, ai.pills) if big else (self._no_dock, self._no_dock.layout())
-        self.to_window = ai.open_btn if big else None
+        self.to_window = ai.open_btn if ai is not None else None
         self._fill_dock()
         live = tuple(self.grid.tiles.values())  # (a replaced tile goes later, by deleteLater: its pet out of the frames' list now, or each
         self._pets = [pv for pv in self.findChildren(PetView)  # frame after it went raised "already deleted": desktop.log, 2026-10-26)
@@ -4277,6 +6168,7 @@ class Notch(QWidget):
         self.done_pill.setVisible(on)
         self.edit_hint.setVisible(on)
         self.island_tabs.done.setVisible(on and self.mode == "island")
+        self.island_tabs.fit()
         if on:
             self._close_t.stop()
         self.update()
@@ -4363,7 +6255,7 @@ class Notch(QWidget):
         elif self.view == "focus":
             self.focus_view.fill()
         if self.mode == "island":
-            self.head.update()  # (its clock)
+            self.island_tabs.update()  # (its clock)
 
     # the Pomodoro timer (island.focus_*): kept in data/desktop.json, rung at each end even with the notch closed
     def focus_tap(self):
@@ -4499,8 +6391,13 @@ class Notch(QWidget):
     # the music (Windows' media sessions, read and controlled here: the owner's own click, like a media key)
     def _watch_media(self):
         on = (self.opened and ((self.view == "home" and "music" in self.grid.tiles) or (self.view == "settings" and self.menu.pick == "music"))
-              or (self.mode == "island" and self.isVisible()))  # (the floating island's music bubble, closed too)
-        self.media.watch(on)
+              or ((self.mode == "island" or self.p["rest"] == "music") and self.isVisible() and (self.opened or not self.lined)))  # (the floating
+        #                                            island's music bubble, or the song at rest, closed too; its line shows neither)
+        page, was = self.opened and self.view == "music", self.media.vol_on
+        self.media.vol_on = page
+        self.media.watch(on or page)
+        if page and not was:
+            self.media.read()  # (its volume now, not at the next reading)
 
     def _media_changed(self):
         for t in (self.grid.tiles.get("music"), self.menu.preview if self.menu.preview is not None and self.menu.preview.key == "music" else None):
@@ -4508,9 +6405,9 @@ class Notch(QWidget):
                 t.fill()
         if self.view == "music":
             self.music_view.fill()
-        if self.mode == "island":
-            self.head.update()  # (its music bars)
-            self.update()       # (the closed island's music bubble)
+        if self.mode == "island" or self.p["rest"] == "music":
+            self._fit_closed()  # (the closed island's music bubble: it grows out of the pill, or closes into it)
+            self.update()
 
     def media_control(self, op):
         self.media.control(op)
@@ -4575,6 +6472,8 @@ class Notch(QWidget):
         def done(d, err):
             self._minutes_busy = False
             self.minutes_view.err = str(err)[:200] if err else ""
+            if err and not (self.opened and self.view == "minutes"):  # (pressed on the closed notch, by the key…: its page isn't on show)
+                self._ctl_failed(f"MOM: {str(err)[:200]}")
             self.minutes_view.btn.setEnabled(True)
             self.minutes_view.fill()
             if self.opened and self.view == "minutes":
@@ -4855,13 +6754,66 @@ class Notch(QWidget):
     def dragEnterEvent(self, e):
         if any(u.isLocalFile() for u in e.mimeData().urls()):
             e.acceptProposedAction()
+            if self._writing_to():  # (its path for the agent on show: the view stays)
+                return
+            self._fill_into()
+            self._zone_look(True)
             self.open("drop")
 
+    def dragMoveEvent(self, e):
+        e.acceptProposedAction()
+        if not self.into.isHidden():
+            row = self._into_at(e.position().toPoint())
+            for r in self.into.findChildren(IntoRow):
+                r.set_over(r is row)
+            if self.zone.over == bool(row):
+                self._zone_look(row is None)
+
+    def dragLeaveEvent(self, e):
+        self.into.hide()
+        self._zone_look(False)  # (taken away again: the frame goes back; the notch stays as it is)
+        super().dragLeaveEvent(e)
+
+    def _writing_to(self):
+        return self.opened and self.view == "agent" and self.say_box.isVisible()
+
+    def _fill_into(self):
+        """The drop zone's three newest sessions that can be written to; none while one of them asks (its card comes first)."""
+        for r in self.into.findChildren(IntoRow):
+            r.setParent(None)
+            r.deleteLater()
+        live = [] if self.state.asks else self.state.live()[:3]
+        for s in live:
+            self.into.layout().addWidget(IntoRow(self, s))
+        self.into.setVisible(bool(live))
+
+    def _into_at(self, pos):
+        return None if self.into.isHidden() else next((r for r in self.into.findChildren(IntoRow) if r.rect().contains(r.mapFrom(self, pos))), None)
+
+    def _zone_look(self, over=None):
+        """The drop zone's frame, light and title: green with a file held over it, as it is copied, and once it is there."""
+        if over is not None:
+            self.zone.over = over
+        at = "over" if self.zone.over else (self.state.file or {}).get("phase")
+        ink = f"color: {'#34D399' if at in ('over', 'ready') else '#D5D7DB'}; background: transparent;"
+        if self.drop_title.styleSheet() != ink:
+            self.drop_title.setStyleSheet(ink)
+        self.zone.set_tint(ZONE_TINTS.get(at))
+        self.zone.dashed = self.mode != "island" or self.zone.over or not self.state.file  # (a file taken: a card, as Coucou 0.9.1's, MIT)
+        self.zone.update()
+
     def dropEvent(self, e):
+        row = self._into_at(e.position().toPoint())
+        self.into.hide()
+        self._zone_look(False)
         files = [u.toLocalFile() for u in e.mimeData().urls() if u.isLocalFile()]
         if files:
             e.acceptProposedAction()
-            self.take_file(files[0])
+            if row and examine(files[0])["ok"]:  # (one Monday refuses: the zone's own words say why, below)
+                self.show_agent(row.key)
+                if not self._writing_to():  # (an approval came up, or the session went, meanwhile: nothing is copied anywhere)
+                    return
+            self._to_agent(files[0]) if self._writing_to() else self.take_file(files[0])
 
     def _choose_file(self):
         if self.uploading:
@@ -4940,6 +6892,18 @@ class Notch(QWidget):
                 if w:
                     w.deleteLater()
         f = self.state.file
+        self._zone_look()
+        copying = bool(f) and f["phase"] == "copying"
+        rides = copying and self.mode == "island"  # (the bar as wide as the card with the pet on it, Coucou 0.9.1's, MIT)
+        self.copy_bar.ride(self if rides else None)
+        self.drop_pet.setVisible(not rides)
+        self.zone.pet = None if rides else self.drop_pet
+        self.zone.lay.setContentsMargins(*(36, 10, 36, 10) if rides else (14, 10, 14, 10))
+        for i, k in enumerate((0, 0, 1, 0) if rides else (1, 0, 0, 2)):
+            self._zone_row.setStretch(i, k)
+        self.copy_bar.setVisible(copying)
+        self.copy_bar.set((f or {}).get("pct", 0) / 100)
+        self.drop_line.setVisible(bool(f) or self.mode != "island")  # (empty, it pushed the words 8 px over the island card's middle)
         for i in range(self.chips.count()):
             w = self.chips.itemAt(i).widget()
             if w:
@@ -4951,7 +6915,7 @@ class Notch(QWidget):
         if f["phase"] == "failed":
             self.drop_title.set(f"Couldn't take {f.get('name') or 'it'}")
             self.drop_line.setText(f.get("why") or "")
-            ok = Button("OK", "secondary", height=24, size=11.5)
+            ok = Button("OK", "glass", **ROW_PILL)
             ok.clicked.connect(self._file_done)
             self.file_btns.addWidget(ok)
         elif f["phase"] == "copying":
@@ -4963,7 +6927,7 @@ class Notch(QWidget):
                                    + (" · a program: only read, never run" if f.get("runs") else ""))
             acts = list(f.get("actions") or ())
             for i, a in enumerate(acts):  # (six actions don't fit one row of the open notch: the rest go on a second, 2026-10-20)
-                b = Button(ACTIONS[a][0], "light" if i == 0 else "secondary", height=24, size=11.5)
+                b = Button(ACTIONS[a][0], "light" if i == 0 else "glass", **ROW_PILL)
                 b.clicked.connect(lambda _=False, a=a: self.file_action(a))
                 (self.file_btns if i < FILE_ROW else self.file_btns2).addWidget(b)
             x = IconButton("x", "Put the file away", size=24)
@@ -4984,11 +6948,13 @@ class Notch(QWidget):
             QDesktopServices.openUrl(QUrl.fromLocalFile(f["path"]))
         elif a == "chat":
             self.attach.append(f["id"])
+            self._attached = f["name"]
             self.show_view("chat")
             self.take_keys()
             self.prompt.setPlaceholderText(f"Ask about {f['name']}...")
         elif a == "ask":
             self.attach.append(f["id"])
+            self._attached = f["name"]
             self.show_view("chat")
             self.take_keys()
             self.prompt.setPlaceholderText(f"Your question about {f['name']}...")
@@ -5038,6 +7004,8 @@ class Notch(QWidget):
     def set_prefs(self, p):
         self.p = prefs(p)
         self.art.set(self.p)
+        if not self.p["hover_open"]:
+            self._hover_t.stop()
         if not self.p["visible"]:
             self.hide()
         elif not self.isVisible():
@@ -5048,6 +7016,10 @@ class Notch(QWidget):
         self.vol.setValue(int(round(self.p["volume"] * 100)))
         self.vol.blockSignals(False)
         self._fill_dock()  # (Active pills chosen in the window show at once)
+        self._usage_arm()
+        if "usage" in self.p["rest"]:
+            self._load_sources(only="usage")
+        self._watch_media()
         self.refresh()
 
     def open_window(self, page):
@@ -5064,7 +7036,7 @@ class Notch(QWidget):
     def _keep_place(self, at):
         if self.mode == "classic":
             return self.win.keep(NOTCH_KEY, at)
-        self.ui[self.mode]["at"] = {"cx": at["cx"], "y": at["y"]} if at else None
+        self.ui[self.mode]["at"] = I._at(at)
         self.win.keep(I.UI_KEY, self.ui)
 
     def set_mode(self, mode):
@@ -5101,8 +7073,7 @@ class Notch(QWidget):
             self._apply_mode()
 
     def _apply_mode(self, first=False):
-        """The look in use, put in place: the grid at its size with its own layout, the tabs over (or, on the floating island, under)
-        the views and its header, the widget menu, the limits' reads while closed; then its size and place (not while being made)."""
+        """The look in use, put in place: the grid at its size with its own layout, its tabs over the views, the widget menu, the limits' reads while closed; then its size and place (not while being made)."""
         island, limits = self.mode == "island", self.mode == "limits"
         self.grid.set_dims(I.ISLAND_GRID if island else I.GRID, ISLAND_CELL_H if island else Q.CELL_H)
         if not first:
@@ -5113,22 +7084,26 @@ class Notch(QWidget):
         self.island_tabs.setVisible(island)
         self.limit_tabs.setVisible(limits)
         self.chat_chips.setVisible(island)
-        self.head.setVisible(island)
-        ear = L.EAR if island else 0  # (the island's cards sit between its flared corners)
-        v.setContentsMargins(PAD + ear, TOP_IN, PAD + ear, PAD)
+        self._lay_chat(island)
+        self.ag_card.set_side(island)
+        self.home_card.lay.setContentsMargins(14 if island else 8, 10, 12, 10)  # (Coucou 0.9.1's: the words 116 in, its sizes)
+        self._card_row.setSpacing(16 if island else 8)
+        self.agent_title.setFont(font(*(12, 600) if island else (12.5, 700)))
+        self.card_result.setFont(font(*(15, 600) if island else (14, 700)))
+        self.drop_title.setFont(font(*(15, 600) if island else (13, 500)))
+        self.code.tab = island
+        v.setContentsMargins(PAD, ISLAND_TOP if island else TOP_IN, PAD, PAD)
+        v.setSpacing(ISLAND_GAP if island else TAB_GAP)
         self.menu.setVisible(not limits)
         self.menu.set_look(island)
-        if limits:
-            self._usage_t.start()
-        else:
-            self._usage_t.stop()
+        self._usage_arm()
         if first:
             return
         if self.isVisible():
             self._fade_in(SWITCH_FADE_MS, 0.35)
         self._load_sources(only="usage")
         self._watch_media()
-        self._asks_drawn = None
+        self._asks_drawn = self._agent_drawn = None
         if self.opened:
             self._switch(self.view)
         self._go()
@@ -5136,9 +7111,9 @@ class Notch(QWidget):
         self.update()
 
     def _chrome_h(self):
-        """The open notch's height round its cards: its tabs over them (and its header too on the floating island, the tabs under)."""
-        if self.mode == "island":  # its header over the cards, its tabs under them
-            return TOP_IN + L.HEAD_H + TAB_GAP + TAB_GAP + L.TABS_H + PAD
+        """The open notch's height round its cards: its tabs over them."""
+        if self.mode == "island":
+            return ISLAND_TOP + L.TABS_H + ISLAND_GAP + PAD
         if self.mode == "limits":  # its row of icons over the cards
             return TOP_IN + L.TABS_H + TAB_GAP + PAD
         return TOP_IN + 28 + TAB_GAP + PAD
@@ -5151,6 +7126,14 @@ class Notch(QWidget):
         """The sources that may be asked now: each one's wait after its last read (longer after failures: usage.wait_for)."""
         now = time.time()
         return {k for k in U.ORDER if self._usage_next.get(k, 0.0) <= now}
+
+    def _usage_arm(self):
+        """Every AI's limits read while closed too: the limits look's bar, or the owner's resting choice, shows one."""
+        on = self.mode == "limits" or "usage" in self.p["rest"]
+        if on and not self._usage_t.isActive():
+            self._usage_t.start()
+        elif not on:
+            self._usage_t.stop()
 
     def _got_usage(self, cards):
         """A read of every AI's limits: kept as the one copy every look draws; each source asked again after its own wait; a window that
@@ -5198,48 +7181,120 @@ class Notch(QWidget):
             self._go()
 
     # -- drawing: the shell, and the closed bar's pet, line and pals ---------------------------------------------------------------------
+    def outline(self):
+        """The shell's outline at its size now, in the look in use."""
+        w, h = self.width(), self.height()
+        open_k = min(1.0, max(0.0, (h - CLOSED[1]) / 60))
+        if self.mode == "island":  # hanging: round below, its flared top corners going as it opens (round all round dragged off the edge)
+            radius = ISLAND_R * open_k + h * 0.55 * (1 - open_k)
+            return L.ears_path(w, h, radius, L.EAR * (1 - open_k)) if self.hanging() else shell_path(w, h, False, min(radius, h / 2))
+        return shell_path(w, h, self.hanging(), CORNER[0] + (CORNER[1] - CORNER[0]) * open_k)
+
     def paintEvent(self, _e):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         w, h = self.width(), self.height()
         closed = not self.opened and h <= CLOSED_LINE[1] + 8
         if self.mode == "island" and closed and not self.lined:  # the floating island's pill and its bubbles: their own outlines
-            L.paint_island(self, p, w, h)
-            self._paint_share_light(p, w, h)
-            return p.end()
-        open_k = min(1.0, max(0.0, (h - CLOSED[1]) / 60))
-        radius = CORNER[0] + (CORNER[1] - CORNER[0]) * open_k
-        if self.mode == "island":  # the recording's: hanging with its flared corners, round below (round all round dragged off the edge)
-            radius = ISLAND_R * open_k + h * 0.55 * (1 - open_k)
-            path = L.ears_path(w, h, radius) if self.hanging() else shell_path(w, h, False, min(radius, h / 2))
+            path = L.paint_island(self, p, w, h)
         else:
-            path = shell_path(w, h, self.hanging(), radius)
-        p.fillPath(path, QColor(SHELL))
-        if not self.hanging():
-            p.setPen(QPen(QColor("#2A2B30"), 1))
-            p.drawPath(path)
-        if closed and not (self.mode == "limits" and not self.lined and L.paint_limits(self, p, w, h)):
-            self._paint_closed(p, w, h)
-        if closed:
-            self._paint_share_light(p, w, h)
+            path = self.outline()
+            p.fillPath(path, QColor(SHELL))
+            if not self.hanging():
+                p.setPen(QPen(QColor("#2A2B30"), 1))
+                p.drawPath(path)
+        if not (closed or self.opened or self.lined) and time.monotonic() - self._fx_at < GREET_CARD_S + GREET_HOLD_S + 1 and self._card_said:
+            self._paint_greeting(p, w, h)
+        if closed and not self.lined and self.shown[0] == "hearing":
+            L.paint_ring(p, path, self.hanging(), self._face_k())
+        if self._last and self.opened:  # the last seconds before it folds, where the handle is (Coucou 0.9.1's, MIT)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(K.alpha("#FFFFFF", 0.35))
+            p.drawRoundedRect(QRectF((w - LAST_W * self._last) / 2, h - PAD / 2 - 1, LAST_W * self._last, 2), 1, 1)
+        if self._leave:  # what goes, inside the shell
+            pix, x, y, t0, ms, curve, foot, k0 = self._leave
+            p.save()
+            p.setClipPath(path)
+            if foot:
+                p.setClipRect(QRectF(0, 0, w, h - foot), Qt.ClipOperation.IntersectClip)
+            p.setOpacity(k0 * (1 - curve(min(1.0, (time.monotonic() - t0) * 1000 / ms))))
+            p.drawPixmap(QPointF(w / 2 + x, y), pix)
+            p.restore()
+        if closed or (self._was_open and not self.opened):
+            fw, fh = self._goal if self._was_open else (w, h)  # (closing: the bar's face at its own size, in the middle of the shell)
+            p.save()
+            if self._anim.isActive():
+                p.setClipPath(path)
+            p.translate((w - fw) / 2, 0)
+            p.setOpacity(self._face_k())
+            self._paint_face(p, fw, fh)
+            p.setOpacity(1.0)
+            self._paint_share_light(p, fw, fh)  # (a light that is on is simply there: it never fades with the words)
+            if self._flight is None:
+                t, pet = time.monotonic() - self._fx_at, self._closed_pet(fw, fh)
+                if t < GREET_FX_S and pet is not None and closed:
+                    p.save()
+                    p.setClipPath(path if fw == w else path.translated((fw - w) / 2, 0))
+                    c, k = pet.center(), fh / 104
+                    L.paint_greeting(p, c.x(), c.y(), pet.width() / 2, t, k, 24, 48, 0.8, GREET_FX_S)
+                    p.restore()
+                self._paint_closed_pet(p, fw, fh)
+            p.restore()
+            self.paint_flight(p)
         p.end()
+
+    def _paint_face(self, p, w, h):
+        """What the closed notch says at w x h, its outline and its pet aside."""
+        if self.mode == "island" and not self.lined:
+            rest = self.pill_rest()
+            p.save()
+            p.translate((L.bubbles_at(self, w, h)[1] - rest) / 2, 0)
+            L.island_face(self, p, rest, h)
+            p.restore()
+            L.island_rest(self, p, w, h)
+        elif not (self.mode == "limits" and not self.lined and L.paint_limits(self, p, w, h)):
+            self._paint_closed(p, w, h)
+
+    def pet_out(self):
+        """General's "One pet at a time": the owner's pet is on the desktop (not flown to the notch), so the closed notch shows its eyes alone. An app's
+        own mascot or logo is always drawn."""
+        d = self.desk
+        return bool(self.p["one_pet"] and d is not None and d.isVisible() and (not d.away or d.in_air()) and self.mascot() is self.art)
+
+    def _paint_closed_pet(self, p, w, h):
+        r = self._closed_pet(w, h)
+        if r is not None:
+            p.setOpacity(self.pet_k())
+            if self.pet_out():
+                L.paint_eyes(p, r.center().x(), r.center().y(), r.height() * 0.32, L.tint(self), L.mood_of(self), self.clock(), self.art.look,
+                             self.art._blinking(time.monotonic()))
+            else:
+                self.mascot().draw(p, r, self.clock(), self.mood)
+            p.setOpacity(1.0)
+
+    def watched_by(self):
+        """The owner's screen watched while they share it, or a meeting recorded: the closed notch's red light is on, and what they say is not written
+        on it (2026-12-03)."""
+        return bool(self.state.sharing or self.state.meeting)
+
+    def light_beside(self):
+        """The red light at the closed notch's right end, beside its buttons (the island's MOM has it at its left)."""
+        return self.watched_by() and not (self.mode == "island" and self.shown[0] == "meeting")
 
     def _paint_share_light(self, p, w, h):
         """The owner's screen is watched (core/screenshare.py): a red light at the closed notch's right end, in every look."""
-        if not (self.state.sharing or self.state.meeting):
+        if not self.light_beside():  # (the island's MOM: the pill's own dot is the red light, its clock at the right end)
             return
-        if self.mode == "island" and self.shown[0] == "meeting":  # (the pill's own dot is the red light, its clock at the right end)
-            return
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor(K.Dot.COLORS["bad"]))
-        k = 3 if h <= LINE[1] + 4 else 4
-        p.drawEllipse(QPointF(self.share_light_x(w), h / 2), k, k)
+        L.paint_red(self, p, QPointF(self.share_light_x(w, h), h / 2), 3 if h <= LINE[1] + 4 else 4)
 
-    def share_light_x(self, w):
+    def share_light_x(self, w, h=None):
         """Where the sharing light sits on the closed notch: its right end; the floating island's pill's own right end (its window is wider:
         the flared corners, the bubbles)."""
+        h = h or self.height()
+        if ctl := self.controls(w, h):  # (left of the buttons there)
+            return min(r.x() for r in ctl.values()) - 9
         if self.mode == "island" and not self.lined:  # (the pill's own width: on the wider one the light sat under the pet, 2026-11-05)
-            return L.EAR + (ISLAND_CLOSED if self.shown[0] in ("idle", "listening", "asleep") else ISLAND_LIVE)[0] - 8
+            return L.bubbles_at(self, w, h)[1] - L.EAR - 8
         return w - 9
 
     def bar_words(self):
@@ -5252,45 +7307,119 @@ class Notch(QWidget):
         return (w.get("name") or w.get("agent") or "A session") + (f" · {folder}" if folder else "")
 
     def _paint_closed(self, p, w, h):
-        if self.lined and h > LINE[1] + 4 and self._at_work():  # an app of the owner's at work: its mascot alone where the line was (2026-10-26)
-            k = h - 4
-            self.mascot().draw(p, QRectF(w / 2 - k / 2, 1, k, k), self.clock(), self.mood)
+        if self.lined and h > LINE[1] + 4 and self._at_work():  # an app of the owner's at work: its mascot alone (_closed_pet), 2026-10-26
             return
-        if self.lined and h <= LINE[1] + 4:  # the line: the shell alone, a faint lighter thread along it (the mouse on it brings the bar back)
+        if self.lined and (h <= LINE[1] + 4 or self._leave):  # the line: the shell alone, a faint lighter thread along it (the mouse on it brings the bar back)
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(K.alpha("#9AA0A6", 0.55 if self._over else 0.35))
             p.drawRoundedRect(QRectF(w * 0.3, h / 2 - 1, w * 0.4, 2), 1, 1)
             return
+        if self.small:
+            if self.closed_face() == "words":
+                L.paint_rest(p, QRectF(8, 0, w - 16, h), self.rest_words())
+            return
         p.setPen(Qt.PenStyle.NoPen)  # the bar's handle: the line's thread at its bottom (a swipe or a drag up folds it, down opens it)
         p.setBrush(K.alpha("#9AA0A6", 0.55 if self._over else 0.32))
         p.drawRoundedRect(QRectF(w / 2 - HANDLE_W / 2, h - 5, HANDLE_W, HANDLE_H), HANDLE_H / 2, HANDLE_H / 2)
-        pet = self._pet_rect()
-        self.mascot().draw(p, QRectF(pet.left(), pet.top() - 3, pet.width() + 4, pet.height() + 4), self.clock(), self.mood)
-        st, title, _detail = self.shown
-        words_ = self.bar_words() if self._over else None
+        pet = QRectF(CLOSED_PET_X, 2, h - 3, h - 3)
+        st = self.shown[0]
+        ctl = self.controls(w, h)
+        words_ = self.bar_words() if self._over and not ctl else None
         if words_:  # the mouse on the bar: which session, in which folder, in place of the dock's pills or the state's line
             p.setPen(QColor(TEXT_2))
             p.setFont(font(11.5, 500))
+            use = self._paint_use(p, w, h)
             p.drawText(QRectF(pet.right() + 10, 0, w - pet.right() - 22, h), Qt.AlignmentFlag.AlignVCenter,
-                       p.fontMetrics().elidedText(words_, Qt.TextElideMode.ElideMiddle, int(w - pet.right() - 24)))
+                       p.fontMetrics().elidedText(words_, Qt.TextElideMode.ElideMiddle, int((w if use is None else use.x()) - pet.right() - 24)))
             return
-        if st not in ("idle", "listening", "asleep"):
+        if st not in CALM and ctl:  # (its buttons at the right end, the bars or "Stop?" left of them, the words in what is left)
+            end = L.closed_right(self, w, h, 0)[1]
+            L.paint_controls(self, p, ctl)
+            if L.has_bars(self):
+                L.paint_bars(self, p, end, h / 2)
+                end -= L.BARS_W + 8
+            elif self.stop_armed():
+                p.setPen(QColor(TEXT))
+                p.setFont(font(12, 600))
+                p.drawText(QRectF(0, 0, end, h), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight, "Stop?")
+                end -= 46
+            return L.paint_words(self, p, QRectF(pet.right() + 10, 0, end - pet.right() - 14, h), 12.5)
+        if st not in CALM:
             dot = QColor(K.Dot.COLORS.get({"waiting": "wait", "working": "wait", "asked": "wait", "failed": "bad", "offline": "off",
                                            "alert": "wait", "sharing": "bad", "meeting": "bad"}.get(st, "ok"), GREEN))
-            p.setPen(QColor(TEXT))
-            p.setFont(font(12.5, 600))
-            text = p.fontMetrics().elidedText(title, Qt.TextElideMode.ElideRight, int(w - pet.right() - 70))
-            p.drawText(QRectF(pet.right() + 10, 0, w - pet.right() - 60, h), Qt.AlignmentFlag.AlignVCenter, text)
+            bars = L.has_bars(self)
+            L.paint_words(self, p, QRectF(pet.right() + 10, 0, w - pet.right() - (70 + bars * (L.BARS_W + 6)), h), 12.5)
+            if bars:
+                L.paint_bars(self, p, w - 36, h / 2)
             if st not in ("sharing", "meeting"):  # (these two have their own light at the right end)
                 p.setPen(Qt.PenStyle.NoPen)
                 p.setBrush(dot)
                 p.drawEllipse(QPointF(w - 22, h / 2), 4, 4)
             return
-        for i, pl in enumerate(self._dock_items()[:DOCK_SHOWN]):  # the dock's pills, two by two (the recording's frame 26, at 4x): real ones only
-            cx = w - CLUSTER_RIGHT - (1 - i % 2) * CLUSTER_STEP
+        face = self.closed_face()
+        if face == "empty":
+            return
+        left = self.paint_logos(p, w, h)
+        parts = self.rest_parts() if face in ("words", "hover") else None
+        if parts:  # the owner's resting choice between the pet and the logos: the time or what plays in the middle, an AI's use in its pill
+            clock, _use, plays = parts
+            use = self._paint_use(p, w, h)
+            if clock or plays:
+                L.paint_rest(p, QRectF(pet.right() + 8, 0, (left if use is None else use.x()) - pet.right() - 16, h), (clock or plays, None, bool(plays)))
+
+    def _use_pill(self, w, h):
+        """Where the classic bar draws an AI's use at rest, or None: not chosen, no real number, no room beside the session's words under the
+        pointer."""
+        parts = self.rest_parts() if self.mode == "classic" and not (self.opened or self.lined or self.small) and self.closed_face() in ("words", "hover") else None
+        if not parts or not parts[1]:
+            return None
+        f, pw = QFontMetricsF(font(10, 600)), self._use_w(parts[1][0])
+        r = QRectF(self._logos_x(w) - 8 - pw, (h - f.height() - 6) / 2, pw, f.height() + 6)
+        words = self.bar_words() if self._over else None
+        if words and CLOSED_PET_X + h + 7 + QFontMetricsF(font(11.5, 500)).horizontalAdvance(words) + 10 > r.x():
+            return None
+        return r
+
+    def _paint_use(self, p, w, h):
+        """...drawn (Coucou 0.9.1's plan pill, MIT): its dot, its words, brighter under the pointer -> where, or None."""
+        r = self._use_pill(w, h)
+        if r is None:
+            return None
+        words, colour = self.rest_parts()[1]
+        over = self._point is not None and r.contains(self._point)
+        p.save()
+        p.setPen(QPen(K.alpha(colour, 0.55 if over else 0.14), 1))
+        p.setBrush(QColor("#0E0F11"))
+        p.drawRoundedRect(r, r.height() / 2, r.height() / 2)
+        p.setPen(Qt.PenStyle.NoPen)
+        if over:
+            p.setBrush(K.alpha(colour, 0.18))
+            p.drawRoundedRect(r, r.height() / 2, r.height() / 2)
+        p.setBrush(QColor(colour))
+        p.drawEllipse(QPointF(r.x() + 10, r.center().y()), 3, 3)
+        p.setPen(QColor(TEXT))
+        p.setFont(font(10, 600))
+        p.drawText(r.adjusted(18, 0, 0, 0), Qt.AlignmentFlag.AlignVCenter, words)
+        p.restore()
+        return r
+
+    def _use_hit(self, pos):
+        """A click on that pill, when the plan card has that agent's plan to show (another source's: the click opens the notch, as anywhere)."""
+        r = self._use_pill(self.width(), self.height())
+        b = U.busiest(self.usage or []) if r is not None and r.contains(pos) else None
+        return bool(b) and any(x["agent"] == b[0]["name"] for x in I.plan_rows(self.plan))
+
+    def _logos_x(self, x1):
+        return x1 - CLUSTER_RIGHT - CLUSTER_STEP - 10.5 if self._dock_items() else x1 - 14
+
+    def paint_logos(self, p, x1, h):
+        """The dock's pills two by two at the closed notch's right end (the recording's frame 26, at 4x), real ones only -> where they begin."""
+        for i, pl in enumerate(self._dock_items()[:DOCK_SHOWN]):
+            cx = x1 - CLUSTER_RIGHT - (1 - i % 2) * CLUSTER_STEP
             cy = h / 2 + (-8 if i < 2 else 8)
             (self._logo(pl.get("exe")) or K.app_mark(pl.get("name") or pl.get("app"), color=self._colour(pl))).draw(  # its own logo first
                 p, QRectF(cx - 10.5, cy - 10.5, 21, 21), 1.0, "idle")
+        return self._logos_x(x1)
 
 
 # -- Rewind… (Dotpals'; the retired notch's RewindDialog, on Qt) -----------------------------------------------------------------------
@@ -5457,6 +7586,43 @@ def no_activate(w, on=True):
     put(hwnd, -20, (style | 0x08000000) if on else (style & ~0x08000000))
 
 
+class Ferry(QWidget):
+    """The desk pet alone in the air, between its place and the notch (DeskPet.away): see-through, every click goes through it, never the focus. The
+    bar and the card stay where they are."""
+
+    def __init__(self, desk):
+        super().__init__(None, Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.Tool
+                         | Qt.WindowType.NoDropShadowWindowHint | Qt.WindowType.WindowTransparentForInput)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+        self.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, desk.testAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen))
+        self.setAccessibleName("Your pet, flying")
+        self.desk, self.ks = desk, (1.0, 1.0)
+        self.fly = QPropertyAnimation(self, b"pos", self)
+        self.fly.setDuration(desk.FLY_MS)
+        self.fly.setEasingCurve(QEasingCurve.Type.InOutCubic)
+        self.fly.valueChanged.connect(lambda _p: self.update())
+
+    def go(self, a, b, ks):
+        """From the point a to the point b of the screen, its size from ks[0] to ks[1] of the desk pet's."""
+        half = QPoint(self.desk.P // 2, self.desk.P // 2)
+        self.setFixedSize(self.desk.P, self.desk.P)
+        self.ks = ks
+        self.fly.setStartValue(a - half)
+        self.fly.setEndValue(b - half)
+        self.move(a - half)
+        self.show()
+        no_activate(self)
+        self.fly.start()
+
+    def paintEvent(self, _e):
+        p, n = QPainter(self), self.desk.n
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        w = self.width() * (self.ks[0] + (self.ks[1] - self.ks[0]) * EASE(self.fly.currentTime() / self.desk.FLY_MS))
+        n.art.draw(p, QRectF((self.width() - w) / 2, (self.height() - w) / 2, w, w), n.clock(), n.mood)
+        p.end()
+
+
 class DeskPet(QWidget):
     """The pet on the desktop (2026-10-16, the owner: "I'm only getting the notch, not the pet"; its layout the owner's "Mini & Pets"
     recording of 2026-11-02): no frame, see-through around it (a click on a see-through pixel reaches what is under it: a layered
@@ -5465,8 +7631,14 @@ class DeskPet(QWidget):
     bar: Chat (the notch's chat, the keys taken), Talk (the microphone) and ⌃ (a menu: Monday's window, Mini & Pets, Hide the pet).
     To its left the recording's card: what Monday is on, from State alone (a task's title and its step, an approval waiting, the last
     result while the notch shows it) and, with the mouse on the pet, its name and state. A click on the pet pokes it and opens the
-    notch's chat (three quick pokes: dizzy, and it says so). Frames at 10 a second at rest, 30 while it moves or the mouse is on it."""
-    BAR_W, BAR_H, GAP, CARD_W, CARD_H, MARGIN = 116, 36, 8, 262, 50, 12
+    notch's chat (three quick pokes: dizzy, and it says so). Frames at 10 a second at rest, 30 while it moves or the mouse is on it.
+    Its motion (2026-12-02, Coucou 0.9.1's, MIT): it flies out of the notch and back into it; its eyes follow the pointer from where it
+    stands; under the pointer it grows a little; past an edge it glides back in; its card pops. Since 2026-12-03 (the same): when something waits for
+    the owner the pet flies to the notch, and back after the answer (away); General's "Thin bar under the pet" rests its bar as a thin pill."""
+    BAR_W, BAR_H, GAP, CARD_W, CARD_H, MARGIN = 116, 36, 8, 262, 50, 24
+    THIN, NEAR, NEAR_S, THIN_MS = (44, 8), 14, 0.25, 360   # the thin bar; the pointer this near opens it, and this long after; its way
+    WAIT_S, BACK_S = 0.45, 0.6                             # something waits this long: to the notch; nothing does: back
+    FLY_MS, LAND_MS, POP_S, GROW = 450, 250, 0.2, 1.07
 
     def __init__(self, notch):
         super().__init__(None, Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.Tool
@@ -5479,6 +7651,18 @@ class DeskPet(QWidget):
         self.setAccessibleName("Your pet on the desktop")
         self.press, self.parts, self._placing, self.over = None, {}, False, None  # over: the part under the mouse
         self._key = None  # what the last frame showed (a pixel pet): the next is painted only when it differs
+        self.setAttribute(Qt.WidgetAttribute.WA_AlwaysShowToolTips)  # (it is never the active window)
+        self._grow, self._at = Spring(1.0, 0.25, 0.6), 0.0  # its size under the pointer; when that last moved
+        self._said, self._pop_at, self._cursor = False, 0.0, None  # its card shows, since when; where the pointer was
+        self._leaving = False  # on its way back into the notch
+        self.away, self._turn_at, self.ferry = False, None, None  # the pet alone at the notch or on its way; since when it should turn; its window in the air
+        self.bar_open, self._bar_to, self._near_at, self.menu_open = float(not self.n.p["desk_thin"]), not self.n.p["desk_thin"], -1e9, False
+        self._bar = QVariantAnimation(self)
+        self._bar.setDuration(self.THIN_MS)
+        self._bar.valueChanged.connect(self._bar_step)
+        self._fly = QPropertyAnimation(self, b"pos", self)  # (_placing all the way: never kept as the owner's place)
+        self._fly.valueChanged.connect(lambda _p: self.setWindowOpacity(EASE(self._fly.currentTime() / self.FLY_MS)) if self.windowOpacity() < 1 else None)
+        self._fly.finished.connect(self._landed)
         self._t = QTimer(self)
         self._t.timeout.connect(self._frame)
         self._save_t = QTimer(self)
@@ -5492,16 +7676,16 @@ class DeskPet(QWidget):
         beside it."""
         from .notch import DESK
         self.P = int(DESK * self.n.p["desk_size"])
-        col = max(self.P, self.BAR_W)
-        self.setFixedSize(self.CARD_W + 10 + col, max(self.P, self.CARD_H) + self.GAP + self.BAR_H)
+        big = math.ceil(self.P * self.GROW)
+        self.col = max(big, self.BAR_W)
+        self.setFixedSize(self.CARD_W + 10 + self.col, max(big, self.CARD_H) + self.GAP + self.BAR_H)
         self.parts = self.rects()
 
     def rects(self):
         """Where its parts are: the pet column at the right (the pet over the bar's three thirds), the card to the left, level with the
         pet's upper half."""
         w, h, P = self.width(), self.height(), self.P
-        col = max(P, self.BAR_W)
-        cx = w - col / 2
+        cx = w - self.col / 2
         bar = QRectF(cx - self.BAR_W / 2, h - self.BAR_H, self.BAR_W, self.BAR_H)
         pet = QRectF(cx - P / 2, bar.top() - self.GAP - P, P, P)
         third = self.BAR_W / 3
@@ -5512,20 +7696,138 @@ class DeskPet(QWidget):
 
     def show_pet(self):
         from .notch import DESK_REST_MS
-        size = self.size()
+        size, shown = self.size(), self.isVisible()
         self.sizes()
-        if not self.isVisible() or size != self.size():  # (a new size stands where its corner was)
-            self._placing = True
-            self.move(self._where())
-            self._placing = False
+        if size != self.size():
+            self._come_home()
+        if not shown or self._leaving or size != self.size():  # (a new size stands where its corner was)
+            spot = None if shown and not self._leaving else self._in_notch()
+            if spot is None:
+                self._put(self._where())
+            else:
+                if not shown:
+                    self._put(spot)
+                    self.setWindowOpacity(0.0)
+                self._glide(self._where(), self.FLY_MS, QEasingCurve.Type.InOutCubic)
         self.show()
         no_activate(self)
         if not self._t.isActive():
             self._t.start(DESK_REST_MS)
 
     def hide_pet(self):
+        if self._leaving:
+            return
+        self._come_home()
+        if self._save_t.isActive():  # (dragged a moment ago: its place first)
+            self._save_t.stop()
+            self._moved()
+        spot = self._in_notch() if self.isVisible() else None
+        if spot is not None:
+            self.setWindowOpacity(1.0)
+            return self._glide(spot, self.FLY_MS, QEasingCurve.Type.InOutCubic, leaving=True)
+        self._put(self.pos())
         self._t.stop()
         self.hide()
+
+    def _in_notch(self):
+        """Where its window stands with the pet's middle on the notch's own pet: its flights start and end there. None: no flight (motion
+        off, the notch hidden or still arriving)."""
+        n = self.n
+        if reduced_motion() or not n.isVisible() or n.booting or n._arriving:
+            return None
+        at = n._pet_at() or QRectF(0, 0, 0, CLOSED[1])
+        return n.mapToGlobal(QPoint(round(n.width() / 2 + at.center().x()), round(at.center().y()))) - self.rects()["pet"].center().toPoint()
+
+    def _come_home(self):
+        """The pet at its place, at once: put away, another size, the notch hidden, or motion off."""
+        self.away, self._turn_at = False, None
+        if self.ferry is not None:
+            self.ferry.fly.stop()
+            self.ferry.hide()
+        self.update()
+
+    def in_air(self):
+        return self.ferry is not None and self.ferry.isVisible()
+
+    def _errand(self, now):
+        """Something waits for the owner for WAIT_S: the pet flies to the notch, where the card is; nothing does for BACK_S: back (Coucou 0.9.1's, MIT). It
+        lands before it turns. Its own card says the same words all the while."""
+        n, waits = self.n, bool(self.n.state.perms or self.n.state.asks)
+        if self.in_air() or self._leaving:
+            return
+        spot = self._in_notch() if self.away or waits else None
+        if self.away and spot is None:
+            return self._come_home()
+        if waits == self.away or not self.away and (spot is None or self.press is not None or self._placing or n.full_screen()):
+            self._turn_at = None
+            return
+        self._turn_at = self._turn_at or now
+        if now - self._turn_at < (self.WAIT_S if waits else self.BACK_S):
+            return
+        self._turn_at, self._bound = None, waits
+        if self.ferry is None:
+            self.ferry = Ferry(self)
+            self.ferry.fly.finished.connect(self._ferried)
+        mid = self.rects()["pet"].center().toPoint()
+        here, there, k = self.mapToGlobal(mid), spot + mid, (n._pet_at() or QRectF(0, 0, CLOSED[1], 0)).width() / self.P
+        if waits:
+            self.away = True
+            self.ferry.go(here, there, (1.0, k))
+        else:
+            self.ferry.go(there, here, (k, 1.0))
+        self.update()
+        n.update()
+
+    def _ferried(self):
+        self.ferry.hide()
+        self.away = self._bound  # (what changed while it flew: _errand's next turn)
+        self.update()
+        self.n.update()
+
+    def _bar_step(self, v):
+        self.bar_open = v
+        self.update()
+
+    def _bar_look(self, at, now):
+        """The thin bar: its whole width while the pointer is near it or the pet, and while its menu is open."""
+        if self.n.p["desk_thin"]:
+            near = QRectF(self.mapFromGlobal(at), QSize(1, 1))
+            if self.menu_open or any(self.parts[k].adjusted(-self.NEAR, -self.NEAR, self.NEAR, self.NEAR).intersects(near) for k in ("bar", "pet")):
+                self._near_at = now
+        to = not self.n.p["desk_thin"] or now - self._near_at < self.NEAR_S
+        if to != self._bar_to:
+            self._bar_to = to
+            self._bar.stop()
+            if reduced_motion():
+                return self._bar_step(float(to))
+            self._bar.setEasingCurve(THIN_CURVE)
+            self._bar.setStartValue(self.bar_open)
+            self._bar.setEndValue(float(to))
+            self._bar.start()
+
+    def _put(self, pos):
+        self._fly.stop()
+        self._placing = True
+        self.move(pos)
+        self._placing = self._leaving = False
+        self.setWindowOpacity(1.0)
+
+    def _glide(self, pos, ms, curve, leaving=False):
+        self._fly.stop()
+        self._placing, self._leaving = True, leaving
+        self._fly.setDuration(ms)
+        self._fly.setEasingCurve(curve)
+        self._fly.setStartValue(self.pos())
+        self._fly.setEndValue(pos)
+        self._fly.start()
+
+    def _landed(self):
+        self._placing = False
+        self.setWindowOpacity(1.0)
+        if self._leaving:
+            self._leaving = False
+            self._t.stop()
+            self.hide()
 
     def _where(self):
         """Where the owner left it (by its bottom-right corner: another size stands in the same place) while that is on a screen, else
@@ -5544,6 +7846,8 @@ class DeskPet(QWidget):
         """(title, words) for the recording's card, or None: what State shows now unless Monday is just quiet; with the mouse on the pet
         at rest, its name and its state. Never made up: State's own line (a task's title and step, an approval, a result)."""
         st, title, detail = self.n.shown
+        if st in ("hearing", "asked") and self.n.watched_by():  # (the owner's own words, private as on the closed notch)
+            return title, ""
         if st not in ("idle", "listening", "asleep"):
             return title, (detail or "").split("\n")[0]
         if self.over == "pet":
@@ -5551,15 +7855,24 @@ class DeskPet(QWidget):
         return None
 
     def _frame(self):
-        from .notch import DESK_REST_MS, EAT_S, REACT_S
-        art, now = self.n.art, time.monotonic()
-        moving = now - art.react_at < REACT_S or art.dizzy(now) or now - art.eat_at < EAT_S or self.over == "pet" or \
-            self.n.shown[0] in ("working", "speaking", "hearing")
+        from .notch import DESK_REST_MS
+        art, now, words, at = self.n.art, time.monotonic(), self.card_words(), QCursor.pos()
+        self._errand(now)
+        self._bar_look(at, now)
+        if bool(words) != self._said:
+            self._said, self._pop_at = bool(words), now
+        pops, g = self._said and now - self._pop_at < self.POP_S + 0.05, self._grow
+        g.target = self.GROW if self.over == "pet" and art.motion and art.px is None else 1.0  # (a pixel pet keeps whole pixels: ADR-0025)
+        g.step(min(ANIM_MAX_DT, now - self._at))
+        if abs(g.target - g.value) < 0.002 and abs(g.velocity) < 0.02:
+            g.value, g.velocity = g.target, 0.0
+        looks, self._at, self._cursor = art.px is None and at != self._cursor, now, at
+        moving = self.n.pet_moves(now) or self.over == "pet" or pops or looks or g.value != g.target
         want = FRAME_MS if moving and art.motion else DESK_REST_MS
         if self._t.interval() != want:
             self._t.setInterval(want)
         key = art.frame_key(now, self.n.mood)  # a pixel pet: repainted only when its frame, its bob, the card or the hover changed
-        key = None if key is None else (key, self.over, self.card_words(), self.n.shown[0])
+        key = None if key is None else (key, self.over, words, self.n.shown[0], pops and now, self.away, self.bar_open)
         if key is None or key != self._key:
             self._key = key
             self.update()
@@ -5570,12 +7883,18 @@ class DeskPet(QWidget):
         art, now = self.n.art, self.n.clock()
         self.parts = r = self.rects()
         words = self.card_words()
-        if words:  # the recording's card: a line in bold, its words under it, the state's dot
+        k = 1.0 if not art.motion else EASE_OUT(min(1.0, (time.monotonic() - self._pop_at) / self.POP_S)) if self._said else 0.0
+        if words and k:  # the recording's card: a line in bold, its words under it, the state's dot (it pops from the pet's side)
             title, detail = words
             c = r["card"]
-            p.setPen(QPen(QColor(EDGE), 1))
-            p.setBrush(K.alpha("#121316", 0.96))
-            p.drawRoundedRect(c.adjusted(0.5, 0.5, -0.5, -0.5), 14, 14)
+            p.save()
+            p.setOpacity(k)
+            p.translate(c.right(), c.center().y())
+            p.scale(0.8 + 0.2 * k, 0.8 + 0.2 * k)
+            p.translate(-c.right(), -c.center().y())
+            p.setPen(QPen(K.alpha("#FFFFFF", 0.14), 1))
+            p.setBrush(K.alpha("#000000", 0.94))
+            p.drawRoundedRect(c.adjusted(0.5, 0.5, -0.5, -0.5), 16, 16)
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(QColor(STATES.get(self.n.shown[0], STATES["idle"])[2]))
             p.drawEllipse(QPointF(c.x() + 16, c.center().y()), 3.5, 3.5)
@@ -5590,33 +7909,57 @@ class DeskPet(QWidget):
             fm = p.fontMetrics()
             p.drawText(QRectF(x0, c.y() + 26, tw, 16), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
                        fm.elidedText(detail or "", Qt.TextElideMode.ElideRight, int(tw)))
-        art.draw(p, r["pet"], now, self.n.mood)
-        b = r["bar"]  # the recording's bar: Chat · Talk · ⌃
-        p.setPen(QPen(QColor(EDGE), 1))
-        p.setBrush(K.alpha("#0e0e11", 0.94))
+            p.restore()
+        pet, look = r["pet"], art.look  # (its eyes on the pointer from here: the notch's pet, the same art, looks from its own place)
+        d = QCursor.pos() - self.mapToGlobal(pet.center().toPoint())
+        art.look_at(d.x(), d.y())
+        w = pet.width() * self._grow.value
+        if not self.away:
+            art.draw(p, QRectF(pet.center().x() - w / 2, pet.bottom() - w, w, w), now, self.n.mood)
+        art.look = look
+        b, o = r["bar"], self.bar_open  # the recording's bar: Chat · Talk · ⌃
+        heard = bool(self.n.win.ear and self.n.win.ear.on)
+        if o != 1.0:  # (the thin one, or on its way: it stands on the bar's own foot, and is green while the microphone is on)
+            w, h = (min(x + (y - x) * o, y + 4) for x, y in zip(self.THIN, (self.BAR_W, self.BAR_H)))
+            b = QRectF(b.center().x() - w / 2, b.bottom() - h, w, h)
+        t = min(1.0, max(0.0, o))
+        p.setPen(QPen(K.alpha(GREEN, 0.9) if heard and t < 0.5 else K.alpha("#FFFFFF", 0.42 - 0.26 * t), 1.2 - 0.2 * t))
+        p.setBrush(K.alpha("#000000", 0.28 + 0.66 * t))
         p.drawRoundedRect(b.adjusted(0.5, 0.5, -0.5, -0.5), b.height() / 2, b.height() / 2)
+        ms = self._bar.currentTime() if self._bar.state() == QVariantAnimation.State.Running else self.THIN_MS
+        k = min(1.0, max(0.0, (ms - 70) / 200)) if self._bar_to else max(0.0, 1 - ms / 100)  # (its buttons a moment after it, and gone before it)
+        if not k:
+            return p.end()
+        p.setOpacity(k)
+        p.translate(b.center())
+        p.scale(0.5 + 0.5 * k, 0.5 + 0.5 * k)
+        p.translate(-r["bar"].center())
         for i, (part, icon_name) in enumerate((("chat", "chat"), ("mic", "mic"), ("menu", "up"))):
             cell = r[part]
             if self.over == part:
                 p.setPen(Qt.PenStyle.NoPen)
-                p.setBrush(K.alpha("#ffffff", 0.08))
-                p.drawRoundedRect(cell.adjusted(3, 4, -3, -4), 8, 8)
+                p.setBrush(K.alpha("#ffffff", 0.14))
+                p.drawEllipse(cell.center(), 14, 14)
             if i:
                 p.fillRect(QRectF(cell.x(), b.y() + 10, 1, b.height() - 20), QColor(K.DIVIDER))
-            lit = part == "mic" and bool(self.n.win.ear and self.n.win.ear.on)
+            lit = part == "mic" and heard
             K.paint_icon(p, icon_name, QRectF(cell.center().x() - 8, cell.center().y() - 8, 16, 16), GREEN if lit else TEXT_2, 1.9)
         p.end()
 
     def _part_at(self, pos):
-        return next((k for k, rc in self.parts.items() if k != "bar" and rc.contains(pos)), None)
+        return next((k for k, rc in self.parts.items() if k != "bar" and rc.contains(pos) and (self.bar_open > 0.6 or k in ("pet", "card"))), None)
 
     def _hover(self, pos):
         part = self._part_at(pos) if pos is not None else None
         if part != self.over:
             self.over = part
             self.n.art.hover = part == "pet"
+            if part == "pet":
+                self.n.art.blink_at = time.monotonic()
             self.setCursor(Qt.CursorShape.PointingHandCursor if part else Qt.CursorShape.ArrowCursor)
-            self.update()
+            self.setToolTip({"chat": "Chat", "mic": f"Microphone: {'on' if self.n.win.ear and self.n.win.ear.on else 'off'}", "menu": "More"}.get(part, ""))
+            self._at = time.monotonic()
+            self._frame()  # (at once, at the pace of what begins)
 
     def leaveEvent(self, e):
         self._hover(None)
@@ -5630,7 +7973,9 @@ class DeskPet(QWidget):
         if self.press is not None and e.buttons() & Qt.MouseButton.LeftButton and dragging(  # (a click's drift isn't a drag: notch.dragging)
                 time.monotonic() - self.press_t, (e.globalPosition().toPoint() - self.press).manhattanLength(), QApplication.startDragDistance()):
             self.press = None
-            self.windowHandle().startSystemMove()
+            if not self._leaving:
+                self._put(self.pos())  # (out of the air, into the hand)
+                self.windowHandle().startSystemMove()
             return
         self._hover(e.position())
 
@@ -5645,13 +7990,21 @@ class DeskPet(QWidget):
         elif part == "mic":
             self.n.win.toggle_mic()
         elif part == "menu":
-            self.make_menu().exec(QCursor.pos())
+            self._menu(QCursor.pos())
         elif part == "card":
             self.n.open("home")
         elif part == "pet":
             self.n.poke()
             self.n.open("chat")
             self.update()
+
+    def contextMenuEvent(self, e):
+        self._menu(e.globalPos())  # (a right click, 2026-12-03: the same menu as the ⌃'s)
+
+    def _menu(self, at):
+        self.menu_open = True
+        self.make_menu().exec(at)
+        self.menu_open = False
 
     def make_menu(self):
         """⌃: Monday's window, Mini & Pets (the gallery, Customize), Hide the pet (General's "Pet on the desktop", off)."""
@@ -5674,9 +8027,12 @@ class DeskPet(QWidget):
         a = (QGuiApplication.screenAt(g.center()) or QGuiApplication.primaryScreen()).availableGeometry()
         x, y = max(a.left(), min(a.right() + 1 - g.width(), g.x())), max(a.top(), min(a.bottom() + 1 - g.height(), g.y()))
         if (x, y) != (g.x(), g.y()):
-            self._placing = True
-            self.move(x, y)
-            self._placing = False
+            if reduced_motion():
+                self._put(QPoint(x, y))
+            else:
+                back = QEasingCurve(QEasingCurve.Type.OutBack)
+                back.setOvershoot(1.3)
+                self._glide(QPoint(x, y), self.LAND_MS, back)
         self.n.win.keep(DESK_KEY, {"x": x, "y": y, "w": g.width(), "h": g.height()})
 
 
@@ -5718,6 +8074,12 @@ def _fits(view):
     """Every button showing in a view has the room its words need: none cut on both sides or squeezed (the owner's 2026-10-20 notch read
     "en Visual Studio Co")."""
     return all(b.width() >= b.sizeHint().width() - 1 for b in view.findChildren(Button) if b.isVisible())
+
+
+def _whole(n):
+    """Home's card is as tall as what it holds (Notch._card_h works it out before the card is laid out) -> (that, the two heights)."""
+    need = n.home_card.lay.totalHeightForWidth(n.home_card.width())
+    return n.home_card.height() >= need, (n.home_card.height(), need)
 
 
 def _overflows(root):
@@ -6242,6 +8604,20 @@ def _check_ai_view(check, n, bridge, core):
     still = not n._ag_labels[-1].body.isHidden() and n._ag_labels[-1].head.words.startswith("Ran 3 commands")
     check("the agent's steps and its thinking as the Claude app shows them: one line each that opens and closes, kept open while more steps come",
           closed and opened and still, f"{closed} {opened} {still}")
+    head = FoldHead()
+    head.resize(320, 20)
+    inks = []
+    for words in ("Edited billing.ts", "Edited billing.ts  +3 −1"):
+        head.set(words, False)
+        im = QImage(head.size(), QImage.Format.Format_ARGB32_Premultiplied)  # (clear behind: on the screen Windows smooths words with red and blue edges)
+        im.fill(Qt.GlobalColor.transparent)
+        head.render(im)
+        px = {im.pixelColor(x, y).name() for x in range(im.width()) for y in range(im.height())}
+        near = lambda want: any(abs(QColor(c).hue() - QColor(want).hue()) < 12 and QColor(c).saturation() > 90 for c in px)  # noqa: B023, E731
+        inks.append((near(K.GREEN_TEXT), near(K.RED_TEXT)))
+    check("…the lines its edits added and removed in green and red after its words, whole in its name", inks == [(False, False), (True, True)]
+          and head.words == "Edited billing.ts  +3 −1" and head.accessibleName().startswith("Edited billing.ts  +3 −1"), f"{inks} {head.accessibleName()}")
+    head.deleteLater()
     calls = len(core.calls)
     n.agent_talk = (n.agent_talk[0], n.agent_talk[1], 0.0)
     n._island_tick()
@@ -6482,6 +8858,8 @@ def _check_cards(check, n, bridge, core):
           n.view == "home" and n.agent_title.accessibleName() == "Monday" and n.agent_verb.text() == "0.3.0 is ready"
           and n.agent_line.text() == "Updates in the notch." and [x.text() for x in b] == ["Later", "Update"] and n.card_pet.badge is None,
           f"{n.agent_verb.text()} / {n.agent_line.text()} / {[x.text() for x in b]}")
+    tall = _whole(n)
+    check("…its card as tall as its words, lower than an approval's", tall[0] and tall[1][0] < HOME_ASK_H, tall)
     n.on_event({"type": "PERMISSION_REQUIRED", "data": {"permission": {"id": 77, "task_id": "T77", "status": "PENDING", "kind": "POWER",
                                                                          "risk": "HIGH", "title": "Shut down", "detail": "Shut down MSI · now",
                                                                          "always": 0}}})
@@ -6497,7 +8875,8 @@ def _check_cards(check, n, bridge, core):
               len(asked_for) == 1 and n.agent_line.text().startswith("Checking the package"), n.agent_line.text())
         asked_for[0]("Not updated: the package's SHA-256 differs.")
         app.processEvents()
-        check("…and says what stopped it, on the card", n.agent_line.text() == "Not updated: the package's SHA-256 differs.", n.agent_line.text())
+        check("…and says what stopped it, on the card", " ".join(n.agent_line.text().split()) == "Not updated: the package's SHA-256 differs."
+              and _whole(n)[0], f"{n.agent_line.text()} {_whole(n)}")  # (12 px since 2026-12-02: on two lines where the font is wide)
     finally:
         n.win.update_now = keep_update_now
     n._update_words = ""
@@ -6520,7 +8899,7 @@ def _check_cards(check, n, bridge, core):
     check("sharing: Home's card says Monday is watching your screen, since when and what it saw, Hide and Stop sharing, nothing cut",
           n.home_card_now()["kind"] == "share" and n.agent_verb.text() == "is watching your screen"
           and n.card_result.accessibleName().startswith("Your screen since ") and n.card_result.accessibleName().endswith("3 changes seen")
-          and [x.text() for x in b] == ["Hide", "Stop sharing"] and _fits(n.views.widget(0)),
+          and [x.text() for x in b] == ["Hide", "Stop sharing"] and _fits(n.views.widget(0)) and _whole(n)[0],
           f"{n.agent_verb.text()} / {n.card_result.accessibleName()} / {[x.text() for x in b]} / fits {_fits(n.views.widget(0))}")
     n.state.result, n.state.tasks, n.state.agent_result = None, {}, None  # (the checks above left a fresh result line: it would show first)
     check("…the closed notch's line says it when nothing newer shows", n.state.view()[:2] == ("sharing", "Watching your screen"), str(n.state.view()))
@@ -6531,6 +8910,1479 @@ def _check_cards(check, n, bridge, core):
     check("…and when it ends: no card, the line says it stopped and why", n.state.sharing is None and n.home_card_now() is None
           and n.state.view()[1:] == ("Stopped watching your screen", "you stopped it"), str(n.state.view()))
     n._card_seen, n.state.result = None, None
+
+
+def _check_asks(check, n, bridge, core):
+    """What asks, by hand (2026-12-03, Coucou 0.9.1's, MIT): a press in the first 600 ms of a new request answers nothing, Deny neither; Later folds the
+    notch and answers nothing; a question's options by 1 to 9; a command longer than its line opened whole; a plan's two answers."""
+    from PySide6.QtTest import QTest
+    app = QApplication.instance()
+
+    def ask(i, **kw):
+        n.on_event({"type": "AGENT_ASK", "data": {"ask": {"id": i, "agent": "Codex", "what": "run a command", "detail": f"npm run {i}", **kw}}})
+        app.processEvents()
+
+    def over(i):
+        n.on_event({"type": "AGENT_ASK_DONE", "data": {"id": i}})
+        app.processEvents()
+
+    def button(words, at=None):
+        return next((b for b in (at or n.home_card).findChildren(Button) if b.isVisible() and b.text() == words), None)
+
+    def sent(aid):
+        bridge.settle()
+        return [c[2]["decision"] for c in core.calls if c[:2] == ("POST", f"/api/agents/ask/{aid}")]
+
+    def past(*guards):
+        for g in guards:
+            g.at -= 1000.0
+    for d in (n.state.perms, n.state.asks, n.state.tasks):
+        d.clear()
+    n.state.watch, n.state.result, n._finished, n._card_seen = [], None, None, None
+    n.close_notch()
+    guard_s, K.GUARD_S = K.GUARD_S, 600.0  # (its .6 s a thousand times over: a busy PC's check never outlives it)
+    ask("g1")
+    QTest.mouseClick(button("Allow"), Qt.MouseButton.LeftButton)
+    button("Deny").click()
+    early, at = sent("g1"), n.card_guard.at
+    n.on_event({"type": "AGENT_WATCH", "data": {"sessions": []}})
+    n.on_event({"type": "STATUS", "data": {}})
+    kept = n.card_guard.at == at
+    b = button("Deny")
+    QTest.mousePress(b, Qt.MouseButton.LeftButton)  # pressed too soon, let go after the 600 ms: still not meant for it
+    past(n.card_guard)
+    QTest.mouseRelease(b, Qt.MouseButton.LeftButton)
+    late = sent("g1")
+    QTest.mouseClick(b, Qt.MouseButton.LeftButton)
+    check("a press in the first 600 ms of a new request answers nothing, Allow or Deny, by mouse or key, even let go later; redraws never start the time "
+          "again; after it, one press one answer", early == [] and kept and late == [] and sent("g1") == ["deny"], f"{early} {kept} {late} {sent('g1')}")
+    ask("g2")
+    over("g1")
+    past(n.card_guard, n.key_guard)
+    n.close_notch()
+    n.open("home")
+    button("Allow").click()
+    again = sent("g2")
+    past(n.card_guard)
+    ask("g3")  # (in front of g2, under the same pointer)
+    button("Allow").click()
+    n._hotkey("allow")
+    n._hotkey("deny")
+    newer = (sent("g3"), sent("g2"))
+    past(n.card_guard, n.key_guard)
+    n._hotkey("deny")
+    check("…the same for a request the notch opens on again, for a newer one in its place, and for the global allow and deny keys (by its id)",
+          again == [] and newer == ([], []) and sent("g3") == ["deny"] and sent("g2") == [] and n.agent_more.text() == "+1 waiting", f"{again} {newer} {sent('g3')}")
+    over("g3")
+    over("g2")
+    n.on_event({"type": "PERMISSION_REQUIRED", "data": {"permission": {"id": 61, "task_id": None, "status": "PENDING", "kind": "POWER", "risk": "HIGH",
+                                                                         "title": "Shut down", "detail": "Shut down MSI", "always": 0}}})
+    n.open("chat")
+    n.refresh()
+    app.processEvents()
+    chat = button("Allow", n.views.widget(n.view_index["chat"]))
+
+    def ruled():
+        bridge.settle()
+        return [c[1] for c in core.calls if c[1].startswith("/api/permissions/61/")]
+    if chat is not None:
+        chat.click()
+    first = ruled()
+    past(n.chat_guard)
+    if chat is not None:
+        chat.click()
+    check("…and for Monday's own approval in Chat", chat is not None and first == [] and ruled() == ["/api/permissions/61/approve"], f"{chat} {first} {ruled()}")
+    n.on_event({"type": "PERMISSION_GRANTED", "data": {"permission": {"id": 61, "status": "GRANTED"}}})
+    n._flow.clear()
+    K.GUARD_S = 0.0
+    # Later
+    n.close_notch()
+    n.line(True)
+    ask("g4")
+    calls = len(core.calls)
+    folds = n.opened and n.lined and n.card_later.isVisible() and bool(n.card_later.accessibleName())
+    n.card_later.click()
+    app.processEvents()
+    bridge.settle()
+    waits = (n.opened, n.lined, "g4" in n.state.asks, n.shown[0], [c for c in core.calls[calls:] if c[0] == "POST"])
+    n.open("home")
+    back = button("Allow") is not None
+    over("g4")
+    n.close_notch()
+    for _ in range(60):
+        n._step()
+    check("Later folds the notch and answers nothing: the request waits, said on the closed notch (the owner's line too, a line again once it is over), "
+          "there when opened again", folds and waits == (False, False, True, "waiting", []) and back and n.lined, f"{folds} {waits} {back} {n.lined}")
+    n.line(False)
+    # a question by its numbers
+    q = [{"question": "Which one?", "header": "", "multi": False, "options": [{"label": x, "description": ""} for x in ("Red", "Green", "Blue")]},
+         {"question": "Any more?", "header": "", "multi": True, "options": [{"label": x, "description": ""} for x in ("Tests", "Docs")]}]
+    ask("g5", agent="Claude Code", tool="AskUserQuestion", questions=q)
+    took, n.take_keys = [], lambda box=None: took.append(box)  # (a check never moves the owner's keyboard)
+    n._hotkey("waiting")
+    del n.take_keys
+    first = n.q_opts[0]
+    tips = (first.toolTip(), first.accessibleDescription(), first.accessibleName())
+    QTest.keyClick(n, Qt.Key.Key_9)
+    QTest.keyClick(n, Qt.Key.Key_2)
+    second = (n._q_at, n._q_picks.get(0))
+    app.processEvents()  # (the next question's options on show)
+    QTest.keyClick(n, Qt.Key.Key_1, Qt.KeyboardModifier.ControlModifier)
+    none = list(n._q_picks.get(1) or [])
+    QTest.keyClick(n.q_opts[0], Qt.Key.Key_2, Qt.KeyboardModifier.KeypadModifier)  # (from an option that has the keyboard, the number pad)
+    picked = list(n._q_picks.get(1) or [])
+    app.processEvents()
+    n._typing(True)
+    QTest.keyClick(n, Qt.Key.Key_1)
+    typing = n._q_picks.get(1) == ["Docs"]
+    n._typing(False)
+    app.processEvents()
+    button("Done").click()
+    bridge.settle()
+    told = ("POST", "/api/agents/ask/g5", {"decision": "allow", "answers": {"Which one?": "Green", "Any more?": "Docs"}}) in core.calls
+    over("g5")
+    check("a question's options by 1 to 9 (Ctrl+Alt+… to what waits gives it the keyboard): each said in its tip, never with Ctrl, never while typing, "
+          "never past its options", took == [first] and tips == ("Red (press 1)", "press 1", "Red") and second == (1, ["Green"]) and none == []
+          and picked == ["Docs"] and typing and told, f"{tips} {second} {none} {picked} {typing} {told}")
+    ask("g6", always=True)
+    for k in (Qt.Key.Key_1, Qt.Key.Key_2, Qt.Key.Key_3):
+        QTest.keyClick(n, k)
+    check("…never an approval's: no number is Allow, Always or Deny", sent("g6") == [] and n.q_opts == [])
+    over("g6")
+    # a command longer than its line
+    from PySide6.QtGui import Qt as Gui
+    whole = "cd app\nnpm ci <b>now</b>\nnpm test\n" + "\n".join(f"echo {i}" for i in range(30))
+    for mode in ("classic", "island"):
+        n.set_mode(mode)
+        ask("g7", detail="cd app", full=whole)
+        n.open("home")
+        app.processEvents()
+        tip = n.agent_cmd.toolTip()  # (never markup: as it is where Qt reads it as plain, else escaped)
+        more, h, shut = (n.agent_cmd.text, n.agent_cmd.more, "npm test" in tip and ("<b>" not in tip or not Gui.mightBeRichText(tip))), n.home_card_now(), \
+            n.cmd_full.isHidden()
+        low = n.target_size()[1]
+        QTest.keyClick(n.agent_cmd, Qt.Key.Key_Return)
+        for _ in range(40):
+            n._step()
+        for _ in range(4):
+            app.processEvents()
+        opened = (n.cmd_full.isVisible(), n.cmd_full.toPlainText() == whole, n.cmd_full.isReadOnly(), n.target_size()[1] - low, n.cmd_full.verticalScrollBar().maximum() > 0)
+        yes = button("Allow")
+        fits = yes.mapTo(n.home_card, QPoint(0, yes.height())).y() <= n.home_card.height() - 6 and yes.y() >= n.cmd_full.geometry().bottom()
+        QTest.mouseClick(n.agent_cmd, Qt.MouseButton.LeftButton)
+        app.processEvents()
+        check(f"{mode}: a command longer than its line says how much more there is; Enter or a click opens all of it as plain text in a box that scrolls, "
+              "the card as tall; again: shut", more[:2] == ("cd app", "+32 lines") and more[2] and h["full"] == whole and shut and opened[:3] == (True, True, True)
+              and opened[4] and CMD_FULL_H <= opened[3] <= CMD_FULL_H + 5 and fits and n.cmd_full.isHidden() and "+32 lines" in n.agent_cmd.accessibleName(),
+              f"{more} {opened} {fits} {n.agent_cmd.accessibleName()}")
+        over("g7")
+    ask("g8", detail="npm test", full="npm  test")
+    check("…a whole one, or a Core that sends none: the line as it was, nothing to open", n.agent_cmd.more == "" and n.agent_cmd.focusPolicy() == Qt.FocusPolicy.NoFocus
+          and cmd_more("npm test", None) == "" and cmd_more("npm te…", "npm test") == "+ the rest" and cmd_more("a", "a\nb") == "+1 line")
+    over("g8")
+    # a plan
+    for mode in ("classic", "island"):
+        n.set_mode(mode)
+        ask(f"p{mode}", agent="Claude Code", what="start on its plan", tool="ExitPlanMode", detail="Round the totals", project="shop", always=True)
+        texts = [b.text() for b in n.home_card.findChildren(Button) if b.isVisible()]
+        no = button("Change plan")
+        said = " ".join(f"{n.agent_verb.toolTip() or n.agent_verb.text()} / {n.agent_line.toolTip() or n.agent_line.text()}".split())  # (two lines, wrapped)
+        no.click()
+        check(f"{mode}: an agent's plan: Change plan first (a no: it stays in plan mode), Allow last, never a standing yes, what Allow means",
+              texts == ["Change plan", "Allow"] and "has a plan ready" in said and PLAN_LINE in said and "stays in plan mode" in no.accessibleName()
+              and sent(f"p{mode}") == ["deny"], f"{texts} {said} {no.accessibleName()}")
+        over(f"p{mode}")
+    n.set_mode("classic")
+    n.win.store.pop(I.UI_KEY, None)
+    n.close_notch()
+    K.GUARD_S = guard_s
+    n._flow_agents = []
+
+
+def _check_closed(check, n, bridge, core):
+    """2026-12-03 (Coucou 0.9.1's, MIT): opening on hover and the pin; the closed notch at rest, under the pointer and with its buttons."""
+    from types import SimpleNamespace
+
+    from PySide6.QtGui import QEnterEvent, QKeyEvent, QMouseEvent
+    from PySide6.QtTest import QTest
+    app, keep_p, keep_usage, keep_now, keep_ear, keep_mom = QApplication.instance(), dict(n.p), n.usage, n.media.now, n.win.ear, n.minutes
+    real_cursor, keep_clock, menu = globals()["QCursor"], n.clock, None
+    n.state.perms, n.state.asks, n.state.watch, n.state.tasks, n.state.result, n.state.agent_result, n.state.heard = {}, {}, [], {}, None, None, ""
+    typed = n.prompt.toPlainText()  # (an earlier check's words: typing holds the notch open)
+    n.prompt.setPlainText("")
+    n._flow_agents, n._greet_until, n._load_sources, n._watch_media = [], -1e9, lambda *a, **k: None, lambda: None
+    n.set_mode("classic")
+    n.close_notch()
+
+    def moving():
+        return n._hov._a.state() == QVariantAnimation.State.Running
+
+    def settle(s=1.2):
+        """The notch's own moves, the pet's and the hover's, to their end."""
+        end = time.monotonic() + s
+        while time.monotonic() < end and (moving() or any(abs(a - b) > 1 for a, b in zip((n.width(), n.height()), n.target_size()))):
+            n._step()
+            app.processEvents()
+            time.sleep(0.005)
+        app.processEvents()
+
+    def enter(x=None):
+        at = QPointF(n.width() / 2 if x is None else x, n.height() / 2)
+        n.enterEvent(QEnterEvent(at, at, QPointF(n.mapToGlobal(at.toPoint()))))
+
+    def leave():
+        n.leaveEvent(QEvent(QEvent.Type.Leave))
+
+    def posts(path):
+        bridge.settle()
+        return [c[2] for c in core.calls if c[0] == "POST" and c[1] == path]
+
+    def lit(r):
+        """The bright pixels in r of the closed notch."""
+        im = n.grab().toImage()
+        k = im.devicePixelRatio()
+        return sum(im.pixelColor(x, y).lightness() > 120 for x in range(int(r.left() * k), int(r.right() * k), 2) for y in range(int(r.top() * k), int(r.bottom() * k), 2))
+    settle()
+    # opening on hover
+    n.set_pref("hover_open", True)
+    enter()
+    waits = (n._hover_t.isActive(), n._hover_t.interval())
+    n._hover_t.stop()
+    n.underMouse = lambda: False
+    n._hover_open()
+    gone = not n.opened
+    n.underMouse = lambda: True
+    n._hover_open()
+    peeks = (n.opened, n.peek)
+    n._auto_close()
+    stays = n.opened
+    n.underMouse = lambda: False
+    leave()
+    folds_in = n._close_t.remainingTime() if n._close_t.isActive() else None
+    globals()["QCursor"] = SimpleNamespace(pos=lambda: n.geometry().bottomRight() + QPoint(GRACE_PX - 2, 0))
+    n._auto_close()
+    near = n.opened
+    globals()["QCursor"] = SimpleNamespace(pos=lambda: n.geometry().bottomRight() + QPoint(GRACE_PX + 40, 0))
+    n._auto_close()
+    check("General's Open on hover: the pointer resting on the closed notch opens it to look; it folds 0.6 s after the pointer leaves (not while that is "
+          "just over its edge)", waits == (True, int(HOVER_S * 1000)) and gone and peeks == (True, True) and stays and folds_in is not None
+          and 0 < folds_in <= PEEK_CLOSE_MS and near and not n.opened, f"{waits} {gone} {peeks} {stays} {folds_in} {near} {n.opened}")
+    settle()
+    n.underMouse = lambda: True
+    kept = []
+    for what in ("key", "press", "approval"):
+        if what == "approval":
+            n.state.asks = {"h1": {"id": "h1", "agent": "Codex", "what": "run a command", "detail": "npm test"}}
+            n.refresh()
+            n.close_notch()
+        n._hover_open()
+        was = n.peek
+        if what == "key" and n.windowHandle() is not None:
+            app.sendEvent(n.windowHandle(), QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Shift, Qt.KeyboardModifier.NoModifier))
+        elif what == "press" and n.windowHandle() is not None:
+            at = QPointF(n.width() / 2, n.height() - 3)
+            app.sendEvent(n.windowHandle(), QMouseEvent(QEvent.Type.MouseButtonPress, at, QPointF(n.mapToGlobal(at.toPoint())), Qt.MouseButton.LeftButton,
+                                                        Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier))
+        kept.append((was, n.opened, n.peek))
+        n._press = None
+        n.state.asks = {}
+        n.refresh()
+        n.close_notch()
+    check("…a key or a press anywhere on it makes it stay; with an approval waiting it opens to stay", kept == [(True, True, False)] * 2 + [(False, True, False)], str(kept))
+    settle()
+    n.line(True)
+    n._hover_open()
+    line = not n.opened and n.lined
+    n.line(False)
+    n.set_pref("hover_open", False)
+    enter()
+    off = not n._hover_t.isActive()
+    n._hover_open()
+    check("…never out of the owner's line, and off means only a click opens it", line and off and not n.opened, f"{line} {off} {n.opened}")
+    n.underMouse = lambda: False
+    leave()
+    # the pin
+    from PySide6.QtGui import QShortcut as Cut
+    keys = [s for s in n.findChildren(Cut) if s.key().toString() == "Ctrl+P"]
+    for mode, btn in (("classic", n.pin_btn), ("island", n.island_tabs.pin), ("limits", n.limit_tabs.pin)):
+        n.set_mode(mode)
+        n.open("home")
+        before = btn.isVisible()
+        keys[0].activated.emit()
+        app.processEvents()
+        held = (n.pinned, n._held(), btn.isVisible(), btn.accessibleName() == PIN_OFF, btn.geometry().right() <= btn.parentWidget().width())
+        n._auto_close()
+        there = n.opened
+        fits = mode == "classic" or max(r.right() for r in (n.island_tabs if mode == "island" else n.limit_tabs).rects().values()) <= btn.x()
+        btn.click()
+        let_go = (n.pinned, btn.isVisible(), n._held())
+        n.pin(True)
+        n.close_notch()
+        check(f"{mode}: kept open by Ctrl+P (or its menu): it stays, its pin in the header lets it go, the tabs beside it whole; closed by hand it is not kept",
+              len(keys) == 1 and not before and held == (True,) * 5 and there and fits and let_go == (False, False, False) and not n.pinned,
+              f"{len(keys)} {before} {held} {there} {fits} {let_go}")
+    n.set_mode("classic")
+    closed_menu = n.menu_items()
+    n.open("home")
+    menu = n.menu_items()
+    words = [[x.text() for x in m.actions() if not x.isSeparator()] for m in (closed_menu, menu)]
+    want = ["Open Monday", "Arrange the widgets", "Open on hover", "Look", "Reset the notch's place", "Hide the notch", "Pets and the notch…"]
+    next(x for x in menu.actions() if x.text() == "Open on hover").trigger()
+    check("the notch's menu, in one order: Keep the notch open only while it is, Open on hover ticked as General has it",
+          words == [want, want[:2] + ["Keep the notch open\tCtrl+P"] + want[2:]] and n.p["hover_open"] is True, f"{words} {n.p['hover_open']}")
+    for m in (closed_menu, menu):
+        m.deleteLater()
+    n.set_pref("hover_open", False)
+    # a click on the open notch's pet
+    ai, hits = n.grid.tiles["ai"], []
+    ai.tap = lambda: hits.append("tap")
+    n.art.react_at = -1e9
+    pv = next(x for x in n.findChildren(PetView) if x.isVisible())
+    under = pv.parentWidget()
+    while under is not None and under is not ai:
+        under = under.parentWidget()
+    QTest.mouseClick(pv, Qt.MouseButton.LeftButton)
+    check("a click on the open notch's pet pokes it, and the tile under it still has its tap", time.monotonic() - n.art.react_at < 1.0
+          and hits == (["tap"] if under is ai else []), f"{hits} {under}")
+    del ai.tap
+    n.close_notch()
+    settle()
+    # at rest
+    n.usage = None
+    card = {"key": "codex", "name": "Codex", "status": "ok", "plan": None, "note": "", "source": "", "at": time.time(), "read_at": time.time(),
+            "windows": [{"name": "5h", "used": 91, "count": None, "resets_at": None, "unit": "requests"}]}
+    at = datetime(2026, 12, 3, 9, 5)
+    hm = " ".join(x for x in I.clock_words(at, Q.h24())[:2] if x)
+    said = {}
+    for r in ("pet", "time", "datetime", "usage", "time_usage", "music", "empty"):
+        n.p = prefs({**n.p, "rest": r})
+        n.usage, n.media.now = None, None
+        none = n.rest_parts(at)
+        n.usage, n.media.now = [card], {"status": "playing", "title": "Song", "artist": "Band"}
+        said[r] = (none and none[0], n.rest_parts(at))
+    n.usage = [{**card, "status": "stale"}]
+    n.p = prefs({**n.p, "rest": "usage"})
+    old = n.rest_words()[0]
+    n.p = prefs({**n.p, "rest": "music"})
+    n.media.now = {"status": "paused", "title": "Song", "artist": "Band"}
+    paused = n.rest_parts(at)
+    use = ("Codex 91%", L.heat_colour(91))
+    check("at rest the notch says what the owner chose: the time, the date with it, an AI's real use (its age said), what plays; no number and nothing "
+          "playing: the time", said["pet"] == said["empty"] == (None, None) and said["time"] == (hm, (hm, None, None)) and said["datetime"][0].endswith(hm)
+          and len(said["datetime"][0]) > len(hm) and said["usage"] == (hm, (None, use, None)) and said["time_usage"] == (hm, (hm, use, None))
+          and said["music"] == (hm, (None, None, "Song · Band")) and old == "Codex 91% · last known" and paused == (hm, None, None), f"{said} {old} {paused}")
+    n.usage, n.media.now = [card], {}
+    looks = {}
+    for mode in ("classic", "island", "limits"):
+        n.set_mode(mode)
+        n.usage = [card]
+        for r in ("pet", "empty", "time"):
+            n.set_prefs({**n.p, "rest": r, "wear": "none"})
+            settle()
+            pet = n._pet_rect()
+            rest = (n.closed_face(), pet.isEmpty(), lit(QRectF(30, 4, n.width() - 60, 22)) > 6)
+            enter()
+            settle()
+            over = (n.closed_face(), n._pet_rect().isEmpty(), n._pet_rect().center().x() < n.width() / 3, n.width())
+            leave()
+            settle()
+            looks[mode, r] = (rest, over, n.width())
+    check("the classic bar keeps its pet beside the time; with Nothing it is bare until the pointer comes",
+          looks["classic", "pet"][0] == ("pet", False, True) and looks["classic", "time"][0] == ("words", False, True)
+          and looks["classic", "empty"][:2] == (("empty", True, False), ("hover", False, True, CLOSED[0])), str({k: v for k, v in looks.items() if k[0] == "classic"}))
+    wide = ISLAND_HOVER[0] + 2 * L.EAR
+    check("the island's pill: the pet, nothing, or the time in its middle; under the pointer it widens, the pet at its left, and goes back",
+          all(looks["island", r][1] == ("hover", False, True, wide) and looks["island", r][2] < wide for r in ("pet", "empty", "time"))
+          and [looks["island", r][0] for r in ("pet", "empty", "time")] == [("pet", False, True), ("empty", True, False), ("words", True, True)],
+          str({k: v for k, v in looks.items() if k[0] == "island"}))
+    check("the limits look keeps its bar whatever rests elsewhere", all(looks["limits", r][0][0] == "pet" and looks["limits", r][2] == LIMITS_CLOSED[0]
+                                                                      for r in ("pet", "empty", "time")), str({k: v for k, v in looks.items() if k[0] == "limits"}))
+    n.set_mode("island")
+    n.usage = [card]
+    n.set_prefs({**n.p, "rest": "empty"})
+    n.state.asks = {"h2": {"id": "h2", "agent": "Codex", "what": "run a command", "detail": "npm test"}}
+    n.refresh()
+    n.close_notch()
+    asked = (n.closed_face(), n.pet_k(), n.pill_rest())
+    n.state.asks = {}
+    n.refresh()
+    check("what waits on the owner stands before anything they chose for rest", asked == ("busy", 1.0, ISLAND_LIVE[0] + 2 * L.EAR) and n.closed_face() == "empty", str(asked))
+    # the classic bar's use pill
+    n.set_mode("classic")
+    n.usage, n.plan, plan = [card], [{"agent": "Codex", "plan": "Plus", "at": time.time(), "windows": [{"name": "5h", "used": 91, "resets_at": time.time() + 900}]}], n.plan
+    n.set_prefs({**n.p, "rest": "time_usage"})
+    settle()
+    r = n._use_pill(n.width(), n.height())
+    shows, n.show_plan = [], lambda: shows.append(1)
+    clear = r is not None and r.right() < n._logos_x(n.width()) and n.width() == max(CLOSED[0], n._bar_w())
+    if r is not None:
+        QTest.mouseClick(n, Qt.MouseButton.LeftButton, pos=r.center().toPoint())
+    pressed = (list(shows), n.opened)
+    n.plan = []
+    if r is not None:
+        QTest.mouseClick(n, Qt.MouseButton.LeftButton, pos=r.center().toPoint())
+    del n.show_plan
+    check("the classic bar's AI use in a pill left of the logos; a click on it shows that plan, or opens the notch when there is none to show",
+          clear and pressed == ([1], False) and n.opened and shows == [1], f"{r} {pressed} {n.opened} {shows}")
+    n.plan = plan
+    n.close_notch()
+    # smaller at rest
+    sizes = {}
+    for mode, small in (("classic", SMALL), ("island", (SMALL[0] + 2 * L.EAR, SMALL[1])), ("limits", (LIMITS_SMALL, SMALL[1]))):
+        n.set_mode(mode)
+        n.usage = [card]
+        n.set_prefs({**n.p, "rest": "pet", "rest_small": True})
+        settle()
+        armed = n._rest_t.isActive() and n._rest_t.interval() == SMALL_AFTER_MS
+        n._shrink()
+        settle()
+        went, n_small = (n.width(), n.height()) == small, n.small
+        drawn = lit(QRectF(2, 2, n.width() - 4, n.height() - 4)) > 4
+        enter()
+        settle()
+        back = not n.small and n.height() > SMALL[1]
+        leave()
+        n._shrink()
+        n.state.result = ("done", "Opened YouTube", "", time.monotonic(), 20.0)
+        n.refresh()
+        busy = not n.small and not n._rest_t.isActive()
+        n.state.result = None
+        n.refresh()
+        n._shrink()
+        n.hide()
+        hid = not n.small and not n._rest_t.isActive() and not moving()
+        n.show()
+        n.set_prefs({**n.p, "rest_small": False})
+        sizes[mode] = (armed, went, n_small, drawn, back, busy, hid, not n._rest_t.isActive())
+    check("Smaller at rest: after a minute of calm a small one in every look, its own size again under the pointer or with something to say; the minute stops "
+          "with it off or hidden", all(v == (True,) * 8 for v in sizes.values()), str(sizes))
+    # its buttons
+    n.win.ear = SimpleNamespace(sid="s1", ptt_sid=None, on=True, level=0.3)
+    got, held = {}, {}
+    for mode in ("classic", "island", "limits"):
+        n.set_mode(mode)
+        n.usage = [card]
+
+        def hear(words="turn the lights off"):
+            n.state.heard, n.state.heard_at = words, time.monotonic()
+            n.refresh()
+            settle()
+            return n.controls()
+        n.state.heard, n.state.heard_at = "", float("-inf")
+        n.refresh()
+        quiet = n.controls()
+        ctl = hear()
+        inside = len(ctl) == 2 and all(0 < r.left() and r.right() < n.width() and 0 < r.top() and r.bottom() < n.height() and r.width() == 22 for r in ctl.values())
+        apart = inside and not ctl["send"].intersects(ctl["cancel"]) and "Send now" in n.accessibleDescription()
+        core.calls.clear()
+        for k in ("cancel", "send"):
+            ctl = hear()
+            QTest.mousePress(n, Qt.MouseButton.LeftButton, pos=ctl[k].center().toPoint())  # (let go elsewhere: nothing)
+            QTest.mouseRelease(n, Qt.MouseButton.LeftButton, pos=QPoint(int(min(r.x() for r in ctl.values())) - 40, 12))
+        none = posts("/api/stt/stop") + posts("/api/stt/finish")
+        hear()
+        QTest.mouseClick(n, Qt.MouseButton.LeftButton, pos=n.controls()["send"].center().toPoint())
+        sent = (posts("/api/stt/finish"), n.state.heard, n.opened)
+        n._point_at(None)
+        hear()
+        tip = []
+        for k in ("cancel", "send"):
+            n._point_at(n.controls()[k].center())
+            tip.append(n.toolTip())
+        n.state.heard_at = time.monotonic() - 60  # (its words would be over: not under the owner's pointer)
+        n.refresh()
+        stays = set(n.controls())
+        QTest.mouseClick(n, Qt.MouseButton.LeftButton, pos=n.controls()["cancel"].center().toPoint())
+        dropped = (posts("/api/stt/stop"), n.state.heard, n.opened, n.controls(), n.toolTip())
+        hear()  # the pointer left on Send now: the sentence over (as qtwindow._heard has it), or another one open, holds nothing
+        n._point_at(n.controls()["send"].center())
+        n.state.heard, n.state.heard_at = "", float("-inf")
+        n.refresh()
+        over_ = [n.shown[0] == "hearing"]
+        hear()
+        n._point_at(n.controls()["send"].center())
+        n.state.heard_at, n.win.ear.sid = time.monotonic() - 60, "s2"
+        n.refresh()
+        over_.append(n.shown[0] == "hearing")
+        n._point_at(None)
+        n.win.ear.sid = None
+        none_open = hear()
+        n.win.ear.sid = "s1"
+        n.state.heard, n.state.heard_at = "", float("-inf")
+        n.refresh()
+        got[mode] = (quiet, apart, none, sent, tip, stays, dropped, none_open)
+        held[mode] = over_
+    check("while it hears the owner the closed notch has Drop these words and Send now, in every look: a press let go on one does it, anything else nothing, "
+          "and neither opens the notch", all(v == ({}, True, [], ([{"session": "s1"}], "turn the lights off", False), ["Drop these words", "Send now"],
+                                                   {"send", "cancel"}, ([{"session": "s1"}], "", False, {}, ""), {}) for v in got.values()), str(got))
+    check("…and a pointer left on one holds those words only while that sentence is open: not once it is over, not into the next one",
+          len(held) == 3 and all(v == [False, False] for v in held.values()), str(held))
+    n.set_mode("island")  # beside a bubble, hanging or dragged off the edge; push-to-talk's sentence before the open mic's
+    n.state.heard, n.state.heard_at, n.win.ear.ptt_sid, at_edge = "", float("-inf"), "p1", {}
+    real, L.bubbles = L.bubbles, lambda _n: [("music", None, "Song")]
+    try:
+        for hang in (True, False):
+            n.hanging = lambda hang=hang: hang
+            n.state.result = n.state.agent_result = None  # (the stand-in Core's "unreachable", said)
+            n.refresh()
+            enter()
+            settle()
+            wide = n.width()
+            leave()
+            ctl = hear()
+            pw = L.bubbles_at(n, n.width(), n.height())[1] - (L.EAR if hang else 0)
+            at_edge[hang] = (wide - n.height() - L.BUBBLE_GAP, len(ctl), bool(ctl) and max(r.right() for r in ctl.values()) <= pw - 8 and pw < n.width() - n.height())
+            n.state.heard, n.state.heard_at = "", float("-inf")
+            n.refresh()
+    finally:
+        L.bubbles = real
+        del n.hanging
+    core.calls.clear()
+    hear()
+    n._control("send")
+    check("…on the island inside its pill, beside its bubble, hanging or off the edge (the pill alone widens under the pointer); push-to-talk's sentence first",
+          at_edge == {h: (ISLAND_HOVER[0] + 2 * L.EAR, 2, True) for h in (True, False)} and posts("/api/stt/finish") == [{"session": "p1"}], str(at_edge))
+    n.state.heard, n.state.heard_at, n.win.ear.ptt_sid = "", float("-inf"), None
+    n.refresh()
+    # a MOM's Stop
+    n._minutes_load, stops = lambda *a, **k: None, {}
+    for mode in ("classic", "island", "limits"):
+        n.set_mode(mode)
+        n.usage = [card]
+        n.minutes, n.state.meeting = {"on": True}, {"on": True, "lines": 2, "seconds": 65}
+        n.state.result = n.state.agent_result = None  # (the stand-in Core's "unreachable", said)
+        n.refresh()
+        settle()
+        core.calls.clear()
+
+        def stop():
+            QTest.mouseClick(n, Qt.MouseButton.LeftButton, pos=n.controls()["stop"].center().toPoint())
+            return len(posts("/api/minutes/stop"))
+        light = n.share_light_x(n.width(), n.height()) < n.controls()["stop"].x() if n.light_beside() else True
+        n.state.meeting["paused"] = True
+        n.refresh()
+        light = light and set(n.controls()) == {"stop"}  # (paused: there too)
+        n.lined = True
+        light = light and n.controls() == {}  # (the line is nothing else)
+        n.lined = False
+        n.state.meeting["paused"] = False
+        n.refresh()
+        one, two = stop(), stop()  # (a double click: still once)
+        armed = n.stop_armed()
+        n._stop_armed -= STOP_ARMED_S
+        late = (stop(), n.stop_armed())
+        QTest.mousePress(n, Qt.MouseButton.LeftButton, pos=QPoint(60, n.height() // 2))
+        n._press = None
+        elsewhere = n.stop_armed()
+        n._stop_armed = time.monotonic() - STOP_AGAIN_S - 0.1
+        n._point_at(n.controls()["stop"].center())
+        tip = n.toolTip()
+        done = stop()
+        stops[mode] = (light, one, two, armed, late, elsewhere, tip, done, n.opened)
+        n._minutes_busy = False
+        n._point_at(None)
+        n.minutes, n.state.meeting = {}, None
+        n.refresh()
+    del n._minutes_load
+    check("while a MOM records, its Stop on the closed notch takes two presses: not a double click, not a press 3 s later, and a press elsewhere forgets the "
+          "first", all(v == (True, 0, 0, True, (0, True), False, "Press again to stop the MOM", 1, False) for v in stops.values()), str(stops))
+    # private while shared or recorded
+    same = {}
+    n.clock = lambda: 1.0
+    for mode in ("classic", "island", "limits"):
+        n.set_mode(mode)
+        n.usage = [card]
+        for shared in ({"name": "Screen"}, None):
+            n.state.sharing, pics = shared, []
+            n.state.result = n.state.agent_result = None
+            for words in ("no", "what is the weather"):  # (told apart without the fonts too)
+                n.state.heard, n.state.heard_at = words, time.monotonic()
+                n.refresh()
+                settle()
+                r = QRect(80, 4, 110, 26) if mode != "island" else QRect(L.EAR + 24, 4, 130, 30)
+                pics.append(n.grab(r).toImage())
+            bars = L.has_bars(n)
+            same[mode, bool(shared)] = (pics[0] == pics[1], bars, DeskPet.card_words(SimpleNamespace(n=n, over=None)))
+    n.state.sharing, n.state.heard, n.state.heard_at = None, "", float("-inf")
+    check("the owner's words aren't written on the closed notch (nor on the desk pet's card) while the screen is shared or recorded; that it hears them is",
+          all(v[0] is k[1] and v[1] and v[2] == ("Hearing you", "" if k[1] else "what is the weather") for k, v in same.items()), str(same))
+    globals()["QCursor"], n.clock, n.win.ear, n.usage, n.media.now, n.minutes = real_cursor, keep_clock, keep_ear, keep_usage, keep_now, keep_mom
+    for k in ("underMouse", "_load_sources", "_watch_media", "clock"):
+        n.__dict__.pop(k, None)
+    n.set_mode("classic")
+    n.win.store.pop(I.UI_KEY, None)
+    n.prompt.setPlainText(typed)
+    n.set_prefs(keep_p)
+    n.refresh()
+    n.close_notch()
+
+
+def _check_greeting(check, n, bridge, core):
+    """2026-12-03 (after Coucou 0.9.1's, MIT): the start's short greeting in the closed notch, and General's card. Only once Core says ready."""
+    app, keep_p, keep = QApplication.instance(), dict(n.p), (reduced_motion, n.full_screen, n.booting, n._greet_until)
+    n.state.perms, n.state.asks, n.state.tasks, n.state.result, n.state.agent_result, n.state.file, n.state.sharing = {}, {}, {}, None, None, None, None
+    n.state.watch, n.state.heard, n.state.heard_at, n._finished, n.state.meeting = [], "", float("-inf"), None, None
+    still, full = [True], [False]
+    globals()["reduced_motion"], n.full_screen = lambda: still[0], lambda: full[0]
+    n.set_mode("island")
+    n.close_notch()
+    n.refresh()
+
+    def hello(state="ready", **d):
+        n.booting, n._fx_at, n._card_on, n._boot_t0 = True, -1e9, False, time.monotonic()
+        n._got_hello({"state": state, **d}, None)
+        return n._fx_at > 0, n._card_on
+    none = [hello()]
+    still[0] = False
+    none.append(hello("starting"))
+    full[0] = True
+    none.append(hello())
+    full[0], n.lined = False, True
+    none.append(hello())
+    n.lined, n.state.perms = False, {9: {"id": 9, "detail": "Shut down"}}
+    none.append(hello())
+    n.state.perms, n.state.sharing = {}, {"since": 1}
+    none.append(hello())
+    n.state.sharing = None
+    plain, pace = hello(), n._frames.interval()
+    outside, lights = True, 0
+    for t in (0.2, 0.6, 1.2, 1.75):
+        for mode in ("island", "classic"):
+            n.set_mode(mode)
+            n._anim.stop()
+            n._goal = n.target_size()
+            n._place(*n._goal)
+            n._fx_at = -1e9
+            a = n.grab().toImage()
+            n._fx_at = time.monotonic() - t
+            b = n.grab().toImage()
+            w, h, k = n.width(), n.height(), a.devicePixelRatio()
+            lights += a != b
+            outside = outside and (mode == "classic" or all(a.pixel(int(x * k), int(y * k)) == b.pixel(int(x * k), int(y * k)) for y in range(12, h) for x in (1, 5, w - 6, w - 2)))
+    n.set_mode("island")
+    check("the start's greeting round the closed pet once Core says ready: never before, with motion off, over a full screen, the line, something that waits or a shared "
+          "screen; inside the pill, and its frames slow again after it", none == [(False, False)] * 6 and plain == (True, False) and pace == FRAME_MS and outside and lights >= 7,
+          f"{none} {plain} {pace} {outside} {lights}")
+    n.set_prefs({**n.p, "greet_card": True})
+    n._fx_at = -1e9
+    closed = n.target_size()
+    up = (hello("degraded", missing=["jev", "ollama"]), n.target_size()[1], n._card_said, n.mood, n.closed_face(), n._hover_t.isActive())
+    n.grab()  # (its frames draw)
+    n._over = True
+    n._card_over()
+    held = n._card_on and n._card_t.isActive()
+    n._fx_at -= GREET_CARD_S + GREET_HOLD_S
+    n._card_over()
+    longest = n._card_on
+    n._over = False
+    n.refresh()
+    over = n.target_size()
+    hello()
+    n.open("home")
+    pressed = (n._card_on, n.target_size()[0], n._card_t.isActive())
+    n.close_notch()
+    hello()
+    n.on_event({"type": "PERMISSION_REQUIRED", "data": {"permission": {"id": 9, "title": "Shut down?", "detail": "Shut down", "status": "PENDING"}}})
+    asked = (n._card_on, n.opened, n.view)
+    n.state.perms = {}
+    n.close_notch()
+    still[0] = True
+    off = hello()
+    check("General's greeting card: the notch opens for a moment once Core is ready and says so (a missing part by its name), the pet in its greeting mood; it folds by itself, "
+          "the pointer keeps it 10 s at most; a click or an approval takes its place at once; none with motion off",
+          up == ((True, True), GREET_CARD_H, "Ready, with something missing: jev, ollama", "happy", "pet", False) and held and not longest and over == closed
+          and pressed == (False, OPEN_W, False) and asked == (False, True, "home") and off == (False, False), f"{up} {held} {longest} {over} {closed} {pressed} {asked} {off}")
+    globals()["reduced_motion"], n.booting, n._greet_until = keep[0], keep[2], keep[3]
+    del n.full_screen
+    n._fx_at = -1e9
+    n.set_mode("classic")
+    n.win.store.pop(I.UI_KEY, None)
+    n.set_prefs(keep_p)
+
+
+def _check_desk(check, n, bridge, core):
+    """2026-12-03 (Coucou 0.9.1's, MIT): the desk pet goes to the notch while something waits, its thin bar, one pet at a time; its windows never on the screen."""
+    from types import SimpleNamespace
+    app, keep_p, keep_desk, real, ear = QApplication.instance(), dict(n.p), n.desk, (reduced_motion, QCursor, n.full_screen), n.win.ear
+    still, at = [False], [QPoint(-900, -900)]
+    globals()["reduced_motion"] = lambda: still[0]
+    globals()["QCursor"] = SimpleNamespace(pos=lambda: at[0])
+    n.full_screen = lambda: full[0]
+    full = [False]
+    n.state.perms, n.state.asks, n.state.tasks, n.state.result, n.state.agent_result, n.state.file, n.state.sharing = {}, {}, {}, None, None, None, None
+    n.state.watch, n.state.heard, n.state.heard_at, n._finished = [], "", float("-inf"), None
+    n.set_mode("island")
+    n.close_notch()
+    d = n.desk = DeskPet(n)
+    d.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+    still[0] = True
+    n.set_pref("desk", True)
+    d._t.stop()  # (its turns by hand, on a clock of ours)
+    still[0] = False
+
+    def lands():
+        end = time.monotonic() + 2
+        while d.in_air() and time.monotonic() < end:
+            app.processEvents()
+            time.sleep(0.005)
+        return d.away, d.in_air()
+    n.state.perms = {9: {"id": 9, "title": "Shut down", "detail": "Shut down", "risk": "high"}}
+    n.refresh()
+    d._errand(100.0)
+    d._errand(100.3)
+    soon = d.away
+    d._errand(100.5)
+    went = (d.away, d.in_air(), bool(d.ferry.windowFlags() & Qt.WindowType.WindowTransparentForInput), d.card_words()[0])
+    n.state.perms = {}
+    n.refresh()
+    d._errand(100.6)  # (answered while it flies: it lands first)
+    there = lands()
+    d._errand(101.0)
+    d._errand(101.3)
+    stays = d.away
+    d._errand(101.7)
+    back = (d.away, d.in_air(), *lands())
+
+    def tries(**how):
+        for k, v in how.items():
+            (still if k == "still" else full).__setitem__(0, v)
+        d._errand(200.0)
+        d._errand(201.0)
+        return d.away
+    n.state.asks = {1: {"id": 1, "agent": "Codex", "what": "run", "detail": "x"}}
+    never = [tries(full=True), tries(full=False, still=True)]
+    still[0], d.press = False, QPoint(1, 1)
+    never.append(tries())
+    d.press = None
+    n.hide()
+    never.append(tries())
+    n.show()
+    flew = tries()
+    d._come_home()
+    n.state.asks = {}
+    n.refresh()
+    check("the desk pet flies to the notch once something has waited 0.45 s for the owner (its card and bar stay), lands before it turns, and is back 0.6 s after the answer; "
+          "never in their hand, over a full screen, with the notch hidden or motion off; nothing takes a click from under it",
+          soon is False and went[:3] == (True, True, True) and went[3] and there == (True, False) and stays is True and back == (True, True, False, False)
+          and not any(never) and flew and not d.away and not d.in_air(), f"{soon} {went} {there} {stays} {back} {never} {flew}")
+    # one pet at a time
+    n.close_notch()
+    drawn, eyes, seen = [], [], {}
+    draw, paint_eyes = type(n.art).draw, L.paint_eyes
+    type(n.art).draw = lambda art, *a, **k: drawn.append(1)
+    L.paint_eyes = lambda *a, **k: eyes.append(1)
+    img = QImage(400, 60, QImage.Format.Format_ARGB32_Premultiplied)
+
+    def shows():
+        drawn.clear()
+        eyes.clear()
+        p = QPainter(img)
+        n._paint_closed_pet(p, n.width(), n.height())
+        p.end()
+        return bool(drawn), bool(eyes)
+    for mode in ("classic", "island"):
+        n.set_mode(mode)
+        n.set_prefs({**n.p, "one_pet": False})
+        off = shows()
+        n.set_prefs({**n.p, "one_pet": True})
+        on = shows()
+        d.away = True
+        home = shows()
+        d.away = False
+        n.mascot = lambda: CLAWD_ART
+        theirs = shows()[1]
+        del n.mascot
+        still[0] = True
+        n.set_prefs({**n.p, "desk": False})
+        hidden = shows()
+        n.set_prefs({**n.p, "desk": True, "one_pet": False})
+        d._t.stop()
+        still[0] = False
+        seen[mode] = (off, on, home, theirs, hidden)
+    type(n.art).draw, L.paint_eyes = draw, paint_eyes
+    check("One pet at a time: the closed notch shows its eyes while the pet is on the desktop, the pet itself once that has flown to it or is put away; an app's own mascot "
+          "always; off: as it was", all(v == ((True, False), (False, True), (True, False), False, (True, False)) for v in seen.values()), str(seen))
+    # the thin bar
+    r = d.rects()
+    bar = d.mapToGlobal(r["bar"].center().toPoint())
+    whole = d.grab().toImage()
+    d._bar_look(at[0], 10.0)
+    same = d.bar_open == 1.0 and d.grab().toImage() == whole
+    still[0] = True
+    n.p = prefs({**n.p, "desk_thin": True})
+    d._bar_look(at[0], 10.0)
+    far = (d.bar_open, d._part_at(r["chat"].center()), d._part_at(r["pet"].center()))
+    n.win.ear = SimpleNamespace(on=True, held=False, ptt_sid=None, sid=None)
+    thin = d.grab().toImage()
+    k = thin.devicePixelRatio()  # (the picture is in the screen's own pixels)
+    green = any(QColor(thin.pixel(x, y)).green() > QColor(thin.pixel(x, y)).red() + 60 for x in range(int(r["bar"].left() * k), int(r["bar"].right() * k))
+                for y in range(int((r["bar"].bottom() - 9) * k), int(r["bar"].bottom() * k)))
+    n.win.ear = None
+    d._bar_look(bar - QPoint(0, 18 + 10), 20.0)
+    near = (d.bar_open, [d._part_at(r[k].center()) for k in ("chat", "mic", "menu")])
+    d._bar_look(at[0], 20.2)
+    late = d.bar_open
+    d._bar_look(at[0], 20.3)
+    shut = d.bar_open
+    d.menu_open = True
+    d._bar_look(at[0], 30.0)
+    menu, d.menu_open = d.bar_open, False
+    d._bar_look(at[0], 31.0)
+    still[0] = False
+    d._bar_look(bar, 40.0)
+    moves, top, end = d._bar.state() == QVariantAnimation.State.Running, THIN_CURVE.valueForProgress(0.6), time.monotonic() + 1.5
+    while d._bar.state() == QVariantAnimation.State.Running and time.monotonic() < end:
+        app.processEvents()
+        time.sleep(0.004)
+    check("Thin bar under the pet: off, not a pixel different; on, a thin pill (green while the microphone is on) that opens with the pointer near or its menu open and "
+          "closes a moment after; its buttons answer only when they are there; motion off: at once",
+          same and far == (0.0, None, "pet") and green and near == (1.0, ["chat", "mic", "menu"]) and (late, shut, menu) == (1.0, 0.0, 1.0) and moves and d.bar_open == 1.0 and top > 1.0,
+          f"{same} {far} {green} {near} {late} {shut} {menu} {top}")
+    still[0] = True
+    n.set_prefs({**keep_p, "desk": False})
+    d._t.stop()
+    d.hide()
+    d.deleteLater()
+    n.desk, n.win.ear = keep_desk, ear
+    globals()["reduced_motion"], globals()["QCursor"] = real[:2]
+    del n.full_screen
+    n.set_mode("classic")
+    n.win.store.pop(I.UI_KEY, None)
+    n.set_prefs(keep_p)
+
+
+def _check_taps(check, n, bridge, core):
+    """General's "Sounds when I press" (2026-12-03): the owner's own presses only, under every tone that tells them something. play_tone is a list: no sound."""
+    from types import SimpleNamespace
+
+    from PySide6.QtTest import QTest
+    app, keep_p, heard, real, ear, command = QApplication.instance(), dict(n.p), [], play_tone, n.win.ear, n.win.command
+    globals()["play_tone"] = lambda tone, vol: heard.append(tone)
+    n.win.command = lambda text, atts=(), done=None, **_k: done({"id": 77}, None)
+    n.state.perms, n.state.asks, n.state.tasks, n.state.result, n.state.agent_result, n.state.file, n.state.sharing = {}, {}, {}, None, None, None, None
+    n.state.watch, n.state.heard, n.state.heard_at, n._finished, n._plan_card_at, n.update_offer = [], "", float("-inf"), None, None, None
+    n.close_notch()
+
+    def play():
+        """A click on the closed notch, another view, an answer each way, words sent, closed; then what isn't a press."""
+        n._tone_at = -1e9
+        heard.clear()
+        QTest.mouseClick(n, Qt.MouseButton.LeftButton, pos=QPoint(n.width() // 2, n.height() // 2))
+        n.show_view("settings")
+        n.show_view("settings")
+        n.show_view("chat")
+        n.decide(1, "approve")
+        n.answer_ask({"id": 2, "agent": "Codex"}, "deny")
+        n.prompt.setPlainText("hello")
+        n.send()
+        bridge.settle()
+        app.processEvents()
+        n._escape()
+        out = list(heard)
+        heard.clear()
+        n.open(peek=True)
+        n.close_notch(quiet=True)
+        n.open("home")      # (as an approval opens it)
+        n._left_at = -1e9
+        n.underMouse = lambda: False
+        n._auto_close()
+        del n.underMouse
+        return out, list(heard), n.opened
+    off = play()
+    n.set_prefs({**n.p, "sounds": False, "taps": True})
+    mute = play()
+    n.set_prefs({**n.p, "sounds": True, "taps": True})
+    on = play()
+    heard.clear()
+    n._sound("needs")
+    n._tap("open")
+    n._tone_at = -1e9
+    n.win.mom_on = True
+    n._tap("open")
+    n.win.mom_on, n.win.ear = False, SimpleNamespace(on=True, held=True, ptt_sid=None, sid=None, finish=None)
+    n._tap("open")
+    n.win.ear = SimpleNamespace(on=True, held=False, ptt_sid=None, sid="s", finish=None)
+    n.state.heard, n.state.heard_at = "hello", time.monotonic()
+    n.refresh()
+    n._tap("open")
+    n._sound("done")
+    over = list(heard)
+    check("Sounds when I press: off at first and with Sound off; on, the owner's own opening, view, answers, words sent and closing; never a glance, a fold by the clock or "
+          "Monday's own opening, nor just after a tone that tells something, into a listening microphone, or in a MOM",
+          off[:2] == mute[:2] == ([], []) and on == (["open", "blip", "blip", "approve", "blip", "send", "close"], [], False) and over == ["needs", "done"], f"{off} {mute} {on} {over}")
+    globals()["play_tone"], n.win.ear, n.win.command = real, ear, command
+    n.state.heard, n.state.heard_at, n.state.asked_text, n.state.result = "", float("-inf"), None, None
+    n.state.asked.clear()
+    n._flow.clear()
+    n._flow_agents = []
+    n.set_prefs(keep_p)
+    n.refresh()
+
+
+def _check_pace(check, n, bridge, core):
+    """The owner's extra (2026-12-02): the open notch's pet at 60 frames a second while it moves, slow again at rest."""
+    keep_p, keep_mode, cur = dict(n.p), n.mode, globals()["QCursor"]
+    n.state.perms, n.state.asks, n.state.tasks, n.state.result, n.state.agent_result, n.state.file = {}, {}, {}, None, None, None
+    n.state.watch, n.state.heard, n.state.heard_at, n.state.speaking = [], "", float("-inf"), False
+    got = {}
+
+    class At:
+        where = QPoint(5, 5)
+
+        @staticmethod
+        def pos():
+            return At.where
+    globals()["QCursor"] = At
+    for mode in ("island", "classic", "limits"):
+        n.set_mode(mode)
+        n.open("chat")
+        n.stage_b.on = n.stage_v.on = False
+        n.art.react_at = n.art.eat_at = n.art.dizzy_at = -1e9
+        motion, n.art.motion = n.art.motion, True
+        n.shown = ("idle", "", "")
+        n._tick()
+        n._eyes_at = -1e9
+        n._tick()
+        rest = n._frames.interval()
+        n.art.react_at = time.monotonic()
+        n._tick()
+        poked, n.art.react_at = n._frames.interval(), -1e9
+        At.where = At.where + QPoint(40, 0)
+        n._tick()
+        eyes, n._eyes_at = n._frames.interval(), -1e9
+        n._tick()
+        again = n._frames.interval()
+        n.art.react_at, n.art.motion = time.monotonic(), False
+        n._tick()
+        still, n.art.motion, n.art.react_at = n._frames.interval(), motion, -1e9
+        got[mode] = (rest, poked, eyes, again, still)
+    globals()["QCursor"] = cur
+    check("the open notch's pet: 60 frames a second while it moves or its eyes follow the pointer, the slow pace again at rest, never with motion off",
+          all(v == (FRAME_MS, FAST_MS, FAST_MS, FRAME_MS, FRAME_MS) for v in got.values()), str(got))
+    n.close_notch()
+    rests, draws, n.update = {}, [], lambda *a: draws.append(1) or QWidget.update(n, *a)  # (review 2026-12-03: the line was drawn 13 times a second)
+    keep_read, n.media.read = n.media.read, lambda: None  # (never the owner's own media sessions in a check)
+    for mode in ("island", "classic", "limits"):
+        n.set_mode(mode)
+        n.refresh()
+        seen = [n.media._t.isActive()]
+        for on in (True, False):
+            n.line(on)
+            n._still()
+            n._place(*n.target_size())
+            draws.clear()
+            n._tick()
+            seen += [bool(draws), n.media._t.isActive()]
+            n.state.sharing = {"name": "Screen"}
+            n._tick()
+            seen.append(bool(draws))
+            n.state.sharing = None
+        rests[mode] = seen
+    n.media.read = keep_read
+    del n.update
+    check("folded to its line the notch is not drawn again while nothing on it moves (its red light does), and Windows' players aren't read for a bubble it "
+          "doesn't show; its bar again: both", all(v == [m == "island", False, False, True, True, m == "island", True] for m, v in rests.items()), str(rests))
+    n.set_mode(keep_mode)
+    n.win.store.pop(I.UI_KEY, None)
+    n.close_notch()
+    n.set_prefs(keep_p)
+    n.refresh()
+
+
+def _check_park(check, n, bridge, core):
+    """The floating island parked in a corner of the screen (2026-12-03, Coucou 0.9.1's idea): the other looks, and a free place, as they were."""
+    app, keep_p, keep_mode, cur = QApplication.instance(), dict(n.p), n.mode, globals()["QCursor"]
+    st = n.state
+    st.perms, st.asks, st.tasks, st.result, st.agent_result, st.file, st.sharing, st.meeting = {}, {}, {}, None, None, None, None, None
+    st.watch, st.heard, st.heard_at, st.speaking, n._finished, n._plan_card_at, n.update_offer = [], "", float("-inf"), False, None, None, None
+    n.close_notch()
+    n.set_mode("classic")
+    top = [a.text() for a in n.menu_items().actions()]
+    n.set_mode("island")
+    n.reset_place()
+    sub = next(a.menu() for a in n.menu_items().actions() if a.text() == "Park")
+    words, free = [(a.text(), a.isChecked()) for a in sub.actions()], n.geometry()
+    a, got, out = n.screen_area(), {}, []
+
+    def settled():
+        n._goal = n.target_size()
+        n._place(*n._goal)
+        return n.geometry()
+
+    def inset(g):
+        """How far it is from each edge it is parked at."""
+        return (g.left() - a.left() if k[1] == "l" else a.right() - g.right(), g.top() - a.top() if k[0] == "t" else a.bottom() - g.bottom())
+    for k in I.CORNERS:
+        n.park(k)
+        n.line(True)
+        shut, hang = inset(settled()), n.hanging() or n.lined
+        wide = []
+        for view in ("home", "chat", "agent", "minutes"):
+            n.open(view)
+            g = settled()
+            wide.append(inset(g) == shut and a.contains(g))
+        st.perms = {9: {"id": 9, "detail": "Shut down", "risk": "high"}}
+        n.open("home")
+        wide.append(a.contains(settled()))
+        st.perms = {}
+        n.close_notch()
+        got[k] = (shut, hang, all(wide), I.ui(n.win.store[I.UI_KEY])["island"]["at"].get("corner"))
+    n.park("br")
+
+    class At:
+        where = QPoint()
+
+        @staticmethod
+        def pos():
+            return At.where
+    globals()["QCursor"] = At
+    for by_hand, at in ((False, a.center()), (True, a.center()), (True, a.topRight() + QPoint(-70, 70)), (True, a.topRight() + QPoint(-180, 180)), (False, a.topLeft())):
+        At.where, n._drag_at = at, time.monotonic() if by_hand else float("-inf")
+        n._save_t.stop()
+        n._moved()
+        out.append(n.corner())
+    globals()["QCursor"] = cur
+    n.park("tl")
+    n.set_mode("limits")
+    other = n.corner()
+    n.set_mode("island")
+    back = n.corner()
+    n.reset_place()
+    settled()
+    check("Park (the floating island's own menu): each corner 10 px in, never hanging nor a line; Home, Chat, the agent view, MOM and an approval open from that corner, wholly on the "
+          "screen; kept; let go within 180 px of a corner by hand it parks, elsewhere it is free, and only a hand moves it; the other looks have none; Reset puts it back at the top",
+          "Park" not in top and words == [("Top centre", True), *((w, False) for w in I.CORNERS.values())] and all(v == ((10, 10), False, True, k) for k, v in got.items())
+          and out == ["br", None, "tr", None, None] and (other, back) == (None, "tl") and n.corner() is None and n.geometry() == free, f"{top} {words} {got} {out} {other} {back} {n.geometry()} {free}")
+    n.set_mode(keep_mode)
+    n.win.store.pop(I.UI_KEY, None)
+    n.set_prefs(keep_p)
+    n.refresh()
+
+
+def _check_captions(check, n, bridge, core):
+    """Captions (2026-12-03; core/qtpill.py has its own check): the notch makes them only with the pref on and drops them as it opens."""
+    from . import computer, qtpill
+    keep_p, unseen, locked, st, voice = dict(n.p), qtpill.unseen, computer.locked, n.state, n.win.voice
+    qtpill.unseen, computer.locked, n.full_screen, n.win.voice = lambda w: True, lambda: False, lambda: False, {"wake": True}
+    st.sharing, st.meeting, st.speaking = None, None, False
+    n.close_notch()
+    n.caption = None
+
+    def said(words):
+        st.heard, st.heard_at = words, time.monotonic()
+        n.refresh()
+        return n.caption and (n.caption.isVisible(), n.caption.lines[0])
+    off = said("open the notes")
+    n.set_prefs({**n.p, "captions": True})
+    on = said("open the notes please")
+    n.caption.whole("open the notes please now")
+    check("...and the whole sentence once the ear has it", " ".join(n.caption.lines[0].split()) == "open the notes please now", str(n.caption.lines))
+    n.open("home")
+    opened = n.caption.isVisible()
+    n.caption.whole("never over the open notch")
+    opened = opened or n.caption.isVisible()
+    n.close_notch()
+    st.meeting = {"id": 1}
+    mom, st.meeting = said("in the meeting"), None
+    n.set_prefs({**n.p, "captions": False})
+    again = said("more")
+    check("Captions under the notch: never made while the setting is off; on, the owner's words to Monday; gone as the notch opens, in a MOM and when it is turned off",
+          off is None and on == (True, "open the notes please") and not opened and mom == (False, "") and again == (False, ""), f"{off} {on} {opened} {mom} {again}")
+    n.caption.drop()
+    qtpill.unseen, computer.locked, n.caption, n.win.voice = unseen, locked, None, voice
+    del n.full_screen
+    st.heard, st.heard_at = "", float("-inf")
+    lock, computer.locked, n.full_screen, none = computer.locked, lambda: False, lambda: False, n.bar
+    n.set_prefs({**n.p, "bar": "left"})
+    left = n.bar is not None and n.bar.isVisible() and n.bar._t.isActive()
+    n.set_prefs({**n.p, "bar": "off"})
+    check("Bar at the bottom: never made while the setting is off; a side picked shows it there, off puts it away and its clock with it",
+          none is None and left and not n.bar.isVisible() and not n.bar._t.isActive(), f"{none} {left}")
+    computer.locked, n.bar = lock, None
+    del n.full_screen
+    n.set_prefs(keep_p)
+    n.refresh()
+
+
+def _check_told(check, n, bridge, core):
+    """2026-12-03 (Coucou 0.9.1's, MIT): what's new after an update, the weekly recap, the player's shuffle."""
+    app, keep_p, store = QApplication.instance(), dict(n.p), n.win.store
+    n.state.perms, n.state.asks, n.state.tasks, n.state.result, n.state.agent_result, n.state.file, n.state.sharing = {}, {}, {}, None, None, None, None
+    n.state.watch, n._finished, n._plan_card_at, n.update_offer, n._card_seen = [], None, None, None, None
+    n.set_mode("island")
+    n.close_notch()
+    opened = []
+    for k in ("version_seen", "recap_week"):
+        store.pop(k, None)
+    n.open_window = lambda page="home", *a, **k: opened.append(page)
+
+    def told(cur, notes=None, of=None):
+        n._got_update({"state": "up_to_date", "action": None, "current": cur, "latest": {"version": of or cur, "notes": notes}}, None)
+        c = n.home_card_now()
+        return (c["kind"], c["verb"], c["result"], c["line"]) if c else None, store.get("version_seen"), n.opened
+    first = told("0.3.5", "Old news.")
+    new = told("0.3.6", "Notes are kept. Two\nmore things.")
+    n.state.perms = {9: {"id": 9, "detail": "Shut down", "risk": "high"}}
+    behind, n.state.perms = n.home_card_now()["kind"], {}
+    n.open("home")
+    app.processEvents()
+    buttons = [n.ask_buttons.itemAt(i).widget() for i in range(n.ask_buttons.count())]
+    buttons = [b for b in buttons if isinstance(b, Button)]
+    words = [b.text() for b in buttons]
+    buttons[0].click()
+    after = (opened[-1:], store.get("version_seen"), n.home_card_now())
+    again, bare, back, other = told("0.3.6", "Notes are kept."), told("0.3.7"), told("0.3.6", "x."), told("0.3.8", "Of another one.", of="0.3.9")
+    told("0.4.0", "Once.")
+    n.peek = True
+    n.close_notch()
+    peeked = n.news is not None
+    n.open("home")
+    n.close_notch()
+    check("what's new: one card on Home after an update, of that version's own notes, behind everything that waits; Read all is General's Updates; a first start, an older "
+          "version or no notes only remembers it; it never opens the notch, and a glance in passing isn't seeing it",
+          first == (None, "0.3.5", False) and new == (("new", "updated to 0.3.6", "Notes are kept.", "Two more things."), "0.3.5", False) and behind == "perm"
+          and words == ["Read all", "OK"] and after == (["general"], "0.3.6", None) and again[0] is None and bare[:2] == (None, "0.3.7") and back[:2] == (None, "0.3.6")
+          and other[:2] == (None, "0.3.8") and peeked and n.news is None and store.get("version_seen") == "0.4.0",
+          f"{first} {new} {behind} {words} {after} {again} {bare} {back} {other} {peeked} {store.get('version_seen')}")
+    at = lambda s: time.strptime(s, "%Y-%m-%d %H:%M")  # noqa: E731
+    off = n._recap_due(at("2026-12-07 09:00"))
+    n.set_pref("recap", True)
+    due = [n._recap_due(at(x)) for x in ("2026-12-07 07:59", "2026-12-07 08:00", "2026-12-08 09:00")]
+    stats = {"requests": {"total": 42}, "tasks": {"total": 20, "done": 18, "worked_s": 11400, "by_agent": [{"agent": "claude_code", "n": 9}]}, "days": [],
+             "approvals": {"granted": 9, "denied": 2}}
+    n._got_recap(None, "Monday Core is unreachable.")
+    away = (n.recap, store.get("recap_week"))
+    n._got_recap(stats, None)
+    card = n.home_card_now()
+    n.open("home")
+    n._card_go(card)
+    week = store.get("recap_week")
+    n._got_recap({"requests": {"total": 0}, "tasks": {"total": 0}}, None)
+    check("the weekly recap: only with General's choice on, Mondays from 8:00, once a week; Statistics' own numbers; its way on is Statistics; a quiet week has none",
+          not off and due == [False, True, False] and away == (None, None) and card["result"] == "42 requests · 18 tasks done · 3 h 10 min worked"
+          and card["line"] == "Most used: Claude Code · Approvals: 9 allowed, 2 denied" and opened[-1] == "stats" and week == time.strftime("%G-W%V") and n.recap is None,
+          f"{off} {due} {away} {card} {opened} {week}")
+    for k in ("version_seen", "recap_week"):
+        store.pop(k, None)
+    n.close_notch()
+    # shuffle, on the Music page
+    ran, keep_now, keep_read = [], n.media.now, n.media.read
+    n.media.read, n.media.control = lambda: None, ran.append
+    v, h = n.music_view, n.music_view.height()
+    seen = []
+    for sh in ({"can": {}}, {"can": {"shuffle": True}, "shuffle": None}, {"can": {"shuffle": True}, "shuffle": True}):
+        n.media.now, n.media.ok = {"app": "Spotify.exe", "name": "Spotify", "status": "playing", "title": "A", "artist": "B", **sh}, True
+        n.open("music")
+        v.fill()
+        app.processEvents()
+        seen.append((not v.shuf.isHidden(), v.shuf.lit, v.shuf.accessibleName()))
+    v.shuf.click()
+    check("the Music page's shuffle: there only with a player that lets Windows change it, lit when it is on, a click asks for the other; the page as tall as before",
+          seen[0][0] is False and seen[1:] == [(True, False, "Shuffle: off"), (True, True, "Shuffle: on")] and ran == ["shuffle"] and v.height() == h, f"{seen} {ran}")
+    del n.media.control, n.open_window
+    n.media.now, n.media.read = keep_now, keep_read
+    n.close_notch()
+    n.set_prefs(keep_p)
+    n.set_mode("classic")
+    n.win.store.pop(I.UI_KEY, None)
+
+
+def _check_to_agent(check, n, bridge, core):
+    """2026-12-03 (Coucou 0.9.1's, MIT): a file's path for an agent at work, the edited file in VS Code, Chat's microphone and "New coding task". Nothing is
+    started, uploaded or sent: the stand-ins say what would have been."""
+    import subprocess
+    from types import SimpleNamespace
+
+    from PySide6.QtCore import QMimeData
+    from PySide6.QtGui import QDragEnterEvent, QDragLeaveEvent, QDragMoveEvent, QDropEvent, QKeyEvent
+    app, copy, left, none = QApplication.instance(), Qt.DropAction.CopyAction, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier
+    keep = n.win.ear, dict(K._APP_PATHS), n.prompt.toPlainText(), n.win.toggle_mic
+    n.state.perms, n.state.asks, n.state.result, n.state.agent_result, n.state.file, n.ag_task = {}, {}, None, None, None, None
+    n.take_keys = lambda box=None: keys.append(box)
+    n.take_file = lambda path, **k: taken.append(path)
+    n._agent_chat = lambda **k: None
+    keys, taken, rows = [], [], lambda: [r.accessibleName() for r in n.into.findChildren(IntoRow)] if not n.into.isHidden() else []
+    here = os.path.abspath(__file__)
+    rows_of = [("@", None, None, ""), (" ", 9, 9, "a"), ("-", 10, None, "b"), ("+", None, 12, "c")]
+    diff = {"path": here, "file": "qtnotch.py", "added": 1, "removed": 1, "more": 0, "rows": rows_of}
+
+    def drag(x, kind=QDragEnterEvent, at=QPoint(60, 20)):
+        return kind(QPointF(at) if kind is QDropEvent else at, copy, x, left, none)
+
+    def mime(path):
+        m = mimes[path] = QMimeData()
+        m.setUrls([QUrl.fromLocalFile(path)])
+        return m
+    mimes = {}
+    m = mime(here)
+    n.state.watch = []
+    n.dragEnterEvent(drag(m))
+    alone = (n.view, rows())
+    n.dropEvent(drag(m, QDropEvent))
+    n.state.watch = [{"key": k, "agent": a, "state": "working", "title": f"{a} · {k}", "lines": [], "diff": diff, "meters": [], "where": {"cwd": ""}, "steps": [], "plan": []}
+                     for k, a in (("k1", "Claude Code"), ("k2", "Codex"), ("k3", "Codex"), ("k4", "Codex"))]
+    n.state.asks = {1: {"id": 1, "agent": "Codex", "what": "run", "detail": "x"}}
+    n.dragEnterEvent(drag(m))
+    asked = rows()
+    n.state.asks = {}
+    n.dragEnterEvent(drag(m))
+    three = rows()
+    app.processEvents()
+    row = n.into.findChildren(IntoRow)[1]
+    at = row.mapTo(n, row.rect().center())
+    n.dragMoveEvent(drag(m, QDragMoveEvent, at))
+    lit = (row.over, n.zone.over)
+    n.dragMoveEvent(drag(m, QDragMoveEvent))
+    lit += (row.over, n.zone.over)
+    n.say_box.setPlainText("look at")
+    n.say_box.moveCursor(QTextCursor.MoveOperation.End)
+    posts = len(core.calls)
+    folder = mime(os.path.dirname(here))
+    n.dropEvent(drag(folder, QDropEvent, at))  # (a folder: Monday's own refusal, as anywhere in the zone)
+    refused = (n.view, [os.path.normpath(x) for x in taken])
+    n.dragEnterEvent(drag(m))
+    app.processEvents()
+    row = n.into.findChildren(IntoRow)[1]
+    n.dropEvent(drag(m, QDropEvent, row.mapTo(n, row.rect().center())))
+    bridge.settle()
+    app.processEvents()
+    put = (n.view, (n.state.agent or {}).get("key"), n.say_box.toPlainText(), keys[-1:] == [n.say_box], len(taken), n.into.isHidden(),
+           [c for c in core.calls[posts:] if c[0] == "POST"])
+    check("a file over the notch lists up to three of the owner's sessions at work (none without one, nor while one asks); let go on one, its quoted path is in Write to, "
+          "the words there kept and nothing sent or copied; a refused file or the zone itself: as before",
+          alone == ("drop", []) and asked == [] and three == ["Put it into Claude Code · k1", "Put it into Codex · k2", "Put it into Codex · k3"]
+          and lit == (True, False, False, True) and refused == ("drop", [here, os.path.dirname(here)])
+          and put == ("agent", "k2", f'look at "{here}" ', True, 2, True, []), f"{alone} {asked} {three} {lit} {refused} {put}")
+    n.dragEnterEvent(drag(m))
+    n.dropEvent(drag(m, QDropEvent))
+    twice = (n.view, n.say_box.toPlainText(), len(taken), n.say_box.acceptDrops(), n.say_box.viewport().acceptDrops())
+    n.dragLeaveEvent(QDragLeaveEvent())
+    posts = len(core.calls)
+    n.say_box.send.emit()
+    bridge.settle()
+    app.processEvents()
+    said = [c for c in core.calls[posts:] if c[1] == "/api/agents/say"]
+    check("a file dropped on an agent's open view stays there as its path; Enter sends it, once, to that agent",
+          twice == ("agent", f'look at "{here}" "{here}" ', 2, False, False) and [c[2] for c in said] == [{"key": "k2", "text": f'look at "{here}" "{here}"'}], f"{twice} {said}")
+    # the edited file in VS Code
+    ran, popen = [], subprocess.Popen
+    subprocess.Popen = lambda *a, **k: ran.append(a[0])
+    K._APP_PATHS["vscode"] = "C:\\Code.exe"
+    n.state.agent_result = None
+    n.code.set_card(diff)
+    shown = n.code.open_btn.isVisible()
+    n.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_O, Qt.KeyboardModifier.ControlModifier))
+    n.code.set_card({**diff, "path": here + ".gone"})
+    n.code.open_btn.click()
+    gone, n.state.agent_result = n.state.agent_result, None
+    hidden = []
+    for path in ("src/a.py", "\\\\server\\share\\a.py", "\\\\?\\C:\\a.py", "--goto", "/etc/hosts"):
+        n.code.set_card({**diff, "path": path})
+        n._open_in_code(path, 1)
+        hidden.append(n.code.open_btn.isHidden())
+    K._APP_PATHS["vscode"] = None
+    n.code.set_card(diff)
+    n._open_in_code(here, 1)
+    subprocess.Popen = popen
+    check("the code card's Open in VS Code (Ctrl+O): Code.exe itself with the file at its first change; a file gone is said; only with VS Code here and a file on this PC's "
+          "own drives (never a share), and nothing else is started",
+          shown and ran == [["C:\\Code.exe", "--goto", f"{here}:10"]] and gone and gone[:2] == ("failed", "Not opened") and all(hidden) and n.code.open_btn.isHidden()
+          and n.state.agent_result is None, f"{shown} {ran} {gone} {hidden}")
+    # Chat's row
+    ear, flips = SimpleNamespace(on=False, sid=None, ptt_sid=None, held=False, finish=None), []
+    n.win.ear, n.win.toggle_mic = ear, lambda: flips.append(setattr(ear, "on", not ear.on))
+    n.open("chat")
+    off = n.mic_btn.accessibleName()
+    n.mic_btn.click()
+    on = (n.mic_btn.accessibleName(), n.mic_btn.lit, len(flips))
+    n.win.ear = None
+    n.refresh()
+    check("Chat's microphone button is the window's own switch: lit while the ear listens, named so; not there without an ear",
+          off.startswith("Microphone: off") and on[0].startswith("Microphone: on") and on[1:] == (True, 1) and n.mic_btn.isHidden(), f"{off} {on}")
+    rows, was_models = [], n.models
+    for long in ("gpt-oss", "nemotron-3-super-extended-reasoning-preview-2026-10-30:cloud"):
+        n._got_models({"models": [{"id": "m", "name": long, "selected": True, "available": True}]}, None)
+        used = sum(w.sizeHint().width() + 6 for w in (n.task_btn, n.voice_chip, n.model_chip))
+        rows.append((n.task_btn.text(), n.task_btn.accessibleName().startswith("New coding task"), long in n.model_chip.accessibleName(), used <= max(CHAT_W, n.thread_scroll.width())))
+    n._got_models(was_models, None)
+    check("Chat's row stays on one line: a long model name takes the room of New coding task's words, whose icon and name stay", rows[0][1:] == rows[1][1:] == (True, True, True)
+          and rows[1][0] == "", str(rows))
+    menus, real = [], QMenu
+
+    class Menu(QMenu):
+        def exec(self, *_a):
+            menus.append([(a_.text(), a_.isEnabled()) for a_ in self.actions()])
+            return picks and self.actions()[-1].trigger()
+    globals()["QMenu"] = Menu
+    picks, posts = True, len(core.calls)
+    n.prompt.setPlainText("fix the tests")
+    n._projects_menu({"projects": [{"id": 1, "name": "Monday Core"}, {"id": 2, "name": "Shop"}]}, None)
+    filled = (n.prompt.toPlainText(), n.prompt.textCursor().atEnd(), keys[-1], n.menu_open)
+    picks = False
+    n._projects_menu({"projects": []}, None)
+    n._projects_menu(None, "Monday Core is unreachable.")
+    n.task_btn.click()
+    bridge.settle()
+    app.processEvents()
+    globals()["QMenu"] = real
+    check("Chat's New coding task: a project picked starts the sentence, before the words there; nothing is sent; no project, or Core away: the menu says so",
+          filled == ("Ask Claude Code to work on Shop: fix the tests", True, None, False)
+          and menus[:3] == [[("Monday Core", True), ("Shop", True)], [("No projects yet", False)], [("The projects couldn't be read: Monday Core is unreachable.", False)]]
+          and {c[0] for c in core.calls[posts:]} == {"GET"} and "/api/projects" in [c[1] for c in core.calls[posts:]], f"{filled} {menus} {core.calls[posts:]}")
+    n.win.ear, n.win.toggle_mic = keep[0], keep[3]
+    K._APP_PATHS.clear()
+    K._APP_PATHS.update(keep[1])
+    n.prompt.setPlainText(keep[2])
+    n.say_box.clear()
+    n.state.watch, n.state.agent_result, n.state.file, n.state.pick, n.state.agent = [], None, None, None, None
+    for k in ("take_keys", "take_file", "_agent_chat"):
+        n.__dict__.pop(k)
+    n.close_notch()
+
+
+def _check_sound(check, n, bridge, core):
+    """2026-12-03 (Coucou 0.9.1's, MIT): the bars' real loudness, other apps quiet while the owner speaks, the player's own volume; all with stand-ins:
+    no meter is read and nothing on this PC is muted."""
+    from types import SimpleNamespace
+
+    from PySide6.QtGui import QWheelEvent
+    app, keep = QApplication.instance(), (dict(n.p), n.win.ear, n.win.voice, n.media.now, n.media.vol, n.mode, n.art.motion, n.win.mom_on)
+    check("a check's notch reads no meter and mutes nothing", n.level is None and n.quieter is None)
+    keep_read, n.media.read = n.media.read, lambda: None  # (never the owner's own media sessions in a check)
+    n.state.perms, n.state.asks, n.state.tasks, n.state.result, n.state.agent_result, n.state.heard, n.state.meeting = {}, {}, {}, None, None, "", None
+    n.state.watch, n.state.speaking, n.state.heard_at = [], False, float("-inf")
+    n.set_mode("island")
+    n.close_notch()
+    wanted, got = [], [[i / 8 for i in range(9)]]
+    n.level = SimpleNamespace(want=lambda w: wanted.append(w), bars=lambda: got[0])
+    n.art.motion, n._bars, n._bars_at = True, [], 0.0
+    n.state.heard, n.state.heard_at = "hello", time.monotonic()
+    n.refresh()
+    rising = L.bar_heights(n)
+    got[0] = [0.0] * 9
+    n._bars_at = time.monotonic() - 0.01
+    easing = L.bar_heights(n)
+    got[0] = None
+    wave = L.bar_heights(n)
+    n.state.heard_at, n.state.speaking = float("-inf"), True
+    n.refresh()
+    n.art.motion = False
+    n.refresh()
+    flat = L.bar_heights(n)
+    n.state.speaking = False
+    n.refresh()
+    check("the closed notch's bars are Windows' own meter (the microphone while it hears the owner, Monday's sound while it speaks, nothing read otherwise): its last "
+          "nine readings, eased; none to show: the fixed wave; motion off: nine still bars, nothing read",
+          wanted[0] == "mic" and "voice" in wanted and wanted[-2:] == [None, None] and [round(x, 1) for x in rising] == [round(3.4 + 2 * i, 1) for i in range(9)]
+          and 3.4 < easing[-1] < rising[-1] and len(set(wave)) > 3 and max(wave) <= 11.5 and flat == [L.BAR_W] * 9, f"{wanted} {rising} {easing[-1]} {wave}")
+    n.level = None
+    # other apps quiet while the owner speaks to Monday
+    log = []
+    n.quieter = SimpleNamespace(hush=lambda: log.append("hush"), restore=lambda wait=0: log.append("back"))
+    ear = n.win.ear = SimpleNamespace(on=True, held=False, ptt_sid=None, sid="s", finish=None)
+    globals_, n.win.voice = globals(), {"wake": True}
+    wait, globals_["HUSH_WAIT_MS"] = HUSH_WAIT_MS, 0
+
+    def hears(words, at=None):
+        n.state.heard, n.state.heard_at = words, time.monotonic() if at is None else at
+        n.refresh()
+        app.processEvents()
+
+    def over():
+        hears("", float("-inf"))
+        out = list(log)
+        log.clear()
+        return out
+    hears("Yes?")
+    off = over()
+    n.set_pref("hush", True)
+    hears("")       # (a sound in the room, no words)
+    room = over()
+    hears("Yes?")
+    hears("turn the")
+    one = list(log)
+    said = over()
+    hears("Yes?")
+    n._hushed -= HUSH_S + 1  # (nothing more said; the room goes on sounding)
+    hears("Yes?")
+    n._hush_look()
+    hears("Yes?")
+    late = list(log)
+    over()
+    n.win.mom_on = True
+    hears("Yes?")
+    mom = over()
+    n.win.mom_on, n.win.voice = False, {"wake": False}
+    hears("the room talks")
+    open_mic = over()
+    ear.held, ear.on = True, False
+    n._hotkey("talk")
+    app.processEvents()
+    ear.held, ear.ptt_sid = False, "p"
+    hears("what is it")
+    ear.ptt_sid, ear.on = None, True
+    key = over()
+    n.win.voice = {"wake": True}
+    hears("Yes?")
+    n.set_pref("hush", False)
+    turned = list(log)
+    over()
+    check("other apps go quiet only with General's choice on: from Monday's name or the talk key until the sentence is over (or 8 s bring no new words), never for the "
+          "room's sounds or its talk with the phrase off, never while a MOM records; the choice turned off gives them back",
+          (off, room, one, said, late, mom, open_mic, key, turned) == ([], [], ["hush"], ["hush", "back"], ["hush", "back"], [], [], ["hush", "back"], ["hush", "back"]),
+          str((off, room, one, said, late, mom, open_mic, key, turned)))
+    globals_["HUSH_WAIT_MS"], n.quieter = wait, None
+    # Stop? beside the red light, on the limits look too
+    n.set_mode("limits")
+    n.usage = [{"name": "Codex", "key": "codex", "status": "ok", "windows": [{"name": "5h", "used": 22, "count": None, "resets_at": time.time() + 7000}], "plan": None,
+                "note": "", "at": time.time(), "read_at": time.time()}]
+    n.minutes, n.state.meeting, n._stop_armed = {"on": {"id": 1, "started": time.time()}}, {"on": True, "lines": 0, "seconds": 5}, time.monotonic()
+    n.refresh()
+    b = U.busiest(n.usage)
+    end = L.closed_right(n, L.limits_right(n, n.width(), b) + L.CTL_IN, n.height(), 0)[1]
+    check("the limits look's armed Stop says \"Stop?\" clear of the red light", bool(n.controls()) and end <= n.share_light_x(n.width()) - 10,
+          f"{end} {n.share_light_x(n.width())}")
+    n.minutes, n.state.meeting, n._stop_armed, n.usage = {}, None, -1e9, None
+    # the player's own volume on the Music page
+    n.set_mode("island")
+    moved, asked = [], []
+    n.media.read = lambda: asked.append(n.media.vol_on)
+    n.media.set_volume, n.media.now, n.media.ok = moved.append, {"app": "Brave", "name": "Brave", "status": "playing", "title": "A song", "artist": "B"}, True
+    n.media.vol, n.media.pos = None, (10.0, 100.0, time.time(), False)
+    n.open("music")
+    app.processEvents()
+    v = n.music_view
+    none = v.vol.isHidden()
+    n.media._got({"vol": (0.6, True)})
+    shows = (v.vol.isVisible(), v.vol.value(), v.vol.toolTip(), v.vol.accessibleName() == v.vol.toolTip())
+    v.vol.setValue(40)
+    v.vol.setValue(30)
+    n.media._got({"vol": (0.6, True)})  # (a reading while it moves)
+    held = v.vol.value()
+    waits = v._vol_t.isActive() and not moved
+    v._vol_t.stop()
+    v._vol_t.timeout.emit()
+    n.media._got({"vol": (0.3, False)})
+    v.vol.setValue(0)
+    v._vol_t.stop()
+    w = QWheelEvent(QPointF(5, 5), QPointF(5, 5), QPoint(0, 0), QPoint(0, -120), Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier, Qt.ScrollPhase.NoScrollPhase, False)
+    QApplication.sendEvent(v.vol, w)
+    n.close_notch()
+    off_again = n.media.vol_on
+    check("the Music page has the player's own volume only while Windows gives one: named with its number (and \"all its tabs\" for a browser), moved by the owner only, sent "
+          "once for a burst, never taken back under their hand; the wheel on it never moves the track; read only while the page shows",
+          none and shows == (True, 60, "Volume of Brave: 60% (all its tabs)", True) and held == 30 and waits and moved == [0.3] and "all its tabs" not in v.vol.toolTip()
+          and v.drag is None and asked[0] is True and off_again is False, f"{none} {shows} {held} {waits} {moved} {asked} {off_again}")
+    v._vol_t.stop()
+    n.media.read = keep_read
+    del n.media.set_volume
+    n.media.pos = None
+    p, n.win.ear, n.win.voice, n.media.now, n.media.vol, mode, n.art.motion, n.win.mom_on = keep
+    n.set_mode(mode)
+    n.win.store.pop(I.UI_KEY, None)
+    n.set_prefs(p)
+    n.win.store["pet"] = p
+    n.refresh()
 
 
 def _check_screenshot(check, n, bridge):
@@ -6598,6 +10450,42 @@ def _check_new_widgets(check, n, bridge, core):
     check("…the one whose agent asks wears the recording's orange \"!\"", [p.alert for p in ag.pills][:1] == [True])
     n.state.asks.clear()
     ag.fill()
+    # how a session ended, on its pill (2026-12-03)
+    places, n.places = n.places, [{"name": "VS Code", "app": "vscode", "folder": "shop", "session": "b1"}, {"name": "Codex", "app": "codex", "folder": "site"}]
+    done = {"key": "b1", "agent": "Claude Code", "state": "done", "done_at": time.time() - 5, "title": "Claude Code · Fix it", "where": {}}
+
+    def badge(*sessions, at=0):
+        n.state.watch = [dict(s) for s in sessions]
+        n._fill_dock()
+        p = ag.pills[at]
+        return p.badge, p.accessibleName().split("; ")[-1] if p.badge else "", p.alert
+    got = {"failed": badge({**done, "end": "failed", "end_why": None}), "why": badge({**done, "end": "failed", "end_why": "Said it was done, but <b>the tests</b> are failing"}),
+           "done": badge({**done, "end": "done"}), "cut": badge({**done, "end": None}), "older Core": badge(done), "at work": badge({**done, "state": "working", "done_at": None}),
+           "gone": badge({**done, "done_at": time.time() - WATCH_SHOWN_S - 5})}
+    from PySide6.QtGui import Qt as Gui
+    badge({**done, "end": "failed", "end_why": "<b>x</b>"})
+    plain = not Gui.mightBeRichText(ag.pills[0].toolTip()) or "<b>" not in ag.pills[0].toolTip()
+    n._badge_t.stop()
+    badge(done)
+    timed = n._badge_t.isActive()
+    codex = {**done, "key": "b2", "agent": "Codex"}
+    by_name = (badge(codex, at=1)[0], badge(codex, {**codex, "key": "b3", "state": "working", "done_at": None}, at=1)[0])
+    n.state.asks["q79"] = {"id": "q79", "agent": "Codex", "what": "edit", "detail": "a.py"}
+    asks = badge(codex, at=1)
+    n.state.asks.clear()
+    badge(done)
+    n.show_agent("b1")
+    n.open("home")
+    n.show_view("home")
+    seen = (badge(done)[0], badge({**done, "done_at": time.time()})[0])
+    check("how an agent's session ended, on its pill and in its name: failed only by its own log's word, done (all an older Core can say), nothing when it was "
+          "interrupted, works or is gone; what asks first; another session of that agent at work wins; gone once looked at, until it ends again",
+          got == {"failed": ("failed", "stopped: its last tests failed", False), "why": ("failed", "Said it was done, but <b>the tests</b> are failing", False),
+                  "done": ("done", "finished", False), "cut": (None, "", False), "older Core": ("done", "finished", False), "at work": (None, "", False),
+                  "gone": (None, "", False)} and plain and timed and by_name == ("done", None) and asks == ("ask", "asks you", True) and seen == (None, "done"),
+          f"{got} {plain} {timed} {by_name} {asks} {seen}")
+    n.state.watch, n.places, n._seen_ends = [], places, set()
+    n._fill_dock()
     t0 = time.time()
     n._got_source("plan", [{"agent": "Codex", "plan": "Go", "windows": [{"name": "month", "used": 3, "resets_at": t0 + 25 * 86400}], "at": t0 - 5 * 86400}])
     app.processEvents()
@@ -6609,6 +10497,10 @@ def _check_new_widgets(check, n, bridge, core):
           n.agent_title.accessibleName() == "Codex plan" and n.agent_verb.text() == "Go · updated 5 d ago"
           and n.card_result.accessibleName().startswith("Month 3% ↻ ") and "Claude plan: N/A" in n.agent_line.text() and b == ["OK"],
           f"{n.agent_verb.text()} / {n.card_result.accessibleName()} / {b}")
+    gauge = n.plan_gauges[0]
+    check("…with the window's own bar (its name, its use, green under half), the card as tall as it holds", gauge[0].text() == "Month"
+          and gauge[2].text() == "3%" and abs(gauge[1].part - 0.03) < 0.001 and gauge[1].fill == "#22C55E" and gauge[0].isVisible()
+          and not n.plan_gauges[1][0].isVisible() and n.card_result.isHidden() and _whole(n)[0], f"{gauge[2].text()} {gauge[1].fill} {_whole(n)}")
     n._card_ok(n.home_card_now())
     n._got_source("plan", [])
     check("no plan use in any log: no pill", n.plan_btn.isHidden())
@@ -6733,6 +10625,13 @@ def _check_new_widgets(check, n, bridge, core):
     app.processEvents()
     check("the pets shortcut shows the pet on the desktop and it waves (the 2026-11-02 recording's Alt+Win+P)", n.desk.isVisible()
           and n.p["desk"] is True and time.monotonic() - n.art.react_at < 1.0)
+    n._hotkey("pets")
+    app.processEvents()
+    away = n.p["desk"] is False and (n.desk._leaving or not n.desk.isVisible()) and n.isVisible()
+    n._hotkey("pets")
+    app.processEvents()
+    check("…pressed again it puts the pet away (the notch stays), and again: back", away and n.p["desk"] is True and n.desk.isVisible() and not n.desk._leaving,
+          f"{away} {n.p['desk']}")
     n.set_pref("desk", was_desk)
     n.desk.hide_pet()
     n.desk.deleteLater()
@@ -7222,6 +11121,238 @@ def _check_island(check, n, bridge, core, win):
     n.keep_island()
 
 
+def _check_overview(check, n, win):
+    """The island's layout (Coucou 0.9.1's, the owner 2026-12-02): its one row with the plan, the overview's two cards, the agent view's column,
+    the tiles of before kept and offered back."""
+    from PySide6.QtTest import QTest
+    def settle(k=60):
+        for _ in range(k):
+            n._step()
+    t = n.island_tabs
+    # the row: ⋯ opens the right-click menu; the clock goes before a tab is squeezed; the plan's pill where it fits
+    asked, keep = [], n._context
+    n._context = asked.append
+    t.more.click()
+    n._context = keep
+    check("island: the row's ⋯ opens the notch's own menu", len(asked) == 1 and t.more.accessibleName() != "", str(asked))
+    keep_plan, keep_usage = n.plan, n.usage
+    def plan_at(used):
+        n.usage = None
+        n.plan = [{"agent": "Codex", "plan": "Plus", "at": time.time() - 60, "windows": [{"name": "5h", "used": used, "resets_at": time.time() + 7000}]}] if used is not None else []
+        n._plan_pill()
+        return t.plan.isVisible() or not t.plan.isHidden()
+    low = plan_at(22) and t.plan.dot_color == Q.PLAN_GREEN and t.plan.text() == "Codex 22%" and n.plan_btn.text() == "Codex 22%"
+    QTest.keyClick(t.plan, Qt.Key.Key_Space)
+    opened = n._plan_card_at is not None
+    n._plan_card_at = None
+    high = plan_at(92) and t.plan.dot_color == L.HEAT[U.heat(92)] != Q.PLAN_GREEN
+    width, clear = t.width(), []
+    for w in (320, 400, 480, 560, 620, 800):
+        t.resize(w, t.height())
+        t.fit()
+        clock = t.clock_at()
+        ends = max(r.right() for r in t.rects().values())
+        left = t.plan.x() if not t.plan.isHidden() else t.gear.x()
+        clear.append(ends <= left and (clock is None or (clock[0].left() >= ends and clock[0].right() <= left)))
+    t.resize(320, t.height())
+    t.fit()
+    squeezed = t.plan.isHidden() and t.clock_at() is None
+    t.resize(width, t.height())
+    gone = not plan_at(None)
+    n.plan, n.usage = keep_plan, keep_usage
+    n._plan_pill()
+    check("island: the plan's pill in the row (its colour by how much is used; Space opens the plan), left out with no plan or no room; the clock never over a tab",
+          low and high and opened and all(clear) and squeezed and gone, f"{low} {high} {opened} {clear} {squeezed} {gone}")
+    # Home with nothing running, and with a session: its real steps, the session not twice
+    ai, agents = n.grid.tiles["ai"], n.grid.tiles["agents"]
+    keep_w, keep_key = n.state.watch, n.state.pick
+    steps = ["all", "All 3", ["3 steps · no problems", "READ · a.ts · 40 ms ✓", "EDIT · a.ts ✓", "RUN · npm test …"]]
+    one = {"key": "k1", "agent": "Codex", "state": "working", "title": "Codex · Fix it", "lines": ["x"], "where": {"cwd": "E:/x/webshop", "entry": "cli"}, "started": time.time() - 60,
+           "steps": [steps], "diff": [], "meters": [], "plan": []}
+    n.state.watch = []
+    n.refresh()
+    settle()
+    quiet = ai.ask.isVisible() and ai.ask.text() == "Ask Monday" and not any(r.isVisible() for r in ai.rows)
+    n.state.watch = [one]
+    n.refresh()
+    settle()
+    said = [r.accessibleName() for r in ai.rows if r.isVisible()]
+    check("island: Home with nothing running says so and asks; a session at work: its name, its agent, its real steps, the one now in the middle of the card; the pet whole on it",
+          quiet and not ai.ask.isVisible() and ai.title.accessibleName().endswith("webshop") and said and said[-1].endswith("npm test") and ai.pet.badge == "working"
+          and ai.rect().contains(ai.pet.geometry()) and not any("k1" == getattr(p, "key", None) for p in agents.pills), f"{quiet} {ai.title.accessibleName()!r} {said} {ai.pet.geometry()}")
+    # the agent view: who works at the left, its steps with their marks; all it showed still there
+    n.show_agent("k1")
+    settle()
+    c = n.ag_card
+    marks = [(c.steps.words(s), s[2]) for s in c.steps.steps]
+    check("island: the agent view is two parts: the pet, the session, its agent and its steps at the left, its words, buttons and message box at the right",
+          c.side.isVisible() and c.name.accessibleName() == "webshop" and c.agent.accessibleName() == "Codex" and c.who.badge == "working"
+          and marks == [("Read a.ts", "done"), ("Edit a.ts", "done"), ("Run npm test", "now")] and c.steps.moving() != reduced_motion() and n._pet_view() is c.who
+          and n.say_box.isVisible() and n.say_box.mapTo(c, QPoint(0, 0)).x() >= c.SIDE and not n.ag_back.isHidden() and _fits(c) and not _overflows(c),
+          f"{marks} {c.name.accessibleName()!r} {c.agent.accessibleName()!r} {_overflows(c)}")
+    n.state.watch = [{**one, "diff": {"file": "a.ts", "path": "E:/x/webshop/src/a.ts", "removed": 1, "added": 1, "more": 0, "rows": [["-", 1, None, "a"], ["+", None, 1, "b"]]}}]
+    n._agent_drawn = None
+    n.refresh()
+    settle()
+    check("island: its last edit is a tab with the file's name, lit while it works", n.code.isVisible() and n.code.tab and n.code.live and _fits(n.ag_card))
+    n.state.watch, n.state.pick = keep_w, keep_key
+    n.show_view("home")
+    # the cards that take Home's place: their words 116 in, the other agents outside at the right, the answers as wide as their words
+    keep_places, n.places = n.places, [{"name": "VS Code", "folder": "shop", "app": "vscode", "hwnd": 1}, {"name": "Codex", "folder": "", "app": "codex", "hwnd": 2}]
+    keep_read, n._read_places = n._read_places, lambda: None
+    n.refresh()
+    alone = n.others.isVisible()
+    n.state.asks = {3: {"id": 3, "agent": "Codex", "what": "run a command", "detail": "npm test", "project": "webshop", "always": True}}
+    n.refresh()
+    settle()
+    gone_to, keep_go = [], n._go_place
+    n._go_place = gone_to.append
+    names = [b.accessibleName() for b in n.others.logos]
+    for b in n.others.logos[:1]:
+        b.setFocus()
+        QTest.keyClick(b, Qt.Key.Key_Space)
+    n._go_place = keep_go
+    texts = [b.text() for b in n.home_card.findChildren(Button) if b.isVisible()]
+    check("island: an approval says the project, who wants what, its command, then Deny first and Allow last; the other agents' logos outside the card, each named and a key away",
+          not alone and n.agent_title.accessibleName() == "webshop" and n.agent_verb.text() == "Codex wants to run a command" and n.agent_cmd.text == "npm test"
+          and texts == ["Deny", "Always", "Allow"] and any(x.startswith("VS Code") for x in names) and not any(x.startswith("Codex") for x in names)
+          and n.others.mapTo(n, QPoint(0, 0)).x() >= n.home_card.mapTo(n, QPoint(0, 0)).x() + n.home_card.width() and len(gone_to) == 1 and _whole(n)[0]
+          and n.agent_title.mapTo(n.home_card, QPoint(0, 0)).x() >= 116 and not _overflows(n.views.widget(0)) and n.height() <= 200,
+          f"{alone} {n.agent_title.accessibleName()} {n.agent_verb.text()} {texts} {names} {gone_to} {_whole(n)} {n.height()} {_overflows(n.views.widget(0))}")
+    opts = [{"label": x, "description": ""} for x in ("Blue", "Green", "Red", "One that is longer", "Brown")]
+    n.state.asks = {4: {"id": 4, "agent": "Claude Code", "what": "ask", "questions": [{"question": "Which colour?", "header": "", "multi": False, "options": opts}]}}
+    n.refresh()
+    settle()
+    QTest.qWait(20)  # (its pills shown on the loop's next turn, as any widget a layout takes)
+    pills = [b for b in n.home_card.findChildren(Button) if b.isVisible() and b.text() in [o["label"] for o in opts] + ["Other…"]]
+    tops = sorted({b.mapTo(n.home_card, QPoint(0, 0)).y() for b in pills})
+    check("island: a question's short answers are pills as wide as their words, as many a row as fit, none cut, the card as tall as they need",
+          len(pills) == 6 and len(tops) == len(n._option_rows({"options": opts, "multi": False})) >= 2 and pills[0].width() < 100 and _fits(n.home_card) and _whole(n)[0]
+          and not _overflows(n.views.widget(0)), f"{len(pills)} {tops} {[b.width() for b in pills]} {_whole(n)} {_overflows(n.views.widget(0))}")
+    n.state.asks = {}
+    n.refresh()
+    # the review of 2026-12-03: the other agents come and go while a card shows; an agent's words are only words; a long name leaves the rest its room
+    from . import notch as N
+    held, keep_find = [{"name": "VS Code", "folder": "shop", "app": "vscode", "hwnd": 1}, {"name": "Codex", "folder": "", "app": "codex", "hwnd": 2}], N.agent_places
+    n._dock_items = lambda: list(n.places)  # (only these: not the ones chosen in the stand-in's settings)
+
+    def found(places):  # (the open editors and agents as the thread that looks for them hands them over)
+        N.agent_places = lambda *_a: places
+        n._got_places(None)
+        settle()
+        QTest.qWait(20)
+
+    for k in range(60):  # (answers whose rows are others in the two widths, whatever the font)
+        opts = [{"label": x, "description": ""} for x in ("Blue", "Green", "One that is longer" + "e" * k)]
+        n.state.asks = {5: {"id": 5, "agent": "Claude Code", "what": "ask", "questions": [{"question": "Which?", "header": "", "multi": False, "options": opts}]}}
+        n.places = []
+        rows = len(n._option_rows({"options": opts, "multi": False}))
+        n.places = held
+        if rows != len(n._option_rows({"options": opts, "multi": False})):
+            break
+    found([])
+    n.refresh()
+    wide_w = n._card_w()
+    found(held)
+    ends = [b.mapTo(n.home_card, QPoint(b.width(), 0)).x() for b in n.home_card.findChildren(Button) if b.isVisible()]
+    check("island: the other agents found while a question shows: beside it at once, its answers in rows of the width left, none cut",
+          n.others.isVisible() and n._card_w() < wide_w and max(ends) <= n.home_card.width() and _fits(n.home_card), f"{wide_w} {n._card_w()} {ends} {n.home_card.width()}")
+    n.state.asks = {}
+    n.state.watch = []
+    n.refresh()
+    seen = []
+    for p in ([], held, []):
+        found(p)
+        seen.append(n.grid.tiles["agents"].isVisible())
+    check("island: the overview's agents are there with the first one and go with the last, without waiting for the next event", seen == [False, True, False], seen)
+    found(held)
+    gone_to = []
+    n._go_place = gone_to.append
+    found([{**p, "hwnd": 70 + i} for i, p in enumerate(held)])  # (the same programs, their windows closed and opened again)
+    QTest.mouseClick(n.grid.tiles["agents"].pills[0], Qt.MouseButton.LeftButton)
+    n.state.asks = {6: {"id": 6, "agent": "Nobody", "what": "run a command", "detail": "x", "project": "webshop"}}
+    n.refresh()
+    found(held)
+    found([{**p, "hwnd": 80 + i} for i, p in enumerate(held)])
+    n.others.logos[0].click()
+    n._go_place = keep_go
+    check("island: an agent's pill and its logo go to the window it has now, not to the closed one of before", [p.get("hwnd") for p in gone_to] == [70, 80], gone_to)
+    found(held)
+    odd, what = '<img src="file:///x">', "use " + "browser navigate and wait for the page " * 3
+    n.state.asks = {7: {"id": 7, "agent": "Codex", "what": what, "detail": f"{odd} {'y' * 80}", "project": "webshop", "flags": ["Force-pushes to Main", f"Reads .ENV {odd}" + " z" * 30]}}
+    n.state.watch = [{**one, "key": f"w{i}", "title": f"Codex · {odd}", "lines": [odd * 3], "where": {"cwd": f"E:/x/{'a-long-folder-' * 3}{i}", "entry": "cli"}} for i in range(5)]
+    n.refresh()
+    settle()
+    verb, title = n.agent_verb, n.agent_title
+    check("island: a tool's long name ends in … with the whole in its tip; whose it is stays whole beside it",
+          title.text() == "webshop" and verb.text().endswith("…") and what.strip() in verb.toolTip() and verb.geometry().right() <= n.home_card.width()
+          and not title.geometry().intersects(verb.geometry()), f"{title.text()} {title.geometry()} {verb.geometry()} {verb.toolTip()!r}")
+    check("island: an approval's warnings keep their own capitals", "Force-pushes to Main" in n.agent_line.toolTip() and "Reads .ENV" in n.agent_line.toolTip(), n.agent_line.toolTip())
+    asked_tips = [w.toolTip() for w in n.findChildren(QWidget)]
+    n.state.asks = {}
+    n.refresh()
+    settle()
+    ai = n.grid.tiles["ai"]
+    tips = asked_tips + [w.toolTip() for w in n.findChildren(QWidget)] + [Q.ClipRow({"id": 1, "kind": "text", "text": odd * 3}).toolTip()]
+    check("an agent's, a command's or a copy's words are never markup in a tip or on a tile", sum("&lt;img" in x for x in tips) >= 3 and not any("<img" in x for x in tips)
+          and Q.Lines("", 12).textFormat() == Qt.TextFormat.PlainText, [x[:80] for x in tips if "img" in x])
+    check("island: five sessions' dots beside a long name: nothing drawn over another",
+          len(ai.dots.keys) == 5 and not any(a.isVisible() and b.isVisible() and a.geometry().intersects(b.geometry())
+                                             for a, b in ((ai.title, ai.rest), (ai.title, ai.dots), (ai.rest, ai.dots))), f"{ai.title.geometry()} {ai.rest.geometry()} {ai.dots.geometry()}")
+    n.state.watch, n.places, N.agent_places = keep_w, held, keep_find
+    del n._dock_items
+    said = []
+    for n.menu.pick, n.menu.size in (("ai", "wide"), ("agents", "wide")):
+        try:
+            n.menu.fill()
+        except AttributeError as e:
+            said.append(str(e))
+    check("island: the widget menu shows Session and Agents as large as Home has them", not said, said)
+    n.refresh()
+    # Chat: its chips over the words, the pet at its foot beside the prompt; the file being copied with the pet on its bar
+    n.show_view("chat")
+    settle()
+    y = lambda w: w.mapTo(n.chat_card, QPoint(0, w.height())).y()  # noqa: E731
+    order, w = [], n.chat_chips.findChildren(Button)[0]
+    for _ in range(40):
+        order.append(w)
+        w = w.nextInFocusChain()
+    check("island: Chat's chips stand first (for the keyboard too), the pet at its foot beside the prompt, the voice and the model still there",
+          y(n.chat_chips) < y(n.thread_scroll) < y(n.prompt) and abs(y(n.chat_pet) - y(n.prompt)) <= 6 and n.voice_chip.isVisible() and n.model_chip.isVisible()
+          and order.index(n.prompt) > 3 and n.others.isVisible() and n.prompt.x() > n.chat_pet.x() + n.chat_pet.width() and not _overflows(n.chat_card),
+          f"{y(n.chat_chips)} {y(n.thread_scroll)} {y(n.chat_pet)} {y(n.prompt)} {_overflows(n.chat_card)}")
+    keep_file, n.state.file = n.state.file, {"id": "f", "name": "a.txt", "path": "a.txt", "phase": "copying", "pct": 40}
+    n.show_view("drop")
+    n.refresh()
+    settle()
+    rides = n.copy_bar.isVisible() and n.drop_pet.isHidden() and n.copy_bar.width() > 400 and not n.zone.dashed and "40%" in n.drop_line.text()
+    n.state.file = None
+    n.refresh()
+    check("island: a file being copied: its bar as wide as the card, the pet on it; then the dashed drop zone again, the pet back, 176 tall",
+          rides and n.drop_pet.isVisible() and n.zone.dashed and n.height() == 176, f"{rides} {n.copy_bar.width()} {n.height()}")
+    n.state.file, n.places, n._read_places = keep_file, keep_places, keep_read
+    n.show_view("home")
+    n.refresh()
+    settle()
+    # the tiles of before 2026-12-02: kept, offered in the widget menu, the overview a click back
+    u = I.ui({"mode": "island", "island": {"layout": [I.item("music", "small", 0, 0), I.item("focus", "small", 1, 0)], "at": None}})
+    n.ui["island"]["before"] = u["island"]["before"]
+    n.show_view("settings")
+    settle()
+    n.menu.set_look(True)
+    row = n.menu.island_rows["before"]
+    offered = not row.isHidden()
+    n.menu.apply("before")
+    was = [it["w"] for it in n.grid.layout_]
+    n.menu.apply("overview")
+    check("island: the tiles of before are offered in the widget menu and come back with a click; so does the overview",
+          offered and was == ["music", "focus"] and [it["w"] for it in n.grid.layout_] == ["ai", "agents"] and n.ui["island"]["before"], f"{offered} {was} {n.grid.layout_}")
+    n.ui["island"]["before"] = None
+    n.menu.set_look(True)
+    n.show_view("home")
+    settle()
+
+
 def _check_looks(check, n, bridge, core, win):
     """The three looks (the owner's brief of 2026-10-29; docs/adr/0011): one notch whose outline, closed face, header and Home change in
     place. Switching keeps the chat, the running task and the approval waiting (no Core call stops anything), each look keeps its own
@@ -7245,7 +11376,7 @@ def _check_looks(check, n, bridge, core, win):
     for _ in range(60):
         n._step()
     check("looks: classic with nothing stored, as before 2026-10-29", n.mode == "classic" and I.UI_KEY not in win.store
-          and n.grid.dims == I.GRID and not n.head.isVisible())
+          and n.grid.dims == I.GRID and not n.island_tabs.isVisible())
     classic = [dict(it) for it in n.grid.layout_]
     # what must survive every switch: the chat, a running task, an approval waiting (their objects, not copies)
     n.state.tasks["T9"] = {"id": "T9", "title": "Fix the checkout total", "status": "RUNNING", "created_at": time.time() - 83}
@@ -7289,11 +11420,12 @@ def _check_looks(check, n, bridge, core, win):
     n.open("home")
     for _ in range(80):
         n._step()
-    v = n.body_lay
-    check("island: Home is its own row of three tiles (AI, Music, Focus), its header on, its own tabs under the views",
-          n.grid.dims == I.ISLAND_GRID and [it["w"] for it in n.grid.layout_] == ["ai", "music", "focus"] and n.head.isVisible()
-          and n.island_tabs.isVisible() and not n.tabs_box.isVisible() and v.indexOf(n.island_tabs) == v.count() - 1
-          and n.grid.height() == ISLAND_CELL_H)
+    check("island: Home is Coucou's overview (what is at work, the agents beside it) under one row of tabs, 160 tall in all; no header but that row",
+          n.grid.dims == I.ISLAND_GRID and [(it["w"], it["size"]) for it in n.grid.layout_] == [("ai", "wide"), ("agents", "small")]
+          and n.island_tabs.isVisible() and not n.tabs_box.isVisible() and not n.limit_tabs.isVisible()
+          and n.island_tabs.y() < n.views.y() and n.grid.height() == ISLAND_CELL_H and (n.width(), n.height()) == (OPEN_W, 160),
+          f"{n.width()}x{n.height()} {n.grid.layout_}")
+    _check_overview(check, n, win)
     # its tabs and its own pages (the fidelity pass, 2026-10-29)
     shown_at = {}
     for key in ("music", "focus", "drop", "clip", "note", "chat", "home"):
@@ -7306,8 +11438,8 @@ def _check_looks(check, n, bridge, core, win):
     # the ⌃ in every look (the owner, 2026-11-01: "the upward arrow should have in all the UIs in the notch"): shown, clear of the tabs
     t, last_tab = n.island_tabs, max(r.right() for r in n.island_tabs.rects().values())
     check("island: the ⌃ that folds the notch is in its row too, at the right, clear of the tabs and of the sound switch",
-          t.fold.isVisible() and t.fold.x() > t.sound.x() >= last_tab and t.fold.geometry().right() <= t.width(),
-          f"tabs end {last_tab:.0f}, sound {t.sound.x()}, ⌃ {t.fold.x()}..{t.fold.geometry().right()} of {t.width()}")
+          t.fold.isVisible() and t.more.x() > t.fold.x() > t.sound.x() > t.gear.x() >= last_tab and t.more.geometry().right() <= t.width(),
+          f"tabs end {last_tab:.0f}, gear {t.gear.x()}, sound {t.sound.x()}, ⌃ {t.fold.x()}, ⋯ {t.more.x()}..{t.more.geometry().right()} of {t.width()}")
     t.fold.click()
     for _ in range(120):
         n._step()
@@ -7429,7 +11561,7 @@ def _check_looks(check, n, bridge, core, win):
         for k_, _i, _name in tabs.tabs:  # every selected tab, including its label when the row has room
             tabs.current = lambda k=k_: k
             tabs.sync_buttons()
-            room.append(max(r.right() for r in tabs.rects().values()) <= tabs.sound.x())
+            room.append(max(r.right() for r in tabs.rects().values()) <= tabs.gear.x())
     tabs.resize(saved_width, tabs.height())
     del tabs.current
     tabs.sync_buttons()
@@ -7623,7 +11755,7 @@ def _check_looks(check, n, bridge, core, win):
     n.show_view("home")
     for _ in range(80):
         n._step()
-    n.grid.change(I.remove(n.grid.layout_, "focus"))
+    n.grid.change([I.item("ai", "small", 0, 0), I.item("music", "small", 1, 0)])
     check("island: its own layout kept apart (classic's untouched)", [it["w"] for it in win.store[I.UI_KEY]["island"]["layout"]] == ["ai", "music"]
           and I.normal((win.store.get(ISLAND_KEY) or {}).get("layout")) == classic)
     n.set_mode("limits")
@@ -7651,7 +11783,7 @@ def _check_looks(check, n, bridge, core, win):
     check("limits: Home is every AI's card (the grid hidden), in usage.ORDER", n.limits_view.isVisible() and not n.grid.isVisible()
           and shown == ["claude_code", "codex", "openrouter", "ollama"], str(shown))
     check("limits: its own row of icons over the cards (the recording's), the limits page lit, no classic tabs", n.limit_tabs.isVisible()
-          and not n.tabs_box.isVisible() and n.limit_tabs.current() == "home" and n.limit_tabs.compact)
+          and not n.tabs_box.isVisible() and n.limit_tabs.current() == "home" and not n.limit_tabs.pill)
     lt, last_tab = n.limit_tabs, max(r.right() for r in n.limit_tabs.rects().values())
     check("limits: the ⌃ that folds the notch is in its row too (2026-11-01: \"in all the UIs\"), right of Settings and Sound, clear of the tabs",
           lt.fold.isVisible() and lt.fold.x() > lt.sound.x() > lt.gear.x() >= last_tab and lt.fold.geometry().right() <= lt.width(),
@@ -7715,7 +11847,7 @@ def _check_looks(check, n, bridge, core, win):
     for _ in range(80):
         n._step()
     check("classic again: its own grid and layout exactly as before, its tabs on top, no header and no island or limits row", n.grid.dims == I.GRID
-          and n.grid.layout_ == classic and n.tabs_box.isVisible() and not n.head.isVisible() and not n.island_tabs.isVisible()
+          and n.grid.layout_ == classic and n.tabs_box.isVisible() and not n.island_tabs.isVisible() and n.ag_card.side.isHidden()
           and not n.limit_tabs.isVisible() and not n.chat_chips.isVisible())
     classic_mom = n.tab_btns["minutes"]
     check("classic: the MOM tab is visible, named, and keyboard-accessible", classic_mom.isVisible()
@@ -7787,8 +11919,8 @@ def _check_looks(check, n, bridge, core, win):
     check("the look chosen and its layout come back after a restart", back)
     # a reset puts back one look only
     n.reset_mode("island")
-    check("reset: the island's own three tiles again, the limits look's order and hidden cards untouched",
-          [it["w"] for it in n.grid.layout_] == ["ai", "music", "focus"] and win.store[I.UI_KEY]["limits"]["hidden"] == ["ollama"])
+    check("reset: the island's own overview again, the limits look's order and hidden cards untouched",
+          [it["w"] for it in n.grid.layout_] == ["ai", "agents"] and win.store[I.UI_KEY]["limits"]["hidden"] == ["ollama"])
     n.reset_mode("limits")
     check("reset: the limits look's order and hidden cards cleared", win.store[I.UI_KEY]["limits"] == {"order": [], "hidden": [], "at": None})
     n.set_mode("classic")
@@ -7821,6 +11953,93 @@ def _check_looks(check, n, bridge, core, win):
     for _ in range(80):
         n._step()
     win.store.pop(I.UI_KEY, None)
+    keep_notch, win.notch, keep_state, red = win.notch, n, n.state, {}
+    n.state = State()
+    n.state.online = True
+    for paused in (False, True):
+        n.state.meeting = {"on": True, "seconds": 62, "lines": 1, "paused": paused}
+        n.refresh()
+        img = n.grab().toImage()
+        red[paused] = img.pixelColor(int(n.share_light_x(n.width()) * img.devicePixelRatio()), int(n.height() / 2 * img.devicePixelRatio())).red()
+    check("MOM: its red light on the closed notch is dim while it is paused", red[False] > 220 > 150 > red[True] > 60, str(red))
+    n.state.meeting, said = None, []
+    for text, final in (("", False), ("open", False), ("open Spotify", False), ("Open Spotify.", True), ("", False)):
+        win._heard(text, final)
+        QApplication.processEvents()
+        n.grab()
+        said.append(n.shown[2] if n.shown[0] == "hearing" else None)
+    check("hearing: the closed notch has the owner's words as the ear sends them, never those of a sentence that is over",
+          said == ["…", "open", "open Spotify", None, "…"], str(said))
+    win.notch, n.state = keep_notch, keep_state
+    n.refresh()
+
+
+def _check_motion(check, n):
+    """Opening, another view and closing (2026-12-02), with motion on: readable at once, one pet, a click taken on the way, nothing left over.
+    The pet on the desktop flies out of the notch and back; its flight is never kept as its place."""
+    from PySide6.QtTest import QTest
+    pets, real = [0], type(n.art).draw
+
+    def drawn(art, p, r, *a, **k):
+        pets[0] += art is n.art and r.width() > 20
+        return real(art, p, r, *a, **k)
+
+    def run(act, s=1.5):
+        """-> (ms to nine tenths in, the most pets on one frame, ms to rest)"""
+        t0, read, most = time.monotonic(), None, 0
+        act()
+        while time.monotonic() - t0 < s:
+            QApplication.processEvents()
+            if read is None and EASE(n.stage_b.part()) * EASE(n.stage_v.part()) >= 0.9:
+                read = round((time.monotonic() - t0) * 1000)
+            pets[0] = 0
+            n.grab()
+            most = max(most, pets[0])
+            if not n._anim.isActive():
+                break
+            time.sleep(0.005)
+        return read, most, round((time.monotonic() - t0) * 1000)
+
+    def left():
+        return n._anim.isActive() or n.stage_b.on or n.stage_v.on or n._leave or n._flight or n._was_open
+
+    type(n.art).draw = drawn
+    try:
+        n.close_notch()
+        run(lambda: None)
+        got = run(lambda: n.open("home"))
+        check("motion: the notch opens readable within 300 ms, never two pets on a frame, nothing left over", (got[0] or 999) < 300 and got[1] <= 1
+              and not left(), f"{got} {left()}")
+        n.close_notch()
+        run(lambda: None)
+        n.open("home")
+        QTest.mouseClick(n.tab_btns["chat"], Qt.MouseButton.LeftButton)
+        got = run(lambda: None)
+        check("motion: a tab clicked while it still opens is taken; one pet all the way", n.view == "chat" and got[1] <= 1 and not left(), f"{n.view} {got}")
+        got = run(n.close_notch)
+        n._tick()
+        n.refresh()
+        check("motion: closed, its pet alone, nothing left over, its frames at rest's pace again", got[1] <= 1 and not left() and not n.opened
+              and n._frames.interval() == n._pace() == FRAME_MS * 2, f"{got} {left()} {n._frames.interval()}")
+    finally:
+        type(n.art).draw = real
+    d, n.booting = DeskPet(n), False
+    d.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+    place, went = n.win.store.get(DESK_KEY), []
+
+    def flown(act):
+        act()
+        went.append((d.pos(), d._placing))
+        end = time.monotonic() + 1.5
+        while d._placing and time.monotonic() < end:
+            QApplication.processEvents()
+            time.sleep(0.005)
+        return d.pos()
+    home, up = flown(d.show_pet) == d._where() and d.isVisible(), flown(d.hide_pet)
+    check("motion: the pet on the desktop flies out of the notch to its place and back into it, and is gone; its place is as it was", home
+          and not d.isVisible() and up == went[0][0] != d._where() and went[0][1] and went[1][1] and not d._save_t.isActive()
+          and n.win.store.get(DESK_KEY) == place, f"{home} {up} {went}")
+    d.deleteLater()
 
 
 def _check_start(check, n, bridge, core, win):
@@ -7883,6 +12102,7 @@ def _check_start(check, n, bridge, core, win):
         while time.monotonic() < end and n.windowOpacity() < 0.99:
             QApplication.processEvents()
             time.sleep(0.01)
+        _check_motion(check, n)
     else:
         check("start: the floating island's arrival (this PC has animations off: nothing moves)", True)
     if keep_motion is None:
@@ -7898,6 +12118,7 @@ def _check_start(check, n, bridge, core, win):
 
 def _check():
     os.environ["MONDAY_REDUCED_MOTION"] = "1"  # sizes checked where they land (the spring and the curve: python -m core.notch --check)
+    K.GUARD_S = 0.0  # (the checks press at once; the guard's own puts it back: _check_guard)
     app = K.make_app(["monday-notch"])
     ok = True
 
@@ -8244,8 +12465,14 @@ def _check():
           n.cc_words.text())
     n.show_view("chat")
     bridge.settle()
-    check("Chat: the thread from Core, markdown as plain words", any("What can I do?" in (w.text() if hasattr(w, "text") else "")
-                                                                      for w in n.thread.findChildren(QLabel)))
+    from PySide6.QtGui import QTextDocumentFragment
+    said = [w.text() for w in n.thread.findChildren(QLabel) if "Hello!" in w.text()]  # (**What**: bold since 2026-12-02, plain words before)
+    check("Chat: the thread from Core, its markdown drawn: the word bold, no stars", len(said) == 1 and "*" not in said[0] and "<b" in said[0]
+          and QTextDocumentFragment.fromHtml(said[0]).toPlainText() == "Hello! What can I do?", said)
+    bad = md_html("# A <img src=x>\n- <script>x</script> ![p](https://e.com/a.png)\n[f](file:///c:/x.exe) [w](https://e.com/?a=1&b=2)\n```\n</td><b>\n```")
+    check("Chat: a reply's words are never markup: escaped, no picture loaded, a link to a web address only; one without markdown stays plain",
+          not re.search(r"<(img|script)|file:|<b>", bad) and re.findall(r'href="([^"]+)"', bad) == ["https://e.com/a.png", "https://e.com/?a=1&amp;b=2"]
+          and "&lt;/td&gt;&lt;b&gt;" in bad and not marked("It's 9:41.") and marked("a `b`"), bad)
     check("Chat: the model chip says Core's choice (automatic, and which model that is now)", "auto · gpt-oss" in n.model_chip.text(),
           n.model_chip.text())
     check("Chat: the voice chip says whose voice speaks (the owner's own), no row of provider chips over the thread (2026-10-20)",
@@ -8375,6 +12602,14 @@ def _check():
     n._tick()
     check("the frames skip a pet view Qt already freed, and drop it (desktop.log 2026-10-26: 259 \"already deleted\" errors in one session)",
           all(pv is not gone for pv in n._pets), len(n._pets))
+    gone, raised, keep_hook = PetView(n, 20), [], sys.excepthook
+    n._pets.append(gone)
+    shiboken6.delete(gone)
+    sys.excepthook = lambda *a: raised.append(str(a[1]))
+    n._halo.valueChanged.emit(QColor(HALO_REST))
+    sys.excepthook = keep_hook
+    n._tick()
+    check("the light behind the pet skips a freed pet view too while its colour moves", not raised, raised)
     core.answers["/api/command"] = (None, "Monday Core is unreachable.")
     n.prompt.setPlainText("open spotify")
     n.send()
@@ -8485,6 +12720,13 @@ def _check():
     menu = n.desk.make_menu()
     check("⌃'s menu: Monday's window, Mini & Pets, Hide the pet", [x.text() for x in menu.actions() if not x.isSeparator()]
           == ["Open Monday", "Mini & Pets…", "Hide the pet"])
+    from types import SimpleNamespace
+
+    from PySide6.QtGui import QContextMenuEvent
+    asked, n.desk.make_menu = [], lambda: SimpleNamespace(exec=asked.append)  # (the real one's exec would wait for a click)
+    n.desk.contextMenuEvent(QContextMenuEvent(QContextMenuEvent.Reason.Mouse, QPoint(5, 5), QPoint(50, 60)))
+    del n.desk.make_menu
+    check("a right click on the pet: the same menu, there", asked == [QPoint(50, 60)], str(asked))
     next(x for x in menu.actions() if x.text() == "Hide the pet").trigger()
     check("Hide the pet puts it away, and with the notch off the notch comes back (one of the two always shows)", hidden and n.isVisible()
           and not n.desk.isVisible() and n.p["desk"] is False and n.p["visible"] is True and win.store["pet"]["desk"] is False)
@@ -8525,6 +12767,17 @@ def _check():
     _check_ai_view(check, n, bridge, core)
     _check_island(check, n, bridge, core, win)
     _check_cards(check, n, bridge, core)
+    _check_asks(check, n, bridge, core)
+    _check_closed(check, n, bridge, core)
+    _check_sound(check, n, bridge, core)
+    _check_to_agent(check, n, bridge, core)
+    _check_told(check, n, bridge, core)
+    _check_taps(check, n, bridge, core)
+    _check_desk(check, n, bridge, core)
+    _check_greeting(check, n, bridge, core)
+    _check_captions(check, n, bridge, core)
+    _check_pace(check, n, bridge, core)
+    _check_park(check, n, bridge, core)
     _check_new_widgets(check, n, bridge, core)
     _check_screenshot(check, n, bridge)
     _check_looks(check, n, bridge, core, win)

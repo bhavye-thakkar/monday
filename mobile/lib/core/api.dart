@@ -314,6 +314,10 @@ class RemoteApi {
 
   Future<void> stop(String id) => _call('POST', '/remote/tasks/$id/stop');
 
+  /// The owner's 👍 / 👎 on a finished task (2026-12-01): evidence for Monday's learning; a 👎's words reach that project's agents.
+  Future<void> verdict(String id, bool good, {String note = ''}) => _call('POST', '/remote/tasks/$id/verdict',
+      body: {'verdict': good ? 'good' : 'bad', if (note.isNotEmpty) 'note': note});
+
   /// One prompt's work stopped by its message id (2026-11-30): the answer being written for it and the tasks it started (Monday.stop_request).
   Future<void> stopPrompt(int id) => _call('POST', '/remote/messages/$id/stop');
 
@@ -326,6 +330,31 @@ class RemoteApi {
 
   Future<void> decide(String approvalId, bool allow) => _call(
       'POST', '/remote/approvals/$approvalId/${allow ? 'allow' : 'deny'}');
+
+  // Home, History and Services (2026-12-02). A PC not updated yet answers 404 (ApiException.status): that part is left out.
+  Future<HomeInfo> home() async => HomeInfo.fromJson(await _call('GET', '/remote/home'));
+
+  Future<List<Decision>> decisions({String? before}) async {
+    final j = await _call('GET', '/remote/decisions?limit=50${before == null ? '' : '&before=$before'}');
+    return (j['decisions'] as List? ?? const []).map((d) => Decision.fromJson(Map<String, dynamic>.from(d))).toList();
+  }
+
+  Future<List<String>> projects() async => ((await _call('GET', '/remote/projects'))['projects'] as List? ?? const []).map((p) => '$p').toList();
+
+  Future<({List<Message> messages, List<Task> tasks})> search(String words) async {
+    final j = await _call('GET', '/remote/search?q=${Uri.encodeQueryComponent(words)}');
+    return (
+      messages: (j['messages'] as List? ?? const []).map((m) => Message.fromJson(Map<String, dynamic>.from(m))).toList(),
+      tasks: (j['tasks'] as List? ?? const []).map((t) => Task.fromJson(Map<String, dynamic>.from(t))).toList(),
+    );
+  }
+
+  Future<List<ChangedFile>> changes(String taskId) async => ((await _call('GET', '/remote/tasks/$taskId/changes'))['files'] as List? ?? const [])
+      .map((f) => ChangedFile.fromJson(Map<String, dynamic>.from(f)))
+      .toList();
+
+  /// The window's "New chat": a line in the thread from which the chat starts afresh; nothing is deleted.
+  Future<void> newChat() => _call('POST', '/remote/chats/new');
 
   /// The PC's MCP servers (docs/adr/0016): states and counts, never a command, address or secret.
   Future<({McpSummary summary, List<McpServer> servers})> mcp() async {

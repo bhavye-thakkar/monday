@@ -132,7 +132,10 @@ _COMPUTER = re.compile(
     r"send|message|text|whatsapp|e-?mail|search\s+(?:for|google|the\s+web|online|[\w.]+\s+for)|google|look\s+up|download|"
     r"turn\s+(?:on|off|up|down)|set\s+(?:an?\s+|the\s+)?(?:alarm|timer|volume|brightness)|lock\s+(?:the\s+|my\s+)?(?:pc|computer|laptop|screen)|"
     r"create\s+(?:a\s+|an\s+)?(?:new\s+)?(?:file|folder))\b", re.I)
-_NO_COMPUTER = re.compile(r"\b(?:do\s+not|don't|dont|not|never|no|without)\b[\s\S]{0,180}?\b(?:computer(?:[-\s]+control|\s+use)?|desktop(?:[-\s]+control)?|screen)\b", re.I)
+# (2026-12-01: a bare "no" only right before the noun: "No, the proper explanation like the screen boxes" is a correction asking for a
+# closer look, not a ban on the screen; "no screen please" still is one)
+_NO_COMPUTER = re.compile(r"\b(?:do\s+not|don't|dont|not|never|without)\b[\s\S]{0,180}?\b(?:computer(?:[-\s]+control|\s+use)?|desktop(?:[-\s]+control)?|screen)\b|"
+                          r"\bno\s+(?:computer|desktop|screen)\b", re.I)
 _CODING = re.compile(
     r"\b(fix|refactor|implement|debug|write\s+(?:a\s+)?tests?|add\s+(?:a\s+)?(?:feature|test|function|component|endpoint)|"
     r"lint|code\s+review|review\s+the\s+code|make\s+the\s+tests\s+pass)\b", re.I)
@@ -259,8 +262,10 @@ _AI_TOOLS = [
 # "show Monday's active pills". "your" / "Monday's" is required: "open settings" stays Windows' Settings (core/computer.py).
 UI_PAGES = {"home": "Home", "chat": "Chat", "tasks": "Tasks", "browser": "Browser", "activity": "Activity", "stats": "Statistics",
             "settings": "Settings", "library": "Library", "bots": "Bots", "routines": "Routines", "tests": "Tests", "camera": "Camera",
-            "general": "General", "pills": "Active pills", "agents": "Agents", "integrations": "Integrations", "shortcuts": "Shortcuts"}
-_PAGE_WORDS = {**{v.lower(): k for k, v in UI_PAGES.items()}, "stats": "stats", "pills": "pills"}
+            "general": "General", "pills": "Active pills", "agents": "Agents", "integrations": "Integrations", "shortcuts": "Shortcuts",
+            "pets": "Mini & Pets", "mcp": "Connectors", "phone": "Phone settings", "minutes": "MOM", "whiteboard": "Whiteboard"}
+# ("Phone settings": "open your phone" isn't Monday's page; "your pet" is the pet itself, _UI)
+_PAGE_WORDS = {**{v.lower(): k for k, v in UI_PAGES.items()}, "stats": "stats", "pills": "pills", "pets": "pets", "mini and pets": "pets"}
 _UI_PAGE = re.compile(r"^(?:open|show|go\s+to|switch\s+to|take\s+me\s+to|bring\s+up)\s+(?:me\s+)?(?:your|monday'?s)\s+(?P<page>"
                       + "|".join(w.replace(" ", r"\s+") for w in sorted(_PAGE_WORDS, key=len, reverse=True))
                       + r")(?:\s+(?:page|tab|screen))?$", re.I)
@@ -275,7 +280,10 @@ _UI = [
     # Monday's own pet in the notch (core/notch.py), not a program to start: 2026-10-15 "open your pet for me" looked for an app "your pet"
     ("pet", re.compile(r"^(?:open|show|bring\s+(?:back|up)|call|summon|wake\s+up)\s+(?:me\s+)?(?:your|the|my|monday'?s)\s+"
                        r"(?:pet|mascot|buddy|companion|pal|notch)(?:\s+(?:again|back|up))?$|"
-                       r"^(?:shrink|minimi[sz]e|collapse|go)\s+(?:yourself\s+|the\s+window\s+)?(?:back\s+)?(?:in)?to\s+(?:the\s+|your\s+)?(?:notch|pet)$", re.I)),
+                       r"^(?:shrink|minimi[sz]e|collapse|go)\s+(?:yourself\s+|the\s+window\s+)?(?:back\s+)?(?:in)?to\s+(?:the\s+|your\s+)?(?:notch|pet)$|"
+                       # Monday's own window away, into the notch (2026-12-01: "close monday" sent the agent to kill Monday's process;
+                       # "get out of here" got "Okay, I'm exiting now." and nothing moved). Quitting Monday stays the tray's Quit.
+                       r"^(?:close|hide|minimi[sz]e)\s+(?:monday|yourself|your\s+window)$|^(?:go\s+away|get\s+out(?:\s+of\s+here)?|get\s+lost|go\s+hide)$", re.I)),
     ("pet_hide", re.compile(r"^(?:hide|close|put\s+away|dismiss)\s+(?:your|the|my|monday'?s)\s+(?:pet|mascot|buddy|companion|pal|notch)$", re.I)),
 ]
 _ROUTING = re.compile(r"^(?:use|switch\s+to)\s+(?P<mode>jev|(?:the\s+)?rules?(?:\s+only)?)\s+(?:for\s+)?routing$|^(?P<onoff>enable|disable|turn\s+on|turn\s+off)\s+jev$", re.I)
@@ -364,6 +372,8 @@ _SCREENSHOT = re.compile(r"^(?:take|grab|capture|get|make)\s+(?:a\s+|me\s+a\s+)?
                          r"^screenshot(?:\s+(?:my|the)\s+screen)?$|^capture\s+(?:my|the)\s+screen$", re.I)
 _READ_SCREEN = re.compile(r"^(?:read|describe|summari[sz]e|explain)\s+(?:me\s+)?(?:what(?:'s|\s+is)\s+on\s+)?(?:my|the|this)\s+screen(?:\s+(?:to|for)\s+me)?$|"
                           r"^what(?:'s|\s+is)\s+on\s+(?:my|the)\s+screen$|^what\s+(?:do|can)\s+you\s+see\s+on\s+(?:my|the)\s+screen$|"  # (bare "see": the camera, 2026-11-29)
+                          # the owner from the phone (11-25): "What I'm doing rn?" got Monday's own "Nothing is running."
+                          r"^what\s+(?:am\s+i|i'?m|i\s+am|im)\s+doing(?:\s+(?:rn|right\s+now|now))?\??$|"
                           # the owner's own (2026-10-29): "tell me whats on my screen and explain it to me", "explain me whats in my scren rn"
                           # ...and (2026-11-02): "analyze what im doing in my screen rn and give me the summarie for it" (it fell to the chat when
                           # Jev timed out, and the chat answered as if it had looked)
@@ -723,6 +733,8 @@ _SITES = ("youtube", "google", "bing", "duckduckgo", "github", "stackoverflow", 
           "npm", "pypi", "google maps", "maps", "images", "google images", "news", "twitter", "x", "linkedin", "spotify", "gmail")
 _SITE = r"(?P<site>youtube|google(?:\s+(?:maps|images|news))?|bing|duckduckgo|github|stack\s*overflow|wikipedia|amazon|reddit|npm|pypi|maps|twitter|linkedin|spotify)"
 _SEARCH = [
+    # a browser named at the end is where, not part of the words (2026-12-01: "search for sketchup in brave" searched "sketchup in brave")
+    re.compile(rf"^(?:search|look)\s+(?:for\s+|up\s+)?(?P<q>.+?)\s+(?:on|in|using|with)\s+(?:my\s+|the\s+)?{_BROWSERS}(?:\s+browser)?$", re.I),
     re.compile(rf"^(?:search|look)\s+(?:for\s+|up\s+)?(?P<q>.+?)\s+(?:on|in|at|using|with)\s+{_SITE}$", re.I),
     re.compile(rf"^(?:search|look\s+up)\s+{_SITE}\s+for\s+(?P<q>.+)$", re.I),
     re.compile(r"^(?P<site>google|youtube)\s+(?P<q>.+)$", re.I),
@@ -1067,6 +1079,9 @@ def parse_step(c, projects=(), first=True):
         m = rx.match(c)
         if m:
             site = re.sub(r"\s+", " ", (m.groupdict().get("site") or "")).lower() or None
+            b = re.sub(r"\s+", " ", m.groupdict().get("b") or "").lower().replace("google ", "").replace("microsoft ", "").replace("mozilla ", "")
+            if b:  # in the owner's own browser, on the desktop (executor.whose_browser → _owner_browser)
+                return step("browser", "search", f"Search the web for “{m['q']}” in {b.title()}", query=m["q"].strip(), site=None, browser=b)
             return step("browser", "search", f"Search {site.title() if site else 'the web'} for “{m['q']}”", query=m["q"].strip(), site=site)
     m = _PLAY.match(c)
     if m and not _NOT_MUSIC.search(m["q"].strip()):
@@ -3747,6 +3762,9 @@ if __name__ == "__main__":  # python -m core.router  -> self-check of the routin
     assert tool("Monday, open VS Code.") == [("computer", "open", {"target": "VS Code"})]
     assert tool("Monday, take a screenshot.") == [("computer", "screenshot", {})]
     assert tool("Monday, read what's on my screen.") == [("computer", "read_screen", {"what": "screen"})]
+    assert tool("What I'm doing rn?") == tool("what am i doing right now") == [("computer", "read_screen", {"what": "screen"})], "11-25 from the phone"
+    assert tool("search for sketchup in brave") == [("browser", "search", {"query": "sketchup", "browser": "brave"})], "12-01"
+    assert tool("search for React docs on youtube") == [("browser", "search", {"query": "React docs", "site": "youtube"})], "a site stays a site"
     assert tool("analyze what im doing in my screen rn and give me the summarie for it")[0] == ("computer", "read_screen", {"what": "screen"}), \
         "the owner's own words for a look with a summary (2026-11-02) are a look, even with Jev down"
     assert tool("read this error") == [("computer", "read_screen", {"what": "error"})]
@@ -3964,7 +3982,11 @@ if __name__ == "__main__":  # python -m core.router  -> self-check of the routin
             "show messages": ("UI", "messages"), "go home": ("UI", "home"), "system status": ("SYSTEM", None),
             "open your pet for me": ("UI", "pet"), "Monday, show the notch": ("UI", "pet"), "bring back your pet": ("UI", "pet"),
             "go back to the notch": ("UI", "pet"), "hide your pet": ("UI", "pet_hide"), "show yourself": ("UI", "home"),
+            "close monday": ("UI", "pet"), "Get out of here.": ("UI", "pet"), "hide yourself": ("UI", "pet"), "go away": ("UI", "pet"),
             "open your statistics page": ("UI", "stats"), "Monday, show Monday's active pills": ("UI", "pills"),
+            "open your pets page": ("UI", "pets"), "show me your mini and pets": ("UI", "pets"), "open your pet": ("UI", "pet"),
+            "open your connectors page": ("UI", "mcp"), "open your phone settings": ("UI", "phone"), "open Monday's MOM page": ("UI", "minutes"),
+            "go to your whiteboard page": ("UI", "whiteboard"),
             "go to your settings": ("UI", "settings"), "take me to your agents tab": ("UI", "agents"), "open your chat": ("UI", "chat"),
             "Monday, what AI tools are installed?": ("AI_TOOLS", "all"), "Monday, which coding agents are available?": ("AI_TOOLS", "coding"),
             "Monday, check whether Cursor is available.": ("AI_TOOLS", "check"), "use JEV for routing": ("ROUTING", None),
@@ -3976,6 +3998,7 @@ if __name__ == "__main__":  # python -m core.router  -> self-check of the routin
         r = route(text, P)
         got = r.get("op") or r.get("page") or r.get("kind")
         assert r["intent"] == intent and (extra is None or got == extra) and wants_jev(r) != reflex(r), (text, r)
+    assert all(route(t, P)["intent"] != "UI" for t in ("close notepad", "close monday's code", "get out of the app")), "only Monday itself"
     assert route("Monday, use the second female voice.", P)["ordinal"] == 2 and route("use voice 3", P)["number"] == 3
     assert [route(t, P)["provider"] for t in ("use the Gemini voice", "switch to Google Cloud voices", "use browser voices",
                                               "use the google voice", "switch to Google's free voice")] == \
@@ -3984,6 +4007,7 @@ if __name__ == "__main__":  # python -m core.router  -> self-check of the routin
     assert route("open settings", P)["intent"] != "UI" and route("open the settings page", P)["intent"] != "UI", \
         "Monday's own pages only with your / Monday's: \"open settings\" stays Windows' Settings"
     assert set(_PAGE_WORDS.values()) == set(UI_PAGES), "every page Monday's window has can be asked for"
+    assert route("open your phone", P).get("page") != "phone", "the phone itself, not Monday's page about it"
     assert route("Monday, check whether Cursor is available.", P)["subject"] == "Cursor"
     assert route("stop filming", P)["intent"] == "VOICE" and route("stop the task", P)["intent"] == "STOP", "filming rules come before _STOP"
     assert named("Monday, what's on my calendar?") and named("hey Monday open Chrome") and named("Jarvis, hi", "Jarvis")
@@ -4388,6 +4412,8 @@ if __name__ == "__main__":  # python -m core.router  -> self-check of the routin
                               "tool": "computer", "action": "show", "action_confidence": 0.9}, P, mcp=fire)
     assert short_no_screen["rule"] == "computer-prohibited" and short_no_screen["intent"] == "CHAT" and not short_no_screen.get("steps"), \
         ("short no-computer wording also beats a Jev screen guess", short_no_screen)
+    assert _NO_COMPUTER.search("no screen please") and not _NO_COMPUTER.search(
+        "No give me the proper explanation like the screen boxes and what they are"), "a correction that opens with No isn't a ban (2026-12-01)"
     rq_weak = policy(rq, {**live("m0", 0.45), "tool_confidence": MIN_ACTION_CONFIDENCE - 0.01,
                           "intent": "research", "confidence": 0.85}, [], mcp=fire)
     assert rq_weak.get("tool") != "mcp", rq_weak

@@ -375,9 +375,9 @@ def delete(path, roots=()):
     return done(f"Moved {p.name} to the Recycle Bin (you can restore it from there).", verified=not p.exists(), path=str(p))
 
 
-if __name__ == "__main__":  # python -m core.files: everything in a throwaway folder under the owner's temp
-    import tempfile
-    tmp = Path(tempfile.mkdtemp(prefix="monday-files-"))
+if __name__ == "__main__":  # python -m core.files: everything in a throwaway folder under the owner's home (files.allowed's own rule:
+    import tempfile          # a TEMP on E:, as when C: is full, put it outside and every check was refused: 2026-12-01)
+    tmp = Path(tempfile.mkdtemp(prefix="monday-files-", dir=Path.home()))
     try:
         assert known_folder("desktop") and known_folder("the downloads folder") and known_folder("nowhere") is None
         own = Path(tempfile.mkdtemp(prefix="monday-saves-"))  # (its own folder: tmp's listing is checked below)

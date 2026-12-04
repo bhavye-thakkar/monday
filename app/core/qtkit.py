@@ -14,6 +14,8 @@ Check: `python -m core.qtkit --check` (and `--shot <png>` writes a sheet of ever
 """
 from __future__ import annotations
 
+import glob
+import html
 import math
 import os
 import random
@@ -28,11 +30,11 @@ if os.path.isdir(PYLIB) and PYLIB not in sys.path:  # E:\monday\pylib here, <ins
 
 from PySide6.QtCore import (QByteArray, QEasingCurve, QEvent, QObject, QPointF, QRectF, QSize, Qt, QTimer,  # noqa: E402
                             QVariantAnimation, Signal)
-from PySide6.QtGui import (QBrush, QColor, QFont, QFontDatabase, QFontMetricsF, QGuiApplication, QIcon, QImage,  # noqa: E402
+from PySide6.QtGui import (QBrush, QColor, QCursor, QFont, QFontDatabase, QFontMetricsF, QGuiApplication, QIcon, QImage,  # noqa: E402
                            QLinearGradient, QPainter, QPainterPath, QPalette, QPen, QPixmap, QPolygonF, QRadialGradient, QTransform)
 from PySide6.QtSvg import QSvgRenderer  # noqa: E402
 from PySide6.QtWidgets import (QAbstractButton, QApplication, QComboBox, QDialog, QFrame, QHBoxLayout, QLabel,  # noqa: E402
-                               QLineEdit, QPlainTextEdit, QSlider, QVBoxLayout, QWidget)
+                               QLineEdit, QPlainTextEdit, QSlider, QStyle, QStyleOptionComboBox, QStylePainter, QVBoxLayout, QWidget)
 
 from .notch import (BAD as BAD_PET, DIZZY_S, DP_K, DP_PRESETS, DP_SHAPES, DP_Y, EAT_S, HATS, POKE_WINDOW_S, POKES,  # noqa: E402
                     REACT_S, WARN as WARN_PET, prefs as pet_prefs, wear_now)
@@ -40,36 +42,31 @@ from . import pets as PX  # noqa: E402  (the pixel pets of the owner's 2026-11-0
 
 APP = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
-# -- colours (measured from the recording; text contrast checked in --check) ---------------------------------------------
+# -- colours (the recording's, brought to Coucou 0.9.1's on 2026-12-02: MIT; text contrast checked in --check) ------------
 RAIL = "#000000"          # the sidebar
-PANEL = "#0e0e11"         # the main panel behind the pages
-PANEL_EDGE = "#1c1c1f"
-CARD = "#111516"
-CARD_UP = "#15191a"       # a stat card
-EDGE = "#1f2427"          # a card's hairline
-DIVIDER = "#1b2023"
-NAV_ON = "#161616"
-FIELD = "#1d2125"         # a dropdown, a multi-line box
-INPUT = "#242428"         # a one-line text field (the recording's Integrations)
+PANEL = "#0e0f11"         # the main panel behind the pages
+PANEL_EDGE = "#1f2022"    # (.07 white on it, as every hairline here)
+CARD = CARD_UP = "#18191c"  # (a stat card was a shade lighter until 0.9.1's one card)
+EDGE = DIVIDER = "#28292c"  # a card's hairline, and the lines between its rows
+FIELD = INPUT = "#1f2024"   # a dropdown, a multi-line box, a one-line field; a card's hover
 SEG, SEG_ON = "#242428", "#444444"  # a segmented choice and its lit one
-FIELD_EDGE = "#2b3034"
+PILL, PILL_HOVER = "#46474b", "#505156"  # a dropdown (Coucou's picture), under the pointer
+FIELD_EDGE = "#313236"
 BUTTON = "#24282c"
 BUTTON_HOVER = "#2e3338"
-CHIP = "#232428"
-CHIP_EDGE = "#333438"
-CHIP_OFF = "#181c1c"
 TEXT = "#f5f5f6"
 TEXT_NAV = "#c8cacd"     # a rail row not on show (the recording's grey; the lit one is white)
 TEXT_2 = "#a8acb1"        # descriptions
-TEXT_3 = "#80848a"        # section labels, hints
+TEXT_3 = "#84888e"        # section labels, hints
+TEXT_HINT = "#8e939c"     # a setting row's hint and a number's words (Coucou's secondary grey, in the window)
 TEXT_OFF = "#5d6166"
 ICON = "#b9bcc2"
-ORANGE = "#f08c40"
-ORANGE_HOVER = "#f59d58"
-ON_ORANGE = "#1b1208"
-GREEN = "#2cdc60"         # a switch that is on
-GREEN_TEXT = "#3ecf6e"
-RED = "#f0445a"           # a dot that says not set / failed
+ORANGE = "#fb923c"
+ORANGE_HOVER = "#fdab63"
+ON_ORANGE = "#170c04"
+GREEN = "#22c55e"         # a switch that is on
+GREEN_TEXT = "#34d399"
+RED = "#ff453a"           # a dot that says not set / failed
 RED_TEXT = "#ff6b7a"
 RED_BG = "#341418"
 AMBER = "#f0a040"
@@ -77,27 +74,28 @@ AMBER_BG = "#3a2a14"
 BLUE = "#5aa9ff"          # a link
 OFF = "#3a3a3c"           # a switch that is off
 KNOB = "#ffffff"
-FOCUS = "#f08c40"
+FOCUS = ORANGE
 
-# a page banner's tint, the colour its right side glows in (sampled at its far right in the recording)
-TINTS = {"warm": "#382210", "indigo": "#1c1c44", "violet": "#201444", "ember": "#402418", "steel": "#142c44",
-         "amber": "#4c340c", "grey": "#262628", "cool": "#282c30", "magenta": "#3c1c30", "gold": "#3c2c0c",
-         "lilac": "#2c2440", "green": "#144830", "teal": "#0f3a3a"}
+# a page banner's colour, which glows in its top right corner (Backdrop: a tenth and a third of it on near-black, never a slab)
+TINTS = {"warm": "#fb923c", "indigo": "#6366f1", "violet": "#7c5cff", "ember": "#e07950", "steel": "#3b9eff",
+         "amber": "#f7b32b", "grey": "#8e939c", "cool": "#8e939c", "magenta": "#f472b6", "gold": "#f5a524",
+         "lilac": "#a78bfa", "green": "#34d399", "teal": "#3ddc84"}
 # Monday's pals (the banners' and the notch's little ones): body colours
 PALS = {"white": "#f6f7f9", "orange": "#f0954a", "pink": "#e865c0", "green": "#3ddc84", "purple": "#8b6cf0", "red": "#f2556a",
         "blue": "#4aa3f0", "cyan": "#3cd6e0", "yellow": "#f5c542", "grey": "#9aa0a6"}
 
 # -- sizes (logical px) ---------------------------------------------------------------------------------------------
 RADIUS_CARD = 14
-RADIUS_PANEL = 18
+RADIUS_PANEL = 22
+RADIUS_HERO = 18           # a page's banner
 RAIL_W = 228
 NAV_H = 32
-ROW_H = 46                 # a card's setting row at least (with its hairline and the card's spacing: the recording's ~58 apart)
+ROW_H = 30                 # a card's setting row at least (with the card's 12 on each side of its hairline: Coucou's 55 apart, 62 with a hint)
 DROPDOWN_W = (120, 280)   # a dropdown sized to its choices: at least, at most
-HERO_H = 170
+HERO_H, HERO_SMALL_H = 170, 116  # a page's banner; the short one (MOM: its meeting comes first)
 TOGGLE = (36, 20)
 KEY_PX = 9.5              # a button's shortcut in its little box ("Deny [Ctrl+Alt+N]")
-GLIDE_MS = 140            # a switch's knob
+GLIDE_MS = 180            # a switch's knob
 PAL_FPS = 30              # the banners' pals while they move (none while the window is hidden or motion is off)
 
 # -- type ------------------------------------------------------------------------------------------------------------
@@ -110,6 +108,11 @@ def _families():
     global _FAMILY, _MONO
     if _FAMILY is None:  # the platform's own UI face: Segoe UI on Windows (the recording's), SF on macOS, the desktop's on Linux
         _FAMILY = QFontDatabase.systemFont(QFontDatabase.SystemFont.GeneralFont).family()
+        if os.name == "nt" and QGuiApplication.platformName() == "offscreen":  # (a check: Qt has none of Windows' fonts there, every word measured wrong)
+            for pat in ("segoeui*", "seguisym", "SegUIVar", "consola*"):
+                for f in glob.glob(os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "Fonts", pat + ".ttf")):
+                    QFontDatabase.addApplicationFont(f)
+            _FAMILY = "Segoe UI" if "Segoe UI" in QFontDatabase.families() else _FAMILY
         have = set(QFontDatabase.families())
         _MONO = next((f for f in MONO_PREFER if f in have), QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont).family())
     return _FAMILY, _MONO
@@ -153,7 +156,7 @@ def contrast(fg, bg) -> float:
 
 # -- motion ------------------------------------------------------------------------------------------------------------
 _REDUCED = None
-PAL_MOTION = True         # the owner's pets choice ("Still" turns it off); the window sets it from Core's prefs
+PAL_MOTION = True         # the owner's pet choice, for what only decorates ("Still" turns it off); the window sets it (Window.keep)
 
 
 def reduced_motion() -> bool:
@@ -245,6 +248,10 @@ ICONS = {  # Lucide 1.67's outlines (ISC: THIRD_PARTY_NOTICES.md), as unpkg's lu
               ' 0 0 2 2Z"/>',
     "up": '<path d="m5 12 7-7 7 7"/><path d="M12 19V5"/>',
     "check": '<path d="M20 6 9 17l-5-5"/>',
+    "thumbs-up": '<path d="M7 10v12"/><path d="M15 5.88 14 10h5.83a2 2 0 0 1 1.92 2.56l-2.33 8A2 2 0 0 1 17.5 22H4a2 2 0 0 1-2-2v-8a2 '
+                 '2 0 0 1 2-2h2.76a2 2 0 0 0 1.79-1.11L12 2a3.13 3.13 0 0 1 3 3.88Z"/>',
+    "thumbs-down": '<path d="M17 14V2"/><path d="M9 18.12 10 14H4.17a2 2 0 0 1-1.92-2.56l2.33-8A2 2 0 0 1 6.5 2H20a2 2 0 0 1 2 2v8a2 '
+                   '2 0 0 1-2 2h-2.76a2 2 0 0 0-1.79 1.11L12 22a3.13 3.13 0 0 1-3-3.88Z"/>',
     "x": '<path d="M18 6 6 18"/><path d="m6 6 12 12"/>',
     "down": '<path d="m6 9 6 6 6-6"/>',
     "stop": '<rect width="18" height="18" x="3" y="3" rx="2"/>',
@@ -255,6 +262,8 @@ ICONS = {  # Lucide 1.67's outlines (ISC: THIRD_PARTY_NOTICES.md), as unpkg's lu
               '0 0 1 2.83-2.82L7 15"/>',
     "open": '<path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>',
     "upload": '<path d="M12 3v12"/><path d="m17 8-5-5-5 5"/><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>',
+    "shuffle": '<path d="m18 14 4 4-4 4"/><path d="m18 2 4 4-4 4"/><path d="M2 18h1.973a4 4 0 0 0 3.3-1.7l5.454-8.6a4 4 0 0 1 3.3-1.7H22"/><path '
+               'd="M2 6h1.972a4 4 0 0 1 3.6 2.2"/><path d="M22 18h-6.041a4 4 0 0 1-3.3-1.8l-.359-.45"/>',
     "search": '<path d="m21 21-4.34-4.34"/><circle cx="11" cy="11" r="8"/>',
     "trash": '<path d="M10 11v6"/><path d="M14 11v6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M3 6h18"/><path d'
               '="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/>',
@@ -377,10 +386,16 @@ ICONS = {  # Lucide 1.67's outlines (ISC: THIRD_PARTY_NOTICES.md), as unpkg's lu
     "grip": '<circle cx="9" cy="12" r="1"/><circle cx="9" cy="5" r="1"/><circle cx="9" cy="19" r="1"/><circle cx="15" cy="12" r="1"'
               '/><circle cx="15" cy="5" r="1"/><circle cx="15" cy="19" r="1"/>',
     "check_check": '<path d="M18 6 7 17l-5-5"/><path d="m22 10-7.5 7.5L13 16"/>',
+    "phone": '<rect width="14" height="20" x="5" y="2" rx="2" ry="2"/><path d="M12 18h.01"/>',  # (Lucide's smartphone)
+    "paw": '<circle cx="11" cy="4" r="2"/><circle cx="18" cy="8" r="2"/><circle cx="20" cy="16" r="2"/><path d="M9 10a5 5 0 0 1 5 5v3.5a3.5 '
+           '3.5 0 0 1-6.84 1.045Q6.52 17.48 4.46 16.84A3.5 3.5 0 0 1 5.5 10Z"/>',  # (paw-print)
+    "plug": '<path d="M12 22v-5"/><path d="M15 8V2"/><path d="M17 8a1 1 0 0 1 1 1v4a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V9a1 1 0 0 1 1-1z"/><path '
+            'd="M9 8V2"/>',
 }
 _ICON_CACHE: dict = {}
-ICON_PX = 16       # an icon in a row of buttons or tabs (the notch's tabs, its gear, sound and fold): one size for all of them
-ICON_STROKE = 2.0  # Lucide's stroke, in its 24-unit grid: the same weight at every size (2026-11-03, one weight everywhere)
+ICON_PX = 17       # an icon in a row of buttons or tabs (the notch's tabs, its gear, sound and fold): one size for all of them
+ICON_STROKE = 1.7  # Lucide's stroke, in its 24-unit grid: the same weight at every size (2026-11-03, one weight everywhere; 2.0 until
+#                    2026-12-02: Coucou 0.9.1's header icons are lighter and a touch larger)
 
 
 def icon_renderer(name: str, color: str = ICON, width: float = ICON_STROKE) -> QSvgRenderer:
@@ -475,6 +490,8 @@ class PetArt:
     into a square; poke() and eat() start motions; look_at() turns its eyes towards the pointer. The kinds, colours and the owner's
     choices are notch.py's (PETS, prefs), so both notches and the window show the same pet."""
 
+    sprout = False  # a banner's pal in a colour has one (pal)
+
     def __init__(self, p=None):
         self.hover = False  # the pointer on it (the desk pet, a gallery card): a pixel pet shows its hover frames
         self.set(p or {})
@@ -560,6 +577,13 @@ class PetArt:
             self._ridges(p)
         self._face(p, now, mood)
         self._wear(p)
+        if self.p["kind"] == "blob" and self.sprout:
+            p.save()
+            p.translate(0.0, -28.0)
+            p.scale(0.5, 0.5)
+            p.translate(-100.0, 0.0)
+            self._top(p, "sprout", 0, (0, 0), (0, 0))
+            p.restore()
         if wave:
             self._paw(p, body, wave)
         p.restore()
@@ -1232,8 +1256,12 @@ class PetArt:
 
 
 def pal(color: str, **more) -> PetArt:
-    """One of the banners' little pals: Monday's blob in a colour."""
-    return PetArt({"kind": "blob", "body": QColor(PALS.get(color, color)).name().upper(), **more})
+    """One of the banners' little pals, as the phone's (mobile/lib/ui/pet.dart): the white one is Monday itself under its witch's hat, the
+    others its blob in a colour with a green sprout. A bare white blob with cheeks would be another app's reserved character."""
+    body = QColor(PALS.get(color, color))
+    art = PetArt({"kind": "witch" if body.lightness() > 230 else "blob", "body": body.name().upper(), **more})
+    art.sprout = True
+    return art
 
 
 # Claude Code's own mascot, as its start screen draws it in block characters (" ▐▛███▜▌" / "▝▜█████▛▘" / "  ▘▘ ▝▝"): each character two
@@ -1308,7 +1336,6 @@ def store_logo(exe):
     under WindowsApps) names its Square44x44Logo, and the "altform-unplated" size of it is the one Windows puts on a dark taskbar. The
     program's icon read from there came back grey with a padlock (the Codex app's, 2026-10-21: "the codex mascot still not showing"). None:
     not a Store app, or no such file."""
-    import glob
     if "windowsapps" not in str(exe or "").lower():
         return None
     d = os.path.dirname(str(exe))
@@ -1433,13 +1460,15 @@ def pet_icon(prefs=None) -> QIcon:
 
 class Pet(QWidget):
     """A pet as a widget (the rail's logo, empty states, the notch): art is a PetArt (the owner's pet unless given). mood() sets its
-    face from a real state; live=True keeps it moving (blinks, the bob) while it shows and motion is allowed, else it is drawn once."""
+    face from a real state; live=True keeps it moving (blinks, the bob) while it shows and motion is allowed, else it is drawn once.
+    watch=True (the rail's logo): its eyes follow the pointer while that is over its window. One that only decorates (that logo, an empty
+    state's) is drawn once, like a picture, while the owner's pet is set to Still (PAL_MOTION)."""
 
     def __init__(self, size: int = 40, art: PetArt | None = None, mood: str = "idle", live: bool = False, name: str = "Monday",
-                 parent=None, ms: int = 33):
+                 parent=None, ms: int = 33, watch: bool = False):
         super().__init__(parent)
         self.setFixedSize(size, size)
-        self.art = art or PetArt()
+        self.art, self.watch, self.decor = art or PetArt(), watch, watch
         self._mood, self.live, self.still_at = mood, live, 1.0  # still_at: the moment a still pet is drawn at (no blink, no bob)
         self.setAccessibleName(name)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
@@ -1453,16 +1482,29 @@ class Pet(QWidget):
             self._mood = mood
             self.update()
 
+    def _moves(self) -> bool:
+        return self.live and self.art.motion and (PAL_MOTION or not self.decor)
+
     def _tick(self):
         """A frame: a drawn pet every time (its bob and blink), a pixel pet only when its frame changes (PetArt.frame_key)."""
+        if not self._moves():  # (set to Still while it shows: drawn once more, as the picture)
+            self._t.stop()
+            return self.update()
+        if self.watch:  # (asked for, not tracked: the widgets over the window keep the mouse's moves to themselves)
+            at, over = QCursor.pos(), self.window().frameGeometry()
+            d = at - self.mapToGlobal(self.rect().center())
+            self.art.look_at(*((d.x(), d.y()) if over.contains(at) else (0, 0)))
         key = self.art.frame_key(time.monotonic(), self._mood)
         if key is None or key != self._key:
             self._key = key
             self.update()
 
-    def showEvent(self, e):
-        if self.live and self.art.motion:
+    def _go(self):
+        if self._moves() and self.isVisible():
             self._t.start()
+
+    def showEvent(self, e):
+        self._go()
         super().showEvent(e)
 
     def hideEvent(self, e):
@@ -1471,8 +1513,7 @@ class Pet(QWidget):
 
     def paintEvent(self, _e):
         p = QPainter(self)
-        now = time.monotonic() if (self.live and self.art.motion) else self.still_at
-        self.art.draw(p, QRectF(self.rect()), now, self._mood)
+        self.art.draw(p, QRectF(self.rect()), time.monotonic() if self._moves() else self.still_at, self._mood)
         p.end()
 
 
@@ -1567,7 +1608,7 @@ class NavItem(_Keyed, QAbstractButton):
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.badge = ""  # a count the page reports (approvals waiting, notifications): shown only when real
-        self._hover = Hover(self)
+        self._hover = Hover(self, 140)  # (Coucou's nav: .14s)
 
     def set_badge(self, text: str):
         if text != self.badge:
@@ -1590,13 +1631,13 @@ class NavItem(_Keyed, QAbstractButton):
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         r = QRectF(self.rect())
         on = self.isChecked()
-        if on or self._hover.value:
+        if on or self._hover.value:  # (the pointer's light is fainter than the lit row's)
             p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QColor(NAV_ON) if on else alpha(NAV_ON, self._hover.value))
-            p.drawRoundedRect(r, 8, 8)
-        paint_icon(p, self.icon_name, QRectF(14, (r.height() - 16) / 2, 16, 16), TEXT if on else ICON, 1.9)
+            p.setBrush(alpha("#ffffff", 0.09 if on else 0.05 * self._hover.value))
+            p.drawRoundedRect(r, 9, 9)
+        paint_icon(p, self.icon_name, QRectF(12, (r.height() - 17) / 2, 17, 17), TEXT if on else ICON, 1.7)
         p.setPen(QColor(TEXT if on else TEXT_NAV))
-        p.setFont(font(13.5, 600))
+        p.setFont(font(13.5, 600 if on else 500))
         p.drawText(QRectF(40, 0, r.width() - 40, r.height()), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, self.text())
         if self.badge:
             p.setFont(font(11, 700))
@@ -1607,14 +1648,24 @@ class NavItem(_Keyed, QAbstractButton):
             p.drawRoundedRect(b, 9, 9)
             p.setPen(QColor(ON_ORANGE))
             p.drawText(b, Qt.AlignmentFlag.AlignCenter, self.badge)
-        self._ring(p, r, 8)
+        self._ring(p, r, 9)
         p.end()
+
+
+def give(p: QPainter, w: QAbstractButton, r: QRectF, k: float = 0.96):
+    """A button held down gives under the finger (Coucou's: .08 s, too short to need frames): the painter drawn smaller round r's middle.
+    k: the window's size; the notch's buttons give more (Notch.PRESS)."""
+    if w.isDown() and not reduced_motion():
+        k = getattr(w.window(), "PRESS", k)
+        p.translate(r.center())
+        p.scale(k, k)
+        p.translate(-r.center())
 
 
 class Button(_Keyed, QAbstractButton):
     """The recording's buttons. kind: primary (orange, the one action a page leads with), secondary (charcoal), light (white pill:
-    Install…, Save key), ghost (words only), danger (Clear history), save (charcoal pill beside a field). dot draws its leading
-    dot (Record a call's)."""
+    Install…, Save key), ghost (words only), danger (Clear history), save (charcoal pill beside a field), glass (the notch's quiet pill
+    beside a light one: Deny, Later, OK). dot draws its leading dot (Record a call's)."""
     KINDS = {  # background, hover, text, pill
         "primary": (ORANGE, ORANGE_HOVER, ON_ORANGE, False),
         "secondary": (BUTTON, BUTTON_HOVER, TEXT, False),
@@ -1622,15 +1673,17 @@ class Button(_Keyed, QAbstractButton):
         "ghost": ("#00000000", BUTTON, TEXT_2, False),
         "danger": (RED_BG, "#45191f", RED_TEXT, False),
         "save": (BUTTON, BUTTON_HOVER, TEXT, True),
+        "glass": ("#17ffffff", "#26ffffff", TEXT, True),      # (white 9 %, 15 % under the pointer: Coucou's secondary pill)
+        "picked": ("#3822d3ee", "#4d22d3ee", "#67e8f9", True),  # (a question's option the owner picked, with its check: Coucou 0.9.1's cyan)
         "link": ("#00000000", "#00000000", BLUE, False),       # words that go somewhere (the recording's "Open Settings")
         "quiet": ("#00000000", "#00000000", TEXT_2, False),   # a link in the notch's grey ("Settings…")
         "plain": ("#00000000", "#00000000", TEXT, False),     # a link in white ("Open Visual Studio Code")
     }
-
     def __init__(self, text: str, kind: str = "secondary", icon_name: str | None = None, dot: bool = False, name: str | None = None,
-                 height: int = 32, parent=None, size: float = 13, key: str = ""):
+                 height: int = 32, parent=None, size: float = 13, key: str = "", weight: int = 600):
         super().__init__(parent)
-        self.kind, self.icon_name, self.dot, self.size = kind, icon_name, dot, size  # size: its words' px (the notch's links are 10.5)
+        self.kind, self.icon_name, self.dot, self.size, self.weight = kind, icon_name, dot, size, weight  # size: its words' px (the notch's
+        #                                                                  links are 10.5); weight: theirs (its cards' pills 500)
         self.key = key  # its shortcut in a little outlined box after the words (the 2026-10-26 recording's "Deny [N]"), as this PC holds it
         self.setText(text)
         self.setAccessibleName(name or text)
@@ -1659,7 +1712,7 @@ class Button(_Keyed, QAbstractButton):
         super().leaveEvent(e)
 
     def sizeHint(self):
-        fm = QFontMetricsF(font(self.size, 600))
+        fm = QFontMetricsF(font(self.size, self.weight))
         w = fm.horizontalAdvance(self.text()) + (6 if self.kind in ("link", "quiet", "plain") else 32 if self.KINDS[self.kind][3] else 28)
         if self.icon_name:
             w += 22 if self.text() else 4
@@ -1684,12 +1737,14 @@ class Button(_Keyed, QAbstractButton):
             p.setOpacity(0.45)
         rad = r.height() / 2 if pill else 9
         fill = mix(bg, hover, self._hover.value) if self.isEnabled() else QColor(bg)
+        p.save()  # (the focus ring stays where it is)
         if self._down:
             fill = fill.darker(112)
+        give(p, self, r)
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(fill)
         p.drawRoundedRect(r, rad, rad)
-        p.setFont(font(self.size, 600))
+        p.setFont(font(self.size, self.weight))
         fm = QFontMetricsF(p.font())
         lead = (16 if self.dot else 0) + ((22 if self.text() else 16) if self.icon_name else 0)
         # squeezed below its words (a layout that can't give it room): they end in "…", never cut on both sides (2026-10-20)
@@ -1720,15 +1775,45 @@ class Button(_Keyed, QAbstractButton):
             p.setPen(ink)
             p.setFont(font(KEY_PX, 600))
             p.drawText(kr, Qt.AlignmentFlag.AlignCenter, self.key)
+        p.restore()
         self._ring(p, r, rad)
         p.end()
 
 
+GUARD_S = 0.6  # a fresh approval takes no answer this long
+
+
+class Guard:
+    """A press meant for what was under the pointer must not answer a request that just came up there (the reference app's 600 ms, MIT; the owner's
+    yes of 2026-12-02). show(key) says what is asked now: the same key never starts the time again, so a redraw of one request changes nothing.
+    The press decides, not the release, and nothing is greyed, delayed or answered: the request goes on waiting.
+    ponytail: a click stuck more than GUARD_S in a busy event loop still passes; use Windows' GetMessageTime if that is ever seen."""
+
+    def __init__(self):
+        self.key, self.at, self._ok = None, 0.0, True
+
+    def show(self, key):
+        if key != self.key:
+            self.key, self.at = key, time.monotonic()
+
+    def again(self):
+        """The same request came into view anew."""
+        self.at = time.monotonic()
+
+    def early(self) -> bool:
+        return time.monotonic() - self.at < GUARD_S
+
+    def wire(self, b: QAbstractButton, fn):
+        """b answers with fn, unless it was pressed too soon (a mouse's press, Space, Enter and click() all say `pressed` first)."""
+        b.pressed.connect(lambda: setattr(self, "_ok", not self.early()))
+        b.clicked.connect(lambda *_: fn() if self._ok else None)
+
+
 class OptionRow(Button):
     """One of a question's options as Claude's own question cards show it (the owner, 2026-11-03: "along with the questions and answer,
-    there is a small line"): its label, and under it its description in a small grey line, wrapped whole. Picked: the light colours and a
-    check. Its height follows its width; `measure` gives it before the card is laid out."""
-    PAD_X, PAD_Y, GAP, SMALL, RADIUS = 10, 5, 1, 10.5, 9
+    there is a small line"): its label, and under it its description in a small grey line, wrapped whole, on faint glass with a hairline.
+    Picked: cyan and a check (2026-12-02, Coucou 0.9.1's, MIT). Its height follows its width; `measure` gives it before the card is laid out."""
+    PAD_X, PAD_Y, GAP, SMALL, RADIUS = 10, 5, 1, 11, 9
     WRAP = (Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop).value | Qt.TextFlag.TextWordWrap.value
 
     def __init__(self, text: str, description: str = "", on: bool = False, name: str | None = None, size: float = 11.5, parent=None):
@@ -1763,13 +1848,15 @@ class OptionRow(Button):
         return QSize(120, self.heightForWidth(max(self.width(), 200)))
 
     def paintEvent(self, _e):
-        bg, hover, fg, _pill = self.KINDS[self.kind]
+        on = self.kind == "light"
+        bg, hover, fg = self.KINDS["picked"][:3] if on else ("#12ffffff", "#1fffffff", TEXT)
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         r = QRectF(self.rect()).adjusted(1, 1, -1, -1)
-        fill = mix(bg, hover, self._hover.value)
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(fill.darker(112) if self._down else fill)
+        p.save()
+        give(p, self, r)
+        p.setPen(QPen(QColor("#8c22d3ee" if on else "#1affffff"), 1))
+        p.setBrush(mix(bg, hover, 0.0 if self._down else self._hover.value))
         p.drawRoundedRect(r, self.RADIUS, self.RADIUS)
         p.setFont(font(self.size, 600))
         fm = QFontMetricsF(p.font())
@@ -1783,20 +1870,25 @@ class OptionRow(Button):
                    fm.elidedText(self.text(), Qt.TextElideMode.ElideRight, max(0.0, room)))
         if self.description:
             p.setFont(font(self.SMALL))
-            p.setPen(QColor("#55585c" if self.kind == "light" else TEXT_2))
+            p.setPen(QColor("#a9d3da" if on else TEXT_2))
             p.drawText(QRectF(self.PAD_X, self.PAD_Y + fm.height() + self.GAP, self.width() - 2 * self.PAD_X, self.height()), self.WRAP, self.description)
+        p.restore()
         self._ring(p, r, self.RADIUS)
         p.end()
 
 
 class IconButton(_Keyed, QAbstractButton):
-    """A small round icon button (the notch's tabs, its gear and sound, a row's ×). lit draws it as the chosen tab."""
+    """A small round icon button (the notch's tabs, its gear and sound, a row's ×). lit draws it as the chosen tab. square: the window's
+    rows' (Coucou 0.9.1's, MIT), on a faint rounded ground at rest too, so it reads as a button before the pointer finds it. The classic
+    notch's header (the same): pill, a tab's capsule drawn (w, h) inside its button; bare, the pointer changes its colour only."""
 
-    def __init__(self, icon_name: str, name: str, size: int = 28, lit: bool = False, parent=None):
+    def __init__(self, icon_name: str, name: str, size: int = 28, lit: bool = False, parent=None, square: bool = False, pill=None,
+                 bare: bool = False):
         super().__init__(parent)
-        self.icon_name, self.lit = icon_name, lit
+        self.icon_name, self.lit, self.square, self.pill, self.bare = icon_name, lit, square, pill, bare
+        self.faint = False  # a list row's: half there until its row is pointed at or the keyboard is on it (Home's history sets it)
         self.setAccessibleName(name)
-        self.setToolTip(name)
+        self.setToolTip(tip(name))
         self.setFixedSize(size, size)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
@@ -1821,14 +1913,21 @@ class IconButton(_Keyed, QAbstractButton):
         r = QRectF(self.rect()).adjusted(1, 1, -1, -1)
         if not self.isEnabled():
             p.setOpacity(0.45)
-        if self.lit or self._hover.value:
+        elif self.faint and not self.hasFocus():
+            p.setOpacity(0.55)
+        if self.pill:
+            r = QRectF(r.center().x() - self.pill[0] / 2, r.center().y() - self.pill[1] / 2, *self.pill)
+        rad = 8 if self.square else r.height() / 2
+        if self.lit or self.square or (self._hover.value and not self.bare):
             p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QColor("#26292d") if self.lit else alpha("#26292d", self._hover.value * 0.8))
-            p.drawRoundedRect(r, r.height() / 2, r.height() / 2)
-        s = ICON_PX if r.height() >= 24 else round(r.height() * 0.6)  # (one icon size in every row of buttons; smaller only in a tiny one)
+            p.setBrush(QColor("#1d1f23" if self.pill else "#26292d") if self.lit else alpha("#ffffff", 0.07 * self._hover.value) if self.pill
+                       else alpha("#ffffff", 0.06 + 0.06 * self._hover.value) if self.square else alpha("#26292d", self._hover.value * 0.8))
+            p.drawRoundedRect(r, rad, rad)
+        s = ICON_PX if self.pill or r.height() >= 24 else round(r.height() * 0.6)  # (one icon size in every row of buttons; smaller only in a
+        rest = "#8e939c" if self.pill or self.bare else ICON                       # tiny one)
         paint_icon(p, self.icon_name, QRectF(round(r.center().x() - s / 2), round(r.center().y() - s / 2), s, s),
-                   mix(ICON, TEXT, max(self._hover.value, 1.0 if self.lit else 0.0)))
-        self._ring(p, r, r.height() / 2)
+                   mix(rest, "#b0b5be" if self.pill and not self.lit else TEXT, max(self._hover.value, 1.0 if self.lit else 0.0)))
+        self._ring(p, r, rad)
         p.end()
 
 
@@ -1850,9 +1949,12 @@ class UpButton(_Keyed, QAbstractButton):
         r = QRectF(self.rect()).adjusted(1, 1, -1, -1)
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(QColor("#f4f4f5" if self.isEnabled() else "#5a5b60"))
+        p.save()
+        give(p, self, r)
         p.drawEllipse(r)
         s = r.height() * 0.46
         paint_icon(p, "up", QRectF(r.center().x() - s / 2, r.center().y() - s / 2, s, s), "#111214", 2.6)
+        p.restore()
         self._ring(p, r, r.height() / 2)
         p.end()
 
@@ -1956,7 +2058,7 @@ class Tick(_Keyed, QAbstractButton):
 
 
 class KeyChip(_Keyed, QAbstractButton):
-    """A shortcut's keys in a dark chip (monospace, bold). Off draws it dimmed; capturing draws it waiting for keys."""
+    """A shortcut's keys in a soft key-cap (Coucou's). Off draws it dimmed; capturing draws it waiting for keys."""
 
     def __init__(self, keys: str, name: str, parent=None):
         super().__init__(parent)
@@ -1970,9 +2072,8 @@ class KeyChip(_Keyed, QAbstractButton):
         self.failed = False  # Core or the OS refused it: drawn red
 
     def sizeHint(self):
-        fm = QFontMetricsF(font(12, 700, mono=True))
         text = "Press keys…" if self.capturing else self.text()
-        return QSize(max(118, int(fm.horizontalAdvance(text)) + 28), 26)
+        return QSize(max(34, math.ceil(QFontMetricsF(font(12.5, 600)).horizontalAdvance(text)) + 22), 26)
 
     def set_state(self, off=None, capturing=None, failed=None):
         if off is not None:
@@ -1988,29 +2089,55 @@ class KeyChip(_Keyed, QAbstractButton):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
-        edge = AMBER if self.capturing else (RED if self.failed else CHIP_EDGE)
-        p.setPen(QPen(QColor(edge), 1))
-        p.setBrush(QColor(CHIP_OFF if self.off else CHIP))
-        p.drawRoundedRect(r, 6, 6)
-        p.setFont(font(12, 700, mono=True))
+        edge = AMBER if self.capturing else RED if self.failed else None
+        p.setPen(QPen(QColor(edge), 1) if edge else Qt.PenStyle.NoPen)
+        p.setBrush(alpha("#ffffff", 0.04 if self.off else 0.08))
+        p.drawRoundedRect(r, 7, 7)
+        p.setFont(font(12.5, 600))
         p.setPen(QColor(AMBER if self.capturing else (TEXT_OFF if self.off else TEXT)))
         p.drawText(r, Qt.AlignmentFlag.AlignCenter, "Press keys…" if self.capturing else self.text())
-        self._ring(p, r, 6)
+        self._ring(p, r, 7)
         p.end()
 
 
 class Chip(QLabel):
-    """A small tag: PDF / Images (the drop zone's), a model, a provider (with its dot), or amber (Types "ă")."""
+    """A small tag: PDF / Images (the drop zone's), a model, a provider (with its dot), or amber (Types "ă"). glass: the notch's, see-through,
+    lighter under the pointer when it is one to click (its hand cursor). plan: the island header's (Coucou 0.9.1's plan pill, MIT), a button:
+    a click, Enter or Space calls `clicked`."""
+    clicked = None
 
     def __init__(self, text: str, tone: str = "plain", dot: str | None = None, parent=None, small: bool = False):
         super().__init__(text, parent)
         self.tone, self.dot_color, self.h = tone, dot, 19 if small else 22  # small: the recording's Types "ă" chip, 59 x 19
-        self.setFont(font(11 if small else 12, 600 if tone in ("amber", "lit") else 400))
+        self.setFont(font(10 if tone == "plan" else 11 if small or tone == "glass" else 12,
+                          600 if tone in ("amber", "lit", "plan") else 500 if tone == "glass" else 400))
+        if tone == "plan":
+            self.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setFixedHeight(self.h)
         self.setAccessibleName(text)
+        self._hover = Hover(self, 120)
+
+    def mousePressEvent(self, e):
+        if self.clicked and e.button() == Qt.MouseButton.LeftButton:
+            return self.clicked()
+        super().mousePressEvent(e)
+
+    def keyPressEvent(self, e):
+        if self.clicked and e.key() in (Qt.Key.Key_Space, Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            return self.clicked()
+        super().keyPressEvent(e)
+
+    def enterEvent(self, e):
+        self._hover.go(self.tone in ("glass", "plan") and self.cursor().shape() == Qt.CursorShape.PointingHandCursor)
+        super().enterEvent(e)
+
+    def leaveEvent(self, e):
+        self._hover.go(False)
+        super().leaveEvent(e)
 
     def sizeHint(self):
-        w = QFontMetricsF(self.font()).horizontalAdvance(self.text()) + (14 if self.h < 22 else 20) + (12 if self.dot_color else 0)
+        w = QFontMetricsF(self.font()).horizontalAdvance(self.text()) + (14 if self.h < 22 else 16 if self.tone == "plan" else 20) + (12 if self.dot_color else 0)
         return QSize(int(math.ceil(w)), self.h)
 
     def minimumSizeHint(self):
@@ -2021,14 +2148,18 @@ class Chip(QLabel):
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
         bg, fg, edge = {"amber": (AMBER_BG, AMBER, None), "lit": ("#2a1d1d", TEXT, "#7a3a40"),
-                        "plain": ("#1f2226", "#c4c7cc", None), "dark": ("#1c1c20", TEXT_2, None)}[self.tone]  # (dark: the recording's
-        # drop chips and model chip, filled #1c1c20, no edge)
+                        "plain": ("#1f2226", "#c4c7cc", None), "dark": ("#1c1c20", TEXT_2, None),  # (dark: the recording's chips, no edge)
+                        "glass": (alpha("#ffffff", 0.07 + 0.05 * self._hover.value), "#b9bdc4", None),  # (the notch's: Coucou 0.9.1's)
+                        "plan": ("#0e0f11", "#6b7079", None)}[self.tone]
+        if self.tone == "plan":  # (its colour at its edge, 14 %; under the pointer or the focus 55 %, its ground 18 % and its words in it too)
+            k, c = 1.0 if self.hasFocus() else self._hover.value, self.dot_color
+            bg, fg, edge = mix(bg, c, 0.18 * k), mix(fg, mix(c, "#ffffff", 0.3), k), alpha(c, 0.14 + 0.41 * k)
         if self.tone == "lit" and self.dot_color:  # the chosen one tinted in its own dot's colour (the recording's chosen provider)
             bg, edge = mix("#16181b", self.dot_color, 0.16).name(), mix("#16181b", self.dot_color, 0.55).name()
         p.setPen(QPen(QColor(edge), 1) if edge else Qt.PenStyle.NoPen)
         p.setBrush(QColor(bg))
         p.drawRoundedRect(r, r.height() / 2, r.height() / 2)
-        x = r.left() + (7 if self.h < 22 else 10)
+        x = r.left() + (7 if self.h < 22 else 8 if self.tone == "plan" else 10)
         if self.dot_color:
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(QColor(self.dot_color))
@@ -2069,6 +2200,7 @@ class Dot(QWidget):
 def label(text: str = "", px: float = 13, weight: int = 400, color: str = TEXT, wrap: bool = False, mono: bool = False,
           select: bool = False) -> QLabel:
     lb = QLabel(text)
+    lb.setTextFormat(Qt.TextFormat.PlainText)  # (words from anywhere are never markup; the one who draws its own HTML says RichText)
     lb.setFont(font(px, weight, mono))
     lb.setStyleSheet(f"color: {color}; background: transparent;")
     lb.setWordWrap(wrap)
@@ -2123,6 +2255,12 @@ class IconLabel(QWidget):
         p.end()
 
 
+def tip(text: str) -> str:
+    """Words for a tooltip, shown as they are: Qt would read a tag in them as markup."""
+    from PySide6.QtGui import Qt as Gui  # (its text half is there, not in QtCore's)
+    return html.escape(text) if Gui.mightBeRichText(text) else text
+
+
 class Elided(QLabel):
     """One line that ends in … when it doesn't fit (its whole text in the tooltip and for a screen reader)."""
 
@@ -2131,12 +2269,13 @@ class Elided(QLabel):
         self.setFont(font(px, weight))
         self.setStyleSheet(f"color: {color}; background: transparent;")
         self.setMinimumWidth(20)
+        self.setTextFormat(Qt.TextFormat.PlainText)
         self._full = ""
         self.set(text)
 
     def set(self, text: str):
         self._full = " ".join(str(text or "").split())
-        self.setToolTip(self._full if len(self._full) > 40 else "")
+        self.setToolTip(tip(self._full) if len(self._full) > 40 else "")
         self.setAccessibleName(self._full)
         self._fit()
 
@@ -2149,6 +2288,9 @@ class Elided(QLabel):
 
     def sizeHint(self):
         return QSize(min(600, self.fontMetrics().horizontalAdvance(self._full) + 4), super().sizeHint().height())
+
+    def minimumSizeHint(self):  # (QLabel's own keeps a wider minimum set for the words before: "Monday" then held 130 px and what is beside it was cut)
+        return QSize(self.minimumWidth(), super().sizeHint().height())
 
 
 def reveal(path: str) -> str | None:
@@ -2168,24 +2310,37 @@ def reveal(path: str) -> str | None:
 
 def _section(text: str) -> QLabel:
     lb = QLabel(text.upper())
-    lb.setFont(font(11, 600, spacing=1.0))  # (the recording's caps: FROM ANYWHERE 11 % narrower than at 1.3)
+    lb.setFont(font(11, 700, spacing=1.3))
     lb.setStyleSheet(f"color: {TEXT_3}; background: transparent;")
     return lb
 
 
 class Card(QFrame):
     """A charcoal card on a hairline. Rows go in with row() (a setting: words left, its control right, hairlines between) or
-    field() (a label column and its control, the General page's form)."""
+    field() (a label column and its control, the General page's form). out: its title stands over it in small capitals, as Page.section's
+    (Coucou's pages), and comes and goes with it."""
 
     def __init__(self, title: str | None = None, words: str | None = None, dot: str | None = None, up: bool = False,
-                 pad: int = 20, parent=None):
+                 pad: int = 18, parent=None, out: bool = False):
         super().__init__(parent)
         self.up = up
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, False)
-        self.lay = QVBoxLayout(self)
-        self.lay.setContentsMargins(pad, pad - 2, pad, pad - 2)
-        self.lay.setSpacing(10)
+        self.body = None  # out: the part on the card's ground
+        if out:
+            whole, self.body = QVBoxLayout(self), QWidget()
+            whole.setContentsMargins(0, 8, 0, 0)
+            whole.setSpacing(18)
+            over = QVBoxLayout()
+            over.setContentsMargins(2, 0, 2, 0)
+            over.setSpacing(6)
+            whole.addLayout(over)
+            whole.addWidget(self.body, 1)
+        self.lay = QVBoxLayout(self.body or self)
+        self.lay.setContentsMargins(pad, pad, pad, pad)
+        self.lay.setSpacing(12)
         self._rows: list[QWidget] = []
+        self.parts: list[tuple[QLabel, QWidget]] = []  # (a row's name, the row), for the window's search
+        self.under = ""  # an untitled card's name: the small capitals over it (Page.add)
         self.title_label = self.words_label = self.title_dot = None
         if title:
             head = QHBoxLayout()
@@ -2193,37 +2348,49 @@ class Card(QFrame):
             if dot:
                 self.title_dot = Dot(dot, 8)
                 head.addWidget(self.title_dot)
-            self.title_label = label(title, 12.5, 600)  # (the recording's card titles: 12.5 semibold)
+            if out:  # (capitals by the font: its text stays as written)
+                self.title_label = _section("")
+                f = self.title_label.font()
+                f.setCapitalization(QFont.Capitalization.AllUppercase)
+                self.title_label.setFont(f)
+                self.title_label.setText(title)
+            else:
+                self.title_label = label(title, 13.5, 700)
             head.addWidget(self.title_label)
             head.addStretch(1)
             self.head = head
-            self.lay.addLayout(head)
+            (over if out else self.lay).addLayout(head)
         if words:
-            self.words_label = label(words, 12.5, 400, TEXT_2, wrap=True)
-            self.lay.addWidget(self.words_label)
+            self.words_label = label(words, 12, 400, TEXT_HINT if out else TEXT_2, wrap=True)
+            (over if out else self.lay).addWidget(self.words_label)
 
     def row(self, title: str, control: QWidget | None = None, words: str | None = None, extra: QWidget | None = None) -> QWidget:
         row = QWidget()
         h = QHBoxLayout(row)
-        h.setContentsMargins(0, 5, 0, 5)
-        h.setSpacing(12)
+        h.setContentsMargins(0, 0, 0, 0)
+        h.setSpacing(14)
         left = QVBoxLayout()
-        left.setSpacing(2)
+        left.setSpacing(3)
+        left.addStretch(1)  # (title and hint together in the row's middle, beside a taller control too)
         t = label(title, 13.5, 600)
         left.addWidget(t)
-        if words:
-            left.addWidget(label(words, 12.5, 400, TEXT_2, wrap=True))
+        hint = label(words or "", 12, 400, TEXT_HINT, wrap=True)
+        hint.setVisible(bool(words))
+        left.addWidget(hint)
+        left.addStretch(1)
         h.addLayout(left, 1)
         if extra is not None:
             h.addWidget(extra, 0, Qt.AlignmentFlag.AlignVCenter)
         if control is not None:
+            if isinstance(control, Dropdown):
+                control.setFixedHeight(26)  # (a row's pill, as low as its segmented choice; 32 beside a text field)
             h.addWidget(control, 0, Qt.AlignmentFlag.AlignVCenter)
         row.setMinimumHeight(ROW_H)
-        if self._rows:  # the hairline and its row as one (the recording's rows are ~58 apart, the line between them)
+        if self._rows:  # the hairline and its row as one, as far from the row over it as from its own (Coucou's divider: the card's gap on both sides)
             box = QWidget()
             bl = QVBoxLayout(box)
             bl.setContentsMargins(0, 0, 0, 0)
-            bl.setSpacing(0)
+            bl.setSpacing(self.lay.spacing())
             bl.addWidget(_Hairline())
             bl.addWidget(row)
             row.box = box
@@ -2231,7 +2398,8 @@ class Card(QFrame):
         else:
             self.lay.addWidget(row)
         self._rows.append(row)
-        row.title = t
+        self.parts.append((t, row))
+        row.title, row.hint = t, hint
         return row
 
     def field(self, name: str, control: QWidget, words: str | None = None, width: int = 132) -> QWidget:
@@ -2245,19 +2413,72 @@ class Card(QFrame):
         h.addWidget(lb, 0, Qt.AlignmentFlag.AlignVCenter)
         h.addWidget(control, 0, Qt.AlignmentFlag.AlignVCenter)
         if words:
-            h.addWidget(label(words, 12.5, 400, TEXT_2, wrap=True), 1)
+            h.addWidget(label(words, 12, 400, TEXT_2, wrap=True), 1)
         else:
             h.addStretch(1)
         self.lay.addWidget(row)
+        self.parts.append((lb, row))
         return row
 
     def paintEvent(self, _e):
+        if self.body and self.body.isHidden():  # (nothing in it now: no empty slab)
+            return
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        r = QRectF(self.body.geometry() if self.body else self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
         p.setPen(QPen(QColor(EDGE), 1))
         p.setBrush(QColor(CARD_UP if self.up else CARD))
         p.drawRoundedRect(r, RADIUS_CARD, RADIUS_CARD)
+        p.end()
+
+
+class Glow(QWidget):
+    """The orange light round what a search found (the reference app's, MIT): in after .25 s, out from 1.9 s. Laid over it, through it goes every
+    click, and it leaves by itself, or with its page."""
+    MS = 2500
+
+    def __init__(self, over: QWidget):
+        super().__init__(over)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.still, self.value = reduced_motion(), 0.0
+        self._a = QVariantAnimation(self)
+        self._a.setDuration(self.MS)
+        self._a.setStartValue(0.0)
+        self._a.setEndValue(0.0)
+        for at, v in ((0.1, 0.0), (0.2, 1.0), (0.76, 1.0)):
+            self._a.setKeyValueAt(at, v)
+        self._a.valueChanged.connect(self._step)
+        self._a.finished.connect(self.deleteLater)
+        self.setGeometry(over.rect())
+        self.raise_()
+        self.show()
+        self._a.start()
+
+    def _step(self, v):
+        self.value = 1.0 if self.still else float(v)
+        if self.geometry() != self.parentWidget().rect():
+            self.setGeometry(self.parentWidget().rect())
+        if not self.still:
+            self.update()
+
+    def hideEvent(self, e):
+        if not e.spontaneous():
+            self._a.stop()
+            self.deleteLater()
+        super().hideEvent(e)
+
+    def paintEvent(self, _e):
+        p, host = QPainter(self), self.parentWidget()
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setOpacity(1.0 if self.still else self.value)
+        body = getattr(host, "body", None)  # (a card whose title stands over it: the light goes round its ground)
+        r = QRectF(body.geometry() if body else self.rect())
+        rad = RADIUS_CARD if isinstance(host, (Card, GlowCard)) else 9
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(QPen(alpha(ORANGE, 0.22), 6))
+        p.drawRoundedRect(r.adjusted(5, 5, -5, -5), max(2, rad - 5), max(2, rad - 5))
+        p.setPen(QPen(QColor(ORANGE), 2))
+        p.drawRoundedRect(r.adjusted(1, 1, -1, -1), rad, rad)
         p.end()
 
 
@@ -2275,17 +2496,45 @@ class _Hairline(QWidget):
 class Segmented(_Keyed, QWidget):
     """Bottom / Left / Right, Week / Month / All: one choice of a few, the chosen one lit. changed(value) when the owner picks."""
     changed = Signal(str)
+    PX, WEIGHT, GAP = 12.5, 500, 2  # its words; the room round and between its parts
 
     def __init__(self, options: list[tuple[str, str]], value: str, name: str, parent=None):
         super().__init__(parent)
-        self.options, self.value = options, value
+        self.options, self.value, self._over = options, value, -1  # _over: the part under the pointer
         self.setAccessibleName(name)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setMouseTracking(True)
         self.setFixedHeight(30)
-        f = QFontMetricsF(font(13, 600))
+        f = QFontMetricsF(font(self.PX, self.WEIGHT))
         self._widths = [f.horizontalAdvance(t) + 28 for _v, t in options]
-        self.setFixedWidth(int(sum(self._widths)) + 6)
+        self.setFixedWidth(int(math.ceil(sum(self._widths))) + self.GAP * (len(options) + 1))
+
+    def squeeze(self, pad=12):
+        """It may give up room in a small window: each part's 28 px round its words, down to `pad`."""
+        self.setMinimumWidth(self.maximumWidth() - (28 - pad) * len(self.options))
+
+    def _parts(self):
+        """Each part's left edge and width."""
+        x, less = float(self.GAP), (self.maximumWidth() - self.width()) / len(self.options)
+        for w in self._widths:
+            yield x, w - less
+            x += w - less + self.GAP
+
+    def _hit(self, x) -> int:
+        return next((i for i, (left, w) in enumerate(self._parts()) if left <= x < left + w), -1)
+
+    def mouseMoveEvent(self, e):
+        i = self._hit(e.position().x())
+        if i != self._over:
+            self._over = i
+            self.update()
+        super().mouseMoveEvent(e)
+
+    def leaveEvent(self, e):
+        self._over = -1
+        self.update()
+        super().leaveEvent(e)
 
     def set_value(self, value: str):
         if value != self.value:
@@ -2300,12 +2549,9 @@ class Segmented(_Keyed, QWidget):
             self.changed.emit(v)
 
     def mousePressEvent(self, e):
-        x = 3.0
-        for i, w in enumerate(self._widths):
-            if x <= e.position().x() < x + w:
-                self._pick(i)
-                return
-            x += w
+        i = self._hit(e.position().x())
+        if i >= 0:
+            self._pick(i)
 
     def keyPressEvent(self, e):
         i = [v for v, _t in self.options].index(self.value) if self.value in [v for v, _t in self.options] else 0
@@ -2322,19 +2568,17 @@ class Segmented(_Keyed, QWidget):
         r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(QColor(SEG))
-        p.drawRoundedRect(r, 8, 8)
-        x = 3.0
-        p.setFont(font(13, 600))
-        for (v, t), w in zip(self.options, self._widths):
-            seg = QRectF(x, 3, w, r.height() - 5)
+        p.drawRoundedRect(r, 9, 9)
+        p.setFont(font(self.PX, self.WEIGHT))
+        for i, ((v, t), (x, w)) in enumerate(zip(self.options, self._parts())):
+            seg = QRectF(x, self.GAP, w, self.height() - 2 * self.GAP)
             if v == self.value:
                 p.setPen(Qt.PenStyle.NoPen)
                 p.setBrush(QColor(SEG_ON))
-                p.drawRoundedRect(seg, 6, 6)
-            p.setPen(QColor(TEXT if v == self.value else TEXT_2))
+                p.drawRoundedRect(seg, 7, 7)
+            p.setPen(QColor(TEXT if v == self.value or i == self._over else TEXT_NAV))
             p.drawText(seg, Qt.AlignmentFlag.AlignCenter, t)
-            x += w
-        self._ring(p, r, 8)
+        self._ring(p, r, 9)
         p.end()
 
 
@@ -2343,7 +2587,7 @@ def field(placeholder: str = "", name: str | None = None, secret: bool = False, 
     f = QLineEdit()
     f.setPlaceholderText(placeholder)
     f.setAccessibleName(name or placeholder)
-    f.setFixedHeight(28)  # (the recording's fields: 28 tall)
+    f.setFixedHeight(32)  # (as tall as a button and a dropdown beside it)
     if secret:
         f.setEchoMode(QLineEdit.EchoMode.Password)
     if width:
@@ -2352,13 +2596,22 @@ def field(placeholder: str = "", name: str | None = None, secret: bool = False, 
 
 
 class Dropdown(QComboBox):
-    """Qt's own dropdown with the recording's chevron at its right (a style sheet draws none without an image file)."""
+    """Qt's own dropdown as a lighter pill with a chevron up and one down at its right (Coucou's; a style sheet draws none without an image
+    file)."""
 
-    def paintEvent(self, e):
-        super().paintEvent(e)
-        p = QPainter(self)
+    def paintEvent(self, _e):
+        p, o = QStylePainter(self), QStyleOptionComboBox()
+        self.initStyleOption(o)
+        p.drawComplexControl(QStyle.ComplexControl.CC_ComboBox, o)
+        if self.currentIndex() < 0 and self.placeholderText():  # (as Qt's own does)
+            o.palette.setBrush(QPalette.ColorRole.ButtonText, o.palette.placeholderText())
+            o.currentText = self.placeholderText()
+        room = self.style().subControlRect(QStyle.ComplexControl.CC_ComboBox, o, QStyle.SubControl.SC_ComboBoxEditField, self).width()
+        o.currentText = self.fontMetrics().elidedText(o.currentText, Qt.TextElideMode.ElideRight, room - 1)  # (a style sheet's cuts a letter in two)
+        p.drawControl(QStyle.ControlElement.CE_ComboBoxLabel, o)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        paint_icon(p, "down", QRectF(self.width() - 23, (self.height() - 12) / 2, 12, 12), TEXT_2 if self.isEnabled() else TEXT_OFF, 2.2)
+        for name, dy in (("chevron_up", -8.5), ("down", -1.5)):
+            paint_icon(p, name, QRectF(self.width() - 21, self.height() / 2 + dy, 10, 10), TEXT if self.isEnabled() else TEXT_OFF, 3.0)
         p.end()
 
 
@@ -2395,15 +2648,15 @@ def slider(value: int, name: str, width: int = 176) -> QSlider:
 
 class Notice(QFrame):
     """A line set apart: amber (something to know before it works), red (it failed: what and how to recover), green (done)."""
-    TONES = {"amber": ("#2a2210", "#4a3a18", "#e8c070"), "red": (RED_BG, "#5a2028", RED_TEXT), "green": ("#0f2a1a", "#1d4a2e", GREEN_TEXT),
-             "plain": ("#16191c", FIELD_EDGE, TEXT_2)}
+    TONES = {"amber": ("#1af7b32b", "#38f7b32b", "#f5d28a"), "red": ("#24f4505e", None, "#ff8d97"), "green": ("#1f22c55e", None, "#86efac"),
+             "plain": ("#0dffffff", EDGE, TEXT_2)}  # ground (see-through: a card's or the panel's under it), edge, words
 
     def __init__(self, text: str = "", tone: str = "amber", parent=None):
         super().__init__(parent)
         self.tone = tone
         lay = QHBoxLayout(self)
-        lay.setContentsMargins(16, 10, 16, 10)
-        self.text_label = label(text, 13, 400, self.TONES[tone][2], wrap=True, select=True)
+        lay.setContentsMargins(14, 12, 14, 12)
+        self.text_label = label(text, 12.5, 400, self.TONES[tone][2], wrap=True, select=True)
         lay.addWidget(self.text_label)
         self.setVisible(bool(text))
 
@@ -2419,9 +2672,9 @@ class Notice(QFrame):
         bg, edge, _fg = self.TONES[self.tone]
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        p.setPen(QPen(QColor(edge), 1))
+        p.setPen(QPen(QColor(edge), 1) if edge else Qt.PenStyle.NoPen)
         p.setBrush(QColor(bg))
-        p.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), 8, 8)
+        p.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), 12, 12)
         p.end()
 
 
@@ -2433,7 +2686,8 @@ class Empty(QWidget):
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 24, 0, 24)
         lay.setSpacing(10)
-        self.pet = Pet(64, pal("white"), mood=mood, name="Monday, resting")
+        self.pet = Pet(64, pal("white", idle="breathe"), mood=mood, live=True, name="Monday, resting", ms=66)
+        self.pet.decor = True
         lay.addWidget(self.pet, 0, Qt.AlignmentFlag.AlignHCenter)
         self.text_label = label(text, 13.5, 400, TEXT_2, wrap=True)
         self.text_label.setAlignment(Qt.AlignmentFlag.AlignHCenter)
@@ -2444,102 +2698,174 @@ class Empty(QWidget):
         self.pet.mood(mood)
 
 
-def starfield(size: QSize, ratio: float, tint, seed: int, strength: float = 1.0) -> QPixmap:
-    """The recording's banner ground: near-black, the tint glowing in from the right (strongest at the top right), small stars thicker
-    towards the light, a faint edge in the tint. Drawn once per size by whoever shows it (a banner, a glowing card)."""
-    tint = QColor(tint)
-    pix = QPixmap(int(size.width() * ratio), int(size.height() * ratio))
-    pix.setDevicePixelRatio(ratio)
-    pix.fill(Qt.GlobalColor.transparent)
-    p = QPainter(pix)
-    p.setRenderHint(QPainter.RenderHint.Antialiasing)
-    r = QRectF(0, 0, size.width(), size.height()).adjusted(0.5, 0.5, -0.5, -0.5)
-    clip = QPainterPath()
-    clip.addRoundedRect(r, RADIUS_CARD, RADIUS_CARD)
-    p.setClipPath(clip)
-    p.fillRect(r, QColor("#020202"))
-    g = QLinearGradient(QPointF(r.width() * 0.30, 0), QPointF(r.width(), 0))
-    g.setColorAt(0.0, alpha(tint, 0.0))
-    g.setColorAt(0.55, alpha(tint, 0.45 * strength))
-    g.setColorAt(1.0, alpha(tint, 1.0 * strength))
-    p.fillRect(r, g)
-    glow = QRadialGradient(QPointF(r.width() * 0.92, r.height() * 0.15), max(r.width() * 0.35, r.height()))
-    glow.setColorAt(0.0, alpha(tint.lighter(150), 0.55 * strength))
-    glow.setColorAt(1.0, alpha(tint, 0.0))
-    p.fillRect(r, glow)
-    floor = QLinearGradient(QPointF(0, 0), QPointF(0, r.height()))  # the tint dims towards the floor (the recording's: ~70 % at the bottom)
-    floor.setColorAt(0.0, alpha("#020202", 0.0))
-    floor.setColorAt(1.0, alpha("#020202", 0.32))
-    p.fillRect(r, floor)
-    rnd = random.Random(seed)
-    star_tint = tint.lighter(260)
-    p.setPen(Qt.PenStyle.NoPen)
-    for _ in range(int(r.width() * r.height() / 2600)):
-        x, y = rnd.uniform(4, r.width() - 4), rnd.uniform(4, r.height() - 4)
-        c = QColor(255, 255, 255) if rnd.random() < 0.6 else QColor(star_tint)
-        c.setAlpha(int(rnd.uniform(40, 200) * (0.55 + 0.45 * x / r.width())))
-        p.setBrush(c)
-        rad = rnd.choice((0.6, 0.7, 0.8, 1.0, 1.3, 1.6))
-        p.drawEllipse(QPointF(x, y), rad, rad)
-    p.setClipping(False)
-    p.setPen(QPen(alpha(mix(tint, "#ffffff", 0.12), 0.35), 1))
-    p.setBrush(Qt.BrushStyle.NoBrush)
-    p.drawRoundedRect(r, RADIUS_CARD, RADIUS_CARD)
-    p.end()
-    return pix
+class Backdrop:
+    """The ground of a banner or a glowing card (Coucou 0.9.1's, MIT): near-black, its colour faint from the top right corner and glowing
+    round a point just above it, small particles drifting up, some white and the rest in that colour. The ground and the glow are pictures,
+    drawn once per size (the glow breathes by its opacity); `step` moves the rest, and whoever owns one calls it only while it shows and may
+    move. One never stepped is the same still picture every time (its seed)."""
+    PUSH, NEAR = 140.0, 200.0  # the pointer pushes particles away this close to it, and brightens them this close
+
+    def __init__(self, tint, seed: int, radius: float, edge: float = 0.16, stars: float = 1.0):
+        self.tint, self.seed, self.radius, self.edge, self.stars = QColor(tint), seed, radius, edge, stars
+        self.w = self.h = self.ratio = 0
+        self.t, self.pointer, self.pull = 0.0, None, 0.0  # its clock; the pointer over it (x, y) or None, and how far it is felt (0..1)
+        self.goal = self.voice = 0.0  # how loud the owner is now (0..1, measured: Hero.heard), and how far it is drawn
+        self.motes: list[list] = []
+
+    def fit(self, size: QSize, ratio: float):
+        """The two pictures and the particles, for this size."""
+        if (size.width(), size.height(), ratio) == (self.w, self.h, self.ratio):
+            return
+        w, h = self.w, self.h = size.width(), size.height()
+        self.ratio = ratio
+        r = QRectF(0, 0, w, h).adjusted(0.5, 0.5, -0.5, -0.5)
+        self.shape = QPainterPath()
+        self.shape.addRoundedRect(r, self.radius, self.radius)
+        line = QLinearGradient(QPointF(w, 0), QPointF(w * 0.35, h))
+        line.setColorAt(0.0, alpha(self.tint, 0.10))
+        line.setColorAt(1.0, alpha(self.tint, 0.0))
+        light = QRadialGradient(QPointF(w * 0.92, -h * 0.15), max(w, h) * 0.55)
+        self.glow_x = max(0, int(w * 0.92 - max(w, h) * 0.55)) // 8 * 8  # (nothing of it left of here: a smaller picture to blend each frame; a whole pixel at 125 % too)
+        for at, a in ((0.0, 0.30), (0.5, 0.08), (1.0, 0.0)):
+            light.setColorAt(at, alpha(self.tint, a))
+        pics = []
+        for x0, fills in ((0, (QColor("#020203"), line)), (self.glow_x, (light,))):
+            pix = QPixmap(math.ceil((w - x0) * ratio), math.ceil(h * ratio))
+            pix.setDevicePixelRatio(ratio)
+            pix.fill(Qt.GlobalColor.transparent)
+            p = QPainter(pix)
+            p.setRenderHint(QPainter.RenderHint.Antialiasing)
+            p.translate(-x0, 0)
+            for f in fills:
+                p.fillPath(self.shape, QBrush(f))
+            if not pics:
+                p.setPen(QPen(alpha(self.tint, self.edge), 1))
+                p.drawPath(self.shape)
+            p.end()
+            pics.append(pix)
+        self.ground, self.glow = pics
+        rnd = random.Random(self.seed)
+        self.motes = [[rnd.uniform(0, w), rnd.uniform(0, h), rnd.uniform(-3, 3), rnd.uniform(-8, -2), rnd.uniform(0.5, 1.9), rnd.uniform(0.35, 1.0),
+                       rnd.uniform(0, 6.28), QColor("#ffffff") if rnd.random() < 0.35 else QColor(self.tint)]  # x, y, their speeds, radius, depth, phase, colour
+                      for _ in range(round(min(90, max(24, w * h / 2600))))]
+
+    def step(self, dt: float):
+        self.t += dt
+        self.pull += ((1.0 if self.pointer else 0.0) - self.pull) * min(1.0, dt * 4)
+        self.voice += (self.goal - self.voice) * min(1.0, dt * (14 if self.goal > self.voice else 4))
+        if self.voice < 0.001:
+            self.voice = 0.0
+        for m in self.motes:
+            m[0] += m[2] * m[5] * dt
+            m[1] += m[3] * m[5] * dt * (1 + 5 * self.voice)
+            if self.pointer and self.pull > 0.01:
+                dx, dy = m[0] - self.pointer[0], m[1] - self.pointer[1]
+                d = math.hypot(dx, dy)
+                if 0.1 < d < self.PUSH:
+                    k = (1 - d / self.PUSH) * 90 * self.pull * dt / d
+                    m[0] += dx * k
+                    m[1] += dy * k
+            m[0] = self.w + 4 if m[0] < -4 else -4 if m[0] > self.w + 4 else m[0]
+            m[1] = self.h + 4 if m[1] < -4 else -4 if m[1] > self.h + 4 else m[1]
+
+    def paint(self, p: QPainter, size: QSize, ratio: float):
+        self.fit(size, ratio)
+        p.save()
+        p.drawPixmap(0, 0, self.ground)
+        light = 0.85 + 0.15 * math.sin(self.t * 0.9) + 0.55 * self.voice
+        p.setOpacity(min(1.0, light))
+        p.drawPixmap(self.glow_x, 0, self.glow)
+        if light > 1:  # (brighter than its picture: the rest of it once more)
+            p.setOpacity(min(1.0, light - 1))
+            p.drawPixmap(self.glow_x, 0, self.glow)
+        p.setOpacity(self.stars)
+        p.setClipPath(self.shape)
+        p.setPen(Qt.PenStyle.NoPen)
+        for x, y, _vx, _vy, r, depth, phase, color in self.motes:
+            a = (0.22 + 0.5 * (0.5 + 0.5 * math.sin(self.t * (1.2 + depth) + phase))) * depth
+            if self.voice:
+                a, r = min(1.0, a + 0.35 * self.voice), r * (1 + 0.6 * self.voice)
+            if self.pointer and self.pull > 0.01:
+                near = max(0.0, 1 - math.hypot(x - self.pointer[0], y - self.pointer[1]) / self.NEAR) * self.pull
+                a, r = min(1.0, a + near * 0.6), r * (1 + near * 0.8)
+            if r > 1.1:  # (a larger one has a faint halo)
+                color.setAlphaF(a * 0.12)
+                p.setBrush(color)
+                p.drawEllipse(QPointF(x, y), r * 2.6, r * 2.6)
+            color.setAlphaF(a)
+            p.setBrush(color)
+            p.drawEllipse(QPointF(x, y), r, r)
+        p.restore()
 
 
 class GlowCard(QFrame):
-    """A card on the banner's ground (Home's: the recording's "Dictate anywhere" and "The Notetaker" glow warm with stars)."""
+    """A card on the banner's ground (Home's: the recording's "Dictate anywhere" and "The Notetaker" glow warm with stars). Still.
+    ponytail: the banner above it moves; step its Backdrop on a timer if the cards should too."""
 
-    def __init__(self, tint: str = "warm", strength: float = 0.8, pad: int = 22, parent=None):
+    def __init__(self, tint: str = "warm", pad: int = 22, parent=None):
         super().__init__(parent)
-        self.tint, self.strength, self._bg = TINTS.get(tint, tint), strength, None
+        self.tint, self._bg = TINTS.get(tint, tint), None
+        self.title_label, self.parts, self.under = None, [], ""  # (as a Card's, for the window's search: the page that makes one fills them)
         self.lay = QVBoxLayout(self)
         self.lay.setContentsMargins(pad, pad - 2, pad, pad - 2)
         self.lay.setSpacing(6)
 
-    def resizeEvent(self, e):
-        self._bg = None
-        super().resizeEvent(e)
-
     def paintEvent(self, _e):
-        if self._bg is None or self._bg.size() != self.size() * self.devicePixelRatioF():
-            self._bg = starfield(self.size(), self.devicePixelRatioF(), self.tint, self.width() * 7 + self.height(), self.strength)
+        if self._bg is None:
+            self._bg = Backdrop(self.tint, self.width() * 7 + self.height(), RADIUS_CARD, 0.18, 0.5)  # (its stars fainter: small words stand on them)
         p = QPainter(self)
-        p.drawPixmap(0, 0, self._bg)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        self._bg.paint(p, self.size(), self.devicePixelRatioF())
         p.end()
 
 
 class Hero(QWidget):
-    """A page's banner (the recording's): its title and words on black, stars, its tint glowing in from the right, and Monday's
-    pals on its floor. The background is drawn once per size; the pals bob, blink and wander only while it shows, motion is allowed
-    and the owner's pet isn't set to Still (PAL_MOTION)."""
-    PAL = 50  # a pal's box (its body ~34 x 28: the recording's are ~28 x 22, a white one larger)
+    """A page's banner: its title and words on black, its colour glowing in the corner over drifting particles (Backdrop), and Monday's
+    pals on its floor: they walk a little, rest, look at the pointer while it is over the banner and jump when clicked (Coucou 0.9.1's
+    motion, MIT; Monday's own pals). It moves only while it shows, its window is in front, motion is allowed and the owner's pet isn't set
+    to Still (PAL_MOTION). compact: the short banner, its action beside the title."""
+    ZONE, EDGE, FLOOR = 340, 18, 8    # the pals' strip, its distance from the right edge, their floor from the bottom
+    SIZES, STARTS = (66, 52, 44), ((), (0.5,), (0.25, 0.8), (0.2, 0.65, 0.95))  # one to three pals' boxes and places; more: all the last size, spread
+    WALK, REST, NEXT = 28.0, (1.5, 5.0), (4.0, 10.0)  # px a second; s between two walks, and between the things one does by itself
+    JUMP, HOP, STEP, GRAVITY = 260.0, 200.0, 70.0, 900.0  # upwards, px a second: a clicked pal's, one hopping by itself, a walk's little bounces
 
     def __init__(self, title: str, words: str, tint: str = "warm", pals=("white", "orange", "pink"), action: QWidget | None = None,
-                 seed: int | None = None, parent=None):
+                 seed: int | None = None, parent=None, compact: bool = False):
         super().__init__(parent)
-        self.tint = QColor(TINTS.get(tint, tint))
-        self.setFixedHeight(HERO_H)
+        self.setFixedHeight(HERO_SMALL_H if compact else HERO_H)
         self.setMinimumWidth(480)
-        self._bg: QPixmap | None = None
-        self._seed = seed if seed is not None else sum(map(ord, title))
-        self.title_label = label(title, 28, 700)
-        self.words_label = label(words, 14, 400, "#c4c7cc")
+        self.setMouseTracking(True)
+        self._seed, self.zone, self.compact = seed if seed is not None else sum(map(ord, title)), 280 if compact else self.ZONE, compact
+        self.ground = Backdrop(TINTS.get(tint, tint), self._seed, RADIUS_HERO)
+        self.title_label = label(title, 30, 700)
+        self.title_label.setFont(font(24 if compact else 30, 700, spacing=-0.6))
+        self.words_label = label(words, 14, 400, "#b7bbc2", wrap=True)
+        if not compact:  # (Coucou's 420; with an action under them they keep to two lines, so they take a little more)
+            self.words_label.setMaximumWidth(420 if action is None else 620)
         self.title_label.setAccessibleName(title)
+        for w in (self.title_label, self.words_label):  # (the pointer over them is over the banner)
+            w.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(28, 26, 28, 26)
-        lay.setSpacing(2)
-        lay.addWidget(self.title_label)
-        lay.addWidget(self.words_label)
-        lay.addStretch(1)
+        pad = 20 if compact else 26
+        lay.setContentsMargins(pad, pad - 3, pad, pad)  # (3 less: a line of Segoe UI stands taller than Coucou's 1.1)
+        lay.setSpacing(0)
         self.action_row = QHBoxLayout()
         if action is not None:
             self.action_row.addWidget(action)
-        self.action_row.addStretch(1)
-        lay.addLayout(self.action_row)
+        head = QHBoxLayout()
+        head.addWidget(self.title_label)
+        head.addStretch(1)
+        lay.addLayout(head)
+        lay.addSpacing(5)
+        lay.addWidget(self.words_label)
+        lay.addStretch(1)
+        if compact:
+            head.addLayout(self.action_row)
+        else:
+            self.action_row.addStretch(1)
+            lay.addLayout(self.action_row)
         self.pals: list[dict] = []
+        self.heard = None  # () -> how loud the owner is now, 0..1 as Windows' own meter says, or None: Home's banner answers their voice
         self.set_pals(pals)
         self._t = QTimer(self)
         self._t.setInterval(int(1000 / PAL_FPS))
@@ -2548,79 +2874,141 @@ class Hero(QWidget):
 
     def set_pals(self, pals):
         """The pals on the floor: colours (PALS names or #hex). A page whose pals stand for real things (an agent each, an integration
-        each) sets them from Core; the same colour keeps its place."""
-        old = {p["color"]: p for p in self.pals}
-        pals = list(pals)[:6]
-        rnd = random.Random(self._seed + len(pals))
+        each) sets them from Core; the same ones stay where they are."""
+        colours = [QColor(PALS.get(c, c)).name().upper() for c in list(pals)[:6]]
+        if colours == [p["color"] for p in self.pals]:
+            return
+        old, n = {p["color"]: p for p in self.pals}, len(colours)
+        rnd = random.Random(self._seed + n)
         out = []
-        for i, c in enumerate(pals):  # spread evenly over the banner's right part; one that was there keeps its own blink
-            color = QColor(PALS.get(c, c)).name().upper()
+        for i, color in enumerate(colours):
             p_ = old.pop(color, None)
-            if p_ is None:
-                p_ = {"color": color, "art": pal(color, idle="bob", intensity=0.8), "phase": rnd.uniform(0, 6.28)}
+            if p_ is None:  # (one that was there keeps its own blink)
+                p_ = {"color": color, "art": pal(color, idle="bob", intensity=0.8), "dir": 1.0, "next": rnd.uniform(2.0, 6.0), "up": 0.0, "v": 0.0}
                 p_["art"].blink_at = time.monotonic() + rnd.uniform(0.5, 4.0)
-            x = 0.64 + 0.105 * i if len(pals) <= 3 else 0.5 + (0.45 / (len(pals) - 1)) * i
-            p_.update(x=min(0.95, x + rnd.uniform(-0.01, 0.01)), to=None)
+            p_.update(size=self.SIZES[i] if n <= 3 else self.SIZES[-1], x=self.STARTS[n][i] if n <= 3 else 0.05 + 0.95 * i / (n - 1),
+                      to=None, rest=rnd.uniform(*self.REST))  # x: 0..1 of what the strip leaves it
             out.append(p_)
         self.pals = out
         self.update()
 
-    def _moving(self) -> bool:
-        return bool(self.pals) and PAL_MOTION and not reduced_motion() and self.isVisible()
+    def _allowed(self) -> bool:
+        return PAL_MOTION and not reduced_motion()
 
-    def showEvent(self, e):
+    def _moving(self) -> bool:
+        return self._allowed() and self.isVisible() and self.window().isActiveWindow()
+
+    def _go(self):
         self._last = time.monotonic()
         if self._moving():
             self._t.start()
+
+    def event(self, e):
+        if e.type() == QEvent.Type.WindowActivate:  # (behind another window it stands still, as it is: _step stops)
+            self._go()
+        elif e.type() in (QEvent.Type.Resize, QEvent.Type.LayoutRequest) and not self.compact:  # (the pals' strip ends before the banner's buttons)
+            self.zone = max(120, min(self.ZONE, self.width() - self.EDGE - 38 - self.action_row.sizeHint().width()))
+        return super().event(e)
+
+    def showEvent(self, e):
+        self._go()
         super().showEvent(e)
 
-    def hideEvent(self, e):
+    def _quiet(self):
+        """It stands still now: the voice is not felt, and nothing of it stays drawn."""
         self._t.stop()
+        self.ground.goal = self.ground.voice = 0.0
+        self.update()
+
+    def hideEvent(self, e):
+        self._quiet()
         super().hideEvent(e)
 
     def resizeEvent(self, e):
-        self._bg = None
+        """The short banner's words end before its pals, which stand beside them; too narrow for both, the words have it alone."""
+        if self.compact:
+            self.words_label.setContentsMargins(0, 0, self.zone if self._room() else 0, 0)
         super().resizeEvent(e)
+
+    def _room(self) -> bool:
+        return not self.compact or self.width() >= 800
+
+    def _middle(self, p_) -> float:
+        return self.width() - self.EDGE - self.zone + p_["size"] / 2 + p_["x"] * (self.zone - p_["size"])
+
+    def mouseMoveEvent(self, e):
+        self.ground.pointer = (e.position().x(), e.position().y())
+        super().mouseMoveEvent(e)
+
+    def leaveEvent(self, e):
+        self.ground.pointer = None
+        super().leaveEvent(e)
+
+    def mousePressEvent(self, e):
+        for p_ in self.pals if self._moving() and self._room() else ():
+            s = p_["size"]
+            if abs(e.position().x() - self._middle(p_)) < s * 0.4 and e.position().y() > self.height() - self.FLOOR - s * 0.8 - p_["up"]:
+                p_["art"].poke()
+                p_["v"] = self.JUMP
+                return
+        super().mousePressEvent(e)
 
     def _step(self):
         if not self._moving():
-            self._t.stop()
-            self.update()
-            return
+            return self._quiet()
+        self.ground.goal = min(1.0, max(0.0, self.heard() or 0.0)) if self.heard else 0.0
         now = time.monotonic()
         dt, self._last = min(0.1, now - self._last), now
-        rnd = random.Random()
-        lo, hi = 0.5, 0.95
-        for i, pal_ in enumerate(self.pals):
-            if pal_["to"] is None:
-                if rnd.random() < dt * 0.25:  # now and then one sets off somewhere near
-                    pal_["to"] = max(lo, min(hi, pal_["x"] + rnd.uniform(-0.16, 0.16)))
-            else:
-                step = 0.045 * dt
-                gap = pal_["to"] - pal_["x"]
-                if abs(gap) <= step:
-                    pal_["x"], pal_["to"] = pal_["to"], None
-                else:
-                    pal_["x"] += math.copysign(step, gap)
-            pal_["art"].look = ((2.6 if pal_["to"] > pal_["x"] else -2.6) if pal_["to"] is not None else 0.0, 0.0)
+        self._move(dt)
         self.update()
 
-    def _background(self) -> QPixmap:
-        if self._bg is None or self._bg.size() != self.size() * self.devicePixelRatioF():
-            self._bg = starfield(self.size(), self.devicePixelRatioF(), self.tint, self._seed)
-        return self._bg
+    def _move(self, dt: float):
+        """One frame: the particles drift, each pal walks, hops or rests and looks where it goes, or at the pointer."""
+        self.ground.step(dt)
+        for p_ in self.pals:
+            if p_["to"] is None:
+                p_["rest"] -= dt
+                if p_["rest"] <= 0:
+                    p_["to"] = random.random()
+            else:
+                gap, step = p_["to"] - p_["x"], self.WALK * dt / (self.zone - p_["size"])
+                if abs(gap) <= step:
+                    p_.update(x=p_["to"], to=None, rest=random.uniform(*self.REST))
+                else:
+                    p_["x"] += math.copysign(step, gap)
+                    p_["dir"] = math.copysign(1.0, gap)
+                    if not p_["up"] and not p_["v"]:
+                        p_["v"] = self.STEP
+            p_["next"] -= dt
+            if p_["next"] <= 0:
+                p_["next"], roll = random.uniform(*self.NEXT), random.random()
+                if roll < 0.35:
+                    p_["v"] = self.HOP
+                elif roll < 0.75:
+                    p_["art"].reaction, p_["art"].react_at = random.choice(("wave", "bounce")), self._last
+            if p_["v"] or p_["up"]:
+                p_["v"] -= self.GRAVITY * dt
+                p_["up"] = max(0.0, p_["up"] + p_["v"] * dt)
+                if not p_["up"]:
+                    p_["v"] = 0.0
+            if self.ground.pointer:
+                p_["art"].look_at(self.ground.pointer[0] - self._middle(p_), self.ground.pointer[1] - self.height() + self.FLOOR + p_["size"] * 0.4)
+            else:
+                p_["art"].look = (p_["dir"] * 1.3, 0.18 + 0.18 * math.sin(self.ground.t + p_["size"]))  # (half way, where it last walked)
 
     def paintEvent(self, _e):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        p.drawPixmap(0, 0, self._background())
-        moving = self._moving()
-        now = time.monotonic()
-        s = self.PAL
-        for pal_ in self.pals:
-            pal_["art"].motion = moving
-            x = pal_["x"] * self.width() - s / 2
-            pal_["art"].draw(p, QRectF(x, self.height() - s - 2, s, s), now if moving else 1.0, "idle")
+        self.ground.paint(p, self.size(), self.devicePixelRatioF())
+        moves, floor = self._allowed(), self.height() - self.FLOOR
+        for p_ in sorted(self.pals if self._room() else (), key=lambda q: q["size"]):  # (the small ones behind)
+            s, x = p_["size"], self._middle(p_)
+            lift = p_["up"]
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(0, 0, 0, int(255 * 0.35 * (1 - min(1.0, lift / 60)))))
+            p.drawEllipse(QPointF(x, floor - 1), s * 0.3, s * 0.05)
+            p_["art"].motion = moves
+            p_["art"].draw(p, QRectF(x - s / 2, floor - s * 0.84 - lift, s, s), self._last if moves else 1.0, "idle")  # (its feet: .84 of its box)
         p.end()
 
 
@@ -2632,22 +3020,30 @@ class Page(QWidget):
         self.lay = QVBoxLayout(self)
         self.lay.setContentsMargins(0, 0, 0, 24)
         self.lay.setSpacing(18)
-        self.hero = hero
+        self.hero, self.head_text = hero, ""
         if hero is not None:
             self.lay.addWidget(hero)
 
     def add(self, w: QWidget, stretch: int = 0) -> QWidget:
+        if isinstance(w, (Card, GlowCard)):
+            w.under = self.head_text
         self.lay.addWidget(w, stretch)
         return w
 
-    def section(self, text: str, right: QWidget | None = None):
-        row = QHBoxLayout()
-        row.setContentsMargins(2, 8, 0, 0)
+    def section(self, text: str, right: QWidget | None = None, words: str = ""):
+        """The small capitals over a card (Coucou's: outside it), what the card is about under them."""
+        self.head_text = text
+        box, row = QVBoxLayout(), QHBoxLayout()
+        box.setContentsMargins(2, 8, 2, 0)
+        box.setSpacing(6)
         row.addWidget(_section(text))
         row.addStretch(1)
         if right is not None:
             row.addWidget(right)
-        self.lay.addLayout(row)
+        box.addLayout(row)
+        if words:
+            box.addWidget(label(words, 12, 400, TEXT_HINT, wrap=True))
+        self.lay.addLayout(box)
 
 
 def confirm(parent: QWidget | None, title: str, text: str, action: str = "OK", danger: bool = False) -> bool:
@@ -2689,23 +3085,25 @@ def confirm_dialog(parent: QWidget | None, title: str, text: str, action: str = 
 
 # -- the application -------------------------------------------------------------------------------------------------------
 STYLE = f"""
-QToolTip {{ background: {FIELD}; color: {TEXT}; border: 1px solid {FIELD_EDGE}; padding: 4px 7px; border-radius: 6px; }}
-QPlainTextEdit, QTextEdit {{ background: {FIELD}; color: {TEXT}; border: 1px solid {FIELD_EDGE}; border-radius: 8px;
+QToolTip {{ background: #000000; color: #ffffff; border: 1px solid #242424; padding: 1px 5px; border-radius: 6px; font-size: 12.5px; font-weight: 500; }}
+QPlainTextEdit, QTextEdit {{ background: {FIELD}; color: {TEXT}; border: 1px solid {FIELD_EDGE}; border-radius: 9px;
     padding: 5px 10px; selection-background-color: {ORANGE}; selection-color: {ON_ORANGE}; }}
-QLineEdit {{ background: {INPUT}; color: {TEXT}; border: 1px solid {FIELD_EDGE}; border-radius: 7px;
+QLineEdit {{ background: {INPUT}; color: {TEXT}; border: 1px solid {FIELD_EDGE}; border-radius: 9px;
     padding: 3px 10px; selection-background-color: {ORANGE}; selection-color: {ON_ORANGE}; }}
-QLineEdit:focus, QPlainTextEdit:focus, QTextEdit:focus {{ border: 1px solid #4a4f55; }}
+QLineEdit:focus, QPlainTextEdit:focus, QTextEdit:focus {{ border: 1px solid rgba(251, 146, 60, 153); }}
 QLineEdit:disabled {{ color: {TEXT_OFF}; }}
-QComboBox {{ background: {FIELD}; color: {TEXT}; border: 1px solid {FIELD_EDGE}; border-radius: 8px; padding: 4px 30px 4px 12px; }}
-QComboBox:hover {{ border: 1px solid #3a4046; }}
+QComboBox {{ background: {PILL}; color: {TEXT}; border: 1px solid {PILL}; border-radius: 7px; padding: 3px 3px 3px 11px; }}
+QComboBox:hover {{ background: {PILL_HOVER}; border-color: {PILL_HOVER}; }}
+QComboBox:disabled {{ background: {BUTTON}; border-color: {BUTTON}; color: {TEXT_OFF}; }}
+QComboBox:focus {{ border-color: rgba(251, 146, 60, 153); }}
 QComboBox::drop-down {{ border: none; width: 26px; }}
 QComboBox QAbstractItemView {{ background: #171a1d; color: {TEXT}; border: 1px solid {FIELD_EDGE}; outline: 0; padding: 4px;
     selection-background-color: #2b2f34; selection-color: {TEXT}; }}
-QScrollBar:vertical {{ background: #2c2c2c; width: 10px; margin: 4px 2px 4px 0; border-radius: 5px; }}
-QScrollBar::handle:vertical {{ background: #a0a0a0; border-radius: 5px; min-height: 36px; }}
-QScrollBar::handle:vertical:hover {{ background: #c4c4c4; }}
-QScrollBar:horizontal {{ background: #2c2c2c; height: 10px; margin: 0 4px 2px 4px; border-radius: 5px; }}
-QScrollBar::handle:horizontal {{ background: #a0a0a0; border-radius: 5px; min-width: 36px; }}
+QScrollBar:vertical {{ background: transparent; width: 10px; margin: 4px 0; }}
+QScrollBar::handle:vertical {{ background: rgba(255, 255, 255, 41); margin: 0 3px; border-radius: 2px; min-height: 36px; }}
+QScrollBar:horizontal {{ background: transparent; height: 10px; margin: 0 4px; }}
+QScrollBar::handle:horizontal {{ background: rgba(255, 255, 255, 41); margin: 3px 0; border-radius: 2px; min-width: 36px; }}
+QScrollBar::handle:vertical:hover, QScrollBar::handle:horizontal:hover {{ background: rgba(255, 255, 255, 77); }}
 QScrollBar::add-line, QScrollBar::sub-line {{ width: 0; height: 0; }}
 QScrollBar::add-page, QScrollBar::sub-page {{ background: transparent; }}
 QMenu {{ background: #15181b; color: {TEXT}; border: 1px solid {FIELD_EDGE}; padding: 4px; border-radius: 8px; }}
@@ -2874,10 +3272,12 @@ def _check():
         ok = ok and bool(cond)
 
     for fg, bg, need, what in ((TEXT, CARD, 4.5, "text on a card"), (TEXT_2, CARD, 4.5, "descriptions on a card"),
-                               (TEXT_3, PANEL, 4.5, "section labels on the panel"), (TEXT_2, CARD_UP, 4.5, "words on a stat card"),
+                               (TEXT_3, PANEL, 4.5, "section labels on the panel"), (TEXT_3, FIELD, 4.5, "hints in a field"), (TEXT_2, CARD_UP, 4.5, "words on a stat card"),
                                (ON_ORANGE, ORANGE, 4.5, "words on the orange button"), (TEXT_NAV, RAIL, 4.5, "nav on the rail"),
                                (RED_TEXT, RED_BG, 4.5, "red words on red"), (AMBER, AMBER_BG, 4.5, "amber chip"),
-                               (GREEN_TEXT, CARD_UP, 4.5, "green words"), ("#e8c070", "#2a2210", 4.5, "amber notice")):
+                               (GREEN_TEXT, CARD_UP, 4.5, "green words"),
+                               *((fg, mix(CARD, QColor(bg).name(), QColor(bg).alphaF()), 4.5, f"{tone} notice")
+                                 for tone, (bg, _edge, fg) in Notice.TONES.items())):
         check(f"contrast: {what}", contrast(fg, bg) >= need, f"{contrast(fg, bg):.1f}:1")
     sheet = _sheet()
     check("every control named", not named(sheet), ", ".join(named(sheet)))
@@ -2897,6 +3297,104 @@ def _check():
     check("segmented: one change per new choice", got == ["b"])
     b = Button("Install…", "light")
     check("a button sizes to its words", b.sizeHint().width() > 60)
+    check("words from anywhere are never markup: a label's, a cut line's, a tooltip's", all(
+        w.textFormat() == Qt.TextFormat.PlainText for w in (label("<b>x</b>"), Elided("<b>x</b>"))) and tip("<b>x</b>") == "&lt;b&gt;x&lt;/b&gt;"
+        and IconButton("copy", "Copy: <b>x</b>").toolTip() == "Copy: &lt;b&gt;x&lt;/b&gt;" and tip("a & b") == "a & b")
+    global GUARD_S
+    guard_s, GUARD_S = GUARD_S, 0.6
+    g, got, yes = Guard(), [], Button("Allow")
+    g.wire(yes, lambda: got.append(1))
+    g.show("one")
+    yes.click()                  # just came up
+    at, g.at = g.at, g.at - 0.65
+    old = g.at
+    g.show("one")                # the same request drawn again: its time goes on
+    same = g.at == old
+    yes.click()                  # a deliberate one
+    g.show("two")
+    yes.pressed.emit()           # pressed early, let go late: the press decides
+    g.at -= 0.65
+    yes.clicked.emit()
+    late = list(got)
+    yes.click()
+    g.again()
+    yes.click()
+    check("a fresh approval takes no press for its first 0.6 s, a redraw of it changes nothing, and the press decides, not the release",
+          GUARD_S == guard_s == 0.6 and same and late == [1] and got == [1, 1], str((same, late, got)))
+    GUARD_S = guard_s
+    c = Card("T", out=True)
+    c.resize(200, 120)
+    drawn = [c.grab().toImage().pixelColor(100, 100).name() == CARD, c.body.hide(), c.grab().toImage().pixelColor(100, 100).name() == CARD]
+    check("a card with nothing in it is no empty slab", drawn == [True, None, False], str(drawn))
+    global PAL_MOTION
+    logo, was, PAL_MOTION = Pet(30, live=True, watch=True), PAL_MOTION, True
+    logo.art.motion = True
+    logo.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+    logo.show()
+    runs, PAL_MOTION = [logo._t.isActive()], False
+    logo._tick()
+    runs.append(logo._t.isActive())
+    PAL_MOTION = True
+    logo._go()
+    runs.append(logo._t.isActive())
+    logo.hide()
+    PAL_MOTION = was
+    check("a decorating pet's clock stops at Still and when hidden", runs == [True, False, True] and not logo._t.isActive(), str(runs))
+    acts = QWidget()
+    acts.setFixedSize(374, 32)
+    tight = Hero("H", "Words", action=acts)
+    tight.resize(602, HERO_H)
+    QApplication.sendEvent(tight, QEvent(QEvent.Type.LayoutRequest))
+    check("a narrow banner's pals keep clear of its buttons", tight.width() - tight.EDGE - tight.zone >= 26 + 374, str(tight.zone))
+    hero = Hero("H", "Words", pals=("white", "orange", "pink"))
+    hero.resize(1100, HERO_H)
+    hero.ground.fit(hero.size(), 1.0)
+    kept = hero.pals
+    hero.set_pals(("white", "orange", "pink"))
+    hero.pals[0]["v"], hero.ground.pointer, top = hero.JUMP, (900.0, 60.0), 0.0
+    for _ in range(1800):  # a minute of it
+        hero._move(1 / PAL_FPS)
+        top = max(top, hero.pals[0]["up"])
+    for q in hero.pals:  # (no more walks and hops of their own: they land)
+        q.update(to=None, rest=99.0, next=99.0)
+    for _ in range(30):
+        hero._move(1 / PAL_FPS)
+    check("a banner's pals keep to their strip, one clicked jumps and lands, its particles stay on it; the same pals set again stay put",
+          all(0 <= q["x"] <= 1 and q["up"] == 0 for q in hero.pals) and 20 < top < 45 and hero.pals is kept and len(hero.ground.motes) == 72
+          and all(-4 <= m[0] <= 1104 and -4 <= m[1] <= HERO_H + 4 for m in hero.ground.motes), f"jump {top:.0f} px, {len(hero.ground.motes)} particles")
+    felt, loud, moves = [], [1.0], [True]
+    hero._moving, hero.heard = (lambda: moves[0]), (lambda: loud[0])
+    for _ in range(6):  # (.2 s of a loud voice; _step's own clock would need real time)
+        hero._last = time.monotonic() - 1 / PAL_FPS
+        hero._step()
+    felt.append(hero.ground.voice > 0.8)
+    loud[0] = None
+    for _ in range(60):
+        hero._last = time.monotonic() - 1 / PAL_FPS
+        hero._step()
+    felt.append(hero.ground.voice == 0)
+    loud[0] = 1.0
+    hero._last = time.monotonic() - 0.1
+    hero._step()
+    felt.append(hero.ground.voice > 0)
+    moves[0] = False
+    hero._step()
+    felt.append(hero.ground.voice == 0)
+    check("a banner answers a measured voice only: up at once, down again without one, nothing while it may not move", all(felt), str(felt))
+    page = Page()
+    page.section("Voice")
+    c = page.add(Card())
+    row = c.row("Spoken replies", Toggle("s"))
+    page.resize(400, 200)
+    page.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+    page.show()
+    glow = Glow(row)
+    glow._a.setCurrentTime(1000)
+    lit = glow.value, glow.geometry() == row.rect()
+    glow._a.setCurrentTime(Glow.MS)
+    check("a search can name a card and its rows, and lights the one found", c.under == "Voice" and [t.text() for t, _w in c.parts] == ["Spoken replies"]
+          and lit == (1.0, True) and glow._a.state() == QVariantAnimation.State.Stopped, str((lit, glow._a.state())))
+    page.hide()
     host = QWidget(None, Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.Tool)  # (as the notch)
     host.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
     host.setGeometry(400, 0, 640, 200)

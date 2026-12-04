@@ -344,6 +344,28 @@ def wait_gone(pid, timeout=RESTART_WAIT_S):
     return True
 
 
+GC_EVERY_MS = 1000  # the young generation, on the UI thread
+GC_FULL_EVERY = 60  # ticks: a full collection once a minute (3.14's collect(1) never reaches the old generation)
+
+
+def collect_on_ui_thread(app):
+    """Python's cycle collector, on the UI thread only (2026-12-01): run automatically it fires on whichever thread is allocating, a
+    core-call worker or the event reader, while the UI thread is inside Qt's painting with the GIL released, and frees PySide-wrapped Qt
+    objects there: all 5 of the window's access violations (desktop.log, desktop-faults.log) were "Garbage-collecting" on a worker, and on
+    11-30 Monday was gone ~1.5 h. -> the timer (kept by the app)."""
+    import gc
+    from PySide6.QtCore import QTimer
+    gc.disable()  # ponytail: a timer, not a lock: a worker can still free a cycle by refcount, never by a collection; a full pass a minute
+    t, ticks = QTimer(app), [0]
+
+    def tick():
+        ticks[0] += 1
+        gc.collect(2 if ticks[0] % GC_FULL_EVERY == 0 else 1)
+    t.timeout.connect(tick)
+    t.start(GC_EVERY_MS)
+    return t
+
+
 def launch_qt():
     """Monday on Qt (2026-10-19, docs/adr/0002-qt-all-platforms.md): the same app on Windows, macOS and Linux, in the look of the
     owner's Coucou recording. One process: Qt's own tray icon, Monday's window (core/qtwindow.py), the notch (core/qtnotch.py), the
@@ -546,6 +568,7 @@ def launch_qt():
             tray.setToolTip(f"Monday · {ready_words(r)}"[:127])
     bridge.event.connect(ready)
     sup.refresh(then=relay.check.emit)  # (a Core found running older code than is on disk: restarted once it is idle; then the start-up check)
+    collect_on_ui_thread(app)
     win.show()
     win.start()
     code = app.exec()
@@ -857,6 +880,12 @@ if __name__ == "__main__":
             first.unlock()
             assert second.tryLock(0), "...and gets it once the first lets go"
             second.unlock()
+        import gc  # the cycle collector on the UI thread only (2026-12-01: 5 of 5 access violations were a collection on a worker)
+        _app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(["check", "-platform", "offscreen"])
+        _gct = collect_on_ui_thread(_app)
+        assert not gc.isenabled() and _gct.isActive() and _gct.interval() == GC_EVERY_MS, "automatic collection off, the UI thread's timer on"
+        _gct.stop()
+        gc.enable()
         assert too_many([0, 10, 20, 30], 40) == ([0, 10, 20, 30], False) and too_many([0, 10, 20, 30, 40], 50)[1]
         assert too_many([0, 10, 20, 30], 500) == ([], False), "old crashes don't count"
         with tempfile.TemporaryDirectory() as d:

@@ -1,21 +1,24 @@
-// The owner's prompts, newest first: where each came from, when, and what became of it, live: sending, its task's state and what
-// Monday does now, answered, or no reply. A tap opens the prompt: what Monday does now, its task with every step and Stop, and the
-// answer as it streams; Send again from either (docs/adr/0023). Derived from the PC's own thread (reply_to), so this list and the
-// chat never disagree.
+// History (the Prompts page until 2026-12-02): the owner's prompts by day, newest first: where each came from, when, and what became of it,
+// live: sending, its task's state and what Monday does now, answered, or no reply. A tap opens the prompt: what Monday does now, its task
+// with every step and Stop, and the answer as it streams; Send again from either (docs/adr/0023). Derived from the PC's own thread
+// (reply_to), so this list and the chat never disagree. A search on top (search.dart).
 import 'package:flutter/material.dart' hide Step;
+import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 
 import '../core/models.dart';
 import '../core/session.dart';
 import '../theme.dart';
-import 'chat_page.dart' show markdownSpan, whenWords;
+import 'chat_page.dart' show OwnWords, WaitingDots, Writing, whenWords;
+import 'pet.dart';
+import 'search.dart';
 import 'task_card.dart';
 
 /// A prompt's state in words, its colour and one line under it: what the PC reported, nothing guessed.
 ({String word, Color color, String line}) promptState(Session s, Message p) {
   if (p.id < 0) {
     final err = s.pendingError(p.id);
-    return err == null ? (word: 'SENDING', color: Tokens.textMuted, line: '') : (word: 'NOT SENT YET', color: Tokens.amber, line: err);
+    return err == null ? (word: 'SENDING', color: Tokens.textMuted, line: '') : (word: s.pending.any((x) => x.tempId == p.id && x.refused) ? 'NOT SENT' : 'NOT SENT YET', color: Tokens.amber, line: err);
   }
   final task = s.taskFor(p);
   if (task != null) {
@@ -26,7 +29,7 @@ import 'task_card.dart';
   if (answers.isNotEmpty) {
     final last = answers.last;
     return last.streaming
-        ? (word: 'ANSWERING', color: Tokens.orange, line: last.text)
+        ? (word: 'ANSWERING', color: stateColor('running'), line: last.text)
         : (word: 'ANSWERED', color: Tokens.greenText, line: answers.first.text);
   }
   final age = DateTime.now().millisecondsSinceEpoch / 1000 - p.ts;
@@ -36,7 +39,7 @@ import 'task_card.dart';
   }
   if (p.intent.isNotEmpty) {
     // the PC took it up and hasn't answered yet (2026-11-12: research and slow models took 30-70 s and showed NO REPLY meanwhile)
-    return (word: 'WORKING', color: Tokens.orange, line: switch (p.intent) {
+    return (word: 'WORKING', color: stateColor('running'), line: switch (p.intent) {
       'RESEARCH' => 'Looking it up…',
       'CHAT' => 'Writing the answer…',
       _ => 'Working…',
@@ -50,15 +53,34 @@ String _from(Message p) => p.source.startsWith('phone')
     ? 'from a phone'
     : switch (p.source) { 'desktop' || 'window' || '' => 'on the PC', 'voice' => 'spoken', _ => p.source };
 
-class PromptsPage extends StatefulWidget {
-  const PromptsPage({super.key});
-  @override
-  State<PromptsPage> createState() => _PromptsPageState();
+/// The day a row stands under: Today, Yesterday, Monday 24 November (with its year when it isn't this one).
+String dayWords(double ts, [DateTime? now]) {
+  const days = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
+  const months = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+  final d = DateTime.fromMillisecondsSinceEpoch((ts * 1000).round());
+  final n = now ?? DateTime.now();
+  final ago = DateTime.utc(n.year, n.month, n.day).difference(DateTime.utc(d.year, d.month, d.day)).inDays; // (UTC: no day of 23 or 25 hours)
+  if (ago == 0) return 'Today';
+  if (ago == 1) return 'Yesterday';
+  return '${days[d.weekday - 1]} ${d.day} ${months[d.month - 1]}${d.year == n.year ? '' : ' ${d.year}'}';
 }
 
-class _PromptsPageState extends State<PromptsPage> {
+class HistoryPage extends StatefulWidget {
+  const HistoryPage({super.key});
+  @override
+  State<HistoryPage> createState() => _HistoryPageState();
+}
+
+class _HistoryPageState extends State<HistoryPage> {
+  final _search = TextEditingController();
   bool _loading = false;
   bool _noOlder = false;
+
+  @override
+  void dispose() {
+    _search.dispose();
+    super.dispose();
+  }
 
   Future<void> _older() async {
     setState(() => _loading = true);
@@ -74,41 +96,57 @@ class _PromptsPageState extends State<PromptsPage> {
   @override
   Widget build(BuildContext context) {
     final s = context.watch<Session>();
+    final all = s.prompts;
+    final q = _search.text.trim().toLowerCase();
+    final prompts = q.isEmpty ? all : all.where((p) => found(q, [p.text, for (final a in s.answersFor(p)) a.text, s.taskFor(p)?.id, s.taskFor(p)?.result])).toList();
+    final days = <String, List<Message>>{};
+    for (final p in prompts) {
+      (days[dayWords(p.ts)] ??= []).add(p); // (newest first, so the days are too)
+    }
     final t = Theme.of(context).textTheme;
-    final prompts = s.prompts;
-    return RefreshIndicator(
-      color: Tokens.orange,
-      onRefresh: s.retryNow,
-      child: ListView(
-        padding: const EdgeInsets.fromLTRB(Tokens.gutter, 12, Tokens.gutter, 24),
-        children: [
-          if (prompts.isEmpty)
-            Padding(
-              padding: const EdgeInsets.only(top: 60),
-              child: Column(children: [
-                const Icon(Icons.history, size: 40, color: Tokens.textOff),
-                const SizedBox(height: 12),
-                Text('No prompts yet', style: t.titleMedium),
-                const SizedBox(height: 4),
-                Text(s.online ? 'What you ask here or on the PC shows up here, with what became of it.' : 'The list loads when the PC answers.',
-                    textAlign: TextAlign.center, style: t.bodySmall),
-              ]),
-            ),
-          for (final p in prompts) Padding(padding: const EdgeInsets.only(bottom: 10), child: _PromptCard(session: s, prompt: p)),
-          if (prompts.isNotEmpty)
-            Center(
-              child: _loading
-                  ? const Padding(padding: EdgeInsets.all(12), child: SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2)))
-                  : TextButton(onPressed: _noOlder ? null : _older, child: Text(_noOlder ? 'No older prompts' : 'Older prompts')),
-            ),
-        ],
+    return PopScope(
+      canPop: q.isEmpty || !TickerMode.of(context), // Back clears the search first (only while this page is the one shown)
+      onPopInvokedWithResult: (popped, _) {
+        if (!popped) setState(_search.clear);
+      },
+      child: RefreshIndicator(
+        color: Tokens.orange,
+        onRefresh: s.retryNow,
+        child: ListView(
+          padding: EdgeInsets.fromLTRB(Tokens.gutter, 4, Tokens.gutter, 16 + MediaQuery.paddingOf(context).bottom),
+          children: [
+            SearchField(controller: _search, hint: 'Search your prompts and tasks', onChanged: (_) => setState(() {})),
+            if (all.isEmpty && q.isEmpty)
+              Blank(
+                title: 'No prompts yet',
+                line: s.online ? 'What you ask here or on the PC shows up here, with what became of it.' : 'The list loads when the PC answers.',
+              ),
+            for (final MapEntry(key: day, value: rows) in days.entries) ...[
+              Padding(padding: const EdgeInsets.only(left: 4, bottom: 8), child: Semantics(header: true, child: Text(day, style: t.labelSmall))),
+              Card(
+                clipBehavior: Clip.antiAlias,
+                child: Column(children: [
+                  for (final (i, p) in rows.indexed) ...[if (i > 0) const Divider(), _PromptRow(session: s, prompt: p)],
+                ]),
+              ),
+              const SizedBox(height: 16),
+            ],
+            if (q.isNotEmpty) PcSearch(q: _search.text.trim(), shown: {for (final p in prompts) p.id}),
+            if (all.isNotEmpty)
+              Center(
+                child: _loading
+                    ? const Padding(padding: EdgeInsets.all(12), child: SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2)))
+                    : TextButton(onPressed: _noOlder ? null : _older, child: Text(_noOlder ? 'No older prompts' : 'Older prompts')),
+              ),
+          ],
+        ),
       ),
     );
   }
 }
 
-class _PromptCard extends StatelessWidget {
-  const _PromptCard({required this.session, required this.prompt});
+class _PromptRow extends StatelessWidget {
+  const _PromptRow({required this.session, required this.prompt});
   final Session session;
   final Message prompt;
 
@@ -116,37 +154,35 @@ class _PromptCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final t = Theme.of(context).textTheme;
     final st = promptState(session, prompt);
-    return Card(
-      child: InkWell(
-        borderRadius: BorderRadius.circular(Tokens.radiusCard),
-        onTap: prompt.id < 0 ? null : () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => PromptScreen(promptId: prompt.id))),
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(14, 6, 4, 14),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Row(children: [
-                Text(st.word, style: TextStyle(color: st.color, fontWeight: FontWeight.w700, fontSize: 12, letterSpacing: 0.4)),
-                const SizedBox(width: 8),
-                Expanded(child: Text('${_from(prompt)} · ${whenWords(prompt.ts)}', style: t.bodySmall, overflow: TextOverflow.ellipsis)),
-                IconButton(
-                  tooltip: 'Send again',
-                  icon: const Icon(Icons.replay, size: 20, color: Tokens.icon),
-                  onPressed: () => _sendAgain(context, session, prompt),
-                ),
-              ]),
-              Padding(
-                padding: const EdgeInsets.only(right: 10),
-                child: Text(prompt.text, style: t.bodyMedium, maxLines: 3, overflow: TextOverflow.ellipsis),
+    return InkWell(
+      onTap: prompt.id < 0 ? null : () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => PromptScreen(promptId: prompt.id))),
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(16, 6, 4, 16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(children: [
+              Text(said(st.word), style: t.bodySmall?.copyWith(color: st.color, fontWeight: FontWeight.w600)),
+              const SizedBox(width: 8),
+              // (the day stands over the rows: here the time alone)
+              Expanded(child: Text('${_from(prompt)} · ${whenWords(prompt.ts).split(' ').last}', style: t.bodySmall, overflow: TextOverflow.ellipsis)),
+              IconButton(
+                tooltip: 'Send again',
+                icon: Icon(Icons.replay_rounded, size: 20, color: Tokens.icon),
+                onPressed: () => _sendAgain(context, session, prompt),
               ),
-              if (st.line.isNotEmpty)
-                Padding(
-                  padding: const EdgeInsets.only(top: 6, right: 10),
-                  child: Text(st.line.replaceAll('**', ''), maxLines: 2, overflow: TextOverflow.ellipsis,
-                      style: t.bodySmall?.copyWith(color: st.word == 'RUNNING' || st.word == 'ANSWERING' ? Tokens.orange : null)),
-                ),
-            ],
-          ),
+            ]),
+            Padding(
+              padding: const EdgeInsets.only(right: 12),
+              child: Text(prompt.text, style: t.bodyMedium, maxLines: 3, overflow: TextOverflow.ellipsis),
+            ),
+            if (st.line.isNotEmpty)
+              Padding(
+                padding: const EdgeInsets.only(top: 6, right: 12),
+                child: Text(st.line.replaceAll('**', ''), maxLines: 2, overflow: TextOverflow.ellipsis,
+                    style: t.bodySmall?.copyWith(color: st.word == 'RUNNING' || st.word == 'ANSWERING' ? st.color : null)),
+              ),
+          ],
         ),
       ),
     );
@@ -156,7 +192,7 @@ class _PromptCard extends StatelessWidget {
 Future<void> _sendAgain(BuildContext context, Session s, Message p) async {
   await s.send(p.text);
   if (context.mounted) {
-    ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Sent again: it is at the top of Prompts')));
+    ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Sent again: it is at the top of History')));
   }
 }
 
@@ -173,7 +209,7 @@ class PromptScreen extends StatelessWidget {
     if (p == null) {
       return Scaffold(
         appBar: AppBar(title: const Text('Prompt')),
-        body: const Center(child: Text('This prompt is no longer in the loaded thread.', style: TextStyle(color: Tokens.textMuted))),
+        body: Center(child: Text('This prompt is no longer in the loaded thread.', style: TextStyle(color: Tokens.textMuted))),
       );
     }
     final task = s.taskFor(p);
@@ -182,35 +218,33 @@ class PromptScreen extends StatelessWidget {
     return Scaffold(
       appBar: AppBar(title: const Text('Prompt')),
       body: ListView(
-        padding: const EdgeInsets.all(Tokens.gutter),
+        padding: EdgeInsets.fromLTRB(Tokens.gutter, 8, Tokens.gutter, Tokens.gutter + MediaQuery.paddingOf(context).bottom),
         children: [
-          SelectableText(p.text, style: t.titleMedium),
-          const SizedBox(height: 6),
+          Align(alignment: Alignment.centerRight, child: OwnWords(child: SelectableText(p.text, style: t.bodyMedium))),
+          const SizedBox(height: 12),
           Row(children: [
-            Text(st.word, style: TextStyle(color: st.color, fontWeight: FontWeight.w700, fontSize: 12, letterSpacing: 0.4)),
+            Text(said(st.word), style: t.bodySmall?.copyWith(color: st.color, fontWeight: FontWeight.w600)),
             const SizedBox(width: 8),
             Expanded(child: Text('${_from(p)} · ${whenWords(p.ts)}', style: t.bodySmall)),
           ]),
           if (task != null && task.live) ...[
             const SizedBox(height: 16),
-            Text('NOW', style: t.labelSmall),
+            Text('Now', style: t.labelSmall),
             const SizedBox(height: 4),
-            Text(task.now.isNotEmpty ? task.now : 'Working…', style: t.bodyMedium?.copyWith(color: Tokens.orange)),
+            Text(task.now.isNotEmpty ? task.now : 'Working…', style: t.bodyMedium?.copyWith(color: stateColor('running'))),
           ],
-          if (task != null) ...[const SizedBox(height: 14), TaskCard(task: task)],
+          if (task != null) ...[const SizedBox(height: 16), TaskCard(task: task)],
           if (answers.isNotEmpty) ...[
             const SizedBox(height: 16),
-            Text('ANSWER', style: t.labelSmall),
+            Text('Answer', style: t.labelSmall),
             for (final a in answers)
-              Container(
-                margin: const EdgeInsets.only(top: 8),
-                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-                decoration: BoxDecoration(color: Tokens.card, borderRadius: BorderRadius.circular(Tokens.radiusCard), border: Border.all(color: Tokens.edge)),
+              Padding(
+                padding: const EdgeInsets.only(top: 8),
                 child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                  SelectableText.rich(markdownSpan(a.text.isEmpty && a.streaming ? '…' : a.text, t.bodyMedium)),
-                  if (a.streaming || a.model != null) ...[
-                    const SizedBox(height: 6),
-                    Text(a.streaming ? 'streaming' : '${whenWords(a.ts)} · ${a.model}', style: t.bodySmall),
+                  if (a.text.isEmpty && a.streaming) const WaitingDots() else SelectionArea(child: Writing(a.text, going: a.streaming)),
+                  if (!a.streaming && a.model != null) ...[
+                    const SizedBox(height: 4),
+                    Text('${whenWords(a.ts)} · ${a.model}', style: t.bodySmall),
                   ],
                 ]),
               ),
@@ -233,21 +267,23 @@ class PromptScreen extends StatelessWidget {
               alignment: Alignment.centerRight,
               child: OutlinedButton.icon(
                 onPressed: () async {
+                  HapticFeedback.mediumImpact();
                   final err = await s.stopPrompt(p.id);
+                  if (err != null) HapticFeedback.heavyImpact();
                   if (context.mounted) {
                     ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(err == null ? 'Stopped on the PC' : 'Not stopped: $err')));
                   }
                 },
-                style: OutlinedButton.styleFrom(foregroundColor: Tokens.redText, minimumSize: const Size(44, 36)),
+                style: OutlinedButton.styleFrom(foregroundColor: Tokens.redText, iconColor: Tokens.redText),
                 icon: const Icon(Icons.stop_rounded, size: 18),
                 label: const Text('Stop'),
               ),
             ),
           ],
-          const SizedBox(height: 22),
+          const SizedBox(height: 24),
           OutlinedButton.icon(
             onPressed: () => _sendAgain(context, s, p),
-            icon: const Icon(Icons.replay, size: 18),
+            icon: const Icon(Icons.replay_rounded, size: 18),
             label: const Text('Send again'),
           ),
         ],

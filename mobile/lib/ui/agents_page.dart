@@ -1,11 +1,13 @@
 // The island's agent rows on the phone: who works on what, the step and tool as the PC reports them, waiting for an approval,
-// done or failed. A count of steps only when the PC counted; otherwise "Working…", never a percentage.
+// done or failed. A count of steps only when the PC counted; otherwise "Working…", never a percentage. Opened from Home (a tab of its own
+// until 2026-12-02).
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
 import '../core/models.dart';
 import '../core/session.dart';
 import '../theme.dart';
+import 'pet.dart';
 
 class AgentsPage extends StatelessWidget {
   const AgentsPage({super.key});
@@ -13,107 +15,101 @@ class AgentsPage extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final s = context.watch<Session>();
-    final t = Theme.of(context).textTheme;
     final rows = s.agents;
-    return RefreshIndicator(
-      color: Tokens.orange,
-      onRefresh: s.refreshAgents,
-      child: ListView(
-        padding: const EdgeInsets.fromLTRB(Tokens.gutter, 12, Tokens.gutter, 24),
-        children: [
-          if (rows.isEmpty)
-            Padding(
-              padding: const EdgeInsets.only(top: 60),
-              child: Column(children: [
-                const Icon(Icons.smart_toy_outlined, size: 40, color: Tokens.textOff),
-                const SizedBox(height: 12),
-                Text('No agent at work', style: t.titleMedium),
-                const SizedBox(height: 4),
-                Text(s.online ? 'Agents appear here while the PC runs them.' : 'The list loads when the PC answers.', style: t.bodySmall),
-              ]),
-            ),
-          for (final a in rows) Padding(padding: const EdgeInsets.only(bottom: 10), child: _AgentCard(a)),
-        ],
-      ),
-    );
-  }
-}
-
-class _AgentCard extends StatelessWidget {
-  const _AgentCard(this.a);
-  final AgentRow a;
-
-  @override
-  Widget build(BuildContext context) {
-    final t = Theme.of(context).textTheme;
-    final c = a.waitingForApproval ? Tokens.amber : stateColor(a.state);
-    final word = a.waitingForApproval ? 'WAITING FOR YOU' : (a.state.isEmpty ? 'N/A' : a.state.toUpperCase());
-    return Card(
-      child: Padding(
-        padding: const EdgeInsets.all(14),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
+    return Scaffold(
+      appBar: AppBar(title: const Text('Agents')),
+      body: RefreshIndicator(
+        color: Tokens.orange,
+        onRefresh: s.refreshAgents,
+        child: ListView(
+          padding: EdgeInsets.fromLTRB(Tokens.gutter, 8, Tokens.gutter, 16 + MediaQuery.paddingOf(context).bottom),
           children: [
-            Row(
-              children: [
-                Container(
-                  width: 30,
-                  height: 30,
-                  decoration: BoxDecoration(color: Tokens.chip, borderRadius: BorderRadius.circular(8), border: Border.all(color: Tokens.chipEdge)),
-                  alignment: Alignment.center,
-                  child: Icon(_icon(a.kind), size: 16, color: Tokens.icon),
-                ),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                    Text(a.name.isEmpty ? a.id : a.name, style: t.titleMedium?.copyWith(fontSize: 15)),
-                    Text(a.kind, style: t.bodySmall),
-                  ]),
-                ),
-                Text(word, style: TextStyle(color: c, fontWeight: FontWeight.w700, fontSize: 11.5, letterSpacing: 0.5)),
-              ],
-            ),
-            if (a.taskId != null) ...[const SizedBox(height: 8), Text('Task ${a.taskId}', style: t.bodySmall)],
-            if (a.step.isNotEmpty || a.tool.isNotEmpty) ...[
-              const SizedBox(height: 8),
-              Row(children: [
-                if (a.tool.isNotEmpty) _chip(a.tool),
-                if (a.tool.isNotEmpty && a.step.isNotEmpty) const SizedBox(width: 8),
-                if (a.step.isNotEmpty) Expanded(child: Text(a.step, style: const TextStyle(fontSize: 13, color: Tokens.textNav))),
-              ]),
-            ],
-            if (a.progressTotal != null && a.progressTotal! > 0) ...[
-              const SizedBox(height: 10),
-              ClipRRect(borderRadius: BorderRadius.circular(3), child: LinearProgressIndicator(value: (a.progressDone ?? 0) / a.progressTotal!, minHeight: 4)),
-              const SizedBox(height: 4),
-              Text('${a.progressDone ?? 0} of ${a.progressTotal}', style: t.bodySmall),
-            ] else if (a.state == 'working') ...[
-              const SizedBox(height: 8),
-              Text('Working…', style: t.bodySmall?.copyWith(color: Tokens.orange)),
-            ],
-            if (a.result != null && a.result!.isNotEmpty) ...[const SizedBox(height: 8), Text(a.result!, style: t.bodyMedium, maxLines: 4, overflow: TextOverflow.ellipsis)],
-            if (a.error != null && a.error!.isNotEmpty) ...[
-              const SizedBox(height: 8),
-              Text(a.error!, style: const TextStyle(color: Tokens.redText, fontSize: 13)),
-            ],
+            if (rows.isEmpty)
+              noAgent(s)
+            else
+              Card(
+                child: Column(children: [
+                  for (final (i, a) in rows.indexed) ...[if (i > 0) const Divider(), _AgentRow(a)],
+                ]),
+              ),
           ],
         ),
       ),
     );
   }
+}
 
-  Widget _chip(String text) => Container(
-        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-        decoration: BoxDecoration(color: Tokens.chip, borderRadius: BorderRadius.circular(Tokens.radiusChip), border: Border.all(color: Tokens.chipEdge)),
-        child: Text(text, style: const TextStyle(fontSize: 11.5, color: Tokens.textNav, fontWeight: FontWeight.w600)),
+/// Nobody at work, in words: what is missing, and what fills it.
+(String, String) noAgentWords(Session s) =>
+    ('No agent at work', s.online ? 'Agents appear here while the PC runs them.' : 'The list loads when the PC answers.');
+
+Widget noAgent(Session s) {
+  final (title, line) = noAgentWords(s);
+  return Blank(title: title, line: line);
+}
+
+/// An agent's state in words, and the colour of its dot.
+(String, Color) agentWord(AgentRow a) =>
+    a.waitingForApproval ? ('Waiting for you', Tokens.amber) : (a.state.isEmpty ? 'N/A' : said(a.state), stateColor(a.state));
+
+class _AgentRow extends StatelessWidget {
+  const _AgentRow(this.a);
+  final AgentRow a;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = Theme.of(context).textTheme;
+    final (word, c) = agentWord(a);
+    final total = a.progressTotal ?? 0;
+    return Padding(
+      padding: const EdgeInsets.all(16),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              PalTile(moodOf(a.waitingForApproval ? 'waiting' : a.state), size: 44, color: palColor(a.kind), badge: false),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                  Text(a.name.isEmpty ? a.id : a.name, style: t.labelLarge),
+                  Text([a.kind, if (a.taskId != null) a.taskId!].join(' · '), style: t.bodySmall),
+                ]),
+              ),
+              const SizedBox(width: 12),
+              Dot(c),
+            ],
+          ),
+          const SizedBox(height: 8),
+          // its own line, so a name keeps its room at any size of text; coloured only when it asks for you or is an end
+          Text(word, style: t.bodySmall?.copyWith(fontWeight: FontWeight.w600, color: a.waitingForApproval || c == Tokens.redText || c == Tokens.greenText ? c : Tokens.textMuted)),
+          if (a.step.isNotEmpty || a.tool.isNotEmpty) ...[
+            const SizedBox(height: 10),
+            Row(children: [
+              if (a.tool.isNotEmpty) _chip(context, a.tool),
+              if (a.tool.isNotEmpty && a.step.isNotEmpty) const SizedBox(width: 8),
+              if (a.step.isNotEmpty) Expanded(child: Text(a.step, style: t.bodySmall?.copyWith(color: Tokens.textNav))),
+            ]),
+          ],
+          if (total > 0) ...[
+            const SizedBox(height: 12),
+            FillBar((a.progressDone ?? 0) / total, color: stateColor('running')),
+            const SizedBox(height: 4),
+            Text('${a.progressDone ?? 0} of $total', style: t.bodySmall),
+          ] else if (a.state == 'working') ...[
+            const SizedBox(height: 8),
+            Text('Working…', style: t.bodySmall?.copyWith(color: stateColor('running'))),
+          ],
+          if (a.result != null && a.result!.isNotEmpty) ...[const SizedBox(height: 10), Text(a.result!, style: t.bodyMedium, maxLines: 4, overflow: TextOverflow.ellipsis)],
+          if (a.error != null && a.error!.isNotEmpty) ...[const SizedBox(height: 10), Text(a.error!, style: t.bodySmall?.copyWith(color: Tokens.redText))],
+        ],
+      ),
+    );
+  }
+
+  Widget _chip(BuildContext context, String text) => Container(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+        decoration: BoxDecoration(color: Tokens.chip, borderRadius: BorderRadius.circular(Tokens.radiusChip)),
+        child: Text(text, style: Theme.of(context).textTheme.labelSmall?.copyWith(color: Tokens.textNav)),
       );
-
-  IconData _icon(String kind) => switch (kind) {
-        'coder' => Icons.code,
-        'computer' => Icons.mouse_outlined,
-        'research' => Icons.travel_explore,
-        'bot' => Icons.smart_toy_outlined,
-        'watched' => Icons.visibility_outlined,
-        _ => Icons.memory,
-      };
 }

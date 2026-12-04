@@ -381,6 +381,10 @@ async def discover(core):
         "blocked" if block else auth, f"usage limit until {block['until_text']}" if block else detail)
     k = npm_entry("kilocode") or npm_entry("kilo")
     auth, detail = await _kilo_auth(k) if k else ("n/a", "")
+    from .workers import kilo_refused  # (this module is imported by workers: here, when it is asked)
+    if k and auth == "configured" and kilo_refused():  # its list names a sign-in its gateway refuses (2026-12-01): say both, and what runs meanwhile.
+        # (still usable: Monday's own Kilo runs signed out on its free models; "not_logged_in" would make pick_coder refuse "use kilo")
+        detail = f"{detail}, but Kilo refused it: run `kilo auth login` again; Monday uses Kilo's free models meanwhile"
     block = core.agent_block("kilo")
     add("kilo", "Kilo Code CLI", "coding agent", "headless", k, k and k[1], await _version(k) if k else None,
         "blocked" if block else auth, f"usage limit until {block['until_text']}" if block else detail)

@@ -142,6 +142,7 @@ class Task {
   final String
       now; // what Monday is doing right now, as the PC said it ('' when it didn't)
   final List<String> files; // what the task made or changed on the PC: paths only, never contents
+  String? verdict; // the owner's 👍 'good' / 👎 'bad' on it, as the PC keeps it (2026-12-01); null when not rated
   Task({
     required this.id,
     required this.prompt,
@@ -157,6 +158,7 @@ class Task {
     this.source = '',
     this.now = '',
     this.files = const [],
+    this.verdict,
   });
   factory Task.fromJson(Map<String, dynamic> j) {
     final p = _m(j['progress']);
@@ -175,6 +177,7 @@ class Task {
       source: _s(j['source']),
       now: _s(j['now']),
       files: _sl(j['files']),
+      verdict: j['verdict'] == null ? null : _s(j['verdict']),
     );
   }
   bool get live =>
@@ -506,4 +509,80 @@ class McpServerDetail {
             ? (j['prompts'] as List).map(_s).toList()
             : const [],
       );
+}
+
+/// One limit of an AI tool's plan, as the tool itself left it on the PC; [used] null when it gave no % (no bar is drawn then).
+class PlanWindow {
+  final String name;
+  final int? used;
+  final String value; // "93% used", in the PC's words
+  final String heat; // ok | high | full | ''
+  final String resets;
+  const PlanWindow({required this.name, this.used, required this.value, required this.heat, required this.resets});
+  factory PlanWindow.fromJson(Map<String, dynamic> j) =>
+      PlanWindow(name: _s(j['name']), used: _i(j['used']), value: _s(j['value']), heat: _s(j['heat']), resets: _s(j['resets']));
+}
+
+class PlanCard {
+  final String name;
+  final String plan;
+  final String status;
+  final String words; // the status in the PC's words: "Up to date", "Last known", "Limit reached"…
+  final String note;
+  final String age; // how old the reading is
+  final List<PlanWindow> windows;
+  const PlanCard(
+      {required this.name, required this.plan, required this.status, required this.words, required this.note, required this.age, required this.windows});
+  factory PlanCard.fromJson(Map<String, dynamic> j) => PlanCard(
+        name: _s(j['name']),
+        plan: _s(j['plan']),
+        status: _s(j['status']),
+        words: _s(j['words']),
+        note: _s(j['note']),
+        age: _s(j['age']),
+        windows: _ml(j['windows']).map(PlanWindow.fromJson).toList(),
+      );
+}
+
+/// A past answer to a permission request (`GET /remote/decisions`): the words that were asked, how it ended, when and by whom.
+class Decision {
+  final Approval ask;
+  final String status; // GRANTED | DENIED | EXPIRED (nobody answered in time)
+  final double at;
+  final String by;
+  const Decision({required this.ask, required this.status, required this.at, required this.by});
+  factory Decision.fromJson(Map<String, dynamic> j) =>
+      Decision(ask: Approval.fromJson(j), status: _s(j['status']), at: _d(j['decided_at']) ?? _d(j['asked_at']) ?? 0, by: _s(j['by']));
+  String get word => switch (status) { 'GRANTED' => 'Allowed', 'DENIED' => 'Denied', _ => 'Expired' };
+  String get byWords => by.startsWith('phone:')
+      ? 'on ${by.substring(6)}'
+      : switch (by) { 'desktop' || 'window' || 'notch' => 'on the PC', 'voice' => 'by voice', 'timeout' => 'no answer in time', 'task-ended' => 'its task ended', _ => by };
+}
+
+/// What Core already holds, for Home (`GET /remote/home`, 2026-12-02). A part the PC didn't give is null: it is not shown, never a 0.
+class HomeInfo {
+  final double at; // when the PC counted it
+  final List<PlanCard> usage;
+  final Map<String, dynamic>? week, today;
+  final List<Decision>? decisions;
+  final List<({String name, String status})>? tools; // the AI tools installed on the PC, as Core last saw them
+  final double? toolsAt;
+  const HomeInfo({required this.at, this.usage = const [], this.week, this.today, this.decisions, this.tools, this.toolsAt});
+  factory HomeInfo.fromJson(Map<String, dynamic> j) => HomeInfo(
+        at: _d(j['at']) ?? 0,
+        usage: _ml(j['usage']).map(PlanCard.fromJson).toList(),
+        week: j['week'] == null ? null : _m(j['week']),
+        today: j['today'] == null ? null : _m(j['today']),
+        decisions: j['decisions'] == null ? null : _ml(j['decisions']).map(Decision.fromJson).toList(),
+        tools: j['tools'] == null ? null : _ml(j['tools']).map((t) => (name: _s(t['name']), status: _s(t['status']))).toList(),
+        toolsAt: _d(j['tools_at']),
+      );
+}
+
+/// One file a task changed (`GET /remote/tasks/{id}/changes`): its name, and its lines against the last commit when git could say.
+class ChangedFile {
+  final String name;
+  final int? added, removed;
+  const ChangedFile({required this.name, this.added, this.removed});
+  factory ChangedFile.fromJson(Map<String, dynamic> j) => ChangedFile(name: _s(j['name']), added: _i(j['added']), removed: _i(j['removed']));
 }

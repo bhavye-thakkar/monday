@@ -24,13 +24,15 @@ from .chat import plan_lines, step_lines
 
 OPEN_W = 640                 # the open notch's width: the owner's reference (2026-10-17, 797 px wide at 125 %)
 PAD = 10                     # the black shell around the cards
-CARD_R = 14                  # a card's corner radius
+CARD_R = 20                  # a card's corner radius (14 until 2026-12-02)
 AUTOCLOSE = (10, 15, 30)     # an open notch the mouse has left closes after this many seconds (Settings), unless something needs it open
 SPRING = (0.5, 0.72)         # opening and growing: Coucou's spring (its anim.ts, MIT: SwiftUI's response 0.5 s, damping 0.72)
 CLOSE_MS = 340               # closing and shrinking: its 340 ms curve, cubic-bezier(.45, 0, .2, 1), no overshoot
 CORNER = (14, 22)            # the outline's bottom corners, closed and open (its ROUNDED_CORNER, EXPANDED_CORNER)
 DASH_S = 1.1                 # the drop zone's dashes marching round it (its dash-march)
-HOVER_S = 0.6                # the mouse resting on the closed notch this long opens it (a peek); a click opens Monday's window
+HOVER_S = 0.5                # the mouse resting on the closed notch this long opens it to look (a peek: General's "Open on hover"); a click opens it
+#                              to stay (.6 until 2026-12-03: Coucou 0.9.1's numbers, MIT, with the two under it)
+PEEK_CLOSE_MS, GRACE_PX = 600, 14   # a peek folds this long after the pointer leaves it; not while it is still this near
 CLICK_HOLD_S = 0.3           # a press let go sooner is a click, however its pointer drifted on the way (a touchpad's press moves it 10-30 px)...
 FLING_PX = 48                # ...unless it went this far at once (a quick drag that is meant: dragging)
 RESULT_S = 12.0              # a finished task stays on show this long
@@ -129,6 +131,9 @@ def wear_now(wear, day=None):
     if (m == 3 and d >= 20) or (m == 4 and d <= 20):
         return "bunny"
     return "none"
+REST = {"pet": "Your pet", "time": "The time", "datetime": "Date and time", "usage": "AI use", "time_usage": "Time and AI use", "music": "What plays",
+        "empty": "Nothing"}                  # what the closed notch shows at rest (2026-12-03, Coucou 0.9.1's choices); something happening always wins
+BAR = {"off": "Off", "left": "Left", "middle": "Middle", "right": "Right"}   # the pet bar at the bottom of the screen, and where it stands
 PET_DEFAULTS = {"kind": "witch", "name": "Wisp", "body": "#F3F4F7", "accent": "#5524A4", "size": 1.0, "idle": "bob", "interact": "wave",
                 "shape": "round", "eyes": "googly", "top": "sprout", "fur": True,  # the owner's own pal (kind "pal"): Dotpals' DEFAULT_CUSTOM
                 "temper": "cheerful", "wear": "none", "intensity": 0.7, "sounds": False, "visible": True, "on_start": True,
@@ -138,6 +143,15 @@ PET_DEFAULTS = {"kind": "witch", "name": "Wisp", "body": "#F3F4F7", "accent": "#
                 "desk": True,  # the pet on the desktop too, above the taskbar (Dotpals' pal): always there unless the owner puts it away
                 "desk_size": 1.0,  # its size there (DESK px at 1.0), set in General only (the owner, 2026-10-16)
                 "lined": False,  # the closed bar folded to its line (a swipe up), kept so Monday starts as the owner left it (2026-10-26)
+                # 2026-12-03, the owner's "all five and many more": what makes noise, hides, quiets or shows private words starts off
+                "hover_open": True,   # the mouse resting on the closed notch opens it to look; a click opens it to stay
+                "rest": "pet", "rest_small": False,   # what it shows at rest (REST), and smaller after a quiet minute
+                "taps": False,        # small sounds for opening, closing, sending (only with the notch's sounds on)
+                "hush": False,        # other apps quiet while the owner speaks to Monday (core/mixer.py gives back what it muted)
+                "captions": False,    # Monday's spoken words as a line at the bottom of the screen
+                "one_pet": False, "desk_thin": False,   # the closed notch empty while the desk pet is out; the desk pet's bar thin until the mouse nears
+                "greet_card": False, "recap": False,    # a card at the start; last week's numbers once a week
+                "bar": "off",         # the pet bar (BAR)
                 "pills": None}  # Active pills: the tools shown beside the pet on Home, at most PILLS_MAX keys; None: Monday's own pick
 _KEY = re.compile(r"^[a-z0-9_]{1,40}$")
 # (the owner, 2026-10-16: "it should always be there, the pet or the notch, one of them; off we do manually")
@@ -174,7 +188,11 @@ def prefs(d):
                        ("top", DP_TOPS)):
         if d.get(k) in allowed:
             out[k] = d[k]
-    for k in ("sounds", "visible", "on_start", "desk", "fur", "notify", "lined"):
+    for k, allowed in (("rest", REST), ("bar", BAR)):
+        if isinstance(d.get(k), str) and d[k] in allowed:
+            out[k] = d[k]
+    for k in ("sounds", "visible", "on_start", "desk", "fur", "notify", "lined", "hover_open", "rest_small", "taps", "hush", "captions", "one_pet",
+              "desk_thin", "greet_card", "recap"):
         if isinstance(d.get(k), bool):
             out[k] = d[k]
     if isinstance(d.get("pills"), list):  # each key once, in the owner's order, at most PILLS_MAX
@@ -322,7 +340,9 @@ NOTIFY_WAIT_S = 20.0           # an approval still waiting this long is also a W
 LONG_TASK_S = 60.0             # a task that took this long says it finished in a notification too
 # Dotpals' sounds (its bridge/index.html tone()): (Hz, ms) in turn, 0 Hz a pause. Played on a thread: winsound.Beep blocks
 TONES = {"prompt": ((620, 60),), "saved": ((1320, 25),), "needs": ((880, 90), (0, 80), (880, 90)), "done": ((784, 90), (1047, 140)),
-         "error": ((230, 80), (185, 80), (140, 120))}
+         "error": ((230, 80), (185, 80), (140, 120)),
+         # the owner's own presses (General's "Sounds when I press", off at first; 2026-12-03): short, never over one of the five above
+         "open": ((523, 35), (784, 45)), "close": ((784, 35), (523, 45)), "blip": ((1175, 18),), "approve": ((659, 60), (988, 90)), "send": ((880, 30), (1175, 30))}
 
 
 TONE_RATE, TONE_PEAK = 22050, 0.5   # the tones' samples a second, and their loudest (of full scale) at volume 1
@@ -395,7 +415,8 @@ MD_TABLE_RULE = re.compile(r"\s*\|?\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)*\|?\s*")
 
 
 def _plain(text):
-    """Markdown as plain words for the notch, which has no rich text (the owner's screenshot, 2026-10-17): [words](link) -> words,
+    """Markdown as plain words, for the notch's cards and a reply still being written (a finished one is drawn: qtnotch.md_html since
+    2026-12-02; the owner's screenshot, 2026-10-17): [words](link) -> words,
     **bold**, *it* and `code` -> their words, headings and quotes without their marks, list items as "• " on their own lines, a table's
     rows as "a · b", code fences dropped (their lines kept), blank runs as one."""
     out, fence = [], False
@@ -424,6 +445,24 @@ def _head(text, n):
     """A long turn's first n characters or so, its lines kept, then "…"."""
     t = str(text or "").strip()
     return t if len(t) <= n else t[:n - 1].rstrip() + "…"
+
+
+def recap_words(stats, agent, worked):
+    """The weekly recap's two lines from Statistics' own numbers (GET /api/stats?span=week): a part whose number is 0 or missing isn't there; ("", "")
+    with nothing to tell. agent: an agent's name from its key; worked: seconds as words."""
+    s, t = stats or {}, (stats or {}).get("tasks") or {}
+    total = (s.get("requests") or {}).get("total") or 0
+    if not (total or t.get("total")):
+        return "", ""
+    by, ap = t.get("by_agent") or [], s.get("approvals") or {}
+    top = max(s.get("days") or [], key=lambda d: d.get("requests") or 0, default={})
+    said = [f"{n} {w}" for n, w in ((ap.get("granted"), "allowed"), (ap.get("denied"), "denied")) if n]
+    head = [f"{total} request{'s' * (total != 1)}" if total else "", f"{t['done']} task{'s' * (t['done'] != 1)} done" if t.get("done") else "",
+            f"{worked(t['worked_s'])} worked" if t.get("worked_s") else ""]
+    rest = [f"Most used: {agent(by[0]['agent'])}" if by else "",
+            f"Busiest: {time.strftime('%A', time.strptime(top['date'], '%Y-%m-%d'))} ({top['requests']})" if top.get("requests") else "",
+            f"Approvals: {', '.join(said)}" if said else ""]
+    return " · ".join(x for x in head if x), " · ".join(x for x in rest if x)
 
 
 class State:
@@ -969,6 +1008,7 @@ if __name__ == "__main__":
         assert prefs({})["desk"] is True and prefs({"desk": False})["desk"] is False, "the pet on the desktop: there unless put away"
         assert prefs({})["lined"] is False and prefs({"lined": True})["lined"] is True and prefs({"lined": "yes"})["lined"] is False, \
             "the folded line: kept as a bool, off unless the owner folded it"
+        assert [k for k in ("hover_open", "rest_small", "taps", "hush", "captions", "one_pet", "desk_thin", "greet_card", "recap") if prefs({})[k]] == ["hover_open"]             and prefs({"hush": True, "taps": 1, "rest": "usage", "bar": "left"}) == {**PET_DEFAULTS, "hush": True, "rest": "usage", "bar": "left"}             and (prefs({"rest": ["x"]})["rest"], prefs({"bar": "top"})["bar"]) == ("pet", "off"),             "what makes noise, hides, quiets or shows private words is off until the owner turns it on; every value checked"
         assert (prefs({})["volume"], prefs({"volume": 3})["volume"], prefs({"volume": "x"})["volume"]) == (0.6, 1.0, 0.6) and \
             (prefs({})["autoclose"], prefs({"autoclose": 10})["autoclose"], prefs({"autoclose": 12})["autoclose"], prefs({"autoclose": True})["autoclose"]) \
             == (15, 10, 15, 15), "Settings' volume (0 to 1) and auto-close (only the reference's 10, 15 or 30 s), each checked"
@@ -984,6 +1024,7 @@ if __name__ == "__main__":
         assert 102 < top < 112 and abs(s.value - 100) < 0.5 and s.settled(), ("Coucou's spring: a touch of overshoot, then still", top, s.value)
         assert CLOSE_CURVE(0) < 1e-3 and CLOSE_CURVE(1) > 0.999 and CLOSE_CURVE(0.25) < 0.25 < CLOSE_CURVE(0.6), "its close curve: slow in, settles"
         assert len(tone_wav("needs", 1.0)) - 44 == 2 * sum(int(TONE_RATE * ms / 1000) for _, ms in TONES["needs"]), "each note as long as Dotpals'"
+        assert all(tone_wav(t, 0.5)[:4] == b"RIFF" and sum(ms for _, ms in v) < 360 for t, v in TONES.items()) and prefs({})["taps"] is False
         assert (prefs({})["desk_size"], prefs({"desk_size": 9})["desk_size"], prefs({"desk_size": 0.1})["desk_size"]) == (1.0, 2.5, 0.5), \
             "its size on the desktop: 50% to 250%"
         p = prefs({"kind": "cat", "name": "  Biscuit   the  cat ", "body": "#00ff00", "accent": "red", "size": 9, "intensity": -1,
@@ -1281,6 +1322,15 @@ if __name__ == "__main__":
         assert not dragging(0.12, 16, 10) and not dragging(0.25, 29, 10), "a quick press: a click, however the pointer drifted"
         assert dragging(0.35, 12, 10) and dragging(0.05, FLING_PX, 10), "held and moved, or flung far: a drag"
         assert not dragging(2.0, 6, 10), "held without going anywhere: still a click (a long press is the tiles' own)"
+
+        # the weekly recap: Statistics' numbers only, each part gone at 0
+        week = {"requests": {"total": 42}, "tasks": {"total": 20, "done": 18, "worked_s": 11400, "by_agent": [{"agent": "claude_code", "n": 9}]},
+                "days": [{"date": "2026-12-02", "requests": 3}, {"date": "2026-12-03", "requests": 12}], "approvals": {"granted": 9, "denied": 2}}
+        say = lambda s: recap_words(s, str.upper, lambda x: f"{x} s")  # noqa: E731
+        assert say(week) == ("42 requests · 18 tasks done · 11400 s worked", "Most used: CLAUDE_CODE · Busiest: Thursday (12) · Approvals: 9 allowed, 2 denied")
+        assert say({"requests": {"total": 1}, "tasks": {"total": 0, "done": 0, "worked_s": 0, "by_agent": []}, "approvals": {"granted": 0, "denied": 1}}) == \
+            ("1 request", "Approvals: 1 denied")
+        assert say({"requests": {"total": 0}, "tasks": {"total": 0}}) == say(None) == ("", "")
 
         print("notch self-check: OK")
     else:

@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- the shortcuts under a long press of the icon (res/xml/shortcuts.xml) -->
+    <string name="shortcut_chat">Chat</string>
+    <string name="shortcut_screen">PC\'s screen</string>
+    <string name="shortcut_tasks">Tasks</string>
+</resources>

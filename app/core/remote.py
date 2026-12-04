@@ -24,6 +24,11 @@ streams.
 - The screen (docs/adr/0031): GET /remote/screen streams JPEG frames of what the PC shows (multipart/x-mixed-replace) to a phone with
   `control`, one request however long it watches; nothing is kept on either side. /remote/hello names the PC's addresses now (the LAN
   ones, the tunnel's), so a phone follows a PC that moved to another router address or a VPN without a sweep.
+- The phone's Home, History and Services (2026-12-02; Coucou 0.9.1's phone app, MIT): GET /remote/home (the plan limits on this PC's disk, this
+  week's numbers, the last decisions, the AI tools with their sign-in as Core last saw them: only what Core holds, it starts no discovery),
+  /remote/decisions, /remote/projects (names), /remote/search (the rows /remote/messages and /remote/tasks may give) and
+  /remote/tasks/{id}/changes (file names and line counts, never a line). One write: POST /remote/chats/new. An older app never asks for them;
+  a newer app takes their 404 as "not there".
 
 python -m core.remote    self-check: the sub-app driven in-process against a stand-in Core (a real core.db on a scratch path).
 """
@@ -52,6 +57,8 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from pydantic import BaseModel
 
+from . import feedback
+
 ROOT = Path(__file__).resolve().parent.parent
 REMOTE_HOST = "0.0.0.0"          # every interface: the phone comes in over the LAN (or ngrok, which connects to 127.0.0.1)
 REMOTE_PORT = 8790               # MONDAY_REMOTE_PORT overrides it
@@ -79,6 +86,12 @@ TUNNEL_RETRY_S = 15              # ngrok gone: started again after this
 TOKEN_POLL_S = 30                # no ngrok token yet: .env read again this often, so saving it is all it takes
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 TEST_SOURCE = "preflight"        # Monday.TEST: the preflight's rows never reach the phone
+HOME_S = 30                      # GET /remote/home's answer is kept this long (every phone and every refresh shares it), or until a decision or a task's end
+DECISION_WORDS = 2000            # one past decision's words in the list
+CHANGES_MAX = 200                # a task's files counted line by line
+MESSAGE_COLS = "SELECT m.*, t.title AS task_title, t.prompt AS task_prompt FROM messages m LEFT JOIN tasks t ON t.id = m.task_id WHERE "
+MESSAGE_CUT = (" AND m.source IS NOT ? AND json_extract(m.meta, '$.chatroom') IS NULL AND m.kind != 'permission'"  # (? is TEST_SOURCE)
+               " AND NOT (m.kind = 'system' AND COALESCE(json_extract(m.meta, '$.quiet'), 0))")
 CAPABILITIES = ("approve", "control")
 CODERS = ("claude_code", "codex", "gemini_cli", "kilo", "grok_build")  # agents.HEADLESS; the rest are computer agents or engines
 STATUS_WORDS = {"QUEUED": "queued", "STARTING": "running", "RUNNING": "running", "WAITING": "waiting", "WAITING_FOR_PERMISSION": "waiting",
@@ -372,6 +385,11 @@ class ModelSelectIn(BaseModel):
     id: str = ""
 
 
+class VerdictIn(BaseModel):
+    verdict: Literal["good", "bad"]
+    note: str = ""
+
+
 MCP_SHOWN = ("id", "name", "description", "transport", "enabled", "state", "error", "since", "last_ok", "counts", "requested", "runs_on", "source")
 
 
@@ -421,6 +439,8 @@ class Remote:
         self._streams = {}                           # device id -> its open event streams' queues
         self._refused = {}                           # address -> {"since", "counts"}: refusals, one receipt a minute
         self.grab = None                             # the screen as a PIL image (computer.grab); a self-check sets a stand-in
+        self.plan_files = None                       # () -> Claude Code's kept limits, its relay on, Codex's log; a self-check sets a stand-in
+        self._home = None                            # GET /remote/home's last answer (HOME_S)
 
     # -- the PC ---------------------------------------------------------------------------------------------------------------------
     def pc(self):
@@ -846,6 +866,7 @@ class Remote:
                 "plan": [{"n": p.get("index"), "label": p.get("label"), "status": p.get("status")} for p in plan],
                 "progress": {"done": sum(1 for p in plan if p.get("status") == "done"), "total": len(plan)} if plan else self._progress(steps),
                 "now": t.get("current_action") or None,  # what Monday is doing right now (docs/adr/0023)
+                "verdict": feedback.verdict_of(self.core.db, t["id"]),  # the owner's 👍 / 👎 on it, if any (2026-12-01)
                 "files": [str(f.get("path") if isinstance(f, dict) else f)[:300] for f in (t.get("files_changed") or [])[:FILES_SHOWN]]}  # what it made or changed
 
     @staticmethod
@@ -915,10 +936,106 @@ class Remote:
                          "tool": w.get("agent") or "", "waiting": False, "progress": None, "result": None, "error": None})
         return rows
 
+    # -- Home (2026-12-02) --------------------------------------------------------------------------------------------------------------
+    @staticmethod
+    def _plan_files():
+        from . import usage, watch
+        return usage.claude_feed(), usage.relay_on(), watch.plan_use()
+
+    def _plans(self, now):
+        """Claude Code's and Codex's plan limits from the files they left on this PC, as the notch's limits card words them, each with its age.
+        Never usage.read_all, which runs CLIs and asks the network. A tool that isn't installed has no card; one Core hasn't looked at yet
+        only when its file says something."""
+        from . import usage as U
+        feed, relay, plans = (self.plan_files or self._plan_files)()
+        tools, out = {t["key"]: t for t in self.core.ai_tools or []}, []
+        for key, c in (("claude_code", U.claude_code(tools.get("claude_code"), now, feed, relay)), ("codex", U.codex(plans, tools.get("codex"), now))):
+            if tools[key].get("installed") if key in tools else c["windows"]:
+                words, dot = U.STATUS[c["status"]]
+                out.append({"name": c["name"], "plan": c["plan"], "status": c["status"], "words": words, "dot": dot, "note": c["note"],
+                            "age": U.age_words(c, now),
+                            "windows": [{"name": w["name"], "used": U.percent(w), "value": U.value_words(w), "heat": U.heat(U.percent(w)),
+                                         "resets": U.reset_words(w["resets_at"], now)} for w in c["windows"]]})
+        return out
+
+    def _decisions(self, limit, before=None):
+        """The owner's past answers, newest first: the words /remote/approvals gave, how it ended and by whom ("timeout" and "task-ended" are
+        nobody's answer: EXPIRED). Preflight's are left out."""
+        rows = self.core.db.all("SELECT p.* FROM permissions p LEFT JOIN tasks t ON t.id = p.task_id WHERE p.status IN ('GRANTED', 'DENIED', 'EXPIRED') "
+                                "AND COALESCE(t.source, '') != ? AND p.id < ? ORDER BY p.id DESC LIMIT ?", TEST_SOURCE, max(0, min(before or 2 ** 62, 2 ** 62)), limit)
+        out = []
+        for p in rows:
+            a = self._approval(p)
+            out.append({**a, "what": a["what"][:DECISION_WORDS], "status": p["status"], "decided_at": p["decided_at"], "by": p["decided_by"] or ""})
+        return out
+
+    async def home(self):
+        """What Core already holds, for the phone's Home. A part that can't be read is null (the phone doesn't show it), never a 0."""
+        core, now = self.core, time.time()
+        if self._home and now - self._home["at"] < HOME_S:
+            return self._home
+        out = dict.fromkeys(("usage", "week", "today", "decisions", "tools", "tools_at")) | {"at": now}
+        try:
+            out["usage"] = await asyncio.to_thread(self._plans, now)
+        except Exception as e:
+            _log(f"home: no plan limits: {e!r}"[:200])
+        try:  # (on the loop, as the window's own Statistics: the database's one connection is the loop's)
+            s = core.stats("week")
+            out["week"] = {"requests": s["requests"]["total"], "spoken": s["requests"]["spoken"], "done": s["tasks"]["done"], "failed": s["tasks"]["failed"],
+                           "worked_s": s["tasks"]["worked_s"], "granted": s["approvals"]["granted"], "denied": s["approvals"]["denied"]}
+            out["today"] = {k: s["days"][-1][k] for k in ("requests", "done", "failed")}
+        except Exception as e:
+            _log(f"home: no numbers: {e!r}"[:200])
+        try:
+            out["decisions"] = self._decisions(2)
+        except Exception as e:
+            _log(f"home: no decisions: {e!r}"[:200])
+        if core.ai_tools is not None:  # Core's last look, with its time; this never starts one (Monday.ai_tools_list does)
+            out["tools"] = [{"name": t.get("name") or t["key"], "status": t.get("status") or ""} for t in core.ai_tools if t.get("installed")]
+            out["tools_at"] = core.ai_tools_at
+        self._home = out
+        return out
+
+    async def _changes(self, t):
+        """A task's changed files for the phone: the name, and the lines added and removed since the last commit when git can say (null when it
+        can't). No line of a file, no folder; a key, token or credential file isn't named either."""
+        root = Path(t["project_path"]) if t.get("project_path") else None
+        files = []
+        for f in (t.get("files_changed") or [])[:CHANGES_MAX]:
+            p = Path(str(f.get("path") if isinstance(f, dict) else f))
+            if not p.name or SECRET_FILE.match(p.name) or any(x.lower() in SECRET_DIR for x in p.parts[:-1]):
+                continue
+            inside = None
+            if root:
+                try:
+                    inside = Path(os.path.abspath(root / p)).relative_to(os.path.abspath(root)).as_posix()
+                except ValueError:
+                    pass  # not in the project: git has no say
+            files.append((p.name, inside))
+        counts, asked = {}, [i for _, i in files if i]
+        if asked:
+            from . import probes
+            # a project's own .git can name programs (a file monitor, a hook, a filter): counting runs none of them, and writes no index under an agent at work
+            git = ("git", "--literal-pathspecs", "-c", "core.fsmonitor=false", "-c", "diff.autoRefreshIndex=false", "-C", str(root))
+            code, out, _ = await probes.run(*git, "check-attr", "-z", "filter", "--", *asked, timeout=30)
+            said = out.split("\0") if code == 0 else []  # path, "filter", its value, path, …
+            asked = [path for path, value in zip(said[::3], said[2::3]) if value in ("unspecified", "unset")]  # (a filtered file: no number)
+        if asked:  # (without a path git would count the whole repository)
+            code, out, _ = await probes.run(*git, "diff", "--numstat", "-z", "--relative", "--no-renames", "--no-ext-diff", "--no-textconv",
+                                            "--ignore-submodules=all", "HEAD", "--", *asked, timeout=30)
+            for row in out.split("\0") if code == 0 else []:
+                n = row.split("\t", 2)
+                if len(n) == 3 and n[0].isdigit() and n[1].isdigit():  # ("-" for a binary file)
+                    counts[n[2].lower()] = (int(n[0]), int(n[1]))
+        return [{"name": name, "added": (counts.get((i or "").lower()) or (None, None))[0], "removed": (counts.get((i or "").lower()) or (None, None))[1]}
+                for name, i in files]
+
     # -- the event stream ---------------------------------------------------------------------------------------------------------------
     def _frames(self, ev):
         """One bus event -> the SSE frames the phone gets (none for a type it doesn't show), the data translated to its shapes."""
         core, typ, d = self.core, ev.get("type"), ev.get("data") or {}
+        if typ in PERMISSION_ENDS or typ in ("TASK_COMPLETED", "TASK_FAILED"):
+            self._home = None  # Home's numbers changed
         if typ == "MESSAGE_CREATED":
             m = d.get("message") or {}
             if not m or self._skip(m):
@@ -1163,15 +1280,38 @@ class Remote:
         async def messages(request: Request, limit: int = 50, before: int | None = None, after: int | None = None):
             await dev(request)
             limit = max(1, min(limit, 200))
-            cut = (" AND m.source IS NOT ? AND json_extract(m.meta, '$.chatroom') IS NULL AND m.kind != 'permission'"
-                   " AND NOT (m.kind = 'system' AND COALESCE(json_extract(m.meta, '$.quiet'), 0))")
-            cols = "SELECT m.*, t.title AS task_title, t.prompt AS task_prompt FROM messages m LEFT JOIN tasks t ON t.id = m.task_id WHERE "
+            before, after = max(0, min(before or 2 ** 62, 2 ** 62)), None if after is None else max(0, min(after, 2 ** 62))  # (SQLite's whole numbers end at 2**63)
             if after is not None:
-                rows = db.all(f"{cols}m.id > ? AND m.id < ?{cut} ORDER BY m.id LIMIT ?", after, before or 2 ** 62, TEST_SOURCE, limit)
+                rows = db.all(f"{MESSAGE_COLS}m.id > ? AND m.id < ?{MESSAGE_CUT} ORDER BY m.id LIMIT ?", after, before, TEST_SOURCE, limit)
             else:
-                rows = db.all(f"{cols}m.id < ?{cut} ORDER BY m.id DESC LIMIT ?", before or 2 ** 62, TEST_SOURCE, limit)[::-1]
+                rows = db.all(f"{MESSAGE_COLS}m.id < ?{MESSAGE_CUT} ORDER BY m.id DESC LIMIT ?", before, TEST_SOURCE, limit)[::-1]
             latest = (db.one("SELECT MAX(id) AS m FROM messages") or {}).get("m") or 0
             return {"messages": [self._message(m) for m in rows], "latest_id": latest}
+
+        @app.get("/remote/search")
+        async def search(request: Request, q: str = "", limit: int = 30):
+            """History's search (2026-12-02): the messages and tasks the phone can page through anyway, newest first. (The server keeps no log
+            of addresses, so none of the words.)"""
+            await dev(request)
+            q, n = q.strip(), max(1, min(limit, 50))
+            if not 2 <= len(q) <= 200:
+                raise HTTPException(400, "Search for 2 to 200 characters.")
+            like = "%" + re.sub(r"([\\%_])", r"\\\1", q) + "%"
+            found = db.all(f"{MESSAGE_COLS}m.text LIKE ? ESCAPE '\\'{MESSAGE_CUT} ORDER BY m.id DESC LIMIT ?", like, TEST_SOURCE, n)
+            tasks = db.all("SELECT * FROM tasks WHERE (id LIKE ? ESCAPE '\\' OR title LIKE ? ESCAPE '\\' OR prompt LIKE ? ESCAPE '\\') AND COALESCE(source, '') != ? "
+                           "AND id NOT IN (SELECT ref FROM side WHERE kind='task' AND deleted_at IS NOT NULL) ORDER BY created_at DESC LIMIT ?",
+                           like, like, like, TEST_SOURCE, n)
+            return {"messages": [self._message(m) for m in found], "tasks": [self._task(t) for t in tasks]}
+
+        @app.post("/remote/chats/new")
+        async def new_chat(request: Request):
+            """The window's "New chat": a line in the thread from which the chat model starts afresh. It deletes nothing."""
+            d = await dev(request)
+            if not d["capabilities"]["control"]:
+                self._refuse(request, "control", 403, "this phone may not start a new chat")
+            m = core.new_chat()
+            self._receipt(None, "remote.chat", "new", d, "POST /remote/chats/new", message_id=m["id"])
+            return {"ok": True, "message_id": m["id"]}
 
         @app.get("/remote/tasks")
         async def tasks(request: Request, limit: int = 30):
@@ -1190,6 +1330,14 @@ class Remote:
             await dev(request)
             return self._task(task_or_404(tid))
 
+        @app.get("/remote/tasks/{tid}/changes")
+        async def changes(tid: str, request: Request):
+            await dev(request)
+            t = db.task(tid)
+            if not t or self._test(t):
+                raise HTTPException(404, "No such task.")
+            return {"files": await self._changes(t)}
+
         @app.post("/remote/tasks/{tid}/stop")
         async def stop(tid: str, request: Request):
             d = await dev(request)
@@ -1200,6 +1348,22 @@ class Remote:
                 raise HTTPException(409, "That task is not running.")
             self._receipt(tid, "remote.stop", "requested", d, "POST /remote/tasks/{id}/stop")
             return {"ok": True}
+
+        @app.post("/remote/tasks/{tid}/verdict")
+        async def verdict(tid: str, body: VerdictIn, request: Request):
+            """The owner's 👍 / 👎 on a finished task from its card (2026-12-01): evidence for learning (core/feedback.py), nothing more."""
+            from .db import ENDED
+            d = await dev(request)
+            if not d["capabilities"]["control"]:
+                self._refuse(request, "control", 403, "this phone may not rate tasks")
+            t = db.task(tid)
+            if not t:
+                raise HTTPException(404, "No such task.")
+            if t.get("status") not in ENDED:
+                raise HTTPException(409, "That task hasn't finished yet.")
+            fid = feedback.verdict(db, t, body.verdict, body.note, by=f"phone:{d['name']}")
+            self._receipt(tid, "remote.verdict", "success", d, "POST /remote/tasks/{id}/verdict", verdict=body.verdict)
+            return {"ok": True, "id": fid}
 
         @app.post("/remote/messages/{mid}/stop")
         async def stop_prompt(mid: int, request: Request):
@@ -1265,6 +1429,21 @@ class Remote:
         async def approvals(request: Request):
             await dev(request)
             return {"pending": [self._approval(p) for p in db.all("SELECT * FROM permissions WHERE status='PENDING' ORDER BY id DESC")]}
+
+        @app.get("/remote/decisions")
+        async def decisions(request: Request, limit: int = 50, before: int | None = None):
+            await dev(request)
+            return {"decisions": self._decisions(max(1, min(limit, 200)), before)}
+
+        @app.get("/remote/home")
+        async def home(request: Request):
+            await dev(request)
+            return await self.home()
+
+        @app.get("/remote/projects")
+        async def projects(request: Request):
+            await dev(request)
+            return {"projects": [p["name"] for p in db.all("SELECT name FROM projects ORDER BY name")]}  # names only, never where they are
 
         @app.post("/remote/approvals/{pid}/{decision}")
         async def decide(pid: int, decision: Literal["allow", "deny"], request: Request):
@@ -1453,6 +1632,7 @@ def _selfcheck():
         def __init__(self):
             self.db, self.bus, self.state, self.runs, self.watched, self.stops = db, Bus(), "IDLE", {}, [], []
             self.chat_model, self.events = "auto", []
+            self.ai_tools, self.ai_tools_at = None, 0.0
 
         name = "Monday"
 
@@ -1497,6 +1677,15 @@ def _selfcheck():
 
         def task_view(self, tid):
             return db.task(tid)
+
+        def stats(self, span):
+            if self.ai_tools is None:
+                raise RuntimeError("no numbers")  # (the check's first Home: a part that fails is null)
+            return {"requests": {"total": 9, "spoken": 4}, "tasks": {"done": 3, "failed": 1, "worked_s": 61.0}, "approvals": {"granted": 2, "denied": 0},
+                    "days": [{"date": "d", "requests": 2, "spoken": 1, "tasks": 1, "done": 1, "failed": 0}]}
+
+        def new_chat(self):
+            return db.one("SELECT * FROM messages WHERE id=?", db.insert("messages", role="monday", kind="system", text="New chat", created_at=time.time()))
 
         async def models(self, wait=False):
             rows = [{"id": "auto", "provider": "monday", "provider_label": "Monday", "name": "Automatic", "where": "auto",
@@ -1658,6 +1847,7 @@ def _selfcheck():
     assert ms["messages"][1]["reply_to"] == a["message_id"] and ms["messages"][0]["reply_to"] is None, "a reply names its prompt (adr/0023)"
     assert ms["messages"][0]["source"] == "phone:Bhavy's Pixel" and ms["messages"][0]["ts"] > 0 and ms["latest_id"] >= 8
     assert [m["id"] for m in c.get("/remote/messages?limit=1", headers=bearer1).json()["messages"]] == [ms["messages"][-1]["id"]], "the newest page"
+    assert all(c.get(f"/remote/{q}", headers=bearer1).status_code == 200 for q in (f"messages?before={10 ** 20}", f"messages?after={10 ** 20}", f"messages?after=-{10 ** 20}", f"decisions?before=-{10 ** 20}")), "a number past the database's own is no error"
     older = c.get(f"/remote/messages?before={ms['messages'][1]['id']}&limit=10", headers=bearer1).json()["messages"]
     assert [m["text"] for m in older] == ["open notepad"]
     assert [m["text"] for m in c.get(f"/remote/messages?after={a['message_id']}&limit=1", headers=bearer1).json()["messages"]] == ["Sure."]
@@ -1675,6 +1865,17 @@ def _selfcheck():
     assert c.get("/remote/tasks/TASK-9", headers=bearer1).status_code == 404
     assert c.post("/remote/tasks/TASK-9/stop", headers=bearer1).status_code == 404
     assert c.post("/remote/tasks/TASK-2/stop", headers=bearer1).status_code == 409, "not running"
+    # the owner's 👍 / 👎 (2026-12-01): on a finished task only, with the control capability, read back on the card
+    assert t1["verdict"] is None and t2["verdict"] is None
+    assert c.post("/remote/tasks/TASK-2/verdict", json={"verdict": "bad", "note": "wrong summary"}, headers=bearer1).json()["ok"]
+    assert c.get("/remote/tasks/TASK-2", headers=bearer1).json()["verdict"] == "bad"
+    assert db.one("SELECT detail FROM feedback WHERE kind='verdict'")["detail"]["by"] == "phone:Bhavy's Pixel"
+    assert c.post("/remote/tasks/TASK-1/verdict", json={"verdict": "good"}, headers=bearer1).status_code == 409, "still running"
+    assert c.post("/remote/tasks/TASK-9/verdict", json={"verdict": "good"}, headers=bearer1).status_code == 404
+    assert c.post("/remote/tasks/TASK-2/verdict", json={"verdict": "meh"}, headers=bearer1).status_code == 422
+    r.set_capability(int(p2["device_id"]), "control", False)
+    assert c.post("/remote/tasks/TASK-2/verdict", json={"verdict": "good"}, headers=bearer2).status_code == 403, "no control, no verdict"
+    r.set_capability(int(p2["device_id"]), "control", True)
     core.runs["TASK-1"] = types.SimpleNamespace(agent="hermes", status="RUNNING", route={}, background=False, task_id="TASK-1")
     assert c.post("/remote/tasks/TASK-1/stop", headers=bearer1).json() == {"ok": True} and core.stops[-1] == ("TASK-1", "phone:Bhavy's Pixel")
     # one prompt's work by its message id (2026-11-30): the phone's Stop on a prompt it hasn't tied to a task
@@ -1740,6 +1941,88 @@ def _selfcheck():
     except ValueError:
         pass
     assert [d["id"] for d in r.devices()] == ["3", "2", "1"] and all("token_hash" not in d and "previous_hash" not in d for d in r.devices())
+
+    # Home, decisions, search, projects, a task's changes, a new chat (2026-12-02): a credential first, then only what Core holds
+    for path in ("/remote/home", "/remote/decisions", "/remote/search?q=notepad", "/remote/projects", "/remote/tasks/TASK-2/changes"):
+        assert c.get(path).status_code == 401, path
+    assert c.post("/remote/chats/new").status_code == 401
+    r._rate[1].clear()  # (a minute's budget for this part alone)
+    r.plan_files = lambda: (None, False, [])
+    hm = c.get("/remote/home", headers=bearer1).json()
+    assert hm["week"] is None and hm["today"] is None and hm["usage"] == [] and hm["tools"] is None and hm["at"] > 0, f"missing stays missing: {hm}"
+    assert [(d["id"], d["status"], d["by"], d["what"]) for d in hm["decisions"]] == [(str(pid), "GRANTED", "phone:Bhavy's Pixel", "Run a command: command: rm x")], hm
+    core.ai_tools_at = now - 60
+    core.ai_tools = [{"key": "claude_code", "name": "Claude Code", "installed": True, "status": "available", "exe": "C:/Users/x/claude.exe"},
+                     {"key": "codex", "name": "Codex", "installed": False, "status": "unavailable"}]
+    assert c.get("/remote/home", headers=bearer1).json() == hm, "kept for half a minute"
+    r._frames({"id": 1, "type": "PERMISSION_GRANTED", "ts": 1, "data": {}})  # a decision: counted again
+    r.plan_files = lambda: ({"at": now - 120, "five_hour": {"used_percentage": 93, "resets_at": now + 3600}, "seven_day": {"used_percentage": 20, "resets_at": now - 5}},
+                            True, [{"agent": "Codex", "at": now, "windows": [{"name": "week", "used": 5}]}])
+    got = c.get("/remote/home", headers=bearer1)
+    hm = got.json()
+    assert hm["week"] == {"requests": 9, "spoken": 4, "done": 3, "failed": 1, "worked_s": 61.0, "granted": 2, "denied": 0} and hm["today"] == {"requests": 2, "done": 1, "failed": 0}
+    assert hm["tools"] == [{"name": "Claude Code", "status": "available"}] and hm["tools_at"] == now - 60 and "claude.exe" not in got.text
+    assert [u["name"] for u in hm["usage"]] == ["Claude Code"] and "ago" in hm["usage"][0]["age"], "Codex isn't installed: no card, whatever its log says"
+    assert [(w["used"], w["heat"]) for w in hm["usage"][0]["windows"]] == [(93, "high"), (None, None)], "a window past its reset has no number"
+    test_ask = db.insert("permissions", task_id="TASK-P", agent="hermes", kind="shell", title="Test ask", risk="LOW", status="GRANTED", created_at=now, decided_at=now, decided_by="x")
+    lone = db.insert("permissions", agent="hermes", kind="shell", title="No task", risk="LOW", status="EXPIRED", created_at=now, decided_at=now, decided_by="timeout")
+    ds = c.get("/remote/decisions", headers=bearer1).json()["decisions"]
+    assert [(d["id"], d["status"], d["by"]) for d in ds] == [(str(lone), "EXPIRED", "timeout"), (str(pid), "GRANTED", "phone:Bhavy's Pixel")], ds
+    assert [d["id"] for d in c.get(f"/remote/decisions?before={lone}&limit=1", headers=bearer1).json()["decisions"]] == [str(pid)]
+    assert len(c.get(f"/remote/decisions?before={10 ** 20}", headers=bearer1).json()["decisions"]) == 2, "a number past the database's own is no error"
+    for x in (test_ask, lone):
+        db.c.execute("DELETE FROM permissions WHERE id=?", (x,))
+    find = lambda q: c.get("/remote/search", params={"q": q}, headers=bearer1)  # noqa: E731
+    hit = find("NOTEPAD").json()
+    assert [m["text"] for m in hit["messages"]] == ["open notepad"] and [t["id"] for t in hit["tasks"]] == ["TASK-1"], hit
+    assert find("%").status_code == 400 and find(" x ").status_code == 400 and find("x" * 201).status_code == 400
+    for q in ("%%", "__", "READY", "preflight", "room talk", "quiet", "May I"):
+        assert find(q).json() == {"messages": [], "tasks": []}, f"{q!r}: a wildcard is a letter; the test's, the room's and the quiet rows are never found"
+    home_dir = folder / "proj"
+    (home_dir / "src").mkdir(parents=True, exist_ok=True)
+    proj = db.insert("projects", name="Shop", path=str(home_dir), created_at=now)
+    got = c.get("/remote/projects", headers=bearer1)
+    assert got.json() == {"projects": ["Shop"]}, got.text
+    # the New task sheet's sentences (mobile/lib/ui/new_task_sheet.dart taskPrompt) name the agent and the project to the router itself
+    from . import router
+    named = {"Ask Claude Code to work on Shop: fix the login test": ("claude_code", "Shop"), "Ask Claude Code to do this: fix the login test": ("claude_code", None),
+             "In the project Shop: fix the login test": ("", "Shop"), "fix the login test": ("", None)}
+    for said, (agent, project) in named.items():
+        d = router.route(said, [{"name": "Shop", "path": str(home_dir), "aliases": ""}])
+        assert (d["agent"] == agent or not agent and d["agent"] != "claude_code") and d["project"] == project, f"{said!r}: {d}"
+    files = [str(home_dir / "src" / "a.py"), "new.py", ".env", str(home_dir / ".ssh" / "id_rsa"), str(folder / "elsewhere.txt")]
+    db.update("tasks", "id", "TASK-2", project_id=proj, files_changed=files)
+    none = {"added": None, "removed": None}
+    ch = c.get("/remote/tasks/TASK-2/changes", headers=bearer1)
+    assert ch.json() == {"files": [{"name": n, **none} for n in ("a.py", "new.py", "elsewhere.txt")]}, f"no git: names without a number; no secret named: {ch.text}"
+    if shutil.which("git"):
+        (home_dir / "src" / "a.py").write_text("one\ntwo\n", encoding="utf-8")
+        git = lambda *a: subprocess.run(["git", "-C", str(home_dir), "-c", "user.name=t", "-c", "user.email=t@t", *a], capture_output=True, check=True, creationflags=NO_WINDOW)  # noqa: E731
+        git("init", "-q"), git("add", "."), git("commit", "-q", "-m", "x")
+        (home_dir / "src" / "a.py").write_text("one\nthree\nfour\n", encoding="utf-8")
+        (home_dir / "new.py").write_text("n\n", encoding="utf-8")
+        ch = c.get("/remote/tasks/TASK-2/changes", headers=bearer1)
+        assert ch.json()["files"][0] == {"name": "a.py", "added": 2, "removed": 1} and ch.json()["files"][1] == {"name": "new.py", **none}, ch.text
+        assert "three" not in ch.text and "src" not in ch.text, "counts only: no line, no folder"
+        ran = folder / "ran"  # what the project's own git settings name: never run for a count
+        git("config", "core.fsmonitor", f"touch '{ran.as_posix()}'"), git("config", "filter.x.clean", f"touch '{ran.as_posix()}'; cat")
+        (home_dir / ".gitattributes").write_text("* filter=x\n", encoding="utf-8")
+        assert c.get("/remote/tasks/TASK-2/changes", headers=bearer1).json()["files"][0] == {"name": "a.py", **none}, "a filtered file: no number"
+        (home_dir / ".gitattributes").unlink()
+        assert c.get("/remote/tasks/TASK-2/changes", headers=bearer1).json()["files"][0] == {"name": "a.py", "added": 2, "removed": 1}
+        assert not ran.exists(), "counting a project's lines ran a program its .git names"
+        db.update("tasks", "id", "TASK-2", files_changed=[".env"])
+        assert c.get("/remote/tasks/TASK-2/changes", headers=bearer1).json() == {"files": []}, "nothing left to ask git about: it isn't asked"
+        shutil.rmtree(home_dir, onerror=lambda f, p, _: (os.chmod(p, 0o700), f(p)))  # (git's objects are read-only files)
+    assert c.get("/remote/tasks/TASK-P/changes", headers=bearer1).status_code == 404 and c.get("/remote/tasks/TASK-9/changes", headers=bearer1).status_code == 404
+    db.update("tasks", "id", "TASK-2", project_id=None, files_changed=[])
+    r.set_capability(int(p2["device_id"]), "control", False)
+    assert c.post("/remote/chats/new", headers=bearer2).status_code == 403
+    r.set_capability(int(p2["device_id"]), "control", True)
+    nc = c.post("/remote/chats/new", headers=bearer1).json()
+    assert nc["ok"] and db.one("SELECT text FROM messages WHERE id=?", nc["message_id"])["text"] == "New chat"
+    assert db.one("SELECT detail FROM receipts WHERE tool='remote.chat'")["detail"]["device"] == "Bhavy's Pixel"
+    r._rate[1].clear()
 
     # rotation: the new secret works, the old one through the grace only
     rot = c.post("/remote/rotate", headers=bearer1).json()
@@ -2125,7 +2408,7 @@ def _selfcheck():
     db.c.close()
     if not os.environ.get("MONDAY_DB"):
         shutil.rmtree(folder, ignore_errors=True)  # the temp folder (its database, certificate and key) goes with the check
-    print("remote self-check: OK (16 parts: certificate, pairing, lockout, auth, allow-list, rate limit, model registry/selection, command, messages, tasks, approvals, "
+    print("remote self-check: OK (17 parts: certificate, pairing, lockout, auth, allow-list, rate limit, model registry/selection, command, messages, tasks, approvals, home, "
           "rotation, revocation, events, listener, the screen; receipts without secrets)")
 
 

@@ -18,7 +18,7 @@ import sys
 # voice"), never as a fallback. voice_* is the voice chosen there; choices remembers the pick in each provider so switching back restores it.
 DEFAULT = {"tts_provider": "custom", "voice_provider": "custom", "voice_id": "owner", "voice_name": "Your voice", "language": None,
            "speed": 1.0, "pitch": 1.0, "enabled": True, "patience": "normal", "follow_up": True, "filming": False, "choices": {},
-           "interaction_mode": "pure_agent", "wake": True, "wake_sure": 0.80, "only_me": True, "names": ["Buddy"]}
+           "interaction_mode": "pure_agent", "wake": True, "wake_sure": 0.80, "only_me": True, "names": ["Buddy"], "words": []}
 # wake: the open microphone acts only on what starts with the assistant's name or "Buddy" (router.wake_rest); either name alone opens the
 # next sentence too (monday.WAKE_S). Push-to-talk and typing never need it.
 # wake_sure (2026-10-27): the bare name's sensitivity, 0-1. "Monday, …" alone (not "okay Monday") opens the ear with the sentence marked
@@ -29,17 +29,18 @@ WAKE_SURE_MIN, WAKE_SURE_MAX = 0.0, 1.0
 # names (2026-11-20, the owner: "instead of Monday I can call you anything … and then too you can understand me"): what else Monday
 # answers to, the owner's own list (Settings → Also answers to, POST /api/voice/settings; "Buddy" until they change it). Each is a wake name like
 # Monday's own: "Jarvis, …", "okay Jarvis", the name alone. Core, the ear and the window each hold the list in WAKE_ALIASES (set_names).
+# words (2026-12-03): names the ear should spell right (Settings → Words Monday should know; Monday.ear_vocab). Never wake names: they run nothing.
 WAKE_ALIASES = ("Buddy",)
-NAMES_MAX, NAME_CHARS = 8, 24
+NAMES_MAX, NAME_CHARS, WORDS_MAX = 8, 24, 12
 
 
-def clean_names(value):
-    """The owner's other names for the assistant, as typed ("Buddy, Jarvis; Friday") or as a list -> at most NAMES_MAX of them, each
-    words of letters and digits (a name is said, so nothing else can be heard), no duplicates."""
+def clean_names(value, most=NAMES_MAX):
+    """The owner's other names for the assistant, as typed ("Buddy, Jarvis; Friday") or as a list -> at most `most` of them, each
+    words of letters and digits (a name is said, so nothing else can be heard), no duplicates. Their `words` too."""
     out, seen = [], set()
     for part in (re.split(r"[,;\n]+", value) if isinstance(value, str) else value or ()):
         n = re.sub(r"\s+", " ", re.sub(r"[^\w '-]|_", " ", str(part))).strip(" '-")[:NAME_CHARS].strip()
-        if re.search(r"[^\W\d]", n) and n.casefold() not in seen and len(out) < NAMES_MAX:
+        if re.search(r"[^\W\d]", n) and n.casefold() not in seen and len(out) < most:
             out.append(n)
             seen.add(n.casefold())
     return out
@@ -292,6 +293,8 @@ if __name__ == "__main__":  # python -m core.voice
     assert clean_names("Jarvis,  friday ; jarvis\nBig  Boss, 42, <b>x</b>!, O'Neil") == ["Jarvis", "friday", "Big Boss", "b x b", "O'Neil"], \
         clean_names("Jarvis,  friday ; jarvis\nBig  Boss, 42, <b>x</b>!, O'Neil")
     assert len(clean_names([f"name{i}" for i in range(20)])) == NAMES_MAX and clean_names(None) == [] and clean_names(["x" * 60])[0] == "x" * NAME_CHARS
+    assert DEFAULT["words"] == [] and clean_names("a1, Taiga; taiga", WORDS_MAX) == ["a1", "Taiga"], "the words the ear should know, cleaned as the names are"
+    assert len(clean_names([f"word{i}" for i in range(20)], WORDS_MAX)) == WORDS_MAX and wake_names("Monday") == ("Monday", "Buddy"), "never a wake name"
     assert set_names(None) == ("Buddy",), "a Core that sends no names changes nothing"
     assert set_names("Jarvis, Monday, Big Boss") == ("Jarvis", "Monday", "Big Boss") and wake_names("Monday") == ("Monday", "Jarvis", "Big Boss")
     assert re.fullmatch(wake_name_pattern("Monday"), "big   boss", re.I) and "“Jarvis, …” or “okay Jarvis”" in wake_phrases("Monday")

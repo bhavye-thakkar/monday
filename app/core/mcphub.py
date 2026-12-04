@@ -57,6 +57,10 @@ DESC_MAX = 1024             # characters of a tool's description a model is show
 CTX_MAX = 12                # candidates per request (Jev's live question; jev.CTX_MAX)
 GATEWAY = "integrations"    # the gateway's name in an agent's session (not "monday": the owner's Claude Code has one): mcp__integrations__<server>__<tool>
 SEP = "__"                  # server id and tool name, in the gateway's names
+# ponytail: a count stands for size (about 300 tokens a tool): REA's 212 were 62k tokens in an agent's 65k model (TASK-2026-0666, 2026-12-03)
+MANY_TOOLS = 60             # usable tools past which a server's are found and run through these two, never all listed (docs/adr/0042, last section)
+FIND_TOOL, USE_TOOL = "monday_find_tools", "monday_use_tool"
+FOUND_MAX = 8               # tools one search answers with their arguments
 BUILTIN = "monday_browser"
 SECRET_SHOWN = "«secret»"
 # Connectors' directory (docs/adr/0017)
@@ -292,6 +296,10 @@ def _stems(text):
                 break
         out.add(w)
     return out
+
+
+_STOP = {"the", "and", "for", "with", "this", "that", "from", "into", "what", "which", "please", "can", "you", "my", "me", "use",
+         "using", "tool", "tools", "server", "mcp", "get", "list"}
 
 
 def category(tool):
@@ -550,6 +558,8 @@ class Conn:
             # what the handshake saw is settled: a 401 a sign-in answered, or the other transport's 4xx, no longer says why a later drop
             # happened (audit: after a sign-in every drop read as "add or fix its token", and healing stopped; a session's 404 flipped it)
             self.seen.pop("auth", None)
+            self.seen.pop("wrong", None)  # (2026-12-01: a discovery POST's 404 "Method not found" isn't the other transport's sign: it
+            # flipped Firecrawl to SSE on its next unrelated drop, 405, tools back ~12 s late; a transport that connected is the right one)
             self.seen["up"] = time.time()
             if self.flip:
                 self.hub.log(self.id, f"it speaks {self.cfg['transport']}, not {self.flip}: kept so")
@@ -1219,14 +1229,37 @@ class Hub:
         owner's connectors kept even when it shares no word with the request (docs/adr/0018: Jev and the planner judge fit from what each
         tool says it does); Monday's built-in browser tools only when near the words (they repeat Monday's own steps), and a server that
         refused a call for want of a key left out until a call works (TASK-2026-0404; a server the owner names gets its tools without
-        `text`). read_only: only those whose calls run without asking (`unasked`: research has no one to ask)."""
+        `text`), and a server with more than MANY_TOOLS left out unless the request names it (REA's 212 took all 12 places of "close the
+        window", 2026-12-03). read_only: only those whose calls run without asking (`unasked`: research has no one to ask)."""
         # ponytail: shared words order the list; past `limit` connector tools the nearest by words come first. Upgrade path: an embedding
         # index of the tools' descriptions when the owner's connectors outgrow Jev's CTX_MAX.
         out = [(sid, t) for sid in self.servers_cfg for t in self.usable_tools(sid, who) if not read_only or self.unasked(sid, t)]
         if text is not None:
-            scored = [(self.score(text, sid, t), sid, t) for sid, t in out if not self.conns[sid].needs_key]
+            far = {sid for sid in self.servers_cfg if self.many(sid, who) and not self.named(text, sid)}
+            scored = [(self.score(text, sid, t), sid, t) for sid, t in out if sid not in far and not self.conns[sid].needs_key]
             out = [(sid, t) for s, sid, t in sorted(scored, key=lambda x: -x[0]) if s > 0 or sid != BUILTIN]
         return out[:limit] if limit else out
+
+    def many(self, sid, who):
+        """More tools than a model can be shown at once."""
+        return len(self.usable_tools(sid, who)) > MANY_TOOLS
+
+    def named(self, text, sid):
+        """Whether the request says this server's name (a word of it)."""
+        return bool((_stems(words_of(text)) & _stems(words_of(f"{sid} {(self.servers_cfg.get(sid) or {}).get('name') or ''}"))) - _STOP)
+
+    def find_tools(self, sid, who, query):
+        """FIND_TOOL's answer: the tools of `sid` nearest the words (or named in them) with their arguments; every name when none is near."""
+        mine, said = self.usable_tools(sid, who), str(query or "")
+        if not mine:
+            return f"{(self.servers_cfg.get(sid) or {}).get('name', sid)} has no tool you can use now."
+        exact = set(re.findall(r"[\w.-]+", said))
+        near = sorted(((100.0 if t["name"] in exact else self.score(said, sid, t), t) for t in mine), key=lambda x: -x[0])
+        near = [t for s, t in near if s > (3.0 if self.named(said, sid) else 0.0)][:FOUND_MAX]  # (the server's own name is near every tool of it)
+        if not near:
+            return f"No tool is near those words. All {len(mine)}: " + ", ".join(t["name"] for t in mine)
+        return "\n\n".join(f"{t['name']}: {(t.get('description') or '')[:300]}\n{'runs at once' if self.unasked(sid, t) else 'the owner is asked first'}"
+                           f" · arguments: {json.dumps(t['input_schema'], ensure_ascii=False)}" for t in near)
 
     def remote(self, sid):
         """Reached by its address (Streamable HTTP or SSE): it runs on its publisher's machine, not this PC."""
@@ -1247,10 +1280,8 @@ class Hub:
         name_words = _stems(words_of(f"{t['name']} {t.get('title') or ''}"))
         desc_words = _stems((t.get("description") or "").lower()[:600])
         server_words = _stems(words_of(f"{sid} {cfg.get('name') or ''}"))
-        stop = {"the", "and", "for", "with", "this", "that", "from", "into", "what", "which", "please", "can", "you", "my", "me", "use",
-                "using", "tool", "tools", "server", "mcp", "get", "list"}
-        s = sum(1.0 + len(w) / 10 for w in (said & name_words) - stop) * 2 + sum(0.3 + len(w) / 20 for w in (said & desc_words) - stop)
-        return s + (3.0 if (said & server_words) - stop else 0.0)
+        s = sum(1.0 + len(w) / 10 for w in (said & name_words) - _STOP) * 2 + sum(0.3 + len(w) / 20 for w in (said & desc_words) - _STOP)
+        return s + (3.0 if (said & server_words) - _STOP else 0.0)
 
     def find(self, name):
         """A gateway name ("github__create_issue") or "server/tool" -> (server id, tool name)."""
@@ -1461,10 +1492,25 @@ class Hub:
         return self.tokens.get(str(token or "")) if token else None
 
     def gateway_tools(self, agent):
-        """The tools an agent's gateway lists: its granted ones, named server__tool, each description saying whose it is."""
+        """The tools an agent's gateway lists: its granted ones, named server__tool, each description saying whose it is; of a server with
+        more than MANY_TOOLS, FIND_TOOL and USE_TOOL instead (monday.mcp_gateway_call runs what they name exactly as a listed tool)."""
         import mcp_types as types
         out = []
+        crowd = {sid: len(self.usable_tools(sid, agent)) for sid in self.servers_cfg if self.many(sid, agent)}
+        for sid, n in crowd.items():
+            name = self.servers_cfg[sid]["name"]
+            for tool, does, props, need in (
+                    (FIND_TOOL, f"Finds tools of {name}: it has {n}, too many to list. Say in a few words what you need, or a tool's exact name; you get "
+                                f"the nearest tools' names, what they do and their arguments. Run one with {sid}{SEP}{USE_TOOL}.",
+                     {"query": {"type": "string", "description": "What you need, or a tool's name. Empty: every tool's name."}}, ["query"]),
+                    (USE_TOOL, f"Runs one tool of {name} by its name ({sid}{SEP}{FIND_TOOL} finds it). The owner may be asked first.",
+                     {"name": {"type": "string", "description": "The tool's name"}, "arguments": {"type": "object", "description": "That tool's own arguments"}},
+                     ["name", "arguments"])):
+                out.append(types.Tool(name=f"{sid}{SEP}{tool}", input_schema={"type": "object", "properties": props, "required": need},
+                                      description=f"[{name} via Monday] {does}").model_dump(mode="json", by_alias=True, exclude_none=True))
         for sid, t in self.tools_for(agent):
+            if sid in crowd:
+                continue
             cfg = self.servers_cfg[sid]
             out.append(types.Tool(name=f"{sid}{SEP}{t['name']}"[:128], title=t.get("title"), input_schema=t["input_schema"],
                                   description=f"[{cfg['name']} via Monday · {CATEGORIES[t['category']][0]}] {t.get('description') or ''}"[:DESC_MAX],
@@ -2655,6 +2701,22 @@ async def _check():
         names = {t["name"] for t in hub.gateway_tools("hermes")}
         assert f"{sid}{SEP}hello" in names and not any(n.startswith(BUILTIN) for n in names), names
         assert hub.find(f"{sid}{SEP}hello") == (sid, "hello")
+        # a server with too many tools (2026-12-03): found and run through two, and no candidate of a request that doesn't name it
+        _few, globals()["MANY_TOOLS"] = MANY_TOOLS, 0
+        try:
+            _names = {t["name"]: t for t in hub.gateway_tools("hermes")}
+            assert f"{sid}{SEP}hello" not in _names and {f"{sid}{SEP}{FIND_TOOL}", f"{sid}{SEP}{USE_TOOL}"} <= set(_names), _names
+            assert hub.find(f"{sid}{SEP}{USE_TOOL}") == (sid, USE_TOOL)
+            for _q in ("say hello", "hello", "use hello now"):
+                _f = hub.find_tools(sid, "hermes", _q)
+                assert _f.startswith("hello: ") and "arguments: {" in _f and ("runs at once" in _f) == hub.unasked(sid, hub.tool(sid, "hello")), _f
+            assert "hello" in hub.find_tools(sid, "hermes", "") and hub.find_tools(sid, "hermes", "").startswith("No tool is near")
+            assert "no tool you can use" in hub.find_tools(sid, "codex", "hello"), "an agent without the server finds nothing of it"
+            _own = hub.servers_cfg[sid]["name"]
+            assert not any(s == sid for s, _t in hub.tools_for("monday", "hello there ada")) and any(s == sid for s, _t in hub.tools_for("monday")), "unnamed: left out"
+            assert any(s == sid for s, _t in hub.tools_for("monday", f"say hello with {_own}")), ("named: offered", _own)
+        finally:
+            globals()["MANY_TOOLS"] = _few
         hub.unbind("TASK-1")
         assert hub.who_holds(tok) is None, "the task ended: its token is gone"
         # Jev's candidates: ranked by the request's words

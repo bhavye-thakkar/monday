@@ -24,6 +24,7 @@ import urllib.request
 BASE = f"http://127.0.0.1:{os.environ.get('MONDAY_PORT', '8765')}"
 WAIT_S = 110   # the owner's answer, at most this long (the hook's timeout in settings.json is 120 s); then Claude Code's prompt alone
 POLL_S = 25    # one wait on Monday (it answers at once when the owner does)
+PLAN_NO = "The owner wants changes to this plan. Stay in plan mode and ask them what to change."  # (Core keeps no words with a no: ask_answer)
 HOST = "claude-desktop"  # CLAUDE_CODE_ENTRYPOINT of the Claude desktop app's sessions (its hooks inherit it)
 
 
@@ -38,9 +39,10 @@ def call(method, path, body=None, timeout=5.0, base=None):
         return json.loads(r.read() or b"{}")
 
 
-def decision_json(decision, answers=None, tool_input=None):
+def decision_json(decision, answers=None, tool_input=None, tool=None):
     """What Claude Code reads: allow, deny (with why, for Claude), or None: nothing printed, so its own prompt decides. A question of its
-    (AskUserQuestion) allowed with the owner's picks: its input with them as "answers" (question → pick), so the app shows it answered."""
+    (AskUserQuestion) allowed with the owner's picks: its input with them as "answers" (question → pick), so the app shows it answered. A plan
+    (ExitPlanMode) denied, the notch's Change plan: it stays in plan mode and asks what to change (2026-12-03)."""
     if decision == "allow" and answers:
         return {"hookSpecificOutput": {"hookEventName": "PermissionRequest",
                                        "decision": {"behavior": "allow", "updatedInput": {**(tool_input or {}), "answers": answers}}}}
@@ -48,7 +50,8 @@ def decision_json(decision, answers=None, tool_input=None):
         return {"hookSpecificOutput": {"hookEventName": "PermissionRequest", "decision": {"behavior": "allow"}}}
     if decision == "deny":
         return {"hookSpecificOutput": {"hookEventName": "PermissionRequest",
-                                       "decision": {"behavior": "deny", "message": "The owner denied this in Monday's notch."}}}
+                                       "decision": {"behavior": "deny", "message": PLAN_NO if tool == "ExitPlanMode" else
+                                                    "The owner denied this in Monday's notch."}}}
     return None
 
 
@@ -98,7 +101,8 @@ def main():
     if not ours(os.environ) or not isinstance(event, dict) or event.get("hook_event_name") not in (None, "PermissionRequest"):
         return
     decision, answers = ask(event)
-    out = decision_json(decision, answers, event.get("tool_input") if isinstance(event.get("tool_input"), dict) else None)
+    out = decision_json(decision, answers, event.get("tool_input") if isinstance(event.get("tool_input"), dict) else None,
+                        event.get("tool_name"))
     if out:
         print(json.dumps(out))
 
@@ -108,6 +112,11 @@ if __name__ == "__main__":
         allow, deny = decision_json("allow"), decision_json("deny")
         assert allow["hookSpecificOutput"] == {"hookEventName": "PermissionRequest", "decision": {"behavior": "allow"}}
         assert deny["hookSpecificOutput"]["decision"]["behavior"] == "deny" and deny["hookSpecificOutput"]["decision"]["message"]
+        assert deny["hookSpecificOutput"]["decision"]["message"] == "The owner denied this in Monday's notch."
+        assert decision_json("deny", tool="Bash") == deny and decision_json("allow", tool="ExitPlanMode") == allow, "any other no, and a plan's yes, as ever"
+        no = decision_json("deny", tool="ExitPlanMode")["hookSpecificOutput"]["decision"]
+        assert no == {"behavior": "deny", "message": PLAN_NO} and "plan mode" in PLAN_NO, "a plan's no: Claude asks what to change"
+        assert decision_json(None, tool="ExitPlanMode") is None
         assert decision_json(None) is None and decision_json("gone") is None, "no answer: nothing printed, Claude Code asks itself"
         import io
         said = {"tool_input": {"questions": [{"question": "Claude Code · voice — Open ↗ “Other…”?"}]}}

@@ -1360,6 +1360,44 @@ class GeminiCLI(JsonCli):
             state["final"] = "".join(state["text"]).strip()
 
 
+# Kilo's sign-in refused (2026-12-01: "Your authentication token is invalid. Please sign in again.", though the sign-in said it was good
+# until 2027): every Kilo run failed, where Kilo signed out still answers its free models. So once Kilo refuses the owner's sign-in, Monday's
+# own Kilo runs start with a data folder of Monday's own (no sign-in: Kilo's free models), until the owner signs in again (`kilo auth login`
+# rewrites the sign-in file: its time changes). The owner's sign-in is never read or touched: only its file's time is compared.
+KILO_AUTH = Path.home() / ".local" / "share" / "kilo" / "auth.json"
+KILO_FREE_HOME = probes.ROOT / "data" / "kilo-free"
+KILO_REFUSED = re.compile(r"authentication token is invalid|please sign in again|INVALID_TOKEN", re.I)
+
+
+def _auth_time():
+    try:
+        return KILO_AUTH.stat().st_mtime
+    except OSError:
+        return None
+
+
+def kilo_refused():
+    """Kilo refused the owner's sign-in, and they haven't signed in again since."""
+    try:
+        return json.loads((KILO_FREE_HOME / "refused.json").read_text(encoding="utf-8")).get("auth_time") == _auth_time()
+    except (OSError, ValueError):
+        return False
+
+
+def kilo_said_refused(text):
+    """A Kilo run's words: when they are Kilo refusing the owner's sign-in, remember it (against the sign-in file's time). -> True if so."""
+    if not KILO_REFUSED.search(str(text or "")):
+        return False
+    KILO_FREE_HOME.mkdir(parents=True, exist_ok=True)
+    (KILO_FREE_HOME / "refused.json").write_text(json.dumps({"auth_time": _auth_time(), "at": time.time()}), encoding="utf-8")
+    return True
+
+
+def kilo_env(env):
+    """A Kilo child's environment: Monday's own data folder while the owner's sign-in stands refused (kilo_refused)."""
+    return {**env, "XDG_DATA_HOME": str(KILO_FREE_HOME)} if kilo_refused() else env
+
+
 class KiloCode(Acp):
     """Kilo 7 (`kilo acp`, opencode-based): driven over ACP like Hermes, so its approvals reach the owner mid-run. 2026-10-15: Kilo 0.x's
     `--auto --json` flags are gone (Kilo 7 has `run` and `acp`); its handshake answered here as "Kilo 7.8.3", protocol 1."""
@@ -1369,6 +1407,18 @@ class KiloCode(Acp):
         from .agents import npm_entry  # agents imports this module
         entry = npm_entry("kilocode") or npm_entry("kilo")
         return [*entry, "acp"] if entry else None
+
+    def env(self):
+        return kilo_env(super().env())
+
+    async def run(self, run):
+        try:
+            return await super().run(run)
+        except WorkerError as e:  # its model never answered the refused sign-in, so nothing was done: once more, signed out
+            if kilo_refused() or not kilo_said_refused(e):
+                raise
+            print(f"{self.label}: Kilo refused the owner's sign-in; going on with its free models until `kilo auth login`", flush=True)
+            return await super().run(run)
 
     def note(self, mcp):
         return "\n\n" + WORKER_NOTE
@@ -1600,6 +1650,18 @@ if __name__ == "__main__":  # python -m core.workers  -> JSON-lines adapters aga
                                     {"index": i, "step": s, "status": status, "result": result, "seconds": seconds}))
     k = KiloCode()  # Kilo 7 speaks ACP: its approvals are relayed (not asked once before launch), and Monday's note goes with the task
     assert isinstance(k, Acp) and "kilo" not in NO_RELAY and WORKER_NOTE in k.note([]) and (k.argv() is None or k.argv()[-1] == "acp")
+    # Kilo refusing the owner's sign-in (2026-12-01): remembered against the sign-in file's time; Monday's own Kilo runs signed out meanwhile
+    import tempfile as _tf
+    _real_auth, _real_home = KILO_AUTH, KILO_FREE_HOME
+    with _tf.TemporaryDirectory() as _kd:
+        KILO_AUTH, KILO_FREE_HOME = Path(_kd) / "auth.json", Path(_kd) / "kilo-free"
+        KILO_AUTH.write_text("{}")
+        assert not kilo_refused() and "XDG_DATA_HOME" not in kilo_env({"A": "1"}) and not kilo_said_refused("rate-limited, try again")
+        assert kilo_said_refused("Error: Your authentication token is invalid. Please sign in again.") and kilo_refused()
+        assert kilo_env({"A": "1"}) == {"A": "1", "XDG_DATA_HOME": str(KILO_FREE_HOME)} and k.env()["XDG_DATA_HOME"] == str(KILO_FREE_HOME)
+        os.utime(KILO_AUTH, (time.time() + 60, time.time() + 60))  # the owner signed in again: their own sign-in from then on
+        assert not kilo_refused() and "XDG_DATA_HOME" not in k.env()
+    KILO_AUTH, KILO_FREE_HOME = _real_auth, _real_home
     screen = ScreenAgent({"key": probes.SCREEN_ENGINE, "name": "DeepSeek Harness", "argv": None, "cwd": None})
     assert "new document or tab" in screen.note(["computer"]) and not screen.note([]), \
         "2026-10-20: Hermes typed into the open Notepad document ('here therehello im hello'), not a new one"

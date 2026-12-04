@@ -1,10 +1,14 @@
 package ai.monday.monday_companion
 
+import android.app.KeyguardManager
+import android.content.ActivityNotFoundException
 import android.content.ContentValues
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
+import android.os.Bundle
 import android.os.Environment
+import android.os.SystemClock
 import android.provider.MediaStore
 import android.provider.Settings
 import io.flutter.embedding.android.FlutterActivity
@@ -13,12 +17,81 @@ import io.flutter.plugin.common.MethodChannel
 import java.io.File
 
 // Downloads from the PC (2026-11-30, the owner: "if we want we can download it too from our phone"): a file kept in Downloads/Monday,
-// opened in the app that reads it, and the phone app's new version handed to Android's installer (lib/core/device.dart asks these).
+// opened in the app that reads it, and the phone app's new version handed to Android's installer (lib/core/device.dart asks these). Since
+// 2026-12-02 also: what OpenActivity brought, a reply's text to Android's share sheet, and the phone's screen lock before an Allow.
 class MainActivity : FlutterActivity() {
+    private var channel: MethodChannel? = null
+    private var opened: Map<String, String?>? = null // what came with the intent, until the app asks for it, 2 minutes at most
+    private var openedAt = 0L
+    private var owner: MethodChannel.Result? = null // the app waits for the screen lock
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        if (savedInstanceState == null) note(intent)
+        super.onCreate(savedInstanceState)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        note(intent)
+        channel?.invokeMethod("opened", null)
+    }
+
+    /** Shared text or a shortcut's page, kept once and taken off the intent; opened again from Recents is no new share. Any app may start
+     *  this activity: the text is cleaned here, and a page is one of three. */
+    private fun note(intent: Intent) {
+        if (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0) return
+        try {
+            val text = intent.getStringExtra(TEXT)?.let(::clean)?.ifEmpty { null }
+            val page = intent.getStringExtra(PAGE)?.takeIf { it in PAGES }
+            intent.removeExtra(TEXT)
+            intent.removeExtra(PAGE)
+            if (text == null && page == null) return
+            opened = mapOf("text" to text, "page" to page)
+            openedAt = SystemClock.elapsedRealtime()
+        } catch (e: Exception) {
+            // (extras that can't be read: nothing came)
+        }
+    }
+
+    private fun takeOpened(): Map<String, String?>? {
+        val got = opened.takeIf { SystemClock.elapsedRealtime() - openedAt < 120_000 }
+        opened = null
+        return got
+    }
+
+    private fun share(text: String) {
+        try {
+            startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, text), null))
+        } catch (e: ActivityNotFoundException) {
+            throw IllegalStateException("No app on this phone takes text.")
+        }
+    }
+
+    /** The phone's own lock screen: "yes" (opened), "no", "none" (no lock set) or "busy" (already asking). No permission and no package:
+     *  the older of Android's two ways, which still works and offers the fingerprint where one is set. */
+    private fun confirmOwner(title: String?, detail: String?, result: MethodChannel.Result) {
+        if (owner != null) return result.success("busy")
+        val guard = getSystemService(KEYGUARD_SERVICE) as KeyguardManager
+        @Suppress("DEPRECATION")
+        val ask = if (guard.isDeviceSecure) guard.createConfirmDeviceCredentialIntent(title, detail) else null
+        if (ask == null) return result.success("none")
+        startActivityForResult(ask, OWNER)
+        owner = result
+    }
+
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != OWNER) return
+        owner?.success(if (resultCode == RESULT_OK) "yes" else "no")
+        owner = null
+    }
+
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         dropUpdateCopy()
-        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "monday/files").setMethodCallHandler { call, result ->
+        val ch = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "monday/files")
+        channel = ch
+        ch.setMethodCallHandler { call, result ->
             try {
                 when (call.method) {
                     "cacheDir" -> result.success(cacheDir.absolutePath)
@@ -30,6 +103,12 @@ class MainActivity : FlutterActivity() {
                     }
                     "mayInstall" -> result.success(mayInstall())
                     "install" -> result.success(install(call.argument<String>("path")!!))
+                    "takeOpened" -> result.success(takeOpened())
+                    "share" -> {
+                        share(call.argument<String>("text")!!)
+                        result.success(null)
+                    }
+                    "confirmOwner" -> confirmOwner(call.argument<String>("title"), call.argument<String>("detail"), result)
                     else -> result.notImplemented()
                 }
             } catch (e: Exception) {
@@ -107,5 +186,9 @@ class MainActivity : FlutterActivity() {
     companion object {
         private const val FILES_PREFS = "monday_files"
         private const val UPDATE_COPY = "update_apk"
+        private const val OWNER = 7013
+        private val PAGES = setOf("chat", "screen", "tasks")
+        const val TEXT = "monday.text"
+        const val PAGE = "monday.page"
     }
 }

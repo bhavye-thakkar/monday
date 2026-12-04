@@ -47,6 +47,7 @@ class PendingSend {
   final String text;
   final int tempId;
   String? error;
+  bool refused = false; // the PC said no: shown with its error, never sent again by itself
   PendingSend(this.clientId, this.text, this.tempId);
 }
 
@@ -74,6 +75,9 @@ class Session extends ChangeNotifier {
   final Map<String, Task> tasks = {};
   final List<Approval> approvals = [];
   List<AgentRow> agents = [];
+  HomeInfo? home; // null: not asked yet, or a PC not updated yet (its parts of Home aren't shown)
+  DateTime? _homeAt;
+  Timer? _homeSoon;
   final List<PendingSend> pending = [];
   int? lastEventId;
   int mcpVersion =
@@ -85,6 +89,7 @@ class Session extends ChangeNotifier {
   void Function()? _cancelStream;
   Timer? _retry;
   Timer? _silence;
+  DateTime _lastLine = DateTime.now(); // the stream's last line (a ping counts): the PC pings every 15 s
   final _rng = Random.secure();
 
   RemoteApi? get api => _api;
@@ -111,6 +116,7 @@ class Session extends ChangeNotifier {
   @override
   void dispose() {
     _closing = true;
+    _homeSoon?.cancel();
     _retry?.cancel();
     _silence?.cancel();
     _cancelStream?.call();
@@ -158,6 +164,7 @@ class Session extends ChangeNotifier {
       lastError = null;
       _set(Connection.connected);
       unawaited(refreshModels());
+      unawaited(refreshHome());
       await _openStream();
       await _flushPending();
     } on ApiException catch (e) {
@@ -253,7 +260,9 @@ class Session extends ChangeNotifier {
     String? type;
     int? id;
     final data = StringBuffer();
+    _lastLine = DateTime.now();
     s.lines.listen((line) {
+      _lastLine = DateTime.now();
       _armSilence();
       if (line.isEmpty) {
         if (data.isNotEmpty) _onEvent(type, id, data.toString());
@@ -362,6 +371,7 @@ class Session extends ChangeNotifier {
       case 'TASK_INTERRUPTED':
       case 'TASK_WAITING':
         if (d['id'] != null) tasks[d['id'].toString()] = Task.fromJson(d);
+        if (ev.type == 'TASK_COMPLETED' || ev.type == 'TASK_FAILED') _homeChanged();
       case 'PERMISSION_REQUIRED':
         final a = Approval.fromJson(d);
         approvals.removeWhere((x) => x.id == a.id);
@@ -370,6 +380,7 @@ class Session extends ChangeNotifier {
       case 'PERMISSION_DENIED':
       case 'PERMISSION_EXPIRED':
         approvals.removeWhere((x) => x.id == d['id']?.toString());
+        _homeChanged();
       case 'AGENTS':
         agents = ((d['agents'] as List?) ?? const [])
             .map((a) => AgentRow.fromJson(Map<String, dynamic>.from(a)))
@@ -476,13 +487,16 @@ class Session extends ChangeNotifier {
     try {
       final r = await _api!.command(p.text, p.clientId);
       _settlePending(p.clientId, r.messageId);
+      // The PC just answered, so it is reachable: a stream in backoff, or silent past a ping, would leave this prompt's task and its
+      // Allow / Deny unseen for up to 45 s (11-30 "Hybernate the pc": 26 s, then sent again). Reopen it now; quiet when connected.
+      if (state != Connection.connected || DateTime.now().difference(_lastLine) > const Duration(seconds: 17)) {
+        unawaited(retryNow());
+      }
     } on ApiException catch (e) {
       p.error = e.unreachable
           ? 'Not sent: the PC is unreachable. It will be sent when the PC is back.'
           : 'The PC refused it: ${e.reason}';
-      if (!e.unreachable) {
-        pending.remove(p); // a refusal is final; the owner can send again
-      }
+      p.refused = !e.unreachable; // a refusal is final; the owner can send again
       notifyListeners();
       if (e.unauthorized) _set(Connection.authRequired, e.reason);
     }
@@ -513,7 +527,7 @@ class Session extends ChangeNotifier {
   }
 
   Future<void> _flushPending() async {
-    for (final p in List.of(pending)) {
+    for (final p in pending.where((p) => !p.refused).toList()) {
       await _deliver(p);
     }
   }
@@ -546,7 +560,27 @@ class Session extends ChangeNotifier {
 
   // -- actions on the PC ----------------------------------------------------------------------------------------------
   Future<String?> stop(String taskId) => _guard(() => _api!.stop(taskId));
+
+  /// 👍 / 👎 on a finished task; the card lights the thumb once the PC kept it.
+  Future<String?> rate(Task t, bool good, {String note = ''}) async {
+    final err = await _guard(() => _api!.verdict(t.id, good, note: note));
+    if (err == null) {
+      t.verdict = good ? 'good' : 'bad';
+      notifyListeners();
+    }
+    return err;
+  }
+
   Future<String?> stopPrompt(int messageId) => _guard(() => _api!.stopPrompt(messageId));
+
+  /// A fresh start, as the window's New chat: the line comes over the stream, nothing is cleared here.
+  Future<String?> newChat() => _guard(() async {
+        try {
+          await _api!.newChat();
+        } on ApiException catch (e) {
+          throw e.status == 404 ? const ApiException(404, 'The PC needs an update for this.') : e;
+        }
+      });
 
   Future<String?> decide(Approval a, bool allow) async {
     final err = await _guard(() => _api!.decide(a.id, allow));
@@ -563,6 +597,32 @@ class Session extends ChangeNotifier {
     } on ApiException {
       // the stream will say; the last list stays
     }
+  }
+
+  /// Home's numbers, as the PC holds them; [older]: only when the last ones are older than that. A failure says nothing about the
+  /// connection: the last numbers stay, with their time.
+  Future<void> refreshHome({Duration? older}) async {
+    final api = _api, at = _homeAt;
+    if (api == null || (older != null && at != null && DateTime.now().difference(at) < older)) return;
+    final mine = _homeAt = DateTime.now();
+    try {
+      final got = await api.home();
+      if (!identical(api, _api) || !identical(mine, _homeAt)) return; // (another PC, or none, by now; or asked again since: the newer answer counts)
+      home = got;
+      notifyListeners();
+    } catch (_) {
+      // (404: a PC not updated yet; unreachable: the stream says so)
+    }
+  }
+
+  /// A task or a question ended: the numbers again, at most every 10 s.
+  void _homeChanged() {
+    if (_api == null || home == null) return;
+    final wait = const Duration(seconds: 10) - DateTime.now().difference(_homeAt ?? DateTime(2000));
+    _homeSoon ??= Timer(wait.isNegative ? Duration.zero : wait, () {
+      _homeSoon = null;
+      unawaited(refreshHome());
+    });
   }
 
   /// Refreshes the registry from the paired PC. It is safe to call on reconnect or when the model menu opens; no model is hardcoded here.
@@ -703,6 +763,10 @@ class Session extends ChangeNotifier {
     tasks.clear();
     approvals.clear();
     agents = [];
+    home = null;
+    _homeAt = null;
+    _homeSoon?.cancel();
+    _homeSoon = null;
     pending.clear();
     lastEventId = null;
     await _store.clear();

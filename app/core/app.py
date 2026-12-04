@@ -397,11 +397,7 @@ async def verdict(body: VerdictIn, request: Request):
     t = core.db.task(body.task_id)
     if not t:
         raise HTTPException(404, "No such task.")
-    fid = feedback.record(core.db, "verdict", task_id=t["id"], project_id=t.get("project_id"), agent=t.get("agent"), verdict=body.verdict,
-                          words=body.note)
-    if body.verdict == "bad" and t["status"] == "COMPLETED":
-        feedback.record(core.db, "false_completion", task_id=t["id"], project_id=t.get("project_id"), agent=t.get("agent"), by="owner")
-    return {"ok": True, "id": fid}
+    return {"ok": True, "id": feedback.verdict(core.db, t, body.verdict, body.note, by="window")}
 
 
 @app.get("/api/agents/watch")
@@ -1600,6 +1596,7 @@ class VoiceSettingsIn(BaseModel):
     wake_sure: float | None = None  # 0-1: how sure Jev must be that a sentence after the bare name was said to Monday (core/voice.py DEFAULT)
     only_me: bool | None = None  # the wake phrase only in the owner's voice, once Monday has it (core/hear.py same_voice)
     names: list[str] | str | None = None  # what else Monday answers to, typed ("Buddy, Jarvis") or listed (core/voice.py clean_names; 2026-11-20)
+    words: list[str] | str | None = None  # names the ear should spell right (Settings → Words Monday should know; Monday.ear_vocab; 2026-12-03)
 
 
 @app.get("/api/voice")

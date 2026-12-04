@@ -1,10 +1,54 @@
 // The phone's own side of downloads (2026-11-30, the owner: "if we want we can download it too from our phone"): a file from the PC kept
 // in Downloads/Monday, opened in the app that reads it, and the phone app's new version handed to Android's installer (the owner confirms
 // it there). android/app/src/main/kotlin/.../MainActivity.kt answers these on the channel 'monday/files'.
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+
+/// Words another app shared to Monday, on their way to Chat's box (2026-12-02): only ever typed text there, never sent by itself.
+final sharedDraft = ValueNotifier<String?>(null);
+
+const kShareMost = 100000; // characters handed to Android's share sheet (its message has a limit)
 
 class Device {
   static const _ch = MethodChannel('monday/files');
+  static bool get android => defaultTargetPlatform == TargetPlatform.android;
+
+  /// What another app or an icon's shortcut opened Monday with, once: shared text, or one of the pages 'chat', 'screen', 'tasks'.
+  static Future<({String? text, String? page})> takeOpened() async {
+    try {
+      final m = await _ch.invokeMapMethod<String, dynamic>('takeOpened');
+      return (text: m?['text'] as String?, page: m?['page'] as String?);
+    } catch (_) {
+      return (text: null, page: null); // (no Android under it)
+    }
+  }
+
+  /// [ask] runs when Monday, already open, is opened that way again.
+  static void onOpened(VoidCallback? ask) => _ch.setMethodCallHandler(ask == null
+      ? null
+      : (call) async {
+          if (call.method == 'opened') ask();
+        });
+
+  /// A reply's text to another app, through Android's own sheet -> what to say, if anything.
+  static Future<String?> share(String text) async {
+    final cut = text.length > kShareMost;
+    try {
+      await _ch.invokeMethod('share', {'text': cut ? '${text.substring(0, kShareMost)}…' : text});
+      return cut ? 'Only the first $kShareMost characters are shared.' : null;
+    } catch (e) {
+      return e is PlatformException && e.message != null ? e.message : 'This phone could not share it.';
+    }
+  }
+
+  /// The phone's own screen lock, asked for now -> yes | no | none (it has no lock) | busy. Whatever goes wrong is a no.
+  static Future<String> confirmOwner(String title, String detail) async {
+    try {
+      return await _ch.invokeMethod<String>('confirmOwner', {'title': title, 'detail': detail}) ?? 'no';
+    } catch (_) {
+      return 'no';
+    }
+  }
 
   /// The app's own cache folder: where a download lands before it is kept.
   static Future<String> cacheDir() async => (await _ch.invokeMethod<String>('cacheDir'))!;

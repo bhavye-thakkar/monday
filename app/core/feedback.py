@@ -59,6 +59,27 @@ def record(db, kind, *, task_id=None, message_id=None, project_id=None, agent=No
                      model=model, scope=f"project:{project_id}" if project_id else "global", detail=detail)
 
 
+def verdict(db, task, good_or_bad, note="", by="owner"):
+    """The owner's 👍 / 👎 on a finished task (the window's card, the phone's card: 2026-12-01). -> the verdict row's id. A 👎 on a task
+    Monday called COMPLETED is a false completion too, and a 👎 with words is a correction, so it reaches that project's agents."""
+    if good_or_bad not in ("good", "bad"):
+        raise ValueError(f"not a verdict: {good_or_bad}")
+    kw = dict(task_id=task["id"], project_id=task.get("project_id"), agent=task.get("agent"))
+    fid = record(db, "verdict", **kw, verdict=good_or_bad, words=note, by=by)
+    if good_or_bad == "bad":
+        if task.get("status") == "COMPLETED":
+            record(db, "false_completion", **kw, by=by)
+        if str(note or "").strip():
+            record(db, "correction", **kw, words=note, by=by)
+    return fid
+
+
+def verdict_of(db, task_id):
+    """The newest verdict on a task: "good", "bad" or None (the cards show which thumb is lit)."""
+    r = db.one("SELECT detail FROM feedback WHERE kind='verdict' AND task_id=? ORDER BY id DESC LIMIT 1", task_id)
+    return ((r or {}).get("detail") or {}).get("verdict")
+
+
 def corrections(db, project_id, limit=CORRECTIONS_SHOWN):
     """This project's corrections, newest first: [{"words", "task_id", "ts"}]; none for a request without a project (never another's)."""
     if not project_id:
@@ -138,5 +159,20 @@ if __name__ == "__main__":
         assert s["counts"]["correction"] == 2 and s["agents"]["hermes"] == {"tasks": 3, "completed": 0, "checked": 0, "failed": 3, "cancelled": 0}
         assert s["agents"]["codex"]["checked"] == 1 and s["repeated"] == [["not seen on screen", 3]] and s["false_completions"][0]["task_id"] == "T5"
         assert "not reinforcement learning" in s["method"]
+        # the owner's thumbs (2026-12-01): 👍 is one row; 👎 on a "done" task is a false completion, and its words a correction for that project
+        assert verdict_of(db, "T7") is None
+        verdict(db, {"id": "T7", "status": "FAILED", "agent": "codex", "project_id": 1}, "good", by="phone:Infinix")
+        assert verdict_of(db, "T7") == "good" and corrections(db, 1)[0]["task_id"] == "T1"
+        verdict(db, {"id": "T7", "status": "COMPLETED", "agent": "codex", "project_id": 1}, "bad", "it opened the wrong file")
+        assert verdict_of(db, "T7") == "bad", "the newest verdict wins"
+        assert corrections(db, 1)[0] == {"words": "it opened the wrong file", "task_id": "T7", "ts": corrections(db, 1)[0]["ts"]}
+        assert summary(db)["counts"]["verdict"] == 2 and summary(db)["false_completions"][0]["task_id"] == "T7"
+        verdict(db, {"id": "T8", "status": "COMPLETED"}, "bad")
+        assert summary(db)["counts"]["correction"] == 3, "a 👎 without words is no correction"
+        try:
+            verdict(db, {"id": "T8"}, "meh")
+            raise AssertionError("good or bad only")
+        except ValueError:
+            pass
         db.c.close()  # (Windows keeps an open database file: the folder couldn't go)
-    print("feedback self-check: OK (masking, corrections scoped per project, error classes, the summary, evidence kinds only)")
+    print("feedback self-check: OK (masking, corrections scoped per project, error classes, the summary, evidence kinds only, the owner's thumbs)")

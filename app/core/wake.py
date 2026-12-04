@@ -49,8 +49,14 @@ STAND_S = 2.0                # a gesture stands out of the room: nothing about a
 STAND_DB = 8.0               # only sounds this close to the gesture's loudness count: a room's murmur well under it doesn't. 2026-10-22:
 #                              the owner's claps, 38-44 dB above the floor, were never taken: a TV's voices 11-31 dB above it, and
 #                              Monday's own "Yes?", were always somewhere near
-# ponytail: thresholds, not a model. Unvoiced pairs that stand out still pass: two coughs, two knocks, a song's claps in a quiet room. A
-# learned clap profile per room is the upgrade if those bite.
+CLAP_CREST = 3.5             # ...and a crack: its loudest frame one spike over its RMS (`shape`; 2026-12-01: the owner's reference claps
+#                              4.1-8.1, 482 of 486 of their room's sounds over five minutes 1.5-3.4, a cough's or a sneeze's rushing noise ~3)...
+CLAP_SUSTAIN_S = 0.08        # ...that falls SUSTAIN_DB under its peak within this (the reference claps 20-60 ms; the room's sounds 40-400,
+#                              a cough swells and holds ~100 ms). Until then a noise burst of the right length passed: 290 of the last 300
+#                              "double claps" opened the ear for nothing, coughs and sneezes among them (the owner, 2026-12-01)
+# ponytail: thresholds, not a model. A pair of knocks (a crack too) in a quiet room still passes; a learned clap profile per room is the
+# upgrade if those bite. The owner's own claps on this laptop's microphone weren't measured yet: `--listen` prints crest and near peak.
+SUSTAIN_DB = 6.0             # `sustain`: the frames this close to a sound's peak (shape)
 SNAP_MAX_S = 0.06            # a snap is shorter than a clap...
 SNAP_CENTROID = 2000.0       # ...and higher (Hz)
 SNAP_HF = 0.35               # share of its energy above 3 kHz
@@ -79,7 +85,20 @@ def took_words(took):
     return "; ".join(f"one tone of {e['centroid']:.0f} Hz held {e['dur'] * 1000:.0f} ms, {e['above']:.0f} dB over the room, {e['pure']:.2f} pure"
                      if e.get("tone") else
                      f"{e['dur'] * 1000:.0f} ms at {e['peak']:.0f} dB ({e['above']:.0f} over the room), {e['centroid']:.0f} Hz, "
-                     f"hf {e['hf']:.2f}, voiced {e['voiced']:.2f}" for e in took)
+                     f"hf {e['hf']:.2f}, voiced {e['voiced']:.2f}, crest {e.get('crest', 0):.1f}, near peak {e.get('sustain', 0) * 1000:.0f} ms"
+                     for e in took)
+
+
+def shape(dbs, xs):
+    """A sound's envelope (2026-12-01: 290 of the last 300 "double claps" were followed by no words: coughs and sneezes passed, as the
+    ponytail note above feared): `crest`, its loudest frame's loudest sample over that frame's RMS (a clap's crack is one spike in it; a
+    cough or a sneeze is a stretch of rushing noise, ~3-4 like any noise), `sustain`, how long it stays within SUSTAIN_DB of its peak (s),
+    and `attack`, when it peaks after it starts (s)."""
+    np = _np()
+    p = int(np.argmax(dbs))
+    x = np.asarray(xs[p], dtype=np.float64)
+    return {"crest": float(np.abs(x).max() / (np.sqrt(np.mean(x * x)) + 1e-12)), "attack": p * FRAME / RATE,
+            "sustain": sum(d >= dbs[p] - SUSTAIN_DB for d in dbs) * FRAME / RATE}
 
 
 def voiced(dbs, xs):
@@ -168,11 +187,14 @@ class Ears:
             elif above >= RELEASE_DB:
                 self.tail = {"low": db, "frames": 1}
             dur = ld["frames"] * FRAME / RATE
-            self.events.append({"voiced": voiced(ld.pop("dbs"), ld.pop("xs")), **ld, "dur": dur, "long": dur > TRANSIENT_MAX_S,
+            dbs, xs = ld.pop("dbs"), ld.pop("xs")
+            self.events.append({"voiced": voiced(dbs, xs), **shape(dbs, xs), **ld, "dur": dur, "long": dur > TRANSIENT_MAX_S,
                                 "above": ld["peak"] - self.floor})
             if self.debug:  # --listen: every sound as the detector saw it (2026-10-21: the owner's claps weren't taken for claps)
+                e = self.events[-1]
                 print(f"  sound at {t:6.2f}s: {dur * 1000:3.0f} ms, peak {ld['peak']:.0f} dB ({ld['peak'] - self.floor:.0f} above the floor "
-                      f"{self.floor:.0f}), centroid {ld['centroid']:.0f} Hz, hf {ld['hf']:.2f}, voiced {self.events[-1]['voiced']:.2f}"
+                      f"{self.floor:.0f}), centroid {ld['centroid']:.0f} Hz, hf {ld['hf']:.2f}, voiced {e['voiced']:.2f}, crest {e['crest']:.1f}, "
+                      f"near peak {e['sustain'] * 1000:.0f} ms, peaks at {e['attack'] * 1000:.0f} ms"
                       f"{'  LONG' if dur > TRANSIENT_MAX_S else ''}", flush=True)
         # a whistle: one tone, held
         b = spec[self.band]
@@ -206,7 +228,7 @@ class Ears:
         def alone(level, lo, hi, *these):  # nothing from lo to hi about as loud as `level` (STAND_DB) but these: the gesture stands out
             return not [e for e in ev + going if lo <= e["start"] <= hi and e["peak"] >= level - STAND_DB and all(e is not x for x in these)]
         clap = lambda e: (not e["long"] and CLAP_CENTROID[0] <= e["centroid"] <= CLAP_CENTROID[1] and e["voiced"] < CLAP_VOICED  # noqa: E731
-                          and e["hf"] < CLAP_HF_MAX)
+                          and e["hf"] < CLAP_HF_MAX and e["crest"] >= CLAP_CREST and e["sustain"] <= CLAP_SUSTAIN_S)
         for last in ev:  # each sound judged once, when what follows it is known (QUIET_AFTER_S): a quiet one after it hides nothing
             if not QUIET_AFTER_S <= t - last["start"] < QUIET_AFTER_S + JUDGE_S:
                 continue
@@ -227,7 +249,9 @@ class Ears:
                           [f"peaks {abs(first['peak'] - last['peak']):.0f} dB apart"] * bool(abs(first["peak"] - last["peak"]) > CLAP_MATCH_DB) + \
                           [f"centroid {e['centroid']:.0f} Hz" for e in (first, last) if not CLAP_CENTROID[0] <= e["centroid"] <= CLAP_CENTROID[1]] + \
                           [f"a voice in it ({e['voiced']:.2f})" for e in (first, last) if e["voiced"] >= CLAP_VOICED] + \
-                          [f"a click ({e['hf']:.2f} above 3 kHz)" for e in (first, last) if e["hf"] >= CLAP_HF_MAX]
+                          [f"a click ({e['hf']:.2f} above 3 kHz)" for e in (first, last) if e["hf"] >= CLAP_HF_MAX] + \
+                          [f"no crack (crest {e['crest']:.1f})" for e in (first, last) if e["crest"] < CLAP_CREST] + \
+                          [f"holds its peak {e['sustain'] * 1000:.0f} ms" for e in (first, last) if e["sustain"] > CLAP_SUSTAIN_S]
                     print(f"  two sounds {gap:.2f}s apart, not a double clap: {'; '.join(why) or 'no reason found'}", flush=True)
             if (not last["long"] and last["dur"] <= SNAP_MAX_S and last["centroid"] >= SNAP_CENTROID and last["hf"] >= SNAP_HF
                     and last["above"] >= SNAP_DB and alone(last["peak"], last["start"] - STAND_S, last["start"] + QUIET_AFTER_S, last)):
@@ -435,22 +459,29 @@ if __name__ == "__main__":  # python -m core.wake [--listen [seconds]] [--yawn]
         ("a whistle's numbers in Core's log", whistled.took)
 
     from scipy.signal import lfilter
-    clap = lambda: lfilter([0.3], [1, -0.7], burst(0.06, 0.9, 0.012))  # noqa: E731  (a clap is broadband but lower than a snap)
+
+    def crack(seconds, level, decay, tail_db=-14.0):  # a clap (2026-12-01): a ~3 ms broadband crack, then the room's tail well under it.
+        # (Until then the claps here were a noise burst the length of the room's ring, which is what a cough is: the detector learned both.)
+        n = int(seconds * RATE)
+        x = rng.standard_normal(n) * level * 10 ** (tail_db / 20) * np.exp(-np.arange(n) / (decay * RATE))
+        x[:int(0.003 * RATE)] += rng.standard_normal(int(0.003 * RATE)) * level
+        return lfilter([0.3], [1, -0.7], x)  # (broadband but lower than a snap)
+    clap = lambda: crack(0.06, 0.9, 0.012)  # noqa: E731
     assert hear(room(1.5), clap(), room(0.3), clap(), room(1.2)) == ["double_clap"]
     assert hear(room(1.5), clap(), room(1.5)) == [], "one clap is no gesture"
     # the owner's claps as this laptop's microphone hears them at desk distance (traced 2026-10-21): quiet (13 dB above a -48 dB floor),
     # smeared by the room to ~340 ms; they must still be two claps
-    quiet_clap = lambda: lfilter([0.3], [1, -0.7], burst(0.34, 0.09, 0.08))  # noqa: E731
+    quiet_clap = lambda: crack(0.34, 0.09, 0.08)  # noqa: E731
     assert hear(room(1.5, 0.004), quiet_clap(), room(0.3, 0.004), quiet_clap(), room(1.2, 0.004)) == ["double_clap"], "quiet, smeared claps count"
     assert hear(room(1.5, 0.004), quiet_clap(), room(1.5, 0.004)) == [], "one quiet clap is still no gesture"
-    ringing = lambda: lfilter([0.3], [1, -0.7], burst(0.5, 0.3, 0.12))  # noqa: E731  (a clap in a room that rings: ~0.5 s, 2026-10-22)
+    ringing = lambda: crack(0.5, 0.3, 0.12)  # noqa: E731  (a clap in a room that rings: ~0.5 s, 2026-10-22)
     assert hear(room(1.5, 0.004), ringing(), room(0.1, 0.004), ringing(), room(1.5, 0.004)) == ["double_clap"], "claps that ring count"
 
     def over(x, y, at):  # y starting `at` seconds into x, both sounding
         out = np.concatenate([x, np.zeros(max(0, int(at * RATE) + len(y) - len(x)))])
         out[int(at * RATE):int(at * RATE) + len(y)] += y
         return out
-    loud = lambda: lfilter([0.3], [1, -0.7], burst(1.0, 0.9, 0.15))  # noqa: E731  (a loud clap whose echo is still sounding 0.8 s on)
+    loud = lambda: crack(1.0, 0.9, 0.15)  # noqa: E731  (a loud clap whose echo is still sounding 0.8 s on)
     assert hear(room(1.5), over(loud(), loud(), 0.3), room(1.5)) == ["double_clap"], \
         "a loud clap's echo doesn't swallow the second (2026-10-22: the owner's -11 dB clap was one 820 ms sound, and no pair)"
     assert hear(room(1.5), over(loud(), 0.4 * loud(), 0.3), room(1.5)) == ["double_clap"], "...nor a second one 8 dB softer"
@@ -474,9 +505,10 @@ if __name__ == "__main__":  # python -m core.wake [--listen [seconds]] [--yawn]
     assert hear(room(1.5), syllable(180, rise=0.01), room(0.25), syllable(170, rise=0.01), room(1.2)) == [], "...quick ones too"
     click = lambda: burst(0.006, 0.12, 0.002, hp=True)  # noqa: E731  (a mouse button or a key)
     assert hear(room(1.5), click(), room(0.3), click(), room(1.2)) == [], "two clicks are no claps"
-    assert hear(room(1.5), syllable(130), room(1.0), 0.2 * clap(), room(0.3), 0.2 * clap(), room(1.2)) == [], \
+    talk_loud = lambda: 0.35 * clap()  # noqa: E731  (claps as loud as the syllable, -26..-28 dB: the crack's energy is in its first 3 ms)
+    assert hear(room(1.5), syllable(130), room(1.0), talk_loud(), room(0.3), talk_loud(), room(1.2)) == [], \
         "claps as loud as the talk just before them are part of the conversation"
-    assert hear(room(1.5), syllable(130), room(3.0), 0.2 * clap(), room(0.3), 0.2 * clap(), room(1.2)) == ["double_clap"], "a voice long before doesn't count"
+    assert hear(room(1.5), syllable(130), room(3.0), talk_loud(), room(0.3), talk_loud(), room(1.2)) == ["double_clap"], "a voice long before doesn't count"
     # 2026-10-22: the owner's claps, 38-44 dB above the floor, were never taken: a TV's voices 11-31 dB above it, and Monday's own "Yes?"
     murmur = lambda: 0.3 * syllable(110)  # noqa: E731  (the room's talk, well under the claps)
     assert hear(room(1.5), syllable(130), room(1.0), clap(), room(0.3), clap(), room(1.2)) == ["double_clap"], "claps well over the talk are claps"
@@ -484,6 +516,24 @@ if __name__ == "__main__":  # python -m core.wake [--listen [seconds]] [--yawn]
         "claps over the room's murmur, a voice starting right after them"
     assert hear(room(1.5), clap(), room(0.3), clap(), room(0.1), murmur(), room(0.1), clap(), room(1.2)) == [], "...but a third clap still makes it no pair"
     assert hear(room(2.0, 0.02), clap(), room(0.3), clap(), room(1.2)) == ["double_clap"], "a louder room: the floor is the room's own"
+
+    # 2026-12-01 (the owner: "when i sneez or cough it automatically starts"): 290 of 300 double claps were nothing said to Monday
+    def rush(seconds, level, swell, hold, fade, pole=0.7):  # a cough's or a sneeze's air: noise that swells, holds and fades, no crack
+        t = np.arange(int(seconds * RATE)) / RATE
+        env = np.minimum(1.0, t / swell) * np.where(t < swell + hold, 1.0, np.exp(-(t - swell - hold) / fade))
+        return lfilter([0.3], [1, -pole], rng.standard_normal(len(t))) * level * env
+    cough = lambda: rush(0.35, 0.5, 0.015, 0.08, 0.06)  # noqa: E731  (as loud and as coloured as a clap: only its shape differs)
+    choo = lambda: rush(0.3, 0.6, 0.01, 0.12, 0.05, pole=0.5)  # noqa: E731  (a sneeze's "choo": brighter air, held longer)
+    assert hear(room(1.5), cough(), room(0.25), cough(), room(1.5)) == [], "two coughs are no claps"
+    assert hear(room(1.5, 0.004), 0.2 * cough(), room(0.3, 0.004), 0.2 * cough(), room(1.5, 0.004)) == [], "...nor two quiet ones"
+    assert hear(room(1.5), syllable(150, 0.05), room(0.15), choo(), room(1.5)) == [], "a sneeze is no clap"
+    assert hear(room(1.5), choo(), room(0.4), choo(), room(1.5)) == [], "...nor two sneezes"
+    coughed, clapped = Ears(), Ears()
+    hear(room(1.5), cough(), room(1.0), ears=coughed)
+    hear(room(1.5), clap(), room(1.0), ears=clapped)
+    assert coughed.events[-1]["crest"] < CLAP_CREST <= clapped.events[-1]["crest"] and \
+        clapped.events[-1]["sustain"] <= CLAP_SUSTAIN_S < coughed.events[-1]["sustain"], \
+        ("a cough has no crack and holds its peak; a clap has one and falls", coughed.events[-1], clapped.events[-1])
     with tempfile.TemporaryDirectory() as d:
         p = yawn_wav(Path(d) / "yawn.wav")
         with wave.open(str(p)) as w:

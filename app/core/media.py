@@ -84,6 +84,15 @@ def app_name(app_id):
     return next((v for k, v in APP_NAMES.items() if k in low), re.sub(r"\.exe$", "", re.split(r"[!_]", app_id or "")[0], flags=re.I) or "an app")
 
 
+def exes_of(app_id):
+    """The programs Windows' volume mixer may list a session's app under (lower case): its browser's, else its own id's or its name's."""
+    b = browser_of_app(app_id)
+    if b:
+        return {os.path.basename(b["exe"]).lower()}
+    low = (app_id or "").lower()
+    return {f"{app_name(app_id)}.exe".lower()} | ({os.path.basename(low)} if low.endswith(".exe") else set())
+
+
 def describe(x):
     title = x["title"] or "something untitled"
     return f"{title} by {x['artist']}" if x["artist"] else title
@@ -91,7 +100,7 @@ def describe(x):
 
 def view(x):
     """A session without its handle: what a result, the task log and the interfaces may carry."""
-    return {k: x[k] for k in ("app", "name", "status", "title", "artist", "can") if k in x} if x else None
+    return {k: x[k] for k in ("app", "name", "status", "title", "artist", "can", "shuffle") if k in x} if x else None
 
 
 def available():
@@ -116,11 +125,13 @@ async def sessions():
             info = s.get_playback_info()
             status = Status(info.playback_status).name.lower()
             c = info.controls  # what the player lets Windows do to it: the interfaces show only those (never a control that does nothing)
-            can = {"seek": bool(c.is_playback_position_enabled), "next": bool(c.is_next_enabled), "previous": bool(c.is_previous_enabled)}
+            can = {"seek": bool(c.is_playback_position_enabled), "next": bool(c.is_next_enabled), "previous": bool(c.is_previous_enabled),
+                   "shuffle": bool(c.is_shuffle_enabled)}
+            shuffle = info.is_shuffle_active  # (None: the player doesn't say)
         except OSError:  # it closed between the listing and the reading
             continue
         out.append({"app": s.source_app_user_model_id, "name": app_name(s.source_app_user_model_id), "status": status,
-                    "title": p.title or "", "artist": p.artist or "", "can": can, "s": s})
+                    "title": p.title or "", "artist": p.artist or "", "can": can, "shuffle": shuffle, "s": s})
     return sorted(out, key=lambda x: (x["status"] != "playing", x["app"] != cur_id))
 
 
@@ -237,7 +248,7 @@ async def _until(app, pred, timeout):
 
 
 async def control(op, app=None):
-    """play | pause | toggle | next | previous on a media session, checked against what Windows shows afterwards.
+    """play | pause | toggle | next | previous | shuffle (on if it was off, and back) on a media session, checked against what Windows shows afterwards.
     None when the sessions can't be read here (the caller then presses the media key, and says it couldn't check)."""
     try:
         found = await sessions()
@@ -267,6 +278,16 @@ async def control(op, app=None):
                                 media=view(now or x))
         return done(f"{'Playing' if want else 'Paused'} {describe(now or x)} in {name}." if ok else
                     f"I asked {name} to {op}, but Windows still shows it {'paused' if want else 'playing'}.", verified=ok, media=view(now or x))
+    if op == "shuffle":
+        if not (x.get("can") or {}).get("shuffle"):
+            return failed(f"{name} doesn't let Windows change its shuffle.", media=view(x))
+        want = not x["shuffle"]
+        await x["s"].try_change_shuffle_active_async(want)
+        now = await _until(x["app"], lambda y: bool(y["shuffle"]) == want, STATE_WAIT_S)
+        ok = bool(now) and bool(now["shuffle"]) == want
+        words = "on" if want else "off"
+        return done(f"Shuffle is {words} in {name}." if ok else f"I asked {name} to turn shuffle {words}, but Windows still shows it {'off' if want else 'on'}.",
+                    verified=ok, media=view(now or x))
     was = (x["title"], x["artist"])
     await (x["s"].try_skip_next_async() if op == "next" else x["s"].try_skip_previous_async())
     changed = lambda y: bool(y["title"]) and (y["title"], y["artist"]) != was  # noqa: E731  (the title is blank for a moment between tracks)
@@ -807,6 +828,8 @@ if __name__ == "__main__":
     assert app_name("SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify") == "Spotify" and app_name("vlc.exe") == "VLC"
     assert app_name("Chrome") == "Google Chrome" and app_name("Brave") == "Brave" and app_name("308046B0AF4A39CB") == "Firefox", \
         "a browser's session is named as Windows registers the browser, Firefox's by its install hash"
+    assert exes_of("SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify") == {"spotify.exe"} and exes_of("Brave._crx_agimnkijc") == {"brave.exe"} and \
+        exes_of("vlc.exe") == {"vlc.exe"} and exes_of("Chrome") == {"chrome.exe"}, "a player's own program in Windows' mixer"
     assert browser_of_app("Comet.R6QHXRGE") and not browser_of_app("SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify") and not is_browser({"app": "KnowledgeEdgeApp"})
     _web = [{"app": "Brave", "name": "Brave", "status": "paused", "title": "A podcast", "artist": "", "s": None},
             {"app": "Chrome", "name": "Google Chrome", "status": "paused", "title": "Lofi", "artist": "", "s": None}]
@@ -905,6 +928,18 @@ if __name__ == "__main__":
             x["can"]["seek"] = False
             r = await seek(by=5)
             assert not r["ok"] and "doesn't let me move" in r["text"] and s.at == 0.0, r
+            # shuffle (2026-12-03): only what the player allows, and what Windows shows afterwards is what is said
+            heeds = [True]
+            s.try_change_shuffle_active_async = lambda want: asyncio.sleep(0, heeds[0] and x.update(shuffle=want))
+            r = await control("shuffle")
+            assert not r["ok"] and "doesn't let Windows" in r["text"], r
+            x["can"]["shuffle"], x["shuffle"], wait = True, None, globals()["STATE_WAIT_S"]
+            r, back = await control("shuffle"), await control("shuffle")
+            assert r["verified"] is True and r["text"] == "Shuffle is on in Spotify." and r["media"]["shuffle"] is True and "off" in back["text"] and x["shuffle"] is False, (r, back)
+            heeds[0], globals()["STATE_WAIT_S"] = False, 0.0
+            r = await control("shuffle")
+            globals()["STATE_WAIT_S"] = wait
+            assert r["verified"] is False and "still shows it off" in r["text"], r
             globals()["sessions"] = lambda: asyncio.sleep(0, [])
             assert "Nothing is playing" in (await seek(by=5))["text"]
         finally:

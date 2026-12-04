@@ -398,8 +398,11 @@ SAYS_RESEARCH = re.compile(r"\bresearch(?:es|ed|ing)?\b", re.I)  # ...and any an
 DOC_BUILD_S = 120                # Office's turn at building it; the answer is kept in the chat either way
 GIST_CHARS = 420                 # what the chat and the notch show of an answer whose whole is in a document
 # ponytail: words, not Jev: a verb asks for the slides ("… and make a ppt", "I want slides"); "the presentation of a symptom" stays a document
-DOC_SLIDES = re.compile(r"\b(?:ppt|pptx|power\s*point)\b|\b(?:as|in|into|make|create|build|prepare|give\s+me|want|need|with)\s+(?:me\s+)?"
-                        r"(?:a\s+|an\s+|the\s+|some\s+)?(?:\d{1,2}\s+)?(?:slides?|(?:slide\s*)?deck|presentation)\b", re.I)
+PROMISE = re.compile(r"\s*(?:I(?:'ll|’ll|\s+will|'m\s+going\s+to|\s+am\s+going\s+to)|let\s+me)\b", re.I)  # words that promise an act
+# (2026-12-01: no bare "ppt"/"PowerPoint": room talk that only mentioned PowerPoint made a deck and opened PowerPoint, and "Summarize the
+# attached file “….pptx”" made one too; the file words now need the verb like the rest)
+DOC_SLIDES = re.compile(r"\b(?:as|in|into|make|create|build|prepare|give\s+me|want|need|with)\s+(?:me\s+)?"
+                        r"(?:a\s+|an\s+|the\s+|some\s+)?(?:\d{1,2}\s+)?(?:slides?|(?:slide\s*)?deck|presentation|pptx?|power\s*point)\b", re.I)
 # ponytail: only words that plainly ask for a file make one without Jev ("put it in a Word doc", "save it as a PDF", "… and prepare a doc
 # for him", "make me a report on …"); anything vaguer is Jev's `file` to read: "what does this document mean", "how do I write a report",
 # "explain it in a word" and "turn on sticky notes" ask for none
@@ -1081,7 +1084,9 @@ class Monday:
         print((f"Ollama wasn't running: Monday started it (pid {pid})." if pid else "Ollama was still starting up; it answers now.") if ok else
               f"Ollama didn't answer within {OLLAMA_START_WAIT_S} s{f' of starting (pid {pid})' if pid else ''}; "
               f"see %LOCALAPPDATA%\\Ollama\\monday_serve.log. Next try in {OLLAMA_RETRY_S // 60} min.")
-        return ok
+        # True only when Monday started it (the docstring): a slow Ollama coming back had its state emitted above, and returning True for
+        # it made the watch loop re-run every AI CLI's discovery (5-20 s) as often as every 30 s while the PC was busy (2026-12-01)
+        return ok and pid is not None
 
     async def ensure_freellmapi(self):
         """The owner's free-model router (FreeLLMAPI, E:\\freellmapi, docs/adr/0043): set up (its key in Monday\\.env) but not answering, Monday starts
@@ -1388,7 +1393,7 @@ class Monday:
 
     async def ear_vocab(self):
         """The names the ear should expect, most important first (2026-10-15: Whisper heard "open Notepad" as "open note where"):
-        Monday's own name and its agents', the owner's projects, and the names people say for apps (computer.ALIASES: "notepad", not
+        Monday's own name and its agents', the owner's own words (voice `words`), their projects, and the names people say for apps (computer.ALIASES: "notepad", not
         the installed "Windows Notepad"). Not the raw installed-app list: its look-alikes won ("Open Node.js" for "open Notepad").
         Whisper keeps ~220 tokens of hints, from the front: stt.VOCAB_MAX characters."""
         from . import stt  # imported where it's used, as in __init__ (2026-10-15: missing here, the ear silently got no names)
@@ -1396,7 +1401,7 @@ class Monday:
         names = voices.wake_names(self.name)
         wake_words = [*(f"Okay {name}" for name in names), *names]
         return stt.names([*wake_words, *router.AGENT_NAMES.values(), "Hermes", "Jev", "Freebuff"],  # wake phrases first; "Hermes" stays a word the owner may say
-                         [p["name"] for p in self.db.all("SELECT name FROM projects")], said)
+                         self.voice_settings().get("words") or [], [p["name"] for p in self.db.all("SELECT name FROM projects")], said)
 
     def jev_context(self, text):
         """What is live now, for the questions Jev is asked about this request (jev.live_questions, v5; the owner, 2026-10-15: "the
@@ -1494,8 +1499,9 @@ class Monday:
             self.receipt(None, "agent.permission", "success", {"agent": a["agent"], "tool": a["tool"], "decision": "allow", "by": yes})
             self.emit("AGENT_ASK_DONE", {"id": a["id"], "decision": "allow", "by": yes, "words": f"{a['agent']} may {what}"}, persist=False)
             return a["id"]
-        self.emit("AGENT_ASK", {"ask": {k: a[k] for k in ("id", "agent", "what", "detail", "flags", "project", "at", "until", "always", "tool",
-                                                          "questions")}}, persist=False)
+        whole = watch.ask_full(d.get("tool_name"), d.get("tool_input"))  # what `detail` shortens, whole: never a blind Allow (2026-12-03)
+        self.emit("AGENT_ASK", {"ask": {**{k: a[k] for k in ("id", "agent", "what", "detail", "flags", "project", "at", "until", "always", "tool",
+                                                             "questions")}, **({"full": whole} if whole else {})}}, persist=False)
         return a["id"]
 
     async def ask_wait(self, aid, wait):
@@ -2028,6 +2034,7 @@ class Monday:
                         "plan": watch.plan_rows(it["summary"]),  # its to-do, whole, for the agent view (2026-11-04)
                         "where":{"entry": it["summary"].get("entry"), "cwd": it["summary"].get("cwd")},  # the notch's click goes there
                         "steps": watch.steps_views(it["summary"]), "done_at": it["summary"].get("done_at"),  # Dotpals' timeline, its filters
+                        "end": (end := watch.ended(it)), "end_why": watch.why_stopped(it["summary"]) if end == "failed" else None,  # its pill's badge (2026-12-02)
                         "rewind": self._rewind_view(it["key"])}  # its last request's restore point (Rewind…), if there is one
                        for it in items[:WATCH_MAX]]  # the key: its Story (GET /api/agents/story)
                 self.watched = now
@@ -2087,6 +2094,7 @@ class Monday:
                            if k in ("stt_first_partial", "stt_last_word", "stt_final", "received", "tool_start", "first_step", "tool_end")} or None
             if t["status"] == "INTERRUPTED":
                 t["recovery"] = self.recovery_of(t)
+            t["verdict"] = feedback.verdict_of(self.db, tid)  # the owner's 👍 / 👎 on it (2026-12-01): the cards light it after a reload
         return t
 
     def recovery_of(self, t):
@@ -2591,6 +2599,10 @@ class Monday:
         if not text:  # attachments alone are stored, not sent anywhere
             self.reply(f"Got {len(files)} file(s). They're saved on this computer; tell me what to do with them.")
             return {"message": msg, "route": None}
+        if text.lower() in engines.SLASH_LIST and not files:  # "/" alone: which slash commands there are (2026-12-03)
+            _command.set(msg["id"])
+            self.reply(engines.slash_help(self.engines))
+            return {"message": msg, "route": None}
         if dry and source == TEST:
             d = await self._route(msg, files, source, spoken, earlier, dry=True)
             marks = (self.db.one("SELECT marks FROM latency WHERE message_id=?", msg["id"]) or {}).get("marks") or {}  # (db.mark's own table)
@@ -2696,13 +2708,15 @@ class Monday:
                 offered, self.offer = self.offer, None  # Monday's question about an app that isn't installed: one reply, router.OFFER_S at most
             whose = router.browser_answer(msg["text"], self.name) if asked and time.time() - asked["at"] < BROWSER_CHOICE_S else None
             picked = locate.pick(msg["text"], choice["options"]) if choice and time.time() - choice["at"] < locate.CHOICE_S else None
-            named = engines.address(text, self.engines)  # "ask OpenClaw to …": a custom engine named by the owner (core/engines.py)
+            # "/rea …", "/skill-name …": Monday's agent with that skill; "ask OpenClaw to …": a custom engine named by the owner (core/engines.py)
+            named = engines.slash(text, self.engines) or engines.address(text, self.engines)
             offered = offered if offered and time.time() - offered["at"] < router.OFFER_S else None
             j = ctx = None
             if picked:
                 d = {**locate.with_path(choice["route"], picked), "rule": "project-choice", "answered": picked["path"]}
             elif named:
-                d = {**d, "intent": "TASK", "agent": named[0], "rule": f"named-agent:{named[0]}", "prompt": named[1], "request": named[1]}
+                d = {**d, "intent": "TASK", "agent": named[0], "rule": f"named-agent:{named[0]}", "prompt": named[1], "request": named[1],
+                     "steps": []}  # (what the rules read in its words is the agent's to do, not Monday's)
             elif whose:  # "yours" / "mine": the request the question was about, in that browser. It was already decided; nothing to ask Jev
                 d = {**router.with_browser(asked["route"], whose), "rule": "browser-choice", "answered": whose}
                 became = self.learn.browser_answer(whose)
@@ -2746,8 +2760,12 @@ class Monday:
                 self.db.mark(msg["id"], jev_end=ms())
                 if isinstance(j, dict) and ctx.get("deliverables"):  # (which result Jev's `refers` d0, d1… names: context.jev_read)
                     j["deliverable_ids"] = [x["id"] for x in ctx["deliverables"]]
+                # an exact command of its own is never a "yes" to an offer (2026-12-01: "open Brave and search for WhatsApp" ran the offered
+                # "Instance for Whatsapp" search instead); one that points back ("search for it", "open it") still answers it
+                own = bool(offered) and router.exact(d) and not any(router._PRONOUN.match(str(v)) for s in d.get("steps") or []
+                                                                    for v in (s.get("args") or {}).values())
                 d = router.policy(d, j, projects, coder, computer_agent, apps=ctx.get("apps"), mcp=ctx.get("mcp"), mcp_servers=self.mcp.names())
-                answer = router.offer_answer(j) if offered else None  # the owner's answer to that question, in any words, as Jev read it
+                answer = router.offer_answer(j) if offered and not own else None  # the owner's answer to that question, in any words, as Jev read it
                 if answer == "yes" and offered.get("route"):  # (a "yes" to a clarifying question answers nothing: the thing itself does)
                     d = {**offered["route"], "jev": d.get("jev"), "answered": "yes"}
                 elif answer == "no":
@@ -2771,7 +2789,9 @@ class Monday:
                         else last["agent"]
                     d = {**d, "intent": "REROUTE", "agent": agent, "rule": "jev:redo", "steps": None,
                          "redo_prompt": f"{last['prompt']}\n\nThe owner says: {d['request']}"}
-                elif d.get("ambiguous") and inferred:  # Jev's `ambiguous`: nothing unclear is DONE, and no generic question either
+                elif d.get("ambiguous") and (inferred or (d.get("rule") == "jev:task_control" and d["intent"] in ("CHANGES", "STATUS", "LOGS"))):
+                    # Jev's `ambiguous`: nothing unclear is DONE, and no generic question either (and since 2026-12-01 no unclear task
+                    # control: "Look at the workflow we've changed." got a day-old task's "changed 0 file(s)")
                     # (2026-11-12, the owner's brief "Monday asks too many questions": 472 of 939 requests in 21 days were answered "Which one do
                     # you mean? Name it and I'll do it.", most of them "Okay.", "u sure" or half a sentence). The chat answers from the
                     # conversation, and asks one specific question only when a detail it needs can't be inferred; chat can't act.
@@ -2780,6 +2800,10 @@ class Monday:
                     self._record_jev(j, d)
                 if prev and (j.get("follow_up") or 0) >= router.FOLLOW_UP_P:
                     d = {**router.with_context(d, prev), "follows": prev["message_id"]}
+                    if d["intent"] == "TASK" and prev.get("request") and prev["request"] != d["request"]:
+                        # an agent gets what the follow-up follows (2026-11-29, TASK-2026-0641: "Yes write it in claude code's app" reached
+                        # the agent alone, which answered "it has nothing to refer to"; with_context fills only a TOOL step's pronoun)
+                        d["prompt"] = f"The owner's previous message: {prev['request']}\n\nNow they say: {d.get('prompt') or d['request']}"
             if not (picked or (named and named[0] not in router.CODING_AGENTS) or whose or d.get("reflex")):  # the shared context engine (core/context.py, docs/adr/0026): what "this",
                 rest = getattr(self.context_manager, "_rest", None)  # (a dry run's slow resolver must not rest it for the owner's next requests)
                 d = await self.context_manager.resolve(text, d, j, msg) or d  # "the prompt", "add X" refer to; the route stands for a request of its own
@@ -3453,7 +3477,9 @@ class Monday:
                     self.reply(f"Sorry, that didn't go right. {failed['title']} failed: {why}.",
                                meta={"speak": "Sorry, that didn't work. Here's what went wrong."})
                 ctx = d.get("context") or {}
-                if ctx.get("note") and d.get("revision"):  # the context engine's one line on what it took the request to mean (docs/adr/0026)
+                # the context engine's one line on what it took the request to mean (docs/adr/0026); never a promise to act: a chat follows,
+                # which can't (2026-11-29: "I'll type that sentence into the Claude Code window now." and then only the sentence in the chat)
+                if ctx.get("note") and d.get("revision") and not PROMISE.match(ctx["note"]):
                     self.reply(ctx["note"], meta={"speak": ctx["note"], "context": {k: ctx.get(k) for k in ("relation", "spec", "target", "confidence")}})
                 m = await self.talk(self.chat(files, "strong" if d.get("revision") else d.get("tier"), escalate=True,
                                               question=d.get("revision") or (d["request"] + d["chat_note"] if d.get("chat_note") else None)))
@@ -3987,7 +4013,8 @@ class Monday:
         try:  # the evidence for learning (core/feedback.py): how it ended, whether anything checked it, the error's class
             seen, tests = getattr(run, "seen", None), getattr(run, "tests", None) or {}
             feedback.record(self.db, "outcome", task_id=tid, message_id=(task.get("route") or {}).get("message_id"), project_id=task.get("project_id"),
-                            agent=run.agent, model=getattr(run, "model", None), status=outcome, rule=(task.get("route") or {}).get("rule"),
+                            agent=run.agent, model=(getattr(run, "info", None) or {}).get("model"), status=outcome,  # (the worker's started(model=…))
+                            rule=(task.get("route") or {}).get("rule"),
                             checked=bool((seen and seen.get("verified") is not None) or tests.get("state") or any(s.get("verified") is not None for s in run.steps or [])),
                             error_class=feedback.error_class(error) if outcome != "COMPLETED" else None, files=len(files))
         except Exception as e:  # (evidence never costs a task its ending)
@@ -4311,9 +4338,19 @@ class Monday:
         except KeyError:
             return said(f"Monday gave this session no tool called {name}.")
         agent = holder["agent"]
+        if tool == mcphub.FIND_TOOL:  # a server with too many tools to list (2026-12-03): what it has, from its own list, nothing run
+            return said(self.mcp.find_tools(sid, agent, (args or {}).get("query")), False)
+        via = tool == mcphub.USE_TOOL
+        if via:  # ... and the tool it names, from here on as if it had been listed: checked, ruled on, recorded under its own name
+            args = args if isinstance(args, dict) else {}
+            tool, args = str(args.get("name") or "").removeprefix(f"{sid}{mcphub.SEP}"), args.get("arguments") or {}
+            if isinstance(args, str):  # (some models send the object as text)
+                with contextlib.suppress(ValueError):
+                    args = json.loads(args)
+            name = f"{sid}{mcphub.SEP}{tool}"
         _t, wrong = self.mcp.check_call(sid, tool, args, agent)
         if wrong:
-            return said(wrong)
+            return said(wrong + (f" Its arguments: {json.dumps(_t['input_schema'], ensure_ascii=False)}" if via and _t and wrong.startswith("Invalid arguments") else ""))
         s = self.mcp.step(sid, tool, args)
         ctx = {"app": self.chrome.page.url} if s["args"].get("native") and self.chrome.page else None
         try:
@@ -5715,6 +5752,8 @@ class Monday:
             new["wake_sure"] = min(1.0, max(0.0, float(changes["wake_sure"])))
         if changes.get("names") is not None:  # what else Monday answers to (2026-11-20, the owner: "I can call you anything"), typed or
             new["names"] = list(voices.set_names(changes["names"]))  # listed: every wake rule here and the ear's next sentence use them
+        if changes.get("words") is not None:  # names the ear should spell right (2026-12-03): its next sentence expects them; they wake nothing
+            new["words"] = voices.clean_names(changes["words"], voices.WORDS_MAX)
         if changes.get("interaction_mode") is not None:
             if changes["interaction_mode"] not in voices.MODES:
                 raise ValueError(f"The interaction mode is one of {', '.join(voices.MODES)}.")
@@ -5728,6 +5767,8 @@ class Monday:
             self.receipt(None, "voice.settings", "success", {"wake": new["wake"]})
         if new.get("names") != cur.get("names"):
             self.receipt(None, "voice.settings", "success", {"names": new["names"]})
+        if new["words"] != cur["words"]:
+            self.receipt(None, "voice.settings", "success", {"words": new["words"]})
         if new.get("interaction_mode") != cur.get("interaction_mode"):
             self.receipt(None, "voice.settings", "success", {"interaction_mode": new["interaction_mode"]})
             memory.remember("preference", f"Interaction: {MODE_WORDS[new['interaction_mode']]} mode", self.known_names(), "voice settings")
@@ -7065,6 +7106,8 @@ class Monday:
         effective = first and first["name"]
         effective_id = (f"{first['provider']}/{first['name']}" if first and first.get("provider") in providers.PROVIDERS
                         else first["name"] if first else None)
+        if first and providers.parse(pref) == (first.get("provider"), first["name"]):  # the pick itself by its direct road (Kilo's free models
+            effective_id = pref                                                      # by its gateway, 2026-12-01): not a fallback
         return {"selected": pref, "previous": self.db.setting("chat_model_previous"), "effective": effective, "effective_id": effective_id, "models": rows,
                 "internet": "online" if net else "offline"}
 
@@ -7665,7 +7708,11 @@ if __name__ == "__main__":  # python -m core.monday: the pure rules here (the re
             f4.voice_settings = lambda: {"wake": False, "filming": False}
         finally:
             router.early_clause = real_early
-    asyncio.run(_orchestration())
+    _keep_locked, computer.locked = computer.locked, lambda: False  # (nor does this one on the PC's own lock screen)
+    try:
+        asyncio.run(_orchestration())
+    finally:
+        computer.locked = _keep_locked
 
     async def _plain_check():  # ADR-0013: an action Jev read in words the rules couldn't, put plainly by the fast model, its lessons kept
         store = {}
@@ -7899,6 +7946,9 @@ if __name__ == "__main__":  # python -m core.monday: the pure rules here (the re
                 m.db.set_setting("approval_mode", "ask")
                 aid = m.ask_open({"tool_name": "Bash", "tool_input": {"command": "pytest tests/x.py"}, "cwd": d, "agent": "Claude Code"})
                 assert m.asks[aid]["decision"] is None, "back to ask: grants rest, every request waits again"
+                assert "full" not in got.events[-1][1]["ask"], "a one-line command: its detail is all of it"
+                m.ask_open({"tool_name": "Bash", "tool_input": {"command": "git status\nrm -rf ../x"}, "cwd": d, "agent": "Claude Code"})
+                assert got.events[-1][1]["ask"]["detail"] == "git status" and got.events[-1][1]["ask"]["full"] == "git status\nrm -rf ../x", "every line is sent"
             finally:
                 m.db.c.close()
     asyncio.run(approval_checks())
@@ -8341,8 +8391,8 @@ if __name__ == "__main__":  # python -m core.monday: the pure rules here (the re
     async def _free3(wait=True):
         return [{"name": "ling:free", "provider": "openrouter", "remote": True}]
 
-    def _pinned(last_said, down=()):
-        st = _ty.SimpleNamespace(health=_H("online"), db=_ty.SimpleNamespace(setting=lambda k, d=None: "kilo/kilo/kilo-auto/free" if k == "chat_model" else d),
+    def _pinned(last_said, down=(), pin="kilo/kilo/anthropic/claude-sonnet-5"):
+        st = _ty.SimpleNamespace(health=_H("online"), db=_ty.SimpleNamespace(setting=lambda k, d=None: pin if k == "chat_model" else d),
                                  _caps={n: ["completion"] for n in ("hermes-qwen3-4b:latest", "qwen3:4b", "llama3.2:1b")}, _cap_pending={},
                                  spawn=lambda coro: asyncio.create_task(coro), _free_fallbacks=_free3,
                                  _lead_down={p: (time.time() + 60, "it isn't signed in") for p in down}, _last_said=last_said)
@@ -8352,12 +8402,14 @@ if __name__ == "__main__":  # python -m core.monday: the pure rules here (the re
             return [m["name"] for m in asyncio.run(Monday.chat_candidates(st))]
         finally:
             providers.ready = was
-    assert _pinned({}) == ["kilo/kilo-auto/free", "gpt-oss:120b-cloud"], ("a pin that hasn't failed: first, the cloud behind it", _pinned({}))
+    assert _pinned({}) == ["kilo/anthropic/claude-sonnet-5", "gpt-oss:120b-cloud"], ("a pin that hasn't failed: first, the cloud behind it", _pinned({}))
+    assert _pinned({"kilo": (False, time.time(), True)}, pin="kilo/kilo/kilo-auto/free")[0] == "kilo-auto/free", \
+        "Kilo's free model picked: by its gateway, first, whatever its CLI's sign-in says (2026-12-01)"
     gone, busy, old = (False, time.time(), True), (False, time.time() - 5, False), (False, time.time() - SHORT_FAIL_S - 5, False)
-    assert _pinned({"kilo": gone}) == ["gpt-oss:120b-cloud", "ling:free", "kilo/kilo-auto/free"], ("it failed last time: behind", _pinned({"kilo": gone}))
-    assert _pinned({"kilo": gone, "ollama-cloud": gone}) == ["ling:free", "kilo/kilo-auto/free", "gpt-oss:120b-cloud"], "the one that answers, first"
+    assert _pinned({"kilo": gone}) == ["gpt-oss:120b-cloud", "ling:free", "kilo/anthropic/claude-sonnet-5"], ("it failed last time: behind", _pinned({"kilo": gone}))
+    assert _pinned({"kilo": gone, "ollama-cloud": gone}) == ["ling:free", "kilo/anthropic/claude-sonnet-5", "gpt-oss:120b-cloud"], "the one that answers, first"
     assert _pinned({}, down=("kilo",)) == ["gpt-oss:120b-cloud", "ling:free"], "signed out a moment ago: not asked"
-    assert _pinned({"kilo": busy})[-1] == "kilo/kilo-auto/free" and _pinned({"kilo": old})[0] == "kilo/kilo-auto/free", \
+    assert _pinned({"kilo": busy})[-1] == "kilo/anthropic/claude-sonnet-5" and _pinned({"kilo": old})[0] == "kilo/anthropic/claude-sonnet-5", \
         "rate-limited a moment ago: behind; SHORT_FAIL_S later: in its own turn again"
     _kept = {}
     _st = _ty.SimpleNamespace(_last_said={}, _gone={}, db=_ty.SimpleNamespace(set_setting=_kept.__setitem__))
@@ -8371,7 +8423,7 @@ if __name__ == "__main__":  # python -m core.monday: the pure rules here (the re
         assert ("p" in _kept.get("ai_gone", {})) is lasting, ("one that failed for good is kept for the next start; one that is back, or busy, isn't", e, _kept)
     # 2026-11-20: what failed for good is known across restarts, with the model to ask again; 2026-11-21: it stays behind however long ago that
     # was (the retry in the reply itself cost the morning's first reply 46 s), and is asked again every GONE_RETRY_S in the background
-    assert _pinned({"kilo": (False, time.time() - GONE_RETRY_S - 5, True)})[-1] == "kilo/kilo-auto/free", "signed out hours ago: still behind in a reply"
+    assert _pinned({"kilo": (False, time.time() - GONE_RETRY_S - 5, True)})[-1] == "kilo/anthropic/claude-sonnet-5", "signed out hours ago: still behind in a reply"
     Monday._said(_st, {"name": "gpt-oss:20b-cloud", "remote": True}, RuntimeError("HTTP 402"))
     assert _kept["ai_gone"]["ollama-cloud"][1] == {"name": "gpt-oss:20b-cloud", "remote": True} and "p" not in _kept["ai_gone"], _kept
     _asked, _answers = [], {"gpt-oss:20b-cloud": RuntimeError("HTTP 402"), "kilo-auto/free": "ok"}
@@ -8748,6 +8800,12 @@ if __name__ == "__main__":  # python -m core.monday: the pure rules here (the re
     assert [bool(DOC_SLIDES.search(x)) for x in ("research BharatGen and make a ppt", "research BharatGen, I want slides", "research it, give me a "
             "presentation", "make a 10 slide deck on it", "research the presentation of diabetes", "find the best playground slides")] == \
         [True, True, True, True, False, False], "slides when a verb asks for them"
+    assert [bool(DOC_SLIDES.search(x)) for x in ("put it in powerpoint", "make me a pptx of it",
+                                                  "Summarize the attached file “Future_Ahmedabad_VR_Balloon_Proposal.pptx” in a few plain sentences.",
+                                                  "PowerPoint showed couldn't verify subscription", "Ultra plan ppt send kar dena")] == \
+        [True, True, False, False, False], "the file's word alone, an attachment's name or room talk isn't a request for slides (2026-12-01)"
+    assert PROMISE.match("I'll type that sentence into the Claude Code window now.") and PROMISE.match("Let me open it") \
+        and not PROMISE.match("You mean the sentence about the camera."), "a context note that promises an act isn't said (2026-12-01)"
     _built, _real_make, _real_avail = [], executor.make_document, office.available
 
     async def _make(core, kind, blocks, title, sources=(), cursor=None, timeout=0):
@@ -9007,6 +9065,36 @@ if __name__ == "__main__":  # python -m core.monday: the pure rules here (the re
     assert _mcp_trace_steps[0]["details"]["arguments"]["api_key"] == "[REDACTED]" and "FAKE_SECRET" not in json.dumps(_mcp_trace_steps), \
         _mcp_trace_steps
     assert [e[0] for e in _mcp_trace_events].count("TASK_STEP") == 2, _mcp_trace_events
+    # a server with too many tools (2026-12-03): the tool USE_TOOL names meets the same check, the same gate and its own name in the record
+    class _ManyHub(_TraceMcpHub):
+        ran, seen = [], []
+        def find(self, name):
+            return tuple(name.split("__", 1))
+        def check_call(self, sid, tool, args, agent):
+            self.seen.append((sid, tool, args, agent))
+            return {"input_schema": {"type": "object", "required": ["path"]}}, None if args.get("path") else "Invalid arguments"
+        async def call(self, sid, tool, args, agent, task_id=None):
+            self.ran.append((sid, tool, args))
+            return {"ok": True, "text": "opened"}
+        def find_tools(self, sid, agent, query):
+            return f"found {query} for {agent}"
+    _many, _asked = _ManyHub(), []
+    async def _many_gate(run, s, ctx):
+        _asked.append(s)
+    executor._gate = _many_gate
+    try:
+        _many_core = _ty.SimpleNamespace(runs={"TRACE_MCP": _mcp_trace_run}, mcp=_many, chrome=_ty.SimpleNamespace(page=None))
+        _many_do = lambda n, a: asyncio.run(Monday.mcp_gateway_call(_many_core, {"task": "TRACE_MCP", "agent": "deepseek_harness"}, n, a))  # noqa: E731
+        _r = _many_do("rea__monday_find_tools", {"query": "open a file"})
+        assert not _r["isError"] and "found open a file for deepseek_harness" in _r["content"][0]["text"] and not _many.seen and not _asked, _r
+        assert not _many_do("rea__monday_use_tool", {"name": "rea__open_binary", "arguments": '{"path": "x"}'})["isError"]
+        assert _many.seen == [("rea", "open_binary", {"path": "x"}, "deepseek_harness")] and _many.ran == [("rea", "open_binary", {"path": "x"})] and len(_asked) == 1, _many.ran
+        assert _mcp_trace_task["steps"][-1]["details"]["tool"] == "rea__open_binary", _mcp_trace_task["steps"][-1]
+        _r = _many_do("rea__monday_use_tool", {"name": "open_binary", "arguments": {}})
+        assert _r["isError"] and "Its arguments: {" in _r["content"][0]["text"] and len(_many.ran) == 1 and len(_asked) == 1, _r
+        assert _many_do("rea__monday_use_tool", {})["isError"] and _many_do("rea__monday_use_tool", None)["isError"]
+    finally:
+        executor._gate = _old_gate
     class _TemplateHub:
         servers_cfg = {"people": {"name": "People", "enabled": True}, "private": {"name": "Private", "enabled": True},
                        "offline": {"name": "Offline", "enabled": True}}
@@ -9099,6 +9187,21 @@ if __name__ == "__main__":  # python -m core.monday: the pure rules here (the re
     _v._eyes = (time.time(), [_cloud_m])
     assert asyncio.run(Monday.vision_model(_v)) is _cloud_m and asyncio.run(Monday.vision_model(_v, local=True)) is None, \
         "none here: the cloud one (whose refusal name_held says), and none when only this PC's may look"
+    # the owner's words for the ear (2026-12-03): kept cleaned, expected after the wake words and the agents, inside the ear's limit
+    from . import stt as _stt
+    _kept, _told = {"voice": {"names": ["Buddy"]}}, []
+    _e = _ty.SimpleNamespace(name="Monday", db=_ty.SimpleNamespace(setting=lambda k, d=None: _kept.get(k, d), set_setting=_kept.__setitem__,
+                                                                   all=lambda *a: [{"name": "Garba Circle"}] + [{"name": f"project {i}" * 5} for i in range(40)]),
+                             emit=lambda *a, **k: None, receipt=lambda t, what, s, d: _told.append(d))
+    _e.voice_settings = lambda: Monday.voice_settings(_e)
+    _v = asyncio.run(Monday.set_voice(_e, words="Taiga, taiga; Buddi"))
+    _heard = asyncio.run(Monday.ear_vocab(_e))
+    assert _kept["voice"]["words"] == ["Taiga", "Buddi"] and _told == [{"words": ["Taiga", "Buddi"]}] and _kept["voice"]["names"] == ["Buddy"], (_kept, _told)
+    assert _heard.startswith("Okay Monday, Okay Buddy, Monday, Buddy, ") and _heard.index("Freebuff") < _heard.index("Taiga, Buddi, Garba Circle") \
+        and len(_heard) <= _stt.VOCAB_MAX, _heard
+    asyncio.run(Monday.set_voice(_e, speed=1.0))
+    asyncio.run(Monday.set_voice(_e, words=""))
+    assert _kept["voice"]["words"] == [] and "Taiga" not in asyncio.run(Monday.ear_vocab(_e)) and len(_told) == 2, "an empty box: none; another setting leaves them"
     # "try again" (2026-11-29): the owner's typed "try agauin" (redo 0.98, ambiguous 0.81) was answered "what are you holding?" instead of looking again
     assert Monday.redo_clear({"redo": 0.98, "ambiguous": 0.81}) and Monday.redo_clear({"redo": 0.8, "ambiguous": 0.3}), "sure, or clear: the last request again"
     assert not Monday.redo_clear({"redo": 0.92, "ambiguous": 0.96}) and not Monday.redo_clear({"redo": 0.78, "ambiguous": 0.71}), \

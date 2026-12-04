@@ -56,12 +56,8 @@ def _target(p):
     return os.path.normcase(os.readlink(p)).removeprefix("\\\\?\\")
 
 
-def link_skills(folder, roots):
-    """`folder` made one link per skill found in `roots` (a folder holding SKILL.md; the first root with a name wins; meeting skills stay
-    out) -> the names linked. Only links are ever removed (one whose skill is gone or moved); a real folder put there is left alone."""
-    if os.name != "nt":  # ponytail: junctions are Windows'; the harness runs on this PC only. Symlinks when it runs elsewhere
-        return []
-    import _winapi
+def found_skills(roots):
+    """{name: its folder}: every skill in `roots` (a folder holding SKILL.md; the first root with a name wins; meeting skills stay out)."""
     want = {}
     for root in roots:
         try:
@@ -70,6 +66,16 @@ def link_skills(folder, roots):
                     want[d.name] = d
         except OSError:
             continue
+    return want
+
+
+def link_skills(folder, roots):
+    """`folder` made one link per skill found in `roots` (a folder holding SKILL.md; the first root with a name wins; meeting skills stay
+    out) -> the names linked. Only links are ever removed (one whose skill is gone or moved); a real folder put there is left alone."""
+    if os.name != "nt":  # ponytail: junctions are Windows'; the harness runs on this PC only. Symlinks when it runs elsewhere
+        return []
+    import _winapi
+    want = found_skills(roots)
     folder = Path(folder)
     folder.mkdir(parents=True, exist_ok=True)
     for p in folder.iterdir():
@@ -83,6 +89,35 @@ def link_skills(folder, roots):
             except OSError:
                 want.pop(name, None)
     return sorted(n for n in want if (folder / n).is_junction())
+
+
+# Slash commands in Monday's Chat, as in Claude Code (the owner, 2026-12-03: "add it like a slash command … like we do in the claude"): "/rea …" or
+# "/skill-name …" gives the request to Monday's agent, which has those skills (link_skills), with the one named.
+SLASH = re.compile(r"/(?:[\w.-]+:)?(?P<n>[\w.-]+)(?:\s+(?P<r>.+))?", re.S)  # ("/ponytail:ponytail-review" as Claude names a plugin's)
+SLASH_SHORT = {"rea": "reverse-engineer-anything"}
+SLASH_AGENT = "deepseek_harness"
+SLASH_LIST = ("/", "/help", "/skills")  # these alone: Monday says which there are
+
+
+def slash(text, engines, roots=None):
+    """'/rea what is in x.exe' -> (agent, the request with its skill), None when it is no skill's name (an ordinary sentence)."""
+    m = SLASH.fullmatch((text or "").strip())
+    if not m or SLASH_AGENT not in engines:
+        return None
+    n = SLASH_SHORT.get(m["n"].lower(), m["n"])
+    n = next((k for k in found_skills(claude_skill_roots() if roots is None else roots) if k.lower() == n.lower()), None)
+    if not n:
+        return None
+    return SLASH_AGENT, f"Use your skill “{n}”: read its SKILL.md first and follow it. " + (m["r"] or "Say what it does and what you need from me to start.").strip()
+
+
+def slash_help(engines, roots=None):
+    """What "/" alone answers."""
+    if SLASH_AGENT not in engines:
+        return "Slash commands need Monday's agent (DeepSeek Harness), and it isn't set up here."
+    names = sorted(found_skills(claude_skill_roots() if roots is None else roots), key=str.lower)
+    short = "".join(f"/{k} … ({v})\n" for k, v in SLASH_SHORT.items() if v in names)
+    return f"Type / and a skill's name, then what you want. My agent does it with that skill.\n{short}{len(names)} skills: " + ", ".join(f"/{n}" for n in names)
 
 
 def argv_of(cli):
@@ -270,6 +305,16 @@ if __name__ == "__main__":  # python -m core.engines
         (h / ".claude" / "plugins" / "installed_plugins.json").write_text(json.dumps({"plugins": {"pony@m": [
             {"installPath": str(h / ".claude/plugins/cache/m/pony/1.0")}]}}), encoding="utf-8")
         roots, out = claude_skill_roots(h), Path(d) / "dsh" / "skills"
+        has = {SLASH_AGENT: {}}  # the slash commands (2026-12-03)
+        assert slash("/debug the login page\nit loops", has, roots) == (SLASH_AGENT, "Use your skill “debug”: read its SKILL.md first and follow it. the login page\nit loops")
+        assert slash("/engineering:Debug", has, roots)[1].endswith("need from me to start.") and slash("/debug x", {}, roots) is None
+        for _no in ("/nothing here", "/meeting-briefing x", "/", "open /debug", "/debug/x.py is broken", "", None):
+            assert slash(_no, has, roots) is None, ("an ordinary sentence, or a skill kept out", _no)
+        (h / ".claude/skills/reverse-engineer-anything").mkdir()
+        (h / ".claude/skills/reverse-engineer-anything/SKILL.md").write_text("x", encoding="utf-8")
+        assert "“reverse-engineer-anything”" in slash("/rea what is in x.exe", has, roots)[1] and "/rea … (" in slash_help(has, roots) and "/pptx" in slash_help(has, roots)
+        shutil.rmtree(h / ".claude/skills/reverse-engineer-anything")
+        assert "/rea" not in slash_help(has, roots) and "isn't set up" in slash_help({}, roots)
         if os.name == "nt":
             (out / "mine").mkdir(parents=True)  # a real folder of the owner's: never touched
             _gone = Path(d) / "gone"
