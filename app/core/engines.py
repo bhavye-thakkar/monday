@@ -26,7 +26,11 @@ DRIVERS = ("customacp", "acp")
 # of its own, never a project or Monday's scratch; its home and switches are variables): plain settings only, never a key
 ENV_NAME = re.compile(r"^[A-Z_][A-Z0-9_]*$")
 SECRET_NAME = re.compile(r"KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL", re.I)
-BUILTIN = {"openclaw": ("OpenClaw", "openclaw acp")}  # engines whose ACP command Monday knows: listed when installed, no entry needed
+BUILTIN = {"openclaw": ("OpenClaw", "openclaw acp"),  # engines whose ACP command Monday knows: listed when installed, no entry needed
+           # 2026-12-08 (Phase 4, OpenMausBot's acp/kimi.ts, droid.ts): Kimi Code and Factory's Droid, on their own sign-ins (no ACP authenticate).
+           # Not Grok Build over ACP (`grok --permission-mode default agent stdio`, acp/grok.ts): tried here on grok 1.0.46 after authenticate
+           # (cached_token), a one-word turn ran its hooks and MCP servers and never answered in 120 s; Grok Build stays headless (workers.py)
+           "kimi": ("Kimi Code", "kimi acp"), "droid": ("Droid (Factory)", "droid exec -o acp")}
 
 
 def path_for(data_dir):

@@ -52,6 +52,7 @@ from .notch import (ACCENT, ACTIONS, AGENT_TAIL, AGENT_TURNS, ANSWER_MAX, AUTOCL
                     breakable, code_card, dock_pills, recap_words, examine, folder_words, meter_rows, perm_words, prefs, rewind_button, rewind_words,
                     said_elsewhere, say_words, size_words, steps_view, think_words, THINK_TAIL, plan_view, tone_wav, wear_now, dragging, bezier)
 from .notch import HATS as WEAR_HATS, MD_TABLE_RULE, WEAR  # noqa: E402  (the wardrobe's outfits; a table's line of dashes)
+from .notch import BRIEF_S, CTX_FRESH, CTX_FULL, CTX_WARN, LOOP_NOTIFY, LOOP_TITLES  # noqa: E402  (the brief; the fix loop's and the context's notes)
 from .qtkit import (EDGE, GREEN, ICON, PALS, RED, TEXT, TEXT_2, TEXT_3, Button, Chip, IconButton, PetArt, Toggle, font, label, mix,
                     reduced_motion)
 import shiboken6
@@ -1974,6 +1975,7 @@ class Notch(QWidget):
         self.menu_open = False
         self.prev_fg = None
         self.waits: dict = {}                  # approvals not yet notified about (_notify, _waits_due)
+        self._watch_seen: dict = {}            # each of the owner's sessions as last seen: its state and context (_watch_notes)
         self.toast = None                      # (title, words) -> the OS's notification: core/desktop.py gives the tray's
         self.story = None                      # the agent view's Story or Steps while one shows: {"live": "story" | "steps", "key", ...}
         self.agent_talk = (None, [], 0.0)      # (session key, its chat's turns, read at) for the agent view (GET /api/agents/chat)
@@ -2639,6 +2641,14 @@ class Notch(QWidget):
         self.ag_goto.clicked.connect(self._agent_goto)
         self.ag_goto.hide()
         head.addWidget(self.ag_goto)
+        self.ag_compact = Button("Copy /compact", "quiet", height=24, name="Copy a /compact command with a note on what to keep, for its chat")
+        self.ag_compact.clicked.connect(self.compact_copy)
+        self.ag_compact.hide()
+        head.addWidget(self.ag_compact)
+        self.ag_dismiss = IconButton("x", "Put this session away until it does something again", size=22)
+        self.ag_dismiss.clicked.connect(self.dismiss_session)
+        self.ag_dismiss.hide()
+        head.addWidget(self.ag_dismiss)
         card.lay.addLayout(head)
         body = QWidget()
         self.ag_body = QVBoxLayout(body)
@@ -3354,6 +3364,7 @@ class Notch(QWidget):
                 self.windowHandle().installEventFilter(self)
         if not self.opened:
             self.opened, self._was_open, self._face_at, self._bubbles_were = True, False, None, []
+            self._brief()
             self.refresh()
             self._guard_again()
         if opening:  # its cards are there at once, at the size they will have, and come in as the shell grows (2026-12-02)
@@ -3369,6 +3380,25 @@ class Notch(QWidget):
             self.set_quit(self._tray_quit())
         if not self.underMouse():
             self._arm_close()
+
+    def _brief(self, day=None):
+        """Dotpals' morning brief (2026-10-17; lost with the WinForms notch 2026-10-19, back 2026-12-05): the first time the notch opens each
+        day, what the owner's agents did since yesterday (Core's GET /api/agents/brief, from their own logs) for BRIEF_S, or Dotpals' greeting
+        when nothing happened. Kept by day in desktop.json; it never pushes aside a result already showing."""
+        day = day or time.strftime("%Y-%m-%d")
+        if self.win.store.get("brief_day") == day:
+            return False
+        self.win.keep("brief_day", day)
+        hour = time.localtime().tm_hour
+        hello = "Good morning" if hour < 12 else "Good afternoon" if hour < 18 else "Good evening"
+        self.bridge.get("/api/agents/brief", lambda d, err: self._brief_show(hello, None if err else (d or {}).get("line")))
+        return True
+
+    def _brief_show(self, hello, line):
+        if self.state.result:  # (an alert or a result on screen wins: the Home card still has the line)
+            return
+        self.state.result = ("brief", hello, line or "What are we working on today?", time.monotonic(), BRIEF_S)
+        self.refresh()
 
     def close_notch(self, quiet=False):
         if not self.opened:
@@ -4289,7 +4319,7 @@ class Notch(QWidget):
         elif k == "AGENT_WATCH" and self.opened and self.view == "home":
             self._fill_dock()
         elif k == "SCREEN_MARKS":  # Monday shows where something is (core/qtoverlay.py Marks), the notch shown or not; a look at the
-            self.marks_show(d.get("marks") or [], d.get("avoid"), d.get("front"), d.get("hold"))  # screen sends its words (`avoid`: the
+            self.marks_show(d.get("marks") or [], d.get("avoid"), d.get("front"), d.get("hold"), keep=bool(d.get("keep")))  # screen sends its words (`avoid`: the
             #   labels stay off them), the window it looked at (`front`) and how long they stay unsaid (`hold`); none: they go ("stop")
         elif k == "UI_NAVIGATE":  # "open your pet", "hide your pet", "go home": asked of Core (Monday.cmd_ui), done here
             self.navigate(d.get("page"), d)
@@ -4403,13 +4433,13 @@ class Notch(QWidget):
         self.circling = None
         self.take_file(got["path"], circled=got)
 
-    def marks_show(self, marks, avoid=None, front=None, hold=None, staged=False):
+    def marks_show(self, marks, avoid=None, front=None, hold=None, staged=False, keep=False):
         from .qtoverlay import Marks
         if getattr(self, "marks", None) is None:
             if not marks:
                 return False
             self.marks = Marks()
-        return self.marks.show_marks(marks, avoid, front, hold, staged)
+        return self.marks.show_marks(marks, avoid, front, hold, staged, keep=keep)
 
     def marks_reveal(self, i):
         """A look's mark i, as its part is said (Window._explain)."""
@@ -4478,6 +4508,10 @@ class Notch(QWidget):
         if k == "AGENT_ALERT" and d.get("text"):
             who = f"{d.get('agent') or 'An agent'}" + (f" · {d['project']}" if d.get("project") else "")
             self._toast(f"{who} may be stuck" if d.get("kind") == "stuck" else "Two agents, one file", d["text"])
+        elif k == "AGENT_LOOP" and d.get("kind") in LOOP_NOTIFY and d.get("text"):
+            self._toast(LOOP_TITLES[d["kind"]], d["text"])
+        elif k == "AGENT_WATCH":
+            self._watch_notes(d.get("sessions") or [], now)
         elif k == "PERMISSION_REQUIRED" and d.get("permission"):
             self.waits[f"p{d['permission']['id']}"] = (now, perm_words(d["permission"]))
         elif k == "AGENT_ASK" and (d.get("ask") or {}).get("id"):
@@ -4493,6 +4527,30 @@ class Notch(QWidget):
             if took >= LONG_TASK_S:
                 self._toast(f"{'Done' if k == 'TASK_COMPLETED' else 'Failed'} · {t.get('title') or 'a task'}",
                             _line(t.get("result") or t.get("error") or "", 200) or f"It took {round(took / 60)} min.")
+
+    def _watch_notes(self, sessions, now=None):
+        """Dotpals' notes on the owner's sessions as they change (2026-12-05): one that finished says so (a request of LONG_TASK_S or more, or
+        while the notch is hidden); its context CTX_WARN full puts a line in the notch, CTX_FULL a notification and the needs-you ping, once
+        each; fallen back by CTX_FRESH (compacted), "Fresh context". The first sight of a session tells nothing."""
+        from .notch import LONG_TASK_S
+        for s in sessions:
+            key, was = s.get("key"), self._watch_seen.get(s.get("key"))
+            ctx = next((m.get("of") for m in s.get("meters") or [] if m.get("kind") == "context" and m.get("of") is not None), None)
+            who = s.get("name") or s.get("agent") or "An agent"
+            if was:
+                if was["state"] == "working" and s.get("state") == "done" and ((s.get("took") or 0) >= LONG_TASK_S or not self.isVisible()):
+                    self._toast(f"{who} is done", next(iter(s.get("lines") or []), "") or (s.get("title") or ""))
+                if ctx is not None and ctx >= CTX_FULL > (was["ctx"] or 0):
+                    self._toast(f"{who}: context {round(ctx * 100)}% full", "Copy /compact in the notch gives it a note on what to keep.")
+                    self._sound("needs")
+                elif ctx is not None and ctx >= CTX_WARN > (was["ctx"] or 0):
+                    self.state.agent_result = ("alert", f"Context {round(ctx * 100)}% full", f"{who}: Copy /compact gives it a note on what to keep.",
+                                               time.monotonic(), RESULT_S)
+                elif ctx is not None and was["ctx"] is not None and was["ctx"] - ctx >= CTX_FRESH:
+                    self.state.agent_result = ("done", "Fresh context", f"{who} compacted its context: {round(ctx * 100)}% now.", time.monotonic(), RESULT_S)
+            self._watch_seen[key] = {"state": s.get("state"), "ctx": ctx}
+        for k in list(self._watch_seen)[:-50]:
+            del self._watch_seen[k]
 
     def _toast(self, title, words):
         if self.toast and self.p.get("notify", True):
@@ -5435,6 +5493,8 @@ class Notch(QWidget):
             self.steps_show("key")
         elif act == "rewind" and (w.get("rewind") or {}).get("id"):
             self.rewind_open(w["rewind"])
+        elif act == "handoff":
+            self.handoff_menu()
 
     def _show_agent(self):
         """The agent view from State: the session shown (the owner's pick, else the first live one) with its words, its code card and
@@ -5485,6 +5545,8 @@ class Notch(QWidget):
         self.code.set_card(None if mode else code_card(w.get("diff")), (w.get("where") or {}).get("cwd"))  # (its last edit, done too)
         self.meters.set_rows([] if mode else [m for m in meter_rows(w.get("meters")) if m[0] != "plan" or not plan_view(w)[1]])  # (the to-do under it says the plan's step)
         self.ag_goto.setVisible(bool(pl))
+        self.ag_compact.setVisible(not mine and not mode and bool(w.get("compact")))  # (Core offers it from 60% full: watch.compact_offer)
+        self.ag_dismiss.setVisible(not mine and bool(w.get("key")))
         if pl:
             self.ag_goto.setText(f"Go to {pl.get('name')}")
             self.ag_goto.setAccessibleName(f"Bring {pl.get('name')}" + (f" · {pl['folder']}" if pl.get("folder") else "") + " to the front")
@@ -5742,6 +5804,65 @@ class Notch(QWidget):
 
     def _copy(self, text):
         QGuiApplication.clipboard().setText(text)
+
+    def compact_copy(self):
+        """Copy /compact (Dotpals'): Core writes a /compact command with a note on what to keep, from the session's own log; it goes on the
+        clipboard to paste in the agent's chat."""
+        w = self.state.agent or {}
+        if w.get("key"):
+            self.bridge.get("/api/agents/compact?key=" + urllib.parse.quote(w["key"], safe=""), lambda d, err: self._compact_got(d, err))
+
+    def _compact_got(self, d, err):
+        if err or not (d or {}).get("text"):
+            self.state.agent_result = ("failed", "Not copied", err or "Core had no note for it.", time.monotonic(), RESULT_S)
+        else:
+            self._copy(d["text"])
+            self.state.agent_result = ("done", "Copied", "A /compact command with a note on what to keep: paste it in its chat.", time.monotonic(), RESULT_S)
+        self.refresh()
+
+    def dismiss_session(self):
+        """× (Dotpals'): the session put away until its log moves again (Core keeps nothing else); back to Home."""
+        w = self.state.agent or {}
+        if w.get("key"):
+            self.bridge.post("/api/agents/dismiss", {"key": w["key"]}, lambda _d, err: self._said(f"It wasn't put away: {err}") if err else self.show_view("home"))
+
+    def handoff_menu(self):
+        """Dotpals' Continue in ▾ (Core since 2026-10-17; this menu lost with the WinForms notch 2026-10-19, back 2026-12-05): Core reads the
+        session's hand-off note and the agents it can go to here; the owner picks one (started in the session's own folder, in a console of
+        its own, told only the note's path) or copies the note."""
+        w = self.state.agent or {}
+        if w.get("key"):
+            self.bridge.get("/api/agents/handoff?key=" + urllib.parse.quote(w["key"], safe=""), lambda d, err, k=w["key"]: self._handoff_got(k, d, err))
+
+    def handoff_choices(self, key, d):
+        """The menu's lines: [(words, do)], each agent it can go to here, then Copy the note."""
+        note = (d or {}).get("note") or ""
+        return [(f"Continue in {a['name']}", lambda a=a: self._handoff_go(key, a)) for a in (d or {}).get("agents") or []] + \
+            [("Copy the hand-off note", lambda: self._handoff_copy(note))]
+
+    def _handoff_got(self, key, d, err):
+        if err:
+            self.state.agent_result = ("failed", "Nothing to hand off", err, time.monotonic(), RESULT_S)
+            return self.refresh()
+        m = QMenu(self)
+        for words, do in self.handoff_choices(key, d):
+            m.addAction(words).triggered.connect(lambda _=False, f=do: f())
+        self.menu_open = True
+        m.exec(QCursor.pos())
+        self.menu_open = False
+
+    def _handoff_go(self, key, a):
+        self.bridge.post("/api/agents/handoff", {"key": key, "agent": a["id"]}, lambda d, err: self._handed(a["name"], d, err))
+
+    def _handed(self, name, d, err):
+        self.state.agent_result = ("failed", f"{name} didn't start", err, time.monotonic(), RESULT_S) if err else \
+            ("done", f"Continued in {name}", (d or {}).get("text") or f"{name} has the note, in a window of its own.", time.monotonic(), RESULT_S)
+        self.refresh()
+
+    def _handoff_copy(self, note):
+        self._copy(note)
+        self.state.agent_result = ("done", "Copied", "The hand-off note is on the clipboard: paste it to any agent.", time.monotonic(), RESULT_S)
+        self.refresh()
 
     def rewind_open(self, rw, show=True):
         """Rewind… for the session's last request: a window of its own (RewindDialog), Core's preview first."""
@@ -6511,10 +6632,6 @@ class Notch(QWidget):
             self.bridge.post("/api/minutes/start", {"resume": w["id"]}, done, timeout=100)
         else:
             self.bridge.post(f"/api/meetings/{w['id']}/finish", {}, done, timeout=100)
-
-    def minutes_past(self):
-        """Past MOMs: the window's page lists them; the notes they went into stay in Notes."""
-        self.minutes_open()
 
     def minutes_upload(self):
         """Upload meeting (docs/adr/0036): the window's MOM page and its file chooser. The recording is read where it is; nothing is recorded."""
@@ -8375,8 +8492,8 @@ def _check_agent_view(check, n, bridge, core):
     bridge.settle()
     check("the AI tile tapped: Home's agent view (the Home tab lit) on that session, its chat read from Core", n.view == "agent"
           and n.tab_btns["home"].lit and n.state.agent["key"] == "a" and any(c[1] == "/api/agents/chat?key=a" for c in core.calls))
-    check("its buttons: Next agent (two are live), Story, Rewind… (Core kept a restore point), Steps; no Stop: it isn't Monday's work",
-          shown() == ["Next agent", "Story", "Rewind…", "Steps"], ", ".join(shown()))
+    check("its buttons: Next agent (two are live), Story, Rewind… (Core kept a restore point), Steps, Continue in…; no Stop: it isn't Monday's work",
+          shown() == ["Next agent", "Story", "Rewind…", "Steps", "Continue in…"], ", ".join(shown()))
     check("what its chat shows isn't said again above it", "Fix the VAT rounding" not in n.ag_line.text() and "Tests passed" in n.ag_line.text(),
           n.ag_line.text())
     QApplication.processEvents()
@@ -8402,6 +8519,67 @@ def _check_agent_view(check, n, bridge, core):
     n.ag_scroll.widget().setMinimumHeight(0)
     check("a swipe over what scrolls (the view's middle) is its own: the notch stays open, however far it runs past the end",
           n.opened and n.view == "agent", f"opened={n.opened} {n.view}")
+    copied.clear()
+    n.state.agent_result = None
+    n._agent_act("handoff")  # (Dotpals' Continue in ▾, back 2026-12-05: the stand-in Core has no note for it yet: said, no menu)
+    bridge.settle()
+    no_note = n.state.agent_result
+    choices = n.handoff_choices("a", {"note": "# Hand-off\nFix the VAT rounding", "agents": [{"id": "codex", "name": "Codex"}]})
+    core.answers["/api/agents/handoff"] = {"ok": True, "text": "Codex started in shop, told to read the note."}
+    choices[0][1]()
+    bridge.settle()
+    went = (n.state.agent_result[:3], [c for c in core.calls if c[0] == "POST" and c[1] == "/api/agents/handoff"])
+    choices[1][1]()
+    check("Continue in…: Core's note asked for the session shown; nothing to hand off said; each agent here, then Copy; a pick starts it "
+          "through Core (key and agent), Copy puts the note on the clipboard",
+          any(c[1] == "/api/agents/handoff?key=a" for c in core.calls) and no_note and no_note[0] == "failed"
+          and [w for w, _f in choices] == ["Continue in Codex", "Copy the hand-off note"]
+          and went == (("done", "Continued in Codex", "Codex started in shop, told to read the note."),
+                       [("POST", "/api/agents/handoff", {"key": "a", "agent": "codex"})])
+          and copied == ["# Hand-off\nFix the VAT rounding"] and n.state.agent_result[1] == "Copied", f"{no_note} {went} {copied}")
+    del core.answers["/api/agents/handoff"]
+    copied.clear()
+    n.state.agent_result = None
+    # 2026-12-05 (Phase 1): Copy /compact and × in its header; the fix loop's events; a session finished, its context full, then fresh
+    head_shown = (n.ag_dismiss.isVisibleTo(n), n.ag_compact.isVisibleTo(n))
+    core.answers["/api/agents/compact"] = {"text": '/compact Keep the current goal and constraints: "Fix the VAT rounding".'}
+    n.compact_copy()
+    bridge.settle()
+    compacted = (copied[-1] if copied else "", n.state.agent_result[1] if n.state.agent_result else None)
+    del core.answers["/api/agents/compact"]
+    toasts, was_toast, was_notify = [], n.toast, n.p.get("notify")
+    n.toast, n.p["notify"] = (lambda t, w: toasts.append((t, w))), True
+    try:
+        n.on_event({"type": "AGENT_LOOP", "data": {"kind": "gave-up", "text": "Claude Code stopped, but the tests still fail (1 failed).",
+                                                   "agent": "Claude Code", "project": "shop"}})
+        loop_line = n.state.agent_result[:3]
+        n.on_event({"type": "AGENT_LOOP", "data": {"kind": "told", "text": "Claude Code's tests failed (1 failed). Told it to fix them."}})
+        told_quiet = len(toasts)
+        n._watch_seen.clear()
+        w0 = {"key": "w1", "agent": "Claude Code", "state": "working", "lines": ["You asked: fix it"], "meters": [{"kind": "context", "of": 0.5}]}
+        n._watch_notes([w0])
+        first = len(toasts)
+        n._watch_notes([{**w0, "state": "done", "took": 120, "lines": ["Done: fixed it"], "meters": [{"kind": "context", "of": 0.92}]}])
+        done_full = list(toasts[first:])
+        n._watch_notes([{**w0, "state": "done", "meters": [{"kind": "context", "of": 0.3}]}])
+        fresh = n.state.agent_result[:2]
+    finally:
+        n.toast, n.p["notify"] = was_toast, was_notify
+    core.answers["/api/agents/dismiss"] = {"ok": True}
+    n.dismiss_session()
+    bridge.settle()
+    dismissed = (("POST", "/api/agents/dismiss", {"key": "a"}) in core.calls, n.view)
+    del core.answers["/api/agents/dismiss"]
+    n.show_agent("a")
+    bridge.settle()
+    check("the header's × for your session, Copy /compact only when Core offers it; Copy /compact copies Core's note; × puts the session away",
+          head_shown == (True, False) and compacted == ('/compact Keep the current goal and constraints: "Fix the VAT rounding".', "Copied")
+          and dismissed == (True, "home"), f"{head_shown} {compacted} {dismissed}")
+    check("the fix loop on the notch's line; giving up is a notification, a told failure isn't; a finished request and a 90% full context are "
+          "notifications; compacted: Fresh context (2026-12-05)",
+          loop_line == ("alert", "Still failing", "Claude Code stopped, but the tests still fail (1 failed).") and told_quiet == 1 and first == 1
+          and [t for t, _w in done_full] == ["Claude Code is done", "Claude Code: context 92% full"] and fresh == ("done", "Fresh context"),
+          f"{loop_line} {told_quiet} {done_full} {fresh}")
     copied.clear()
     n.state.agent_result = None
     img = drawn(n.meters)
@@ -9515,6 +9693,34 @@ def _check_closed(check, n, bridge, core):
     n.set_prefs(keep_p)
     n.refresh()
     n.close_notch()
+
+
+def _check_brief(check, n, bridge, core):
+    """Dotpals' morning brief (lost with WinForms 2026-10-19, back 2026-12-05): the day's first opening shows Core's line, once; the greeting
+    when Core has none; a result already showing is never pushed aside."""
+    n.close_notch()
+    was, n.state.result = n.state.result, None
+    core.answers["/api/agents/brief"] = {"line": "Since yesterday: 9 requests in 2 projects · 1 unfinished"}
+    n.win.store.pop("brief_day", None)
+    n.open()
+    bridge.settle()
+    first, again = n.state.result, n._brief()
+    n.close_notch()
+    del core.answers["/api/agents/brief"]  # (the stand-in Core can't answer it: the greeting)
+    n.state.result = None
+    n._brief("2026-12-06")
+    bridge.settle()
+    hello = n.state.result
+    n.state.result = ("failed", "Not done", "x", time.monotonic(), 8.0)
+    n._brief("2026-12-07")
+    bridge.settle()
+    kept = n.state.result[0]
+    check("the morning brief: the day's first opening shows what the agents did since yesterday, once a day; the greeting when Core has nothing; "
+          "an alert already up stays (Dotpals'; back in the Qt notch 2026-12-05)",
+          first and first[0] == "brief" and first[2].startswith("Since yesterday: 9 requests") and again is False
+          and hello and hello[2] == "What are we working on today?" and kept == "failed" and n.win.store.get("brief_day") == "2026-12-07",
+          f"{first} {again} {hello} {kept}")
+    n.win.store["brief_day"], n.state.result = time.strftime("%Y-%m-%d"), was
 
 
 def _check_greeting(check, n, bridge, core):
@@ -12150,6 +12356,7 @@ def _check():
                                       "/api/permissions/": {"id": 5}, "/api/tasks/": {}})
     n = Notch(win, show_on_start=False)
     n._front_key = lambda: None  # (no app of the owner's screen in front in a check, unless one says so)
+    win.store["brief_day"] = time.strftime("%Y-%m-%d")  # (today's brief as shown: the openings below are other checks'; _check_brief has its own)
     n.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
     n.show()
     app.processEvents()
@@ -12739,6 +12946,17 @@ def _check():
     n.marks.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
     n.on_event({"type": "SCREEN_MARKS", "data": {"marks": [{"kind": "circle", "rect": [400, 300, 120, 40], "label": "Save"}]}})
     check("Monday's marks: SCREEN_MARKS draws them on the screen", n.marks.isVisible() and len(n.marks.lines) == 1)
+    n.on_event({"type": "SCREEN_MARKS", "data": {"keep": True, "marks": [{"kind": "highlight", "rect": [400, 300, 120, 30]},
+                                                                         {"kind": "write", "rect": [400, 336, 180, 34], "label": "", "text": "50 = 25 × 2"}]}})
+    check("a teacher's marks (2026-12-12): a highlighter and a line of handwriting, kept",
+          n.marks.isVisible() and n.marks.kinds == ["highlight", "write"] and n.marks.kept and n.marks.end - time.monotonic() > 1000)
+    n.marks.parts = [1.0, 1.0]
+    n.marks.grab()  # (paints both: the band and the words in a hand)
+    n.marks.speaking(True)
+    n.marks.speaking(False)
+    check("kept marks stay when Monday stops talking", n.marks.end - time.monotonic() > 1000)
+    n.on_event({"type": "SCREEN_MARKS", "data": {"marks": []}})
+    check("\"clear that\": no marks, they go", not n.marks.isVisible())
     n.marks.clear()
     with tempfile.TemporaryDirectory() as d:
         shot = os.path.join(d, "circled-1.png")
@@ -12775,6 +12993,7 @@ def _check():
     _check_taps(check, n, bridge, core)
     _check_desk(check, n, bridge, core)
     _check_greeting(check, n, bridge, core)
+    _check_brief(check, n, bridge, core)
     _check_captions(check, n, bridge, core)
     _check_pace(check, n, bridge, core)
     _check_park(check, n, bridge, core)

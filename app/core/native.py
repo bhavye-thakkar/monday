@@ -106,7 +106,7 @@ def mic_line(st, ptt=None):
         return "Mic: N/A (Core isn't answering)"
     words = STAGE_WORDS.get(st.get("stage"), f"Mic: {st.get('stage') or 'N/A'}")
     if st.get("stage") == "closed" and ptt is not None:
-        words += " · hold Ctrl+Space to talk" if ptt else " · push-to-talk is off: another app holds Ctrl+Space"
+        words += " · hold or tap Ctrl+Space to talk" if ptt else " · push-to-talk is off: another app holds Ctrl+Space"
     return words
 
 
@@ -756,6 +756,15 @@ class Core:
             time.sleep(RETRY_S)
 
 
+TAP_S, TAP_PAUSE_S, TAP_WAIT_S = 0.35, 1.4, 8.0  # the talk key let go this soon is a tap (Blu's, 2026-12-12): the sentence ends at a pause this
+#                                                  long (the open mic's own, hear.py), or after this long with no words at all
+
+
+def tap_due(words, still, started, now):
+    """A tapped sentence ends now: its words have held still TAP_PAUSE_S, or none came in TAP_WAIT_S. Pure (the check calls it)."""
+    return (bool(words) and now - still >= TAP_PAUSE_S) or (not words and now - started >= TAP_WAIT_S)
+
+
 class Ear:
     """The microphone: one session per sentence through Core's ear (core/stt.py; Monday's own Whisper by default): POST /api/stt/start,
     the session's words on GET /api/stt/events, opened again when one ends while the owner has the mic on. The final words are the
@@ -775,24 +784,41 @@ class Ear:
         self.thread = None
         self.words, self.still = "", 0.0  # the open sentence's words so far, and since when they have held still
         self.held, self.ptt_sid = False, None  # push-to-talk: the key is down; its sentence's session
+        self.held_at, self.tapped = 0.0, False  # when it went down; let go within TAP_S: the sentence goes on to a pause (tap to talk)
         self.gen, self.resume = 0, False       # which open-mic loop is the live one; reopen the mic after push-to-talk
         self.flow = None  # Wispr Flow as the reader of what follows the name (core/flow.py Reader), when the window gives one (2026-11-21)
+        self.dictating, self.typed = False, None  # the dictate key's sentence (2026-12-12): typed at the cursor (typed), not sent
 
     # push-to-talk (PushToTalk, from any app): one sentence while the key is held
-    def hold(self):
+    def hold(self, dictate=False):
         if self.held:
             return
+        self.dictating = dictate
         self.resume = self.on  # the open mic pauses while the key is held and comes back after ("always listening", the owner)
         if self.on:
             self.stop()
-        self.held = True
+        self.held, self.held_at, self.tapped = True, time.monotonic(), False
         threading.Thread(target=self._ptt, daemon=True).start()
 
     def release(self):
-        """Let go: the sentence ends now, with its words (POST /api/stt/finish). On PushToTalk's thread."""
+        """Let go: the sentence ends now, with its words (POST /api/stt/finish). On PushToTalk's thread. A tap (let go within TAP_S,
+        2026-12-12, Blu's): the sentence goes on until the owner pauses (tap_due), as after "Monday"."""
         self.held = False
+        if time.monotonic() - self.held_at < TAP_S:
+            self.tapped = True
+            threading.Thread(target=self._tap_watch, args=(self.held_at,), daemon=True).start()
+            return
         if self.ptt_sid:
             self.core.call("POST", "/api/stt/finish", {"session": self.ptt_sid})
+
+    def _tap_watch(self, started):
+        """A tapped sentence: ended at the owner's pause; pressed again meanwhile, it is push-to-talk's again (its own let-go ends it)."""
+        while self.tapped and not self.held:
+            time.sleep(0.1)
+            if tap_due(self.words, self.still, started, time.monotonic()):
+                self.tapped = False
+                if self.ptt_sid:
+                    self.core.call("POST", "/api/stt/finish", {"session": self.ptt_sid})
 
     def _ptt(self):
         sid, marks = uuid.uuid4().hex, {"stt_start": time.time() * 1000}
@@ -804,13 +830,13 @@ class Ear:
                 if err:
                     self.say(f"Mic: {err}")
                 self.ptt_sid = sid
-                if not self.held:  # let go while it opened: a tap ends at once
+                if not self.held and not self.tapped:  # let go while it opened (a tap goes on to the owner's pause: _tap_watch)
                     self.core.call("POST", "/api/stt/finish", {"session": sid})
                 self._events(r, sid, marks, lambda: True)
         except httpx.HTTPError:
             self.say("Mic: Monday Core stopped answering the microphone stream.")
         finally:
-            self.ptt_sid = None
+            self.ptt_sid, self.dictating = None, False
             if self.resume and not self.held:
                 self.resume = False
                 self.start()
@@ -853,7 +879,7 @@ class Ear:
                 self.heard(text, True)
                 if ev.get("note"):  # Google was asked and didn't answer: Whisper read some of it (core/hear.py), and that is said
                     self.say(f"Mic: {ev['note']}")
-                self.send(text, dict(marks), sid)
+                (self.typed if self.dictating and self.typed and sid == self.ptt_sid else self.send)(text, dict(marks), sid)
             elif k == "locked_out":  # (why: another voice, "unsure", "unknown": core/hear.py same_voice)
                 self.locked_out(ev.get("why"))
             elif k == "error":
@@ -1042,16 +1068,6 @@ class WavePlayer:
                 self.pending()
                 self.winmm.waveOutClose(self.h)
                 self.h, self.fmt, self.queued = None, None, []
-
-
-def wav_seconds(path):
-    """How long a WAV file plays, in seconds; None when it can't be read."""
-    import wave
-    try:
-        with wave.open(str(path), "rb") as w:
-            return w.getnframes() / float(w.getframerate() or 1)
-    except (OSError, EOFError, wave.Error):
-        return None
 
 
 def drop_file(path):
@@ -1309,15 +1325,27 @@ class Speaker:
 
 if __name__ == "__main__":
     if "--check" in sys.argv:
-        import wave as _wave
-        fd, _wav = tempfile.mkstemp(suffix=".wav")
-        os.close(fd)
-        with _wave.open(_wav, "wb") as _w:  # how long a piece plays: a look's marks are drawn that far into it
-            _w.setnchannels(1), _w.setsampwidth(2), _w.setframerate(16000), _w.writeframes(b"\x00\x00" * 24000)
-        assert wav_seconds(_wav) == 1.5 and wav_seconds(_wav + ".gone") is None, wav_seconds(_wav)
-        drop_file(_wav)
         evs = list(sse_events(["retry: 1000", "", ": ping", 'data: {"id": 3, "type": "HELLO", "data": {"name": "Monday"}}', "data: {broken"]))
         assert evs == [{"id": 3, "type": "HELLO", "data": {"name": "Monday"}}], evs
+        # (2026-12-12) tap to talk: the sentence ends at the owner's pause, or with nothing said after TAP_WAIT_S; never before either
+        assert not tap_due("open notepad", 10.0, 9.0, 10.0 + TAP_PAUSE_S - 0.1) and tap_due("open notepad", 10.0, 9.0, 10.0 + TAP_PAUSE_S)
+        assert not tap_due("", 0.0, 5.0, 5.0 + TAP_WAIT_S - 0.1) and tap_due("", 0.0, 5.0, 5.0 + TAP_WAIT_S)
+        import types
+        _calls = []
+        _ear = Ear(types.SimpleNamespace(call=lambda *a, **k: _calls.append(a) or ({}, None)), say=print, heard=lambda *a: None, send=lambda *a: None)
+        _ear.held, _ear.held_at, _ear.ptt_sid = True, time.monotonic(), "s1"
+        _ear.release()
+        assert _ear.tapped and not _calls, "a tap: nothing finished at once"
+        _ear.words, _ear.still = "open notepad", time.monotonic() - TAP_PAUSE_S - 0.5
+        for _ in range(30):
+            if _calls:
+                break
+            time.sleep(0.05)
+        assert _calls == [("POST", "/api/stt/finish", {"session": "s1"})] and not _ear.tapped, ("ended at the pause", _calls)
+        _calls.clear()
+        _ear.held, _ear.held_at = True, time.monotonic() - 2
+        _ear.release()
+        assert _calls == [("POST", "/api/stt/finish", {"session": "s1"})] and not _ear.tapped, "held: let go ends it now, as before"
         jpg1, jpg2 = b"\xff\xd8one\xff\xd9", b"\xff\xd8two\xff\xd9"
         stream = [b"--frame\r\nContent-Type: image/jpeg\r\n\r\n" + jpg1[:4], jpg1[4:] + b"\r\n--frame\r\n\r\n" + jpg2]
         assert list(mjpeg_frames(stream)) == [jpg1, jpg2], "frames split across chunks are put together"
@@ -1698,10 +1726,16 @@ if __name__ == "__main__":
         _e3.flow, _sent[:] = None, []
         _e3._events(_lines([{"type": "final", "text": "Open Notepad"}, {"type": "end"}]), "s2", {}, lambda: True)
         assert _sent == ["Open Notepad"], "no Flow reader: the ear's own words, as ever"
+        _typed = []  # the dictate key (2026-12-12): its sentence is typed, not sent; the open mic's still sent
+        _e3.typed, _e3.dictating, _e3.ptt_sid = lambda t, m, sid: _typed.append(t), True, "d1"
+        _e3._events(_lines([{"type": "final", "text": "dear Sam"}, {"type": "end"}]), "d1", {}, lambda: True)
+        _e3._events(_lines([{"type": "final", "text": "Open Paint"}, {"type": "end"}]), "s9", {}, lambda: True)
+        assert _typed == ["dear Sam"] and _sent == ["Open Notepad", "Open Paint"], (_typed, _sent)
+        _e3.dictating, _e3.ptt_sid = False, None
         _outs = []  # docs/adr/0045: the PC locked and a voice that isn't the owner's: the window is told, nothing sent
         _e4 = Ear(None, lambda w: None, lambda t, f: None, lambda t, m, sid: _sent.append(t), locked_out=_outs.append)
         _e4._events(_lines([{"type": "start"}, {"type": "speech"}, {"type": "locked_out", "why": "unsure"}, {"type": "end"}]), "s3", {}, lambda: True)
-        assert _outs == ["unsure"] and _sent == ["Open Notepad"], ("told to say “unlock first”, and why; nothing sent", _outs, _sent)
+        assert _outs == ["unsure"] and _sent == ["Open Notepad", "Open Paint"], ("told to say “unlock first”, and why; nothing sent", _outs, _sent)
         states, seen, saved = [], [], (STREAM_READ_S, RETRY_S)
         STREAM_READ_S, RETRY_S = 0.2, 0.05  # (for this check: events reads them as it runs; put back below)
         try:

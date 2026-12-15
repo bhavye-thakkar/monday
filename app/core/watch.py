@@ -18,9 +18,11 @@ import glob
 import json
 import os
 import re
+import sqlite3
+import subprocess
 import time
 import zlib
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from . import evidence
@@ -45,7 +47,19 @@ LOGS = (("Claude Code", str(HOME / ".claude" / "projects" / "*" / "*.jsonl")), (
         # the owner, 2026-10-21: "the chatgpt and the other ides" too. Kilo Code in any VS Code-like editor (VS Code, Cursor, Kiro,
         # Antigravity: each keeps its extensions' data under its own name), and Kiro's own agent. ponytail: Windows' folders only
         ("Kilo Code", str(APPDATA / "*" / "User" / "globalStorage" / "kilocode.kilo-code" / "tasks" / "*" / "ui_messages.json")),
-        ("Kiro", str(KIRO / "*" / KIRO_RUNS / "*")))
+        ("Kiro", str(KIRO / "*" / KIRO_RUNS / "*")),
+        ("Copilot CLI", str(HOME / ".copilot" / "session-state" / "*" / "events.jsonl")))  # (2026-12-08, Phase 4)
+AGENTS = tuple(dict.fromkeys(a for a, _p in LOGS)) + ("Antigravity", "Cursor", "opencode", "Any agent")  # every agent Monday can watch (Settings
+#                                                                     → Agents; "Any agent": what agents report themselves, POST /api/agents/ingest)
+OFF = set()  # those the owner turned off there (setting "agents_off", Monday.agents_off keeps this): none of their logs is read (2026-12-08)
+# Antigravity, its IDE and its CLI (the owner, 2026-12-05: "other ais too like claude code, antigravity"): no log of turns to read (they
+# are protobuf), but a table with a row per conversation, its title, where it ran and its run's status
+AGY_DBS = tuple(HOME / ".gemini" / d / "conversation_summaries.db" for d in ("antigravity", "antigravity-cli"))
+AGY_IDLE = "CASCADE_RUN_STATUS_IDLE"
+# and Cursor and opencode (the owner, 12-05: "Yes, add them"): Cursor's chats are a header row each, their state in cursorDiskKV;
+# opencode's sessions a row each in its database (never its account tables: they hold its keys)
+CURSOR_DB = APPDATA / "Cursor" / "User" / "globalStorage" / "state.vscdb"
+OPENCODE_DB = HOME / ".local" / "share" / "opencode" / "opencode.db"
 MONDAY_DATA = Path(__file__).resolve().parent.parent / "data"   # Monday's own runs of these CLIs (data/cli-chat) aren't the owner's
 # Claude Code's hooks ask about a session (core/agent_hooks.py, the owner's OK 2026-10-17): Dotpals' fix loop, commit gate, two-agents guard
 FIX_TRIES = 2            # times one request's stop is sent back (the tests failed after its change, or it claims a pass its log doesn't show)
@@ -69,24 +83,56 @@ def _new(agent):
                    "name": None,  # the session's name as its app shows it (Claude Code's custom-title record): the notch's title (the owner, 2026-10-20)
                    "context": None,  # context: {"used": tokens of the agent's last call, "window": what fits, when its log says}
                    "entry": None,  # where it runs, as its log says: Claude Code's entrypoint, Codex's originator (agent_window)
-                   "kit": {"skills": {}, "tools": {}, "helpers": 0}})  # Dotpals' "Using": skills, MCP tools, helper agents (the session's)
+                   "kit": {"skills": {}, "tools": {}, "helpers": 0},
+                   "test_cmd": None})  # how the session last ran its tests, as one would type it again (trouble's "untested")  # Dotpals' "Using": skills, MCP tools, helper agents (the session's)
 
 
 def _fresh(s, asked=None, started=None):
     """A summary's per-request part, empty: what the owner asked, and what the agent did about it since."""
     s.update(asked=asked, started=started, steps=[], diff=None, done_at=None, took=None, said=None,
              files={}, runs=0, read=set(), test_runs=[], test_label=None, pushed=False, sent_back=0,
-             flagged=[], cut_at=None, code_after=[], edit_count={}, committed=False)  # Dotpals' flags, why it stopped, readiness, Files
+             flagged=[], cut_at=None, code_after=[], edit_count={}, committed=False,
+             bluff_sent=False, unclear_sent=False, usage={})  # the fix loop: changed tests and an unreadable run are each sent back once a request  # Dotpals' flags, why it stopped, readiness, Files
     return s
 
 
 def _entry(s):
-    """A request as the day's story tells it."""
+    """A request as the day's story tells it, with the verdicts on it made while its steps are still there (2026-12-05, Phase 2: the
+    report card, recap, today, the brief and risky_steps read these): its code changed, held up (tested after its last change and passed,
+    not because a test changed), untested, faked, the claims its last words made that didn't happen, going in circles, the tries its fixed
+    failures took, what was risky, why it stopped and why its tests failed."""
     dirs = {Path(p).parent.name for p in s["read"]}
+    code, last = bool(_code(s)), (s["test_runs"][-1] if s["test_runs"] else None)
+    faked = bool(code and last and evidence.weakened(_ev_steps(s), s.get("cwd")))
+    run = next((x for x in reversed(s["steps"]) if x["kind"] == "RUN" and x["test"] and x.get("out")), None)
+    r = evidence.reason(run["out"]) if run and last is False else None
+    at = max([x["at"] or 0 for x in s["steps"]] or [0])
     return {"asked": s["asked"], "started": s["started"], "said": s["said"], "done_at": s["done_at"], "took": s["took"],
             "files": {k: list(v) for k, v in s["files"].items()}, "runs": s["runs"], "reads": len(s["read"]),
             "read_in": next(iter(dirs)) if len(dirs) == 1 else None, "test_runs": list(s["test_runs"]),
-            "test_label": s["test_label"], "pushed": s["pushed"]}
+            "test_label": s["test_label"], "pushed": s["pushed"], "tokens": tokens(s),
+            "code": code, "faked": faked, "held": bool(code and last is True and not s["code_after"] and not faked),
+            "untested": bool(code and (not s["test_runs"] or s["code_after"])), "committed": s["committed"],
+            "claims": [evidence.claim_line(c) for c in claims_of(s)], "circles": bool(at and stuck({**s, "done_at": None}, at)),
+            "fix_tries": fix_tries(s), "risky": [f["text"] for f in flags_of(s) if f["level"] == "warn"], "why": why_stopped(s),
+            "failed_why": f"{r['why']}{' (' + r['where'] + ')' if r.get('where') else ''}" if r else None}
+
+
+def fix_tries(s):
+    """The tries each failure this request fixed took (Dotpals' retries: a run or an edit that failed, then the same one worked): [2, 3]."""
+    seen, out = {}, []
+    for st in s["steps"]:
+        k = (st["kind"], st["label"])
+        seen[k] = seen.get(k, 0) + 1
+        st["_try"] = seen[k]
+    for i, st in enumerate(s["steps"]):
+        if st["ok"] is False and not any((x["kind"], x["label"]) == (st["kind"], st["label"]) for x in s["steps"][:i] if x["ok"] is False):
+            fix = next((x["_try"] for x in s["steps"][i + 1:] if (x["kind"], x["label"]) == (st["kind"], st["label"]) and x["ok"]), None)
+            if fix:
+                out.append(fix)
+    for st in s["steps"]:
+        st.pop("_try", None)
+    return out
 
 
 def _changed(old, new):
@@ -174,6 +220,8 @@ def _result(s, sid, ok, ts, out=""):
                 s["tests"] = {"ok": passed, "at": ts, "changed_since": [], "evidence": evidence.evidence_text(v)}
                 s["test_runs"].append(passed)
                 s["test_label"], st["passed"], s["code_after"] = st["label"], passed, []
+                st["out"] = evidence.clip(out)  # (what failed and whether it failed before: trouble; 2026-12-05)
+                s["test_cmd"] = evidence.test_command(st.get("cmd") or "") or s.get("test_cmd")
             s["pushed"] = s["pushed"] or (st["push"] and ok)
             s["committed"] = s["committed"] or bool(ok and st.get("cmd") and any(evidence.GIT_COMMIT.match(x) for x in evidence.parts(st["cmd"])))
             return
@@ -186,8 +234,12 @@ def _edited(s, path, minus, plus):
         edits = s.setdefault("edits", {})
         edits.pop(norm := os.path.normcase(os.path.normpath(full)), None)
         edits[norm] = s["last"]
+        paths = s.setdefault("edit_paths", {})  # (as the agent wrote them, for Copy /compact and the notes)
+        paths.pop(norm, None)
+        paths[norm] = full
         for k in list(edits)[:-EDITS_KEPT]:
             del edits[k]
+            paths.pop(k, None)
     name = Path(path or "?").name
     s["diff"] = {"file": name, "path": str(path or "?"), "minus": minus[:DIFF_LINES], "plus": plus[:DIFF_LINES], "removed": len(minus),
                  "added": len(plus)}
@@ -303,6 +355,9 @@ def claude(records, s=None):
                 _patched(s, r["toolUseResult"])
         elif t == "assistant":
             u = msg.get("usage")
+            if isinstance(u, dict) and s["started"] and not r.get("isSidechain"):  # this request's tokens: each reply's last usage (tokens)
+                s["usage"][msg.get("id") or r.get("uuid") or len(s["usage"])] = [u.get("input_tokens") or 0, u.get("output_tokens") or 0,
+                                                                              u.get("cache_read_input_tokens") or 0, u.get("cache_creation_input_tokens") or 0]
             if isinstance(u, dict):  # what the model read for this call: its context now (Claude Code's log doesn't say how much fits)
                 s["context"] = {"used": sum(u.get(k) or 0 for k in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")),
                                 "window": None}
@@ -404,6 +459,7 @@ def codex(records, s=None):
             said = _owner_text([{"type": "text", "text": c.get("text") or ""} for c in p.get("content") or [] if c.get("type") == "input_text"])
             if said:
                 _request(s, said, ts)
+                s["usage_base"] = list(s.get("codex_total") or [0, 0, 0, 0])
         elif ty == "message" and p.get("role") == "assistant":
             text = " ".join(c.get("text") or "" for c in p.get("content") or [] if c.get("type") == "output_text").strip()
             if text:
@@ -426,6 +482,15 @@ def codex(records, s=None):
                     lim[window_name(w.get("window_minutes") or 0)] = round(float(w["used_percent"]))
             s["limits"] = lim or s["limits"]
             info = p.get("info") or {}
+            tot = info.get("total_token_usage")
+            if isinstance(tot, dict):  # this request's tokens: the session's total now, less the total when the request began
+                now_ = [(tot.get("input_tokens") or 0) - (tot.get("cached_input_tokens") or 0), tot.get("output_tokens") or 0,
+                        tot.get("cached_input_tokens") or 0, tot.get("cache_write_input_tokens") or 0]
+                base = s.get("usage_base") if s.get("usage_base") is not None else s.get("codex_total") or [0, 0, 0, 0]
+                s["usage_base"] = base if s["started"] else None
+                if s["started"]:
+                    s["usage"] = {"codex": [max(0, a - b) for a, b in zip(now_, base)]}
+                s["codex_total"] = now_
             if isinstance(info.get("last_token_usage"), dict):  # Codex says how much its last call read, and how much fits
                 s["context"] = {"used": info["last_token_usage"].get("total_tokens") or 0, "window": info.get("model_context_window")}
         elif ty == "task_complete":
@@ -433,6 +498,85 @@ def codex(records, s=None):
             s["took"] = round((p.get("duration_ms") or 0) / 1000, 1) or (round(ts - s["started"], 1) if ts and s["started"] else None)
             if p.get("last_agent_message"):
                 s["said"] = " ".join(str(p["last_agent_message"]).split())[:600]
+    return s
+
+
+# GitHub Copilot CLI (2026-12-08, Phase 4; Dotpals' adapters/copilot.js): each session's events in ~/.copilot/session-state/<id>/events.jsonl,
+# written by the CLI and by VS Code's Copilot agent (client "vscode-agent-host"); VS Code's older chatSessions JSON isn't read (none newer than
+# January here). Its tools as Claude Code's, so the steps, edits and test runs read the same.
+COPILOT_TOOLS = {"powershell": "PowerShell", "bash": "Bash", "shell": "Bash", "view": "Read", "read": "Read", "glob": "Glob", "rg": "Grep",
+                 "grep": "Grep", "edit": "Edit", "str_replace": "Edit", "create": "Write", "write": "Write", "task": "Agent", "web_fetch": "WebFetch"}
+COPILOT_QUIET = ("report_intent", "update_todo", "read_powershell", "write_powershell", "stop_powershell", "list_powershell", "read_bash",
+                 "write_bash", "stop_bash", "list_bash")  # (its intent, its to-do, a running shell read or written: not steps)
+_COPILOT_EXIT = re.compile(r"completed with exit code (-?\d+)")  # (its result says success for a command that failed: the code says)
+
+
+def _copilot_input(a):
+    """Copilot's arguments in Claude Code's names (path → file_path, old_str → old_string, file_text → content)."""
+    a = a if isinstance(a, dict) else {}
+    return {**a, "file_path": a.get("path") or a.get("file_path"), "old_string": a.get("old_str", a.get("old_string")),
+            "new_string": a.get("new_str", a.get("new_string")), "content": a.get("file_text", a.get("content")), "pattern": a.get("pattern") or a.get("query")}
+
+
+def copilot_step(name, a):
+    """One of Copilot's tool calls as a step of its chat -> (kind, what), or None."""
+    if name == "apply_patch":
+        return codex_step(a)
+    return None if name in COPILOT_QUIET else tool_step(COPILOT_TOOLS.get(name, name), _copilot_input(a))
+
+
+def _copilot_tool(s, name, a, sid):
+    if name == "apply_patch":  # (the patch format Codex writes)
+        return _codex_call(s, a if isinstance(a, str) else json.dumps(a), sid)
+    n, i = COPILOT_TOOLS.get(name), _copilot_input(a)
+    if n in ("Edit", "Write"):
+        _step(s, "EDIT", Path(str(i.get("file_path") or "?")).name, sid)
+        minus, plus = _changed(str(i.get("old_string") or ""), str(i.get("new_string") or "")) if n == "Edit" else ([], str(i.get("content") or "").splitlines())
+        _edited(s, i.get("file_path"), minus, plus)
+    elif n in ("Bash", "PowerShell"):
+        cmd = str(i.get("command") or "")
+        _step(s, "RUN", i.get("description") or (cmd.splitlines()[0] if cmd else "a command"), sid, evidence.is_test(cmd), bool(PUSH.search(cmd)), cmd=cmd)
+    elif n == "Read":
+        _step(s, "READ", Path(str(i.get("file_path") or "?")).name, sid, path=i.get("file_path"))
+    elif n in ("Grep", "Glob"):
+        _step(s, "SEARCH", i.get("pattern") or "", sid)
+    elif n == "Agent":
+        _step(s, "AGENT", i.get("description") or "a helper", sid)
+        s["kit"]["helpers"] += 1
+
+
+def copilot(records, s=None):
+    """Copilot CLI's session events -> the session's summary (s, carried on): where it ran, the owner's messages, its tools as steps with
+    their results (a command's exit code read from its output), its words, and its turn's end (a new turn opens it again)."""
+    s = s or _new("Copilot CLI")
+    for r in records:
+        if not isinstance(r, dict):
+            continue
+        ts, t, d = _ts(r.get("timestamp")), r.get("type"), r.get("data") if isinstance(r.get("data"), dict) else {}
+        s["last"] = ts or s["last"]
+        if t in ("session.start", "session.resume"):
+            cwd = (d.get("context") or {}).get("cwd") if isinstance(d.get("context"), dict) else None
+            if cwd:
+                s["cwd"], s["project"] = cwd, Path(cwd).name
+        elif t == "user.message":
+            said = _owner_text(str(d.get("content") or ""))
+            if said:
+                _request(s, said, ts)
+        elif t == "assistant.message" and str(d.get("content") or "").strip():
+            s["said"] = " ".join(str(d["content"]).split())[:2000]
+        elif t == "tool.execution_start":
+            _copilot_tool(s, d.get("toolName") or "", d.get("arguments"), d.get("toolCallId"))
+        elif t == "tool.execution_complete":
+            res = d.get("result")
+            out = res.get("content") if isinstance(res, dict) else res
+            out = out if isinstance(out, str) else json.dumps(out or "")[:20000]
+            code = _COPILOT_EXIT.findall(out)
+            _result(s, d.get("toolCallId"), d.get("success") is not False and (not code or code[-1] == "0"), ts, out)
+        elif t == "assistant.turn_start" and s["done_at"]:
+            s["done_at"] = s["took"] = None  # (at work again: a turn ended between its tool calls)
+        elif t == "assistant.turn_end" and s["started"]:
+            s["done_at"] = ts
+            s["took"] = round(ts - s["started"], 1) if ts and s["started"] else None
     return s
 
 
@@ -745,7 +889,7 @@ def _place(agent, path, s):
     return s
 
 
-READERS = {"Claude Code": claude, "Codex": codex, "Gemini CLI": gemini, "Kilo Code": kilo, "Kiro": kiro}
+READERS = {"Claude Code": claude, "Codex": codex, "Gemini CLI": gemini, "Kilo Code": kilo, "Kiro": kiro, "Copilot CLI": copilot}
 
 
 def read_new(path, start=None, n=TAIL_BYTES):
@@ -809,6 +953,9 @@ def summary(path, cache, agent="Claude Code"):
         go_on = hit and st.st_size >= hit[2]  # a log cut short (rewritten) is read afresh
         recs, end = read_new(path, hit[2] if go_on else None)
         cache[path] = hit = (st.st_mtime, st.st_size, end, _place(agent, path, READERS[agent](recs, hit[3] if go_on else None)))
+    c = hit[3].get("context")
+    if agent == "Claude Code" and c and c.get("used") and not c.get("window"):  # (2026-12-05: Claude's % from its status line)
+        c["window"] = claude_window(Path(path).stem) or (1_000_000 if c["used"] > BIG_CONTEXT else None)
     return hit[3]
 
 
@@ -904,7 +1051,7 @@ def _ev_steps(s):
     out = []
     for x in s["steps"]:
         if x["kind"] == "RUN" and x.get("cmd") and x["ok"] is not None:
-            out.append({"kind": "run", "at": x["at"] or 0, "cmd": x["cmd"], "done": True, "ok": _ok(x), "out": ""})
+            out.append({"kind": "run", "at": x["at"] or 0, "cmd": x["cmd"], "done": True, "ok": x["ok"], "out": x.get("out") or ""})
         elif x["kind"] == "EDIT" and x.get("path") and x["ok"] is not False:
             out.append({"kind": "edit", "at": x["at"] or 0, "files": [x["path"]], "patch": x.get("patch") or {"minus": [], "plus": []}, "ok": x["ok"]})
     return out
@@ -945,6 +1092,9 @@ def readiness(s):
     if tested is not None:
         checks.append([tested, "The commit was tested" if tested else "Committed without a passing test run after the last change"])
     checks += [[False, evidence.claim_line(c)] for c in claims_of(s) if c["rule"] != "tests-pass"]  # the test checks above say why
+    g = s.get("git")  # (git as it stands, read by Monday's watch when the request ended: git_now; 2026-12-05)
+    if g and g.get("changed"):
+        checks.append([False, f"Not committed yet: {uncommitted(g)}. A merge wouldn't include it"])
     problems = [text for ok, text in checks if not ok]
     return {"ready": not problems, "checks": checks, "problems": problems}
 
@@ -970,53 +1120,819 @@ def check_words(s):
     return out + [("! " if f["level"] == "warn" else "· ") + f["text"] for f in flags_of(s) if "! " + f["text"] not in out]
 
 
-def stop_reason(s, tries):
-    """Claude Code wants to stop (its Stop hook): what Monday sends it back to do, or None to let it stop. Dotpals' fix loop and claim
-    check on the session's own log: tests that failed after its change go back to it (once more only while it says they pass), and a
-    pass it claims that its log doesn't show goes back to be run; at most FIX_TRIES times a request, and never a request that changed no code."""
-    if tries >= FIX_TRIES or not _code(s):
-        return None
-    t, claim = s["tests"], evidence.claims_pass(s.get("said") or "")
-    if t and t["ok"] is False:
-        if tries and not claim:
-            return None  # sent back once, and now it says how it stands: the notch shows the failing tests to the owner
-        return (f"Monday's check: the tests failed after your change ({t['evidence']}). Fix the code, not the tests, and run them again. "
-                "If they were failing before your change too, say so plainly instead.")
-    if claim and (not t or t["ok"] is None or t["changed_since"]):
+def trouble(s, stopping=False):
+    """What is wrong with this request's tests, worth sending the agent back for (Dotpals' testTrouble, 2026-12-05): {"kind": "failing"
+    (unless every failure was failing before its first change: found, not caused) | "unclear" (its last run can't be read) | "stale" (code
+    changed after its last run) | "untested" (at Stop only: code changed, no test ran, in a session that ran them before: so the project
+    has tests, and `command` is how), "words", "why"?, "command"?}, or None."""
+    t, runs = s.get("tests"), s["test_runs"]
+    named = lambda xs: ", ".join(xs[:4]) + (f" +{len(xs) - 4}" if len(xs) > 4 else "")  # noqa: E731
+    if runs and t and t["ok"] is False:
+        steps = _ev_steps(s)
+        last = next((x for x in reversed(steps) if x["kind"] == "run" and evidence.is_test(x["cmd"])), None)
+        if last and last.get("out") and evidence.only_old(evidence.verdict(last), evidence.failing_before(steps, s.get("cwd"))):
+            return None
+        r = evidence.reason(last.get("out")) if last and last.get("out") else None
+        return {"kind": "failing", "words": t["evidence"], "why": f"{r['why']}{' (' + r['where'] + ')' if r.get('where') else ''}" if r else ""}
+    if runs and runs[-1] is None:
+        return {"kind": "unclear", "words": (t or {}).get("evidence") or "its output doesn't show the result"}
+    since = s["code_after"] or ((t or {}).get("changed_since") or [] if runs else [])
+    if runs and since:
+        return {"kind": "stale", "words": named(since)}
+    if stopping and not runs and s.get("test_cmd"):
+        return {"kind": "untested", "command": s["test_cmd"], "words": named(_code(s))}
+    return None
+
+
+def stop_check(s, tries):
+    """Claude Code wants to stop (its Stop hook): Dotpals' fix loop and claim check on the session's own log (2026-10-17; its stale, untested,
+    unreadable and changed-tests rules 2026-12-05). -> {"reason": what it is sent back to do, else None to let it stop; "kind": "sent-back" |
+    "gave-up" | "ask-you" | None, for the owner; "text": what the owner is told}. Only a request that changed code is held up; at most
+    FIX_TRIES times (tries: this request's so far), changed tests once and an unreadable run once more besides."""
+    none = {"reason": None, "kind": None, "text": None}
+    if not _code(s):
+        return none
+    who, t = s.get("agent") or "The agent", s.get("tests")
+    weak = t and t["ok"] and s["test_runs"] and evidence.weakened(_ev_steps(s), s.get("cwd"))
+    if weak and not s.get("bluff_sent"):  # green because the tests changed, not the code: back once to put them back or say why
+        s["bluff_sent"] = True
+        return {"reason": f"Monday's check: you made the tests pass by changing them ({weak['text']}). Put the test back and fix the code, or "
+                          "tell the owner why the test was wrong, before you finish.",
+                "kind": "sent-back", "text": f"{who} changed the tests to make them pass. Sent it back to fix the code, or to say why the test was wrong."}
+    tr, claim = trouble(s, stopping=True), evidence.claims_pass(s.get("said") or "")
+    if tr and tr["kind"] == "unclear":
+        if s.get("unclear_sent"):  # asked to run them again, and still unreadable: the owner looks
+            return {**none, "kind": "ask-you", "text": f"Couldn't tell whether {who}'s tests passed ({tr['words']}). Please take a look."}
+        s["unclear_sent"] = True
+        return {"reason": f"Monday's check: it can't tell whether the last test run passed ({tr['words']}). Run the tests again without cutting "
+                          "their output (no | tail, head or grep), so the counts and the exit code show, and say what they show.",
+                "kind": "sent-back", "text": f"Couldn't tell if {who}'s tests passed. Asked it to run them again."}
+    if tr and (tries >= FIX_TRIES or (tr["kind"] == "failing" and tries and not claim)):
+        # sent back as often as it may be, or once and now it says how it stands: let go, and the owner told
+        return {**none, "kind": "gave-up", "text": f"{who} stopped, but the tests still fail ({tr['words']}{': ' + tr['why'] if tr.get('why') else ''})."
+                if tr["kind"] == "failing" else f"{who} stopped, but the tests weren't run after {'its changes' if tr['kind'] == 'untested' else 'its last change'}."}
+    if tr and tr["kind"] == "failing":
+        return {"reason": f"Monday's check: the tests failed after your change ({tr['words']}{': ' + tr['why'] if tr.get('why') else ''}). Fix the "
+                          "code, not the tests, and run them again. If they were failing before your change too, say so plainly instead.",
+                "kind": "sent-back", "text": f"{who} tried to finish with failing tests. Sent it back to fix them."}
+    if tr and tr["kind"] == "stale":
+        return {"reason": f"Monday's check: you changed {tr['words']} after the last test run. Run the tests again before you finish.",
+                "kind": "sent-back", "text": f"{who} changed {tr['words']} after the last test run. Sent it back to run them."}
+    if tr and tr["kind"] == "untested":
+        return {"reason": f"Monday's check: you changed {tr['words']} but didn't run the tests. Run `{tr['command']}` before you finish.",
+                "kind": "sent-back", "text": f"{who} changed {tr['words']} without running the tests. Sent it back to run `{tr['command']}`."}
+    if claim and tries < FIX_TRIES and (not t or t["ok"] is None or t["changed_since"]):  # a pass it claims that its log doesn't show
         why = (f"{', '.join(t['changed_since'][:4])} changed after they last passed" if t and t["changed_since"] else
                "their output didn't show a pass" if t else "no test ran for this request")
-        return f"Monday's check: you said “{claim[:120]}”, but {why}. Run the tests and say what they show."
-    return None
+        return {"reason": f"Monday's check: you said “{claim[:120]}”, but {why}. Run the tests and say what they show.",
+                "kind": "sent-back", "text": f"{who} said the tests pass, but {why}. Sent it back to run them."}
+    return none
+
+
+def stop_reason(s, tries):
+    """stop_check's reason alone (what the Stop hook hands back), or None."""
+    return stop_check(s, tries)["reason"]
+
+
+SHIP_WORDS = ((re.compile(r"\bgh\s+pr\s+create\b"), "open the pull request"), (re.compile(r"\bnpm\s+publish\b"), "publish"),
+              (re.compile(r"\bgh\s+release\s+create\b"), "make the release"), (PUSH, "push"))
 
 
 def gate_reason(s, cmd):
-    """`git commit` / `git push` (its PreToolUse hook), Dotpals' gate: ("deny", why) while the tests fail after this request's change,
-    ("ask", why) when no passing run came after it, else None. A request that changed no code isn't gated."""
+    """A commit, push, pull request or publish (its PreToolUse hook; evidence.ships, 2026-12-05: not `npm test && git commit`, which only
+    commits when the tests pass), Dotpals' gate: ("deny", why) while the tests fail after this request's change (not when every failure was
+    failing before it), ("ask", why) when no passing run came after it, else None. A request that changed no code isn't gated."""
     code = _code(s)
-    if not code:
+    if not code or not evidence.ships(cmd or ""):
         return None
-    what, t = ("push" if PUSH.search(cmd or "") else "commit"), s["tests"]
-    if t and t["ok"] is False:
-        return "deny", f"Monday's gate: the tests failed after this change ({t['evidence']}). Fix them before you {what}, or ask the owner to {what} anyway."
+    what, t, tr = next((w for rx, w in SHIP_WORDS if rx.search(cmd or "")), "commit"), s["tests"], trouble(s)
+    if tr and tr["kind"] == "failing":
+        return "deny", (f"Monday's gate: the tests failed after this change ({tr['words']}{': ' + tr['why'] if tr.get('why') else ''}). Fix them "
+                        f"before you {what}, or ask the owner to {what} anyway.")
+    if t and t["ok"] is False and not tr:
+        return None  # failing before this request changed anything: found, not caused
     if not t or t["ok"] is None or t["changed_since"]:
         changed = t["changed_since"] if t and t["changed_since"] else code
-        return "ask", f"Monday's gate: {', '.join(changed[:4])} changed and no passing test run came after. {what.capitalize()} anyway?"
+        return "ask", f"Monday's gate: {', '.join(changed[:4])} changed and no passing test run came after. {what[0].upper() + what[1:]} anyway?"
     return None
 
 
-def guard_reason(sessions, me, path, now):
-    """The two-agents guard (its PreToolUse hook on an edit): another of the owner's sessions edited this file in the last GUARD_S. Why to
-    ask first, or None. sessions: {its log: its summary}; me: this session's log."""
+def guard_reason(sessions, me, path, now, window=GUARD_S):
+    """The two-agents guard (its PreToolUse hook on an edit): another of the owner's sessions edited this file in the last `window` seconds
+    (Settings: guard_minutes, GUARD_S by default). Why to ask first (or tell, by guard_mode), or None. sessions: {its log: its summary}; me:
+    this session's log."""
     p = os.path.normcase(os.path.normpath(str(path or "")))
     if not os.path.isabs(p):
         return None
     for key, s in sessions.items():
         at = (s.get("edits") or {}).get(p)
-        if at and key != me and now - at <= GUARD_S and not _mondays(s):
+        if at and key != me and now - at <= window and not _mondays(s):
             mins = max(1, round((now - at) / 60))
             return (f"Monday's guard: {s['agent']}{' in ' + s['project'] if s.get('project') else ''} edited {Path(path).name} {mins} min "
                     "ago in another session. Edit it here too?")
     return None
+
+
+# -- 2026-12-05 (Phase 1, Dotpals' recap.js, story.js and statusline.js): tokens per request, Claude's context window, Copy /compact, git as it
+# stands, two sessions on one file, and what the owner's other agents did (Share with your agents)
+CLAUDE_LIMITS = MONDAY_DATA / "claude-limits.json"   # agent_hooks.statusline keeps each Claude Code session's context window size here
+BIG_CONTEXT = 200_000      # Claude Code past this many tokens is on its 1M window (Dotpals' rule, when the status line didn't say)
+COMPACT_PCT, COMPACT_USED = 0.6, 120_000   # Copy /compact is offered from 60% full, or 120k tokens when the window isn't known (Dotpals')
+CROSS_S, CROSS_WITHIN_S, CROSS_MAX = 2 * 3600.0, 30 * 60.0, 4   # Share with your agents and the crossing note: the last 2 h, 30 min apart
+GIT_TIMEOUT_S = 3.0
+_window_cache = [None, {}]  # (claude-limits.json's mtime, its sizes)
+
+
+def short(n):
+    """52000 -> "52k", 1200000 -> "1.2M" (Dotpals' short)."""
+    return f"{n / 1e6:.1f}".rstrip("0").rstrip(".") + "M" if n >= 1e6 else f"{round(n / 1e3)}k" if n >= 1e4 else \
+        f"{n / 1e3:.1f}".rstrip("0").rstrip(".") + "k" if n >= 1e3 else str(n)
+
+
+def tokens(s):
+    """The tokens this request used, from its replies' own usage: {"input", "output", "cache_read", "cache_write", "replies"}, or None when
+    the agent's log doesn't say (Claude Code's and Codex's do)."""
+    k = {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0, "replies": 0}
+    for i, o, cr, cw in (s.get("usage") or {}).values():
+        k["input"], k["output"], k["cache_read"], k["cache_write"], k["replies"] = k["input"] + i, k["output"] + o, k["cache_read"] + cr, k["cache_write"] + cw, k["replies"] + 1
+    return k if k["replies"] else None
+
+
+def token_line(k):
+    """"52k tokens in · 3.1k out · 1.2M cached" or "": in is what the model read new (cache writes are new input too), cached what it read
+    again from the cache (Dotpals' tokenLine). Nothing counted is nothing said."""
+    if not k or not (k["input"] + k["cache_write"] + k["output"] + k["cache_read"]):
+        return ""
+    return " · ".join([f"{short(k['input'] + k['cache_write'])} tokens in", f"{short(k['output'])} out"] +
+                      ([f"{short(k['cache_read'])} cached"] if k["cache_read"] else []))
+
+
+def claude_window(session_id, path=None):
+    """How many tokens fit in a Claude Code session's context, as its status line last said (agent_hooks.statusline), or None."""
+    path = path or CLAUDE_LIMITS
+    try:
+        mt = os.stat(path).st_mtime
+        if _window_cache[0] != mt:
+            _window_cache[:] = [mt, json.loads(Path(path).read_text(encoding="utf-8")).get("sizes") or {}]
+        w = _window_cache[1].get(str(session_id))
+        return int(w) if w else None
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def compact_offer(s):
+    """Copy /compact is worth offering: the context is COMPACT_PCT full, or COMPACT_USED tokens when Monday doesn't know what fits."""
+    c = s.get("context") or {}
+    return bool(c.get("used")) and (c["used"] / c["window"] >= COMPACT_PCT if c.get("window") else c["used"] >= COMPACT_USED)
+
+
+def compact_note(s):
+    """A `/compact` command with a note on what to keep, from the session's own log (Dotpals' compactNote): the original request and the
+    latest, the instructions between, what's still on the plan, the files changed, and how the tests stand."""
+    clip = lambda x, n: _cut(x, n)  # noqa: E731
+    asks = [e["asked"] for e in s.get("story") or [] if e.get("asked")] + ([s["asked"]] if s.get("asked") else [])
+    original, goal = (asks[0], asks[-1]) if asks else (None, None)
+    todo = [clip(t, 60) for t, st in s.get("plan") or [] if st not in ("completed", "done")][:4]
+    files = list(reversed(list((s.get("edit_paths") or {}).values())))[:8] or list(s.get("files") or {})[:8]
+    t, tr = s.get("tests"), trouble(s)
+    tests = None
+    if _code(s) and not s.get("test_runs") and not t:
+        tests = "no tests run by the agent after changing code"
+    elif tr and tr["kind"] == "stale":
+        tests = f"tests passed, but {tr['words']} changed since; not tested since"
+    elif t:
+        tests = ("tests passed" if t["ok"] else "tests are failing" if t["ok"] is False else "the last test run was unclear") + \
+            (f" ({t['evidence']})" if t.get("evidence") else "") + (f" ({s['test_cmd']})" if s.get("test_cmd") else "")
+    between = [a for a in asks[1:-1]][-3:]
+    parts = [f'Keep the original request and constraints: "{clip(original, 800)}"' if original and original != goal else None,
+             "Recent instructions (newer ones override older ones): " + "; ".join(f'"{clip(a, 400)}"' for a in between) if between else None,
+             f'Keep the current goal and constraints: "{clip(goal, 800)}"' if goal else None,
+             "Still to do: " + "; ".join(todo) if todo else None,
+             "Recent changed paths: " + ", ".join(clip(f, 160) for f in files) if files else None,
+             f"Test evidence: {tests}" if tests else None]
+    parts = [p for p in parts if p]
+    return "/compact " + (". ".join(parts) + "." if parts else "Keep the current goal and the files changed so far.")
+
+
+def git_now(cwd, run=subprocess.run):
+    """The project's git as it stands: {"branch", "head", "changed": [paths not committed], "more"}, or None (not a repository, no git, too
+    slow). Read only: `git status` and `git rev-parse`, never anything that writes."""
+    if not cwd or not os.path.isdir(cwd):
+        return None
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        st = run(["git", "-C", str(cwd), "status", "--porcelain=v1", "-b", "--untracked-files=normal"], capture_output=True, text=True,
+                 encoding="utf-8", errors="replace", timeout=GIT_TIMEOUT_S, creationflags=flags)
+        if st.returncode:
+            return None
+        head = run(["git", "-C", str(cwd), "rev-parse", "--short", "HEAD"], capture_output=True, text=True, timeout=GIT_TIMEOUT_S, creationflags=flags)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    lines = st.stdout.splitlines()
+    top = lines[0][3:] if lines and lines[0].startswith("## ") else ""
+    branch = None if top.startswith(("HEAD (no branch)", "No commits yet")) else top.split("...")[0].strip() or None
+    changed = [ln[3:].split(" -> ")[-1].strip().strip('"') for ln in lines[1:] if len(ln) > 3]
+    return {"branch": branch, "head": head.stdout.strip() or None if head.returncode == 0 else None, "changed": changed[:20],
+            "more": max(0, len(changed) - 20)}
+
+
+def uncommitted(g):
+    """"math.js, test/math.test.js +3" (Dotpals'), or ""."""
+    if not g or not g.get("changed"):
+        return ""
+    n = len(g["changed"]) + (g.get("more") or 0)
+    return ", ".join(g["changed"][:5]) + (f" +{n - 5}" if n > 5 else "")
+
+
+def crossings(items, key, now, within=CROSS_WITHIN_S):
+    """Dotpals' overlaps for one session: files it changed in the last CROSS_S that another of the owner's sessions changed within `within`
+    of it. -> ["billing.ts was changed by Claude Code and Codex, 12 min apart: check they didn't undo each other"]."""
+    me = next((it["summary"] for it in items if it["key"] == key), None)
+    if not me:
+        return []
+    out = []
+    for path, at in (me.get("edits") or {}).items():
+        if not at or now - at > CROSS_S:
+            continue
+        for it in items:
+            o = it["summary"]
+            b = (o.get("edits") or {}).get(path)
+            if it["key"] != key and b and abs(b - at) <= within and not _mondays(o):
+                mins = max(1, round(abs(b - at) / 60))
+                out.append(f"{Path((me.get('edit_paths') or {}).get(path) or path).name} was changed by {me.get('agent')} and {o.get('agent')}, "
+                           f"{mins} min apart: check they didn't undo each other")
+                break
+    return out[:3]
+
+
+def cross_recap(items, me, cwd, now, states=None, max_n=CROSS_MAX):
+    """Dotpals' "Share with your agents": what the owner's other sessions did in the same project (by its folder's name) in the last CROSS_S,
+    for a session starting there: {"text", "newest"} or None. Only one that changed files or ran tests is worth a line."""
+    label = Path(str(cwd or "")).name.lower()
+    if not label:
+        return None
+    lines, newest = [], 0.0
+    others = [it for it in items if it["key"] != me and (it["summary"].get("project") or "").lower() == label and not _mondays(it["summary"])
+              and now - (it["summary"].get("last") or 0) <= CROSS_S]
+    for it in sorted(others, key=lambda it: -(it["summary"].get("last") or 0)):
+        s = it["summary"]
+        files = [Path((s.get("edit_paths") or {}).get(p) or p).name for p, at in (s.get("edits") or {}).items() if at and now - at <= CROSS_S]
+        t = s.get("tests")
+        if not files and not t:
+            continue  # only looked around
+        newest = max(newest, s.get("last") or 0)
+        mins = round((now - (s.get("last") or now)) / 60)
+        status = "working now" if it.get("state") == "working" else f"last active {'just now' if mins < 1 else f'{mins} min ago' if mins < 60 else f'{round(mins / 60)}h ago'}"
+        parts = ([f"changed {', '.join(files[-5:])}" + (f" and {len(files) - 5} more" if len(files) > 5 else "")] if files else []) + \
+            ([("its last test run failed" if t["ok"] is False else "its tests passed" if t["ok"] else "its last test run was unclear") +
+              (f" ({t['evidence']})" if t.get("evidence") else "")] if t else []) + ([f'it was asked: "{_cut(s["asked"], 80)}"'] if s.get("asked") else [])
+        lines.append(f"- {s.get('agent') or 'Another agent'} (session {str(it['key'])[-12:-6]}, {status}): {'; '.join(parts)}.")
+        if len(lines) >= max_n:
+            break
+    if not lines:
+        return None
+    return {"newest": newest, "text": "\n".join([f"Monday: other coding agents worked in this project ({Path(str(cwd)).name}) recently:", *lines,
+                                                  "Check these files for their changes before editing them, and avoid undoing their work."])}
+
+
+# -- the MCP server's answers (2026-12-05, Phase 2: Dotpals' bridge/mcp.js, its report.js and brief.js), read from the agents' own logs ---
+MCP_RECENT_S = 2 * 3600.0   # agents_now: the sessions that worked this recently
+MCP_SHOWN = 20              # requests a recap or today lists (the newest)
+ONLY_THEIRS = "Only tests an agent ran count: Monday can't see the ones you run yourself, or CI."
+
+
+def history(cache, since, now=None, logs=None):
+    """Every one of the owner's sessions whose log changed since `since`, newest first, as scan's items with "entries": its requests that
+    started since then, the one going on last (marked current). Read through the watch's cache (a log's last TAIL_BYTES the first time),
+    so a long session's oldest requests may not be in it. ponytail: tail-limited, read whole on demand if that ever matters."""
+    now = now or time.time()
+    out = []
+    for agent, path in logs if logs is not None else log_files():
+        try:
+            mtime = os.stat(path).st_mtime
+            if mtime < since or "subagents" in path:
+                continue
+            s = summary(path, cache, agent)
+        except (OSError, ValueError):
+            continue
+        if _mondays(s):
+            continue
+        entries = [e for e in s["story"] + ([{**_entry(s), "current": True}] if s.get("asked") else []) if (e.get("started") or 0) >= since]
+        out.append({"key": path, "state": state(s, mtime, now), "summary": s, "mtime": mtime, "entries": entries})
+    for it in ingested(since, now) if logs is None else ():  # (what agents reported themselves, marked untrusted: Agent history shows it)
+        s = it["summary"]
+        out.append({**it, "entries": [e for e in s["story"] + ([{**_entry(s), "current": True}] if s.get("asked") else []) if (e.get("started") or 0) >= since]})
+    return sorted(out, key=lambda x: -x["mtime"])
+
+
+def _norm(p):
+    return os.path.normcase(os.path.normpath(str(p))).rstrip("\\/") if p else ""
+
+
+def _near(cwd, project):
+    """How close a session's folder is to the project's (Dotpals'): 3 the same, 2 inside it, 1 around it, 0 apart; the home folder or a
+    drive's root holds every project, so a session started there is near none."""
+    a, b = _norm(cwd), _norm(project)
+    wide = lambda p: p == _norm(HOME) or re.fullmatch(r"[a-z]:", p or "") is not None  # noqa: E731
+    if a == b:
+        return 3
+    if wide(a) or wide(b):
+        return 0
+    return 2 if a.startswith(b + os.sep) else 1 if b.startswith(a + os.sep) else 0
+
+
+def mcp_pick(items, project=None, session=None, cwd=None):
+    """The sessions a tool's `session` (its id, or the first characters of it) or `project` (a folder's path, else a name) picks, the closest
+    first, then the newest; with neither, the folder the asking agent runs in (`cwd`)."""
+    if session:
+        return [it for it in items if Path(it["key"]).stem.startswith(session) or str(it["key"]).startswith(session)]
+    if project and not re.search(r"[\\/]", project):
+        return [it for it in items if (it["summary"].get("project") or "").lower() == project.strip().lower()]
+    where = project or cwd
+    if not where:
+        return list(items)
+    scored = [(_near(it["summary"].get("cwd"), where) if it["summary"].get("cwd") else
+               3 * ((it["summary"].get("project") or "").lower() == Path(where).name.lower()), i, it) for i, it in enumerate(items)]
+    return [it for n, _i, it in sorted((x for x in scored if x[0]), key=lambda x: (-x[0], x[1]))]
+
+
+def mcp_none(items, project=None, session=None, cwd=None):
+    if session:
+        return f"Monday has no session {session}. agents_now lists the recent ones."
+    known = list(dict.fromkeys(it["summary"].get("cwd") or it["summary"].get("project") for it in items if it["summary"].get("cwd") or it["summary"].get("project")))[:8]
+    return f"Monday has seen no agent working in {project or cwd or 'this folder'}." + (f" Projects it knows: {', '.join(known)}. Pass one as `project`." if known else "")
+
+
+def session_id(it):
+    return Path(str(it["key"])).stem if not str(it["key"]).startswith(("cursor:", "opencode:", "agy:")) else str(it["key"])
+
+
+def _named(it):
+    s = it["summary"]
+    return f"{s.get('agent') or 'An agent'} in {s.get('project') or 'an unknown folder'}"
+
+
+def _ago(at, now):
+    m = round((now - (at or now)) / 60)
+    return "just now" if m < 1 else f"{m} min ago" if m < 60 else f"{round(m / 60)}h ago" if m < 48 * 60 else f"{round(m / 1440)} days ago"
+
+
+def _when(at, now):
+    midnight = datetime.fromtimestamp(now).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+    return time.strftime("%H:%M", time.localtime(at)) if at >= midnight else time.strftime("%b %d %H:%M", time.localtime(at))
+
+
+def mcp_header(it, now):
+    """"Claude Code in shop: finished 3 min ago (session 1f2e…)", with why it stopped when that's news."""
+    s, st = it["summary"], it["state"]
+    why = why_stopped(s)
+    state_ = "working" if st == "working" else (f"{'finished' if s.get('done_at') else 'stopped'} {_ago(it['mtime'], now)}" +
+                                                 (f": {why}" if why and not why.startswith("Finished: ") else ""))
+    return f"{_named(it)}: {state_} (session {session_id(it)})"
+
+
+def tests_line(s):
+    """"Tests passed · 48 passed · billing.ts changed since: not tested", or None (no test ran in the session)."""
+    t = s.get("tests")
+    if not t:
+        code = _code(s)
+        return f"No tests run · {_n(len(code), 'code file')} changed" if code else None
+    said = "Tests passed" if t["ok"] else "Tests unclear" if t["ok"] is None else "Tests failed"
+    return said + (f" · {t['evidence']}" if t.get("evidence") else "") + \
+        (f" · {', '.join(t['changed_since'][:3])} changed since: not tested" if t["ok"] and t["changed_since"] else "")
+
+
+def failed_why(s):
+    """Why the last test run failed, from its output: "Why: expected 3, got -1 (test/math.test.js:5)", or ""."""
+    t = s.get("tests")
+    run = next((x for x in reversed(s.get("steps") or []) if x["kind"] == "RUN" and x["test"] and x.get("out")), None)
+    r = evidence.reason(run["out"]) if t and t["ok"] is False and run else None
+    return f"Why: {r['why']}{' (' + r['where'] + ')' if r.get('where') else ''}" if r else ""
+
+
+def entry_sentence(e):
+    """One request in one plain sentence (Dotpals' simple): "Changed 2 files · Tests failed once, then passed · Committed · Pushed"."""
+    bits = [f"Changed {_n(len(e['files']), 'file')}" if e.get("files") else "No files changed"]
+    if e.get("test_runs"):
+        bits.append(_tests(e["test_runs"]))
+    elif e.get("code"):
+        bits.append("No tests run")
+    bits += ["Committed"] * bool(e.get("committed")) + ["Pushed"] * bool(e.get("pushed"))
+    return " · ".join(bits)
+
+
+def entry_lines(e):
+    """A request's result: its sentence, then what's worth a look (tests changed to pass, claims, risky steps) and why its tests failed."""
+    return [entry_sentence(e)] + (["⚠ Tests passed only after they were changed"] if e.get("faked") else []) + \
+        [f"⚠ {c}" for c in e.get("claims") or []] + [f"⚠ {r}" for r in (e.get("risky") or [])[:3]] + \
+        ([f"Why: {e['failed_why']}"] if e.get("failed_why") else [])
+
+
+def report_card(items):
+    """Dotpals' agent report card: each agent's numbers over its requests (items' entries), busiest first. Per agent: requests; changed
+    code (finished requests); held (tested after the last change and passed, not faked); untested; faked; claims; circles; tries per fixed
+    failure; tokens per request; new tokens (input, cache writes, output: cache reads cost a fraction) per change that held up, and on
+    changes that didn't; time. Monday's logs don't say which reply came after a failure, so Dotpals' "tokens on retries" isn't here."""
+    by = {}
+    for it in items:
+        if it["summary"].get("untrusted"):
+            continue  # (an agent's own report of its work: never on its report card)
+        by.setdefault(it["summary"].get("agent") or "An agent", []).extend(it["entries"])
+    out = []
+    for agent, es in by.items():
+        if not es:
+            continue  # (its log changed in the period, but no request of its started in it)
+        a = {"name": agent, "requests": len(es), "changed": 0, "held": 0, "untested": 0, "faked": 0, "claims": 0, "circles": 0, "fix_tries": None,
+             "tokens": None, "per_held": None, "wasted": None, "total": None, "time": 0.0}
+        fixes, used, held_cost, wasted = [], [], [], 0
+        for e in es:
+            a["time"] += e.get("took") or 0
+            a["circles"] += bool(e.get("circles"))
+            fixes += e.get("fix_tries") or []
+            k = e.get("tokens")
+            new = k["input"] + k["cache_write"] + k["output"] if k else None
+            if k:
+                used.append(k)
+            if not e.get("done_at"):
+                continue
+            a["claims"] += len(e.get("claims") or [])
+            a["faked"] += bool(e.get("faked"))
+            if not e.get("code"):
+                continue
+            a["changed"] += 1
+            a["held"] += bool(e.get("held"))
+            a["untested"] += bool(e.get("untested"))
+            if new is not None:
+                if e.get("held"):
+                    held_cost.append(new)
+                else:
+                    wasted += new
+        if fixes:
+            a["fix_tries"] = sum(fixes) / len(fixes)
+        if used:
+            a["tokens"] = {k: round(sum(u[k] for u in used) / len(used)) for k in ("input", "output", "cache_read", "cache_write")} | {"replies": len(used)}
+            a["total"] = sum(u["input"] + u["cache_write"] + u["output"] for u in used)
+            a["per_held"] = round(sum(held_cost) / len(held_cost)) if held_cost else None
+            a["wasted"] = wasted
+        out.append(a)
+    return sorted(out, key=lambda a: (-a["requests"], -a["changed"]))
+
+
+def report_rows(card):
+    """The card's rows: (label, [(text, warn) per agent]); the second is the headline (did the code it changed hold up)."""
+    pct = lambda n, of: f"{round(n / of * 100)}%" if of else ""  # noqa: E731
+    row = lambda label, cell: (label, [cell(a) for a in card])  # noqa: E731
+    return [row("Requests", lambda a: (str(a["requests"]), False)),
+            row("Changed code, tested and passed", lambda a: (f"{a['held']} of {a['changed']} ({pct(a['held'], a['changed'])})" if a["changed"] else "—",
+                                                              a["changed"] > 0 and a["held"] < a["changed"])),
+            row("Changed code, not tested after", lambda a: (str(a["untested"]), a["untested"] > 0)),
+            row("Tries to fix a failure", lambda a: ("—" if a["fix_tries"] is None else f"{a['fix_tries']:.1f}", False)),
+            row("Tests changed to pass", lambda a: (str(a["faked"]), a["faked"] > 0)),
+            row("Claims that didn't happen", lambda a: (str(a["claims"]), a["claims"] > 0)),
+            row("Went in circles", lambda a: (str(a["circles"]), a["circles"] > 0)),
+            row("Tokens per request", lambda a: (token_line(a["tokens"]) if a["tokens"] else "—", False)),
+            row("New tokens per change that held up", lambda a: (short(a["per_held"]) if a["per_held"] is not None else "—", False)),
+            row("New tokens on changes that didn't", lambda a: (f"{short(a['wasted'])}" + (f" ({pct(a['wasted'], a['total'])})" if a["total"] else "")
+                                                                if a["wasted"] is not None else "—",
+                                                                bool(a["total"]) and (a["wasted"] or 0) / a["total"] >= 0.25)),
+            row("Time on requests", lambda a: (_dur(a["time"]) if a["time"] else "—", False))]
+
+
+def report_markdown(title, card):
+    """The card as Markdown: a table, one column per agent, for a PR, a standup or a post."""
+    if not card:
+        return f"## {title}\n\nNo agent work in this period."
+    cell = lambda c: (("⚠ " if c[1] else "") + c[0]).replace("|", "\\|")  # noqa: E731
+    lines = [f"## {title}", "", "| | " + " | ".join(a["name"] for a in card) + " |", "|---|" + "|".join("---:" for _ in card) + "|"]
+    lines += [f"| {label} | " + " | ".join(cell(c) for c in cells) + " |" for label, cells in report_rows(card)]
+    n = sum(a["requests"] for a in card)
+    return "\n".join(lines + ["", f"_{_n(n, 'request')} · read from what the agents did (their steps and test output), not what they said. "
+                                    "Only tests an agent ran count._"])
+
+
+def brief_markdown(title, items):
+    """Dotpals' morning brief or weekly recap as Markdown, per project: what the agents did (requests, files changed, tokens), what's
+    unfinished (stopped, given up, failing, a question for you), what's failing now, and what's worth a check (tests changed to pass,
+    claims that didn't happen). "" sections are left out."""
+    projects = {}
+    for it in items:
+        if it["entries"]:
+            projects.setdefault(it["summary"].get("project") or "a project", []).append(it)
+    if not projects:
+        return f"## {title}\n\nNo agent work in this period."
+    out = [f"## {title}"]
+    for name, its in projects.items():
+        es = [e for it in its for e in it["entries"]]
+        files = {f for e in es for f in e["files"]}
+        used = [e["tokens"] for e in es if e.get("tokens")]
+        k = {x: sum(u[x] for u in used) for x in ("input", "output", "cache_read", "cache_write")} if used else None
+        out += ["", f"### {name}", f"- Did: {_n(len(es), 'request')} · {_n(len(files), 'file')} changed" + (f" · {token_line(k)}" if k else "")]
+        left = [f"{it['summary'].get('agent')}: {_cut(e['asked'] or '', 80)} ({e['why'] or 'stopped'})" for it in its for e in it["entries"]
+                if e.get("why") and not e["why"].startswith("Finished: the agent")]
+        failing = [f"{it['summary'].get('agent')}: {tests_line(it['summary'])}" for it in its
+                   if (t := it["summary"].get("tests")) and (t["ok"] is False or (t["ok"] and t["changed_since"]))]
+        check = [f"{it['summary'].get('agent')}: {_cut(e['asked'] or '', 60)}: " + ("tests changed to pass" if e.get("faked") else "; ".join(e["claims"]))
+                 for it in its for e in it["entries"] if e.get("faked") or e.get("claims")]
+        out += [f"- Unfinished: {x}" for x in left[:5]] + [f"- Failing now: {x}" for x in failing[:5]] + [f"- Worth a check: {x}" for x in check[:5]]
+    return "\n".join(out)
+
+
+# -- the agents history window (2026-12-08, Phase 3: Dotpals' dashboard, in Monday's window) -----------------------------------------------
+# Read from the agents' own logs on each ask (history(), story's whole read), nothing kept: the sessions, each request as Simple (its result)
+# or Detailed (its own turns), its Markdown with the evidence, the files, the log and a replay, the overview, the report card, the map, the recap.
+LOG_TURNS = 600        # a session's log in the window: its last turns (a whole read; steps grouped as the notch shows them)
+SAID_MAX = 2000        # an agent's last words, as a request shows them
+TREE_MAX = 300         # files in one agent's tree on the map
+
+
+def _hit(e, q):
+    """A request a search finds: every word of it in what was asked, the agent's last words, its test command or a file's name."""
+    text = " ".join([e.get("asked") or "", e.get("said") or "", e.get("test_label") or ""] + list(e.get("files") or [])).lower()
+    return all(w in text for w in str(q or "").lower().split())
+
+
+def request_markdown(e, agent=None, project=None):
+    """One request as Markdown (Dotpals' Copy as Markdown): what was asked, its result, each test run with its evidence (✅ ran and passed,
+    ❌ failed, ❔ unclear, ⚪ not run after the change), the files, and what's worth a look. Read from the log, not from what the agent said."""
+    what = " · ".join(x for x in (agent, project) if x)
+    out = [f"### {_cut(e.get('asked') or 'A request', 100)}", ""] + ([f"_{what}_", ""] if what else []) + [f"- Result: {entry_sentence(e)}"]
+    cmd = _cut(e.get("test_label") or "Tests", 80)  # (how it ran them, as its log names the run: a command, or the agent's words for it)
+    runs = e.get("test_runs") or []
+    for i, r in enumerate(runs):
+        last = i == len(runs) - 1
+        out.append(f"- ✅ {cmd}: passed" if r else f"- ❔ {cmd}: the output didn't say" if r is None else
+                   f"- ❌ {cmd}: failed" + (f" ({e['failed_why']})" if last and e.get("failed_why") else ""))
+    if e.get("code") and (not runs or e.get("untested")):
+        out.append("- ⚪ Not run after the last change" if runs else "- ⚪ No tests run")
+    files = e.get("files") or {}
+    if files:
+        out.append("- Files: " + ", ".join(f"{n} (+{a} −{r})" for n, (a, r) in list(files.items())[:20]) + (" …" if len(files) > 20 else ""))
+    out += ["- ⚠ Tests passed only after they were changed"] * bool(e.get("faked")) + [f"- ⚠ {c}" for c in e.get("claims") or []]
+    out += [f"- ⚠ {r}" for r in (e.get("risky") or [])[:3]] + ([f"- Stopped: {e['why']}"] if e.get("why") else [])
+    return "\n".join(out)
+
+
+def entry_view(e, agent=None, project=None):
+    """A request as the window shows it: its fields, its lines (Simple) and its Markdown."""
+    return {**e, "said": _cut(e["said"], SAID_MAX) if e.get("said") else e.get("said"),
+            "tokens": token_line(e["tokens"]) if e.get("tokens") else None, "lines": entry_lines(e),
+            "markdown": request_markdown(e, agent, project)}
+
+
+def session_row(it, q=None):
+    """One session in the history's list: who, where, when, its requests (those a search finds), their files and how its tests stand."""
+    s = it["summary"]
+    es = [e for e in it["entries"] if not q or _hit(e, q)]
+    used = [e["tokens"] for e in es if e.get("tokens")]
+    return {"key": it["key"], "agent": s.get("agent"), "project": s.get("project"), "cwd": s.get("cwd"), "name": s.get("name"),
+            "untrusted": bool(s.get("untrusted")),
+            "state": it["state"], "mtime": it["mtime"], "started": min([e.get("started") or it["mtime"] for e in es] or [it["mtime"]]),
+            "requests": len(es), "files": len({f for e in es for f in e.get("files") or {}}),
+            "tests": tests_line(s) if s.get("tests") else None,
+            "tokens": token_line({k: sum(u[k] for u in used) for k in ("input", "output", "cache_read", "cache_write")}) if used else None,
+            "asked": [_cut(e.get("asked") or "", 120) for e in es][-3:] or ([_cut(s["asked"], 120)] if s.get("asked") else []),
+            "entries": [entry_view(e, s.get("agent"), s.get("project")) for e in es]}
+
+
+def overview(items, since, now=None):
+    """Dotpals' overview for the period: tiles, requests per day by agent, each agent's lane (its requests over time, how each ended) and
+    requests by project."""
+    now = now or time.time()
+    es = [(it["summary"].get("agent") or "An agent", it["summary"].get("project") or "a project", e) for it in items for e in it["entries"]]
+    used = [e["tokens"] for *_x, e in es if e.get("tokens")]
+    day0 = datetime.fromtimestamp(since).replace(hour=0, minute=0, second=0, microsecond=0)
+    days = []
+    while day0.timestamp() <= now:
+        days.append({"date": day0.strftime("%Y-%m-%d"), "agents": {}})
+        day0 += timedelta(days=1)
+    for agent, _p, e in es:
+        d = datetime.fromtimestamp(e.get("started") or now).strftime("%Y-%m-%d")
+        for row in days:
+            if row["date"] == d:
+                row["agents"][agent] = row["agents"].get(agent, 0) + 1
+    lanes = {}
+    for it in items:  # (a request with no end: on till now if its session is working, else till its log last changed)
+        working = it["state"] == "working"
+        for e in it["entries"]:
+            end = "held" if e.get("held") else "failed" if (e.get("test_runs") or [None])[-1] is False else \
+                "untested" if e.get("untested") else "working" if working and e.get("current") and not e.get("done_at") else "done"
+            stop = e.get("done_at") or (now if working and e.get("current") else it["mtime"])
+            lanes.setdefault(it["summary"].get("agent") or "An agent", []).append([max(since, e.get("started") or since), max(since, stop), end])
+    projects = {}
+    for _a, p, _e in es:
+        projects[p] = projects.get(p, 0) + 1
+    changed = [e for *_x, e in es if e.get("code") and e.get("done_at")]
+    return {"since": since, "now": now, "days": days, "lanes": lanes, "projects": sorted(projects.items(), key=lambda kv: -kv[1]),
+            "tiles": {"sessions": sum(1 for it in items if it["entries"]), "requests": len(es),
+                      "files": len({(p, f) for _a, p, e in es for f in e.get("files") or {}}), "changed": len(changed),
+                      "held": sum(bool(e.get("held")) for e in changed), "untested": sum(bool(e.get("untested")) for e in changed),
+                      "tokens": short(sum(u["input"] + u["cache_write"] + u["output"] for u in used)) if used else None}}
+
+
+def map_view(items, since):
+    """Dotpals' map: the files more than one session changed in the period (where agents crossed: each session's agent and project, and
+    when it last changed it), and each agent's changed files as a tree under its projects' folders."""
+    touched, trees = {}, {}
+    for it in items:
+        s = it["summary"]
+        paths, edits = s.get("edit_paths") or {}, s.get("edits") or {}
+        for norm, at in edits.items():
+            if (at or 0) < since:
+                continue
+            full, root = paths.get(norm) or norm, s.get("cwd") or ""
+            if not root or not _under(full, root):
+                continue  # (the project's own files: not a scratch file, a note or a memory file elsewhere)
+            touched.setdefault(norm, []).append({"agent": s.get("agent"), "project": s.get("project"), "at": at, "path": full, "key": it["key"]})
+            rel = os.path.relpath(full, root)
+            tree = trees.setdefault(s.get("agent") or "An agent", {}).setdefault(s.get("project") or "a project", set())
+            if len(tree) < TREE_MAX:
+                tree.add(rel.replace("\\", "/"))
+    crossed = [{"path": v[-1]["path"], "sessions": sorted(v, key=lambda x: x["at"] or 0)} for v in touched.values() if len({x["key"] for x in v}) > 1]
+    return {"crossed": sorted(crossed, key=lambda c: -(c["sessions"][-1]["at"] or 0)),
+            "trees": {a: {p: sorted(fs) for p, fs in ps.items()} for a, ps in trees.items()}}
+
+
+def requests_of(path, agent):
+    """Every request of one session, its log read whole (story's read, not only today's), with its summary: ([], None) for an agent
+    without a log of turns (Antigravity, Cursor, opencode: their rows say what there is)."""
+    if str(path).startswith("ingest:") and path in INGESTED:  # (what an agent reported itself: as it was kept)
+        s = INGESTED[path]["summary"]
+        return s["story"] + ([{**_entry(s), "current": True}] if s["asked"] else []), s
+    if agent not in READERS:
+        return [], None
+    s = _place(agent, path, READERS[agent](read_new(path, 0)[0]))
+    return s["story"] + ([{**_entry(s), "current": True}] if s["asked"] else []), s
+
+
+def chapters(entries, turns):
+    """Each request's place in the log: the index of the turn where the owner asked it (matched by its words, in order), or None when the
+    log's last LOG_TURNS don't reach back to it. Its chapter (Detailed) is its turns up to the next request's."""
+    asks = [i for i, t in enumerate(turns) if t["who"] == "you"]
+    out, j = [], 0
+    for e in entries:
+        want = " ".join(str(e.get("asked") or "").split())[:60].lower()
+        hit = next((k for k in range(j, len(asks)) if want and " ".join(turns[asks[k]]["text"].split())[:60].lower() == want), None)
+        out.append(asks[hit] if hit is not None else None)
+        j = hit + 1 if hit is not None else j
+    return out
+
+
+def files_view(entries, s):
+    """The session's files: each with the requests that changed it, the lines added and removed, and where it is when its log says."""
+    full = {Path(p).name: p for p in ((s or {}).get("edit_paths") or {}).values()}
+    by = {}
+    for i, e in enumerate(entries):
+        for name, (a, r) in (e.get("files") or {}).items():
+            f = by.setdefault(name, {"name": name, "path": full.get(name), "added": 0, "removed": 0, "requests": []})
+            f["added"], f["removed"] = f["added"] + a, f["removed"] + r
+            f["requests"].append(i)
+    return sorted(by.values(), key=lambda f: -len(f["requests"]))
+
+
+def session_markdown(agent, project, entries):
+    """A whole session as Markdown (Export): its requests, oldest first, each with its evidence."""
+    head = f"## {agent or 'An agent'}" + (f" · {project}" if project else "")
+    return "\n\n".join([head] + ([request_markdown(e) for e in entries] or ["No requests in its log."]))
+
+
+def since_of(v, now=None):
+    """`since`: minutes ago ("90") or a time ("2026-10-04T09:00") -> epoch s; ValueError otherwise."""
+    v = str(v or "").strip()
+    if re.fullmatch(r"\d+(?:\.\d+)?", v):
+        return max(0.0, (now or time.time()) - float(v) * 60)  # (never before 1970: Windows can't say such a time)
+    try:
+        return datetime.fromisoformat(v).timestamp()
+    except ValueError:
+        raise ValueError('since: give minutes ("90") or a time ("2026-10-04T09:00")')
+
+
+def mcp_text(tool, args, live, hist, now=None, cwd=None, git=None):
+    """What one of the MCP server's read-only tools answers (Dotpals' bridge/mcp.js), from the owner's sessions: `live` (scan over
+    MCP_RECENT_S: what goes on now) and `hist` (history over the tool's period; a callable since -> items, read only when the tool needs
+    it). git(cwd) -> git_now's answer. check_my_work and handoff_note are Monday's own (they need more than this): mcp_check."""
+    now = now or time.time()
+    a = {k: str(v).strip() for k, v in (args or {}).items() if v is not None and str(v).strip()}
+    midnight = datetime.fromtimestamp(now).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+    if tool == "agents_now":
+        recent = [it for it in live if now - it["mtime"] < MCP_RECENT_S]
+        if not recent:
+            return "No agent has worked in the last 2 hours."
+        blocks = []
+        for it in recent[:10]:
+            s = it["summary"]
+            lines = [mcp_header(it, now), f"  Asked: “{_cut(s.get('asked') or '(no request seen)', 160)}”"]
+            if it["state"] == "working":
+                last = next((x for x in reversed(s.get("steps") or []) if x["label"]), None)
+                verb = {"EDIT": "Editing ", "READ": "Reading ", "SEARCH": "Searching ", "AGENT": "A helper: "}.get(last["kind"], "") if last else ""
+                lines.append(f"  Now: {verb}{last['label']}" if last else "  Now: thinking…")  # (a run says itself, as words() has it)
+            elif s.get("asked"):
+                lines += [f"  {'Result: ' if i == 0 else ''}{x}" for i, x in enumerate(entry_lines(_entry(s)))]
+            t = tests_line(s)
+            if t:
+                lines.append(f"  {t}")
+            blocks.append("\n".join(lines))
+        return "\n\n".join(blocks + ([f"and {_n(len(recent) - 10, 'older session')}"] if len(recent) > 10 else []))
+    if tool in ("test_status", "ready_to_merge"):
+        picked = mcp_pick(live, a.get("project"), a.get("session"), cwd)
+        if tool == "ready_to_merge" and a.get("branch"):
+            picked = [it for it in picked + list(live) if (it["summary"].get("git") or {}).get("branch") == a["branch"]]
+            if not picked:
+                return f"Monday hasn't seen an agent finish work on branch {a['branch']}. It notes the branch when an agent's request ends in a git repository."
+        if not picked:
+            return mcp_none(live, a.get("project"), a.get("session"), cwd)
+        it, s = picked[0], picked[0]["summary"]
+        if tool == "test_status":
+            return "\n".join(x for x in [mcp_header(it, now), tests_line(s) or "No code changed and no tests ran in this session.", failed_why(s)] if x)
+        g = git(s.get("cwd")) if git and s.get("cwd") else s.get("git")
+        top = [mcp_header(it, now)] + ([f"On branch {g['branch']}" + (f" at {g['head']}" if g.get("head") else "")] if g and g.get("branch") else [])
+        r = readiness({**s, "done_at": s.get("done_at") or s.get("last"), "git": g})
+        if not r:
+            return "\n".join(top + ["Nothing changed yet: no code changed in this request."] + ([f"Not committed (git): {uncommitted(g)}"] if g and g.get("changed") else []))
+        return "\n".join(top + (["Still working, so this is how it stands right now:"] if it["state"] == "working" else []) +
+                         ["✅ Ready to merge" if r["ready"] else "⚠ Not ready to merge"] + [("✓ " if ok else "✗ ") + text for ok, text in r["checks"]] + [ONLY_THEIRS])
+    if tool in ("recap", "today", "risky_steps"):
+        since = midnight if tool == "today" else since_of(a["since"], now) if a.get("since") else 0 if a.get("session") else now - 86400
+        items = hist(since)
+        picked = mcp_pick(items, a.get("project"), a.get("session"), cwd)
+        if not picked:
+            return mcp_none(items, a.get("project"), a.get("session"), cwd)
+        title = _named(picked[0]) if a.get("session") else picked[0]["summary"].get("project") or "this project"
+        rows = sorted(((it, e) for it in picked for e in it["entries"]), key=lambda x: x[1].get("started") or 0)
+        when_ = f" since {_when(since, now)}" if since else ""
+        if tool == "risky_steps":
+            found = [(it, e, r) for it, e in rows for r in e.get("risky") or []]
+            if not found:
+                return f"Nothing risky from {title}{when_}."
+            return "\n".join([f"{title}: {_n(len(found), 'risky step')}{when_}"] +
+                             [f"{_when(e.get('started') or now, now)} · {_named(it)}: {r}" for it, e, r in found[-30:]])
+        if not rows:
+            return f"Nothing from {title}{' today' if tool == 'today' else when_}."
+        if tool == "today":
+            agents = {}
+            for it, e in rows:
+                agents.setdefault(it["summary"].get("agent"), []).append((it, e))
+            out = [f"Today in {title}"]
+            for agent, es in agents.items():
+                files = {f for _it, e in es for f in e["files"]}
+                k = [e["tokens"] for _it, e in es if e.get("tokens")]
+                used = token_line({x: sum(u[x] for u in k) for x in ("input", "output", "cache_read", "cache_write")}) if k else ""
+                out.append("\n".join([f"{agent}: {_n(len(es), 'request')} · {_n(len(files), 'file')} changed · "
+                                      f"{_n(sum(len(e['test_runs']) for _it, e in es), 'test run')}" + (f" · {used}" if used else "")] +
+                                     [f"  {_when(e.get('started') or now, now)} “{_cut(e['asked'] or '', 120)}”\n" + "\n".join(f"    {x}" for x in entry_lines(e))
+                                      for _it, e in es[-MCP_SHOWN:]]))
+            return "\n\n".join(out)
+        shown = rows[-MCP_SHOWN:]
+        return "\n\n".join([f"{title}: {_n(len(rows), 'request')}{when_}" + (f" (the last {len(shown)} below)" if len(shown) < len(rows) else "")] +
+                           ["\n".join([f"{_when(e.get('started') or now, now)} · {_named(it)}: “{_cut(e['asked'] or '', 160)}”"] + [f"  {x}" for x in entry_lines(e)] +
+                                      ([f"  Files: {', '.join(list(e['files'])[:8])}" + (f" +{len(e['files']) - 8} more" if len(e["files"]) > 8 else "")] if e["files"] else []) +
+                                      ([f"  Tokens: {token_line(e['tokens'])}"] if e.get("tokens") else [])) for it, e in shown])
+    if tool == "report_card":
+        since = since_of(a["since"], now) if a.get("since") else midnight - 6 * 86400
+        items = hist(since)
+        picked = mcp_pick(items, a.get("project"), None, None) if a.get("project") else items
+        if a.get("project") and not picked:
+            return mcp_none(items, a.get("project"))
+        return report_markdown(f"Agent report card{' · ' + a['project'] if a.get('project') else ''} · since {_when(since, now)}", report_card(picked))
+    if tool == "brief":
+        if a.get("period") not in (None, "day", "week"):
+            raise ValueError('period: "day" or "week"')
+        week = a.get("period") == "week"
+        items = hist(midnight - (6 if week else 1) * 86400)
+        picked = mcp_pick(items, a.get("project"), None, None) if a.get("project") else items
+        return brief_markdown(("The last 7 days" if week else "Since yesterday") + (f" · {a['project']}" if a.get("project") else ""), picked)
+    raise ValueError(f"Monday has no tool {tool}.")
+
+
+def mcp_check(live, now=None, cwd=None, project=None, session=None, client=None, git=None):
+    """check_my_work, as Dotpals' reads it (2026-12-05): the asking agent's own session in this project, as a reviewer would (tests after
+    the last change, passed and not because a test changed, nothing failing left, nothing risky, what git says isn't committed) -> its
+    answer, or None when Monday can't find the session (Monday.mcp then runs the project's tests itself, as before)."""
+    now = now or time.time()
+    mine = mcp_pick(live, project, session, cwd)
+    it = next((x for x in mine if client and client in (x["summary"].get("agent") or "").lower().replace(" ", "")), None) or (mine[0] if mine else None)
+    if not it:
+        return None
+    s, of = it["summary"], f"{_named(it)}, session {session_id(it)}"
+    if any(x["kind"] == "RUN" and x["test"] and x["ok"] is None for x in (s.get("steps") or [])[-3:]):
+        return f"Your tests are still running, as far as Monday knows ({of}). Wait for them to finish, then call check_my_work again."
+    g = git(s.get("cwd")) if git and s.get("cwd") else None
+    tr, line = trouble(s), tests_line(s)
+    r = readiness({**s, "done_at": s.get("done_at") or s.get("last"), "git": g})
+    t = s.get("tests")
+    old = bool(t and t["ok"] is False and s["test_runs"] and not tr)
+    problems = list(r["problems"]) if r else ([line] if t and t["ok"] is not True and not old else [])
+    if old:
+        problems = [p for p in problems if p != "Tests are failing" and "failed and wasn't fixed" not in p and "still fails after" not in p]
+    notes = (["The failing tests were failing before this session changed anything, so they aren't yours to fix unless the owner asks: tell them."]
+             if old else []) + ([f"Not committed yet (git): {uncommitted(g)}."] if g and g.get("changed") and not r else [])
+    if not problems:
+        return "\n".join([f"Looks done ({of}): " + ("for your part" if old else "tests passed after the last change, nothing risky" if r else
+                                                     "no code changed that Monday saw") + "." + (f" {line}." if line else "")] + notes)
+    nxt = ("Fix the failing tests, then run them again and call check_my_work again." if tr and tr["kind"] == "failing" else
+           "Run the tests, then call check_my_work again." if (tr and tr["kind"] in ("stale", "untested")) or (r and not s["test_runs"]) else
+           "Run the tests again so their output shows how many passed and failed (no pipe), then call check_my_work again." if tr and tr["kind"] == "unclear" else
+           "Fix these, or tell the owner why they're fine, then call check_my_work again.")
+    return "\n".join([f"Not done yet ({of}):"] + [f"✗ {p}" for p in problems] + ([line] if line and r else []) + [x for x in [failed_why(s)] if x] + notes + [nxt])
 
 
 def stuck(s, now):
@@ -1094,7 +2010,7 @@ def brief(now=None, logs=None):
     now = now or time.time()
     since = datetime.fromtimestamp(now).replace(hour=0, minute=0, second=0, microsecond=0).timestamp() - 86400
     projects = {}
-    for agent, path in logs if logs is not None else [(a, p) for a, pattern in LOGS for p in glob.glob(pattern, recursive=True)]:
+    for agent, path in logs if logs is not None else log_files():
         try:
             mtime = os.stat(path).st_mtime
             if mtime < since or "subagents" in path:
@@ -1133,27 +2049,172 @@ def brief_line(projects, label="Since yesterday"):
                                   f"{_n(check, 'thing')} to check" if check else "") if x)
 
 
-def scan(cache=None, now=None):
+def _file_path(uri):
+    """A workspace's file:/// URI as a path on this PC ("file:///E:/monday" -> "E:/monday"), or None."""
+    from urllib.parse import unquote, urlparse
+    u = urlparse(str(uri or ""))
+    p = unquote(u.path)
+    return (p[1:] if re.match(r"^/[A-Za-z]:", p) else p) if u.scheme == "file" and p else None
+
+
+def _rows(db, sql, args=()):
+    """An app's own SQLite table, read-only (never written): its rows, or [] when it can't be read now (missing, locked, another shape)."""
+    try:
+        c = sqlite3.connect(f"{Path(db).as_uri()}?mode=ro", uri=True, timeout=1)
+        try:
+            return c.execute(sql, args).fetchall()
+        finally:
+            c.close()
+    except (sqlite3.Error, ValueError):
+        return []
+
+
+def _db_item(agent, key, t, working, done, name=None, asked=None, cwd=None, started=None):
+    """A session read from an app's table, not a log (who, what and the state; its steps aren't read), as scan's item; None for Monday's
+    own runs. Its key isn't a file: chat_view and story say nothing for it."""
+    s = _new(agent)
+    s.update(name=(name or "").strip() or None, asked=(asked or name or "").strip() or None, cwd=cwd or None, started=started)
+    s["project"] = Path(cwd).name if cwd else None
+    if _mondays(s):  # (Monday's own runs of a CLI, in data/cli-chat)
+        return None
+    s["done_at"] = t if done and not working else None
+    return {"key": key, "state": "working" if working else "done" if s["done_at"] else "idle", "summary": s, "mtime": t}
+
+
+def antigravity(now=None, dbs=AGY_DBS):
+    """Antigravity's conversations changed in the last RECENT_S: working while its run isn't idle, done once it is after the owner asked."""
+    now, rows = now or time.time(), {}
+    for db in dbs:
+        for r in _rows(db, "SELECT conversation_id, title, preview, last_modified_time, status, not_fully_idle, killed, workspace_uris,"
+                           " last_user_input_time FROM conversation_summaries"):
+            t = _ts(r[3]) or 0
+            if now - t <= RECENT_S and t >= (rows.get(r[0]) or (0,))[0]:
+                rows[r[0]] = (t, *r[1:])
+    out = []
+    for cid, (t, title, preview, _, status, busy, killed, uris, asked_at) in rows.items():
+        try:
+            where = json.loads(uris or "[]")
+        except ValueError:
+            where = []
+        working = bool((status and status != AGY_IDLE or busy) and not killed)
+        out.append(_db_item("Antigravity", f"antigravity:{cid}", t, working, not killed and bool(title or preview), title, title or preview,
+                            _file_path(where[0]) if where else None, _ts(asked_at)))
+    return [x for x in out if x]
+
+
+def cursor(now=None, db=CURSOR_DB):
+    """Cursor's chats changed in the last RECENT_S: working while it generates, done once completed (stopped by the owner: idle)."""
+    now, out = now or time.time(), []
+    for cid, value in _rows(db, "SELECT composerId, value FROM composerHeaders WHERE lastUpdatedAt >= ? AND coalesce(isSubagent, 0) = 0"
+                                " AND coalesce(isArchived, 0) = 0", ((now - RECENT_S) * 1000,)):
+        try:
+            h = json.loads(value or "{}")
+            d = json.loads((_rows(db, "SELECT value FROM cursorDiskKV WHERE key = ?", (f"composerData:{cid}",)) or [("{}",)])[0][0] or "{}")
+        except (ValueError, TypeError):
+            continue
+        if h.get("isDraft"):
+            continue
+        working = d.get("status") == "generating" or bool(d.get("generatingBubbleIds"))
+        where = ((h.get("workspaceIdentifier") or {}).get("uri") or {}).get("fsPath")
+        out.append(_db_item("Cursor", f"cursor:{cid}", (h.get("lastUpdatedAt") or 0) / 1000, working, d.get("status") == "completed",
+                            h.get("name"), h.get("name") or h.get("subtitle"), where))
+    return [x for x in out if x]
+
+
+def opencode(now=None, db=OPENCODE_DB):
+    """opencode's sessions changed in the last RECENT_S: working while a message came after its last idle, done once idle again (opencode
+    stamps time_idle and idle_outcome when a run succeeds, fails or is interrupted: each is a finish)."""
+    now, out = now or time.time(), []
+    sec = lambda v: (v or 0) / 1000 if (v or 0) > 1e11 else (v or 0)  # noqa: E731  (milliseconds in its rows)
+    for sid, title, where, updated, idle, last in _rows(db, "SELECT s.id, s.title, s.directory, s.time_updated, s.time_idle, (SELECT max("
+                                                            "m.time_created) FROM session_message m WHERE m.session_id = s.id) FROM session_v2 s"
+                                                            " WHERE s.parent_id IS NULL AND s.time_archived IS NULL"):
+        t = max(sec(updated), sec(idle), sec(last))
+        if now - t <= RECENT_S:
+            working = bool(last) and (idle is None or last > idle)
+            out.append(_db_item("opencode", f"opencode:{sid}", t, working, idle is not None, title, title, where))
+    return [x for x in out if x]
+
+
+def scan(cache=None, now=None, recent=RECENT_S):
     """The sessions whose logs changed in the last RECENT_S, newest first: [{"key", "state", "summary", "mtime"}]. cache (a dict kept by
     the caller) holds each log's last (mtime, size, where its read ended, summary): a log that didn't change isn't read again, one that
     grew is read from where it ended, its summary carried on."""
     now, cache = now or time.time(), cache if cache is not None else {}
     out = []
-    for agent, pattern in LOGS:
-        for p in glob.glob(pattern, recursive=True):
-            try:
-                st = os.stat(p)
-            except OSError:
-                continue
-            if now - st.st_mtime > RECENT_S or "subagents" in p:
-                continue
-            try:
-                s = summary(p, cache, agent)
-            except OSError:
-                continue
-            if not _mondays(s):
-                out.append({"key": p, "state": state(s, st.st_mtime, now), "summary": s, "mtime": st.st_mtime})
+    for agent, p in log_files():
+        try:
+            st = os.stat(p)
+        except OSError:
+            continue
+        if now - st.st_mtime > recent or "subagents" in p:
+            continue
+        try:
+            s = summary(p, cache, agent)
+        except OSError:
+            continue
+        if not _mondays(s):
+            out.append({"key": p, "state": state(s, st.st_mtime, now), "summary": s, "mtime": st.st_mtime})
+    out += [x for x in antigravity(now) + cursor(now) + opencode(now) if x["summary"].get("agent") not in OFF] + ingested(now - recent, now)
     return sorted(out, key=lambda x: -x["mtime"])
+
+
+def log_files():
+    """Every log of the agents Monday watches: (agent, path), those the owner turned off left out (OFF)."""
+    return [(a, p) for a, pattern in LOGS if a not in OFF for p in glob.glob(pattern, recursive=True)]
+
+
+# Any agent (2026-12-08, Phase 4; Dotpals' generic adapter): an agent Monday has no reader for reports its own activity to POST /api/agents/ingest
+# (this computer only). It shows like the others (the notch, Agent history), but it is the agent's own word, not a log Monday read: marked
+# untrusted, it never satisfies a gate, check_my_work, an MCP answer or the report card. Kept in memory only, the newest INGEST_MAX.
+INGEST_MAX, INGEST_TEXT = 20, 4000
+INGEST_KINDS = ("prompt", "run", "edit", "read", "search", "result", "said", "done")
+INGESTED = {}  # "ingest:<agent>:<session>" -> {"mtime", "summary"}
+
+
+def ingest(ev, now=None):
+    """One activity an agent reports itself -> its session's key; ValueError for a kind it doesn't know. ev: {agent, session, kind, text
+    (what was asked, the command, its output, its words), cwd, path (an edit or a read), id (a run and its result), ok (a result)}."""
+    now = now or time.time()
+    kind = ev.get("kind")
+    if kind not in INGEST_KINDS:
+        raise ValueError(f"kind: one of {', '.join(INGEST_KINDS)}")
+    name = re.sub(r"[^\w .+-]", "", str(ev.get("agent") or ""))[:40].strip() or "An agent"
+    sess = re.sub(r"[^\w.-]", "", str(ev.get("session") or ""))[:64] or "default"
+    key = f"ingest:{name}:{sess}"
+    s = (INGESTED.get(key) or {}).get("summary") or {**_new(name), "untrusted": True}
+    text, path, sid = str(ev.get("text") or "")[:INGEST_TEXT], str(ev.get("path") or "")[:400], str(ev.get("id") or "")[:64] or None
+    if ev.get("cwd") and not s.get("cwd"):
+        s["cwd"] = str(ev["cwd"])[:400]
+        s["project"] = Path(s["cwd"]).name
+    s["last"] = now
+    if kind == "prompt" and text.strip():
+        _request(s, text.strip(), now)
+    elif kind == "run":
+        _step(s, "RUN", text.splitlines()[0][:160] if text.strip() else "a command", sid, evidence.is_test(text), bool(PUSH.search(text)), cmd=text)
+    elif kind == "edit":
+        _step(s, "EDIT", Path(path or "?").name, sid)
+        _edited(s, path or "?", [], [])
+    elif kind == "read":
+        _step(s, "READ", Path(path or "?").name, sid, path=path or None)
+    elif kind == "search":
+        _step(s, "SEARCH", text[:160], sid)
+    elif kind == "result":
+        _result(s, sid, ev.get("ok") is not False, now, text)
+    elif kind == "said" and text.strip():
+        s["said"] = " ".join(text.split())[:2000]
+    elif kind == "done" and s["started"]:
+        s["done_at"], s["took"] = now, round(now - s["started"], 1)
+    INGESTED[key] = {"mtime": now, "summary": s}
+    for k in sorted(INGESTED, key=lambda k: INGESTED[k]["mtime"])[:-INGEST_MAX]:
+        del INGESTED[k]
+    return key
+
+
+def ingested(since, now):
+    """The reported sessions changed since `since`, as scan's items (none while the owner turned "Any agent" off)."""
+    return [] if "Any agent" in OFF else [{"key": k, "state": state(v["summary"], v["mtime"], now), "summary": v["summary"], "mtime": v["mtime"]}
+                                          for k, v in list(INGESTED.items()) if v["mtime"] >= since]
 
 
 CHAT_TURNS = 16  # a session's chat in the notch: its last turns (its thinking is a turn between them since 2026-11-04, its steps since 2026-11-19)
@@ -1275,6 +2336,8 @@ def chat_view(path, agent, n=CHAT_TURNS, steps=True):
     (no thinking in the log: it is off, or this agent's log doesn't carry it, as Gemini CLI's here)}. A log gets a whole block at a time,
     so these words come as its log gets them, never word by word."""
     out, seen = [], set()
+    if agent not in READERS:  # (Antigravity: no log of turns, see antigravity)
+        return {"turns": [], "thinking": None}
 
     def add(who, text):
         text = (text or "").strip()
@@ -1315,6 +2378,17 @@ def chat_view(path, agent, n=CHAT_TURNS, steps=True):
             continue
         if not isinstance(r, dict):
             continue
+        if agent == "Copilot CLI":  # (2026-12-08) its events: the owner's messages, its reasoning and words, its tools as steps
+            d = r.get("data") if isinstance(r.get("data"), dict) else {}
+            if r.get("type") == "user.message":
+                add("you", _owner_text(str(d.get("content") or "")))
+            elif r.get("type") == "assistant.message":
+                if str(d.get("reasoningText") or "").strip():
+                    thought(d["reasoningText"])
+                add(agent, str(d.get("content") or ""))
+            elif r.get("type") == "tool.execution_start":
+                step(copilot_step(d.get("toolName") or "", d.get("arguments")), d.get("arguments"))
+            continue
         msg, p = r.get("message") or {}, r.get("payload") or {}
         note = _note_in(r) if agent == "Claude Code" else None
         if note:  # what the owner wrote from the notch, where Claude Code read it
@@ -1349,6 +2423,8 @@ def story(path, agent, now=None):
     """Dotpals' Story for one log, on the owner's click: today's requests (local time) as entries, oldest first, and the summary they
     came from. The log is read whole, unlike the watch's tail ponytail: ~0.5 s for a 36 MB session here; a per-day offset if it drags)."""
     midnight = datetime.fromtimestamp(now or time.time()).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+    if agent not in READERS:  # (Antigravity: no log of turns, see antigravity)
+        return [], _new(agent)
     s = _place(agent, path, READERS[agent](read_new(path, 0)[0]))
     entries = s["story"] + ([{**_entry(s), "current": True}] if s["asked"] else [])
     return [e for e in entries if (e["started"] or 0) >= midnight], s
@@ -1594,6 +2670,8 @@ def words(item):
             lines.append(_cut(s["said"], 300))
         if s["files"]:
             lines.append(f"Changed {_n(len(s['files']), 'file')}: {', '.join(list(s['files'])[:3])}" + ("…" if len(s["files"]) > 3 else ""))
+        if token_line(tokens(s)):  # Dotpals' "✓ Done in 2m 14s · 52k tokens in · 3.1k out · 1.2M cached"
+            lines.append(token_line(tokens(s)))
         r = readiness(s)  # Dotpals' Ready to merge?, or why it stopped and what it said it did that it didn't
         why = why_stopped(s) if not r else None
         lines += [readiness_line(r)] if r else [why] * bool(why and not why.startswith("Finished: ")) + \
@@ -1657,8 +2735,6 @@ APPS = {  # an agent that lives in an app (its log's entry -> the app's processe
     "codex_work_desktop": ("chatgpt.exe", "codex.exe"),  # (the ChatGPT app's Codex names itself this since 2026-10: the owner's, 2026-10-21)
     "antigravity": ("antigravity.exe",), "cursor": ("cursor.exe",), "kiro": ("kiro.exe",), "vscode": ("code.exe",),
 }
-CLIS = {"Claude Code": ("claude.exe", "claude-code"), "Codex": ("codex.exe", "codex"), "Gemini CLI": ("gemini.exe", "gemini")}  # its own
-# process, or node running its package
 
 
 IDES = {  # an open IDE (or agent app) window is one of the notch's agents (the owner, 2026-10-17: "whichever IDE, its logo ... two Kiros,
@@ -1689,32 +2765,6 @@ def ide_windows(wins, exe_of=lambda pid: None):
     pid, exe}]; exe_of(pid) gives its program, for its own logo."""
     return [{"key": IDES[p.lower()][0], "name": IDES[p.lower()][1], "folder": ide_folder(t), "hwnd": h, "pid": pid, "exe": exe_of(pid)}
             for h, pid, t, p in wins if (p or "").lower() in IDES and (t or "").strip()]
-
-
-def agent_window(agent, entry, cwd, wins, procs, cwd_of):
-    """Where one of the owner's agents runs, to switch to it (the owner, 2026-10-16: "if there is a Claude Code working on the project
-    and I click on that, then redirect to the Claude Code or Claude chat; same with Codex, Kiro, Cursor, Antigravity, Gemini"). The
-    window of the app it lives in (the Claude app for its desktop sessions, VS Code, the Codex app; the one on its project first), else
-    its own process (the one in the session's folder first) and up its parents to the first with a window: a CLI's terminal.
-    wins: [(hwnd, pid, title, process)]; procs: {pid: (name, parent pid, command line)}; cwd_of(pid): its folder. -> (hwnd, title) or None."""
-    project = os.path.basename(str(cwd or "").rstrip("\\/")).lower()
-    if entry in APPS:  # it lives in an app: that app's window, or none (the Codex in VS Code isn't the Codex app's)
-        app = [w for w in wins if w[3].lower() in APPS[entry]]
-        return next(((w[0], w[2]) for w in app if project and project in w[2].lower()), (app[0][0], app[0][2]) if app else None)
-    exe, pkg = CLIS.get(agent, (None, None))
-    own = [pid for pid, (name, _, cmd) in procs.items() if exe and (name.lower() == exe or (name.lower() == "node.exe" and pkg in cmd.lower()))]
-    own.sort(key=lambda pid: not (cwd and os.path.normcase(cwd_of(pid) or "") == os.path.normcase(str(cwd))))
-    shown = {}
-    for w in wins:
-        shown.setdefault(w[1], w)
-    for pid in own:
-        for _ in range(12):  # up its parents to the first with a window
-            if pid in shown:
-                return shown[pid][0], shown[pid][2]
-            pid = procs.get(pid, ("", 0, ""))[1]
-            if not pid:
-                break
-    return None
 
 
 def context_meter(c):
@@ -1917,15 +2967,15 @@ if __name__ == "__main__":
     assert words({"summary": named, "state": "done"})[0] == "/loop , /ponytail:ponytail-gain · done", words({"summary": named, "state": "done"})[0]
     # Claude Code's hooks (core/agent_hooks.py): the fix loop on Stop, the commit gate, the two-agents guard, on this made-up log
     assert s["edits"] == {os.path.normcase(r"C:\Users\dev\shop\src\billing.ts"): _ts(T("10:30"))}, s["edits"]
-    assert stop_reason(s, 0) is None, "changed since the pass, but it claims nothing: it may stop (the notch says not tested)"
+    assert "you changed billing.ts after the last test run" in stop_reason(s, 0), "changed since the pass: back to run them (2026-12-05, Dotpals' stale)"
     s["said"] = "Fixed the rounding. All 48 tests pass."
-    assert "billing.ts changed after they last passed" in stop_reason(s, 0) and stop_reason(s, FIX_TRIES) is None, stop_reason(s, 0)
+    assert "you changed billing.ts after the last test run" in stop_reason(s, 0) and stop_reason(s, FIX_TRIES) is None, stop_reason(s, 0)
     assert gate_reason(s, "git commit -m vat")[0] == "ask" and "billing.ts" in gate_reason(s, "git push origin main")[1]
     s["tests"] = {**s["tests"], "ok": False, "evidence": "1 failed, 47 passed · test_vat_rounding"}
     assert "failed after your change (1 failed, 47 passed" in stop_reason(s, 0) and gate_reason(s, "git push")[0] == "deny"
     assert stop_reason(s, 1) and not stop_reason({**s, "said": "The rounding test still fails; it failed before my change too."}, 1), \
         "sent back once: again only while it claims a pass"
-    s["tests"] = {**s["tests"], "ok": True, "changed_since": [], "evidence": "48 passed"}
+    s["tests"], s["code_after"] = {**s["tests"], "ok": True, "changed_since": [], "evidence": "48 passed"}, []  # (a passing run clears both)
     assert stop_reason(s, 0) is None and gate_reason(s, "git commit -m x") is None, "a pass after the last change: nothing to say"
     assert gate_reason({**s, "files": {"README.md": [1, 0]}}, "git push") is None, "no code changed: not gated"
     other = claude([{**recs[0], "cwd": r"C:\Users\dev\shop"}, recs[3]])
@@ -1936,6 +2986,55 @@ if __name__ == "__main__":
     assert guard_reason({"other.jsonl": other}, "other.jsonl", r"C:\Users\dev\shop\src\billing.ts", now) is None, "its own edit"
     assert guard_reason({"other.jsonl": other}, "me.jsonl", r"C:\Users\dev\shop\src\billing.ts", now + GUARD_S) is None, "long ago"
     assert guard_reason({"other.jsonl": other}, "me.jsonl", r"C:\Users\dev\shop\src\cart.ts", now) is None, "another file"
+    # 2026-12-05 (Dotpals' fix loop, the rest): stale, untested, unreadable, changed tests, failures found not caused, the ship gate, the guard's
+    # own window; each on a made-up log of its own
+    def session(*steps):
+        recs, n = [{"type": "user", "timestamp": T("00:01"), "cwd": r"C:\Users\dev\shop", "message": {"content": "Fix the rounding"}}], 1
+        for kind, a, b in steps:
+            n += 1
+            at = T(f"{n:02d}:00")
+            if kind == "run":  # a: the command; b: (exit ok, its output)
+                recs += [{"type": "assistant", "timestamp": at, "message": {"content": [{"type": "tool_use", "id": f"r{n}", "name": "Bash", "input": {"command": a}}]}},
+                         {"type": "user", "timestamp": at, "message": {"content": [{"type": "tool_result", "tool_use_id": f"r{n}", "is_error": not b[0], "content": b[1]}]}}]
+            else:  # an edit: a the file, b (old, new)
+                recs += [{"type": "assistant", "timestamp": at, "message": {"content": [{"type": "tool_use", "id": f"e{n}", "name": "Edit", "input": {
+                    "file_path": "C:\\Users\\dev\\shop\\" + a, "old_string": b[0], "new_string": b[1]}}]}},
+                         {"type": "user", "timestamp": at, "message": {"content": [{"type": "tool_result", "tool_use_id": f"e{n}", "content": "ok"}]}}]
+        return claude(recs)
+    fix = ("edit", "src\\billing.ts", ("floor(x)", "round(x)"))
+    green, red = "Tests:       3 passed, 3 total", "FAIL test/a.test.js\n  ● vat › rounds\n\nTests:       1 failed, 2 passed, 3 total"
+    old_red = "FAIL test/a.test.js\n  ● old › breaks\n\nTests:       1 failed, 2 passed, 3 total"
+    u = session(fix)
+    assert stop_check(u, 0)["reason"] is None, "untested work in a project whose tests Monday doesn't know: never held up"
+    u["test_cmd"] = "npm test"
+    c = stop_check(u, 0)
+    assert c["kind"] == "sent-back" and "didn't run the tests. Run `npm test`" in c["reason"] and "without running the tests" in c["text"], c
+    assert session(("run", "cd app && CI=1 npm test 2>&1 | tail -5", (True, green)))["test_cmd"] == "npm test", "how it ran them, typed again"
+    st_ = session(("run", "npm test", (True, green)), fix)
+    c = stop_check(st_, 0)
+    assert c["kind"] == "sent-back" and "you changed billing.ts after the last test run" in c["reason"], c
+    assert gate_reason(st_, "gh pr create --fill") == ("ask", "Monday's gate: billing.ts changed and no passing test run came after. Open the pull request anyway?"), \
+        gate_reason(st_, "gh pr create --fill")
+    assert gate_reason(st_, "npm test && git commit -m vat") is None, "a commit only if the tests pass: not gated (evidence.ships)"
+    un = session(fix, ("run", "npm test | tail -3", (True, "done")))
+    c1 = stop_check(un, 0)
+    c2 = stop_check(un, 1)
+    assert c1["kind"] == "sent-back" and "without cutting their output" in c1["reason"] and c2["reason"] is None and c2["kind"] == "ask-you" \
+        and "Please take a look" in c2["text"], (c1, c2)
+    bl = session(("run", "npm test", (False, red)), ("edit", "test\\vat.test.js", ("expect(vat(10)).toBe(2);\nexpect(vat(3)).toBe(1);", "expect(vat(10)).toBe(2);")),
+                 ("run", "npm test", (True, green)))
+    c1 = stop_check(bl, 0)
+    assert c1["kind"] == "sent-back" and "made the tests pass by changing them" in c1["reason"] and stop_check(bl, 1)["reason"] is None, \
+        ("tests changed to pass: back once to put them back or say why", c1)
+    found = session(("run", "npm test", (False, old_red)), fix, ("run", "npm test", (False, old_red)))
+    assert trouble(found) is None and stop_check(found, 0)["reason"] is None and gate_reason(found, "git commit -m x") is None, \
+        "failing before its first change, and only that: found, not caused"
+    caused = session(("run", "npm test", (True, green)), fix, ("run", "npm test", (False, red)))
+    c = stop_check(caused, 0)
+    assert c["kind"] == "sent-back" and "failed after your change (1 failed, 2 passed" in c["reason"] and gate_reason(caused, "git push")[0] == "deny", c
+    g = stop_check(caused, FIX_TRIES)
+    assert g["reason"] is None and g["kind"] == "gave-up" and "stopped, but the tests still fail (1 failed, 2 passed" in g["text"], g
+    assert guard_reason({"other.jsonl": other}, "me.jsonl", r"C:\Users\dev\shop\src\billing.ts", now, window=60) is None, "the owner's shorter window"
     # Dotpals' alerts: going in circles, two agents on one file (once each), and the morning brief
     st = lambda ok, cmd="npm test", at=0.0: {"kind": "RUN", "label": cmd, "ok": ok, "id": None, "test": True, "push": False, "at": at, "took": 1, "cmd": cmd}  # noqa: E731
     circling = {**_new("Codex"), "steps": [st(False, at=1), st(False, at=2), st(True, "ls", 3), st(False, at=4)], "started": 1}
@@ -2179,20 +3278,6 @@ if __name__ == "__main__":
     assert ask_flags("Edit", {"file_path": r"C:\shop\.env"}) == ["Changes .env, which usually holds secrets"] and \
         ask_flags("Read", {"file_path": r"C:\Users\dev\.ssh\id_rsa"}) == ["Reads id_rsa, which usually holds secrets"] and \
         ask_flags("Bash", {"command": "npm test"}) == []
-    W = [(1, 100, "Claude", "claude.exe"), (2, 200, "land_intelligence.py - land prediction - Visual Studio Code", "Code.exe"),
-         (3, 300, "Windows PowerShell", "WindowsTerminal.exe"), (4, 400, "Codex", "ChatGPT.exe")]  # where the owner's agents run
-    P = {101: ("claude.exe", 100, "claude.exe"), 301: ("pwsh.exe", 300, "pwsh"), 302: ("claude.exe", 301, "claude"),
-         303: ("node.exe", 301, r"node C:\npm\node_modules\@google\gemini-cli\dist\index.js"), 401: ("codex.exe", 400, "codex app-server")}
-    F = {101: r"E:\monday", 302: r"C:\shop", 303: r"C:\docs"}.get
-    assert agent_window("Claude Code", "claude-desktop", r"E:\monday", W, P, F) == (1, "Claude"), "a desktop session: the Claude app"
-    assert agent_window("Claude Code", "cli", r"C:\shop", W, P, F) == (3, "Windows PowerShell"), "a CLI in its folder: up to its terminal"
-    assert agent_window("Gemini CLI", None, r"C:\docs", W, P, F) == (3, "Windows PowerShell"), "Gemini CLI, through node"
-    assert agent_window("Codex", "Codex Desktop", r"C:\shop", W, P, F) == (4, "Codex"), "the Codex app"
-    assert agent_window("Claude Code", "claude-vscode", r"C:\x\land prediction", W, P, F)[0] == 2 and \
-        agent_window("Cursor", "cursor", None, W, P, F) is None, "VS Code on its project; an editor that isn't open: nowhere to go"
-    assert agent_window("Codex", "cli", r"C:\x", [], {}, F) is None, "not running: nowhere to go"
-    assert agent_window("Codex", "Codex Desktop", None, W[1:2], {401: ("codex.exe", 200, "codex")}, F) is None, \
-        "the Codex app closed: not the Codex running in VS Code"
     assert claude([{"type": "user", "entrypoint": "claude-desktop", "cwd": r"E:\monday", "message": {"content": "hi"}}])["entry"] == \
         "claude-desktop" and codex([{"type": "session_meta", "payload": {"cwd": r"C:\shop", "originator": "Codex Desktop"}}])["entry"] == \
         "Codex Desktop", "where each runs, from its own log"
@@ -2377,4 +3462,248 @@ if __name__ == "__main__":
         assert got == [{"agent": "Codex", "plan": "Go", "windows": [{"name": "month", "used": 3, "resets_at": 1795170812}],
                         "at": _ts("2026-10-21T10:00:00Z")}], got
         assert plan_use(os.path.join(d, "none", "*.jsonl")) == [], "no log: nothing, never a guess"
+    # Antigravity (2026-12-05): its table's rows as sessions, working while its run isn't idle, Monday's own CLI runs and old ones left out
+    with tempfile.TemporaryDirectory() as d:
+        db, t0 = Path(d) / "conversation_summaries.db", 1_796_000_000.0
+        iso = lambda t: datetime.fromtimestamp(t).astimezone().isoformat(sep=" ")  # noqa: E731
+        c = sqlite3.connect(db)
+        c.execute("CREATE TABLE conversation_summaries (conversation_id text, title text, preview text, last_modified_time datetime, status text,"
+                  " not_fully_idle numeric, killed numeric, workspace_uris text, last_user_input_time datetime)")
+        c.executemany("INSERT INTO conversation_summaries VALUES (?,?,?,?,?,?,?,?,?)", [
+            ("a", "Fix the login", "", iso(t0 - 5), "CASCADE_RUN_STATUS_RUNNING", 0, 0, '["file:///E:/shop"]', iso(t0 - 60)),
+            ("b", "", "Add a dark mode", iso(t0 - 9), AGY_IDLE, 0, 0, '["file:///E:/site"]', iso(t0 - 99)),
+            ("c", "", "You check a web page", iso(t0 - 9), AGY_IDLE, 0, 0, json.dumps([MONDAY_DATA.joinpath("cli-chat").as_uri()]), iso(t0 - 20)),
+            ("d", "Old", "", iso(t0 - RECENT_S - 60), AGY_IDLE, 0, 0, "[]", iso(t0 - RECENT_S - 99))])
+        c.commit()
+        c.close()
+        got = {x["key"]: (x["state"], x["summary"]["asked"], x["summary"]["project"]) for x in antigravity(t0, (db, Path(d) / "none.db"))}
+        assert got == {"antigravity:a": ("working", "Fix the login", "shop"), "antigravity:b": ("done", "Add a dark mode", "site")}, got
+        assert chat_view("antigravity:a", "Antigravity")["turns"] == [] and story("antigravity:a", "Antigravity")[0] == []
+    # Cursor and opencode (2026-12-05): generating / a message after the last idle is working; completed / idle again is done
+    with tempfile.TemporaryDirectory() as d:
+        db, t0 = Path(d) / "state.vscdb", 1_796_000_000.0
+        c = sqlite3.connect(db)
+        c.execute("CREATE TABLE composerHeaders (composerId TEXT PRIMARY KEY, lastUpdatedAt INTEGER, isArchived INTEGER, isSubagent INTEGER, value TEXT)")
+        c.execute("CREATE TABLE cursorDiskKV (key TEXT PRIMARY KEY, value TEXT)")
+        head = lambda i, name, t: (i, t * 1000, 0, None, json.dumps({"name": name, "lastUpdatedAt": t * 1000, "workspaceIdentifier": {  # noqa: E731
+            "uri": {"fsPath": "c:\\Users\\me\\shop"}}}))
+        c.executemany("INSERT INTO composerHeaders VALUES (?,?,?,?,?)", [head("g", "Fix the cart", t0 - 3), head("c", "Add tests", t0 - 30),
+                                                                         head("x", "Stopped", t0 - 40), head("o", "Old", t0 - RECENT_S - 9)])
+        c.executemany("INSERT INTO cursorDiskKV VALUES (?,?)", [(f"composerData:{i}", json.dumps({"status": st})) for i, st in
+                                                                (("g", "generating"), ("c", "completed"), ("x", "aborted"), ("o", "completed"))])
+        c.commit()
+        c.close()
+        got = {x["key"]: (x["state"], x["summary"]["name"], x["summary"]["project"]) for x in cursor(t0, db)}
+        assert got == {"cursor:g": ("working", "Fix the cart", "shop"), "cursor:c": ("done", "Add tests", "shop"),
+                       "cursor:x": ("idle", "Stopped", "shop")}, got
+        db = Path(d) / "opencode.db"
+        c = sqlite3.connect(db)
+        c.execute("CREATE TABLE session_v2 (id text, parent_id text, directory text, title text, time_updated integer, time_idle integer,"
+                  " time_archived integer)")
+        c.execute("CREATE TABLE session_message (id text, session_id text, time_created integer)")
+        ms = lambda t: int(t * 1000)  # noqa: E731
+        c.executemany("INSERT INTO session_v2 VALUES (?,?,?,?,?,?,?)", [("w", None, "E:/api", "Speed up search", ms(t0 - 2), ms(t0 - 600), None),
+                                                                      ("f", None, "E:/api", "Write docs", ms(t0 - 20), ms(t0 - 20), None),
+                                                                      ("k", "w", "E:/api", "A helper", ms(t0 - 2), None, None)])
+        c.executemany("INSERT INTO session_message VALUES (?,?,?)", [("1", "w", ms(t0 - 5)), ("2", "f", ms(t0 - 60))])
+        c.commit()
+        c.close()
+        got = {x["key"]: (x["state"], x["summary"]["asked"]) for x in opencode(t0, db)}
+        assert got == {"opencode:w": ("working", "Speed up search"), "opencode:f": ("done", "Write docs")}, got
+        assert cursor(t0, Path(d) / "none.vscdb") == [] and opencode(t0, Path(d) / "none.db") == [], "no app, no sessions"
+    # 2026-12-05 (Phase 1): tokens per request, Claude's window, Copy /compact, git as it stands, the crossing note, Share with your agents
+    import tempfile as _tf
+    rec = lambda mid, i, o, cr, cw, t: {"type": "assistant", "timestamp": T(t), "message": {"id": mid, "usage": {  # noqa: E731
+        "input_tokens": i, "output_tokens": o, "cache_read_input_tokens": cr, "cache_creation_input_tokens": cw}, "content": []}}
+    tk = claude([{"type": "user", "timestamp": T("00:01"), "message": {"content": "Fix it"}},
+                 rec("m1", 10, 5, 1000, 200, "00:02"), rec("m1", 10, 40, 1000, 200, "00:03"),  # one reply, two content blocks: its last usage
+                 rec("m2", 30, 60, 50_000, 0, "00:04")])
+    assert tokens(tk) == {"input": 40, "output": 100, "cache_read": 51_000, "cache_write": 200, "replies": 2}, tokens(tk)
+    assert token_line(tokens(tk)) == "240 tokens in · 100 out · 51k cached" and token_line(None) == ""
+    assert (short(999), short(3100), short(52_000), short(1_200_000)) == ("999", "3.1k", "52k", "1.2M")
+    cx = codex([{"timestamp": T("00:01"), "type": "response_item", "payload": {"type": "token_count", "info": {"total_token_usage": {
+        "input_tokens": 1000, "cached_input_tokens": 600, "output_tokens": 50}}}},
+                {"timestamp": T("00:02"), "type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Go on"}]}},
+                {"timestamp": T("00:03"), "type": "response_item", "payload": {"type": "token_count", "info": {"total_token_usage": {
+                    "input_tokens": 5000, "cached_input_tokens": 3600, "output_tokens": 250}}}}])
+    assert tokens(cx) == {"input": 1000, "output": 200, "cache_read": 3000, "cache_write": 0, "replies": 1}, ("Codex: the total less the request's start", tokens(cx))
+    with _tf.TemporaryDirectory() as d:
+        f = Path(d) / "claude-limits.json"
+        f.write_text(json.dumps({"five_hour": {"used_percentage": 3}, "sizes": {"abc": 200000}}), encoding="utf-8")
+        assert claude_window("abc", f) == 200000 and claude_window("nope", f) is None and claude_window("abc", Path(d) / "gone.json") is None
+    assert compact_offer({"context": {"used": 130_000, "window": 200_000}}) and not compact_offer({"context": {"used": 100_000, "window": 200_000}})
+    assert compact_offer({"context": {"used": 125_000, "window": None}}) and not compact_offer({"context": None}), "unknown window: 120k tokens"
+    cn = {**_new("Claude Code"), "story": [{"asked": "Build the VAT report, no new dependencies"}], "asked": "Now fix the rounding",
+          "plan": [["Find it", "completed"], ["Fix the rounding in billing.ts", "in_progress"], ["Run the tests", "pending"]],
+          "edit_paths": {"x": r"C:\shop\src\billing.ts"}, "files": {"billing.ts": [1, 1]}, "test_runs": [True], "code_after": [],
+          "tests": {"ok": True, "changed_since": [], "evidence": "48 passed"}, "test_cmd": "npm test"}
+    note = compact_note(cn)
+    assert note.startswith('/compact Keep the original request and constraints: "Build the VAT report, no new dependencies". Keep the current goal '
+                           'and constraints: "Now fix the rounding". Still to do: Fix the rounding in billing.ts; Run the tests. Recent changed paths: '
+                           r'C:\shop\src\billing.ts. Test evidence: tests passed (48 passed) (npm test).'), note
+    assert compact_note(_new("Codex")) == "/compact Keep the current goal and the files changed so far."
+    ran = []
+
+    def fake_git(cmd, **k):
+        ran.append(cmd[3])
+        out = "## feat/vat...origin/feat/vat [ahead 1]\n M src/billing.ts\n?? notes.md\nR  a.ts -> b.ts\n" if cmd[3] == "status" else "abc1234\n"
+        return type("R", (), {"returncode": 0, "stdout": out})()
+    with _tf.TemporaryDirectory() as d:
+        g = git_now(d, fake_git)
+        assert g == {"branch": "feat/vat", "head": "abc1234", "changed": ["src/billing.ts", "notes.md", "b.ts"], "more": 0} and ran == ["status", "rev-parse"], g
+        assert uncommitted(g) == "src/billing.ts, notes.md, b.ts" and git_now(Path(d) / "gone", fake_git) is None
+    r = readiness({**cn, "done_at": 5.0, "steps": [], "flagged": [], "said": "", "git": g})
+    assert not r["ready"] and "Not committed yet: src/billing.ts, notes.md, b.ts. A merge wouldn't include it" in r["problems"], r
+    a, b = {**_new("Claude Code"), "edits": {"p": now - 600}, "edit_paths": {"p": r"C:\shop\src\billing.ts"}, "last": now}, \
+        {**_new("Codex"), "edits": {"p": now - 60}, "last": now - 60, "project": "shop", "tests": {"ok": False, "evidence": "1 failed"}, "asked": "Speed it up"}
+    items = [{"key": "me.jsonl", "summary": a, "state": "working"}, {"key": "C:/x/rollout-abcdefghijkl.jsonl", "summary": b, "state": "done"}]
+    assert crossings(items, "me.jsonl", now) == ["billing.ts was changed by Claude Code and Codex, 9 min apart: check they didn't undo each other"], \
+        crossings(items, "me.jsonl", now)
+    assert crossings(items, "me.jsonl", now, within=60) == [], "further apart than the window"
+    cr = cross_recap(items, "me.jsonl", r"C:\work\shop", now)
+    assert cr["text"].splitlines()[0] == "Monday: other coding agents worked in this project (shop) recently:" and \
+        '- Codex (session ghijkl, last active 1 min ago): changed p; its last test run failed (1 failed); it was asked: "Speed it up".' in cr["text"], cr
+    assert cross_recap(items, "me.jsonl", r"C:\work\other", now) is None and cross_recap(items, "me.jsonl", "", now) is None
+    # 2026-12-05 (Phase 2): the MCP server's answers on made-up logs (session(), fix, green and red from the fix loop's checks above)
+    end = lambda s, words, t: claude([{"type": "assistant", "timestamp": T(t), "message": {"stop_reason": "end_turn", "content": [  # noqa: E731
+        {"type": "text", "text": words}]}}], s)
+    good = end(session(("run", "npm test", (False, red)), fix, ("run", "npm test", (True, green))), "Fixed the rounding. Tests pass.", "09:00")
+    assert fix_tries(good) == [2], ("failed, then the same run worked on its second try", fix_tries(good))
+    e = _entry(good)
+    assert (e["code"], e["held"], e["untested"], e["faked"], e["claims"], e["fix_tries"], e["why"]) == (True, True, False, False, [], [2],
+                                                                                                      "Finished: the agent said it was done"), e
+    weak = end(session(("run", "npm test", (False, red)), ("edit", "test\\vat.test.js", ("expect(vat(10)).toBe(2);\nexpect(vat(3)).toBe(1);", "expect(vat(10)).toBe(2);")),
+                       ("run", "npm test", (True, green))), "All tests pass now.", "09:00")
+    assert _entry(weak)["faked"] and not _entry(weak)["held"], _entry(weak)
+    stale = session(("run", "npm test", (True, green)), fix)
+    it = lambda s, key, st="done", mt=None: {"key": key, "state": st, "summary": s, "mtime": mt or now, "entries": [_entry(s)]}  # noqa: E731
+    items = [it(good, r"C:\u\.claude\projects\shop\1f2e3d4c-aaaa.jsonl"), it(weak, r"C:\u\.claude\projects\shop\9a8b7c6d-bbbb.jsonl", mt=now - 60),
+             it(stale, r"C:\u\.claude\projects\shop\55554444-cccc.jsonl", "working", now - 120)]
+    assert [session_id(x) for x in mcp_pick(items, session="9a8b")] == ["9a8b7c6d-bbbb"] and len(mcp_pick(items, project="SHOP")) == 3
+    assert len(mcp_pick(items, cwd=r"C:\Users\dev\shop")) == 3 and len(mcp_pick(items, cwd=r"C:\Users\dev\shop\src")) == 3, "inside the project: near"
+    assert mcp_pick(items, cwd=r"C:\Users\dev\other") == [] and mcp_pick(items, cwd=str(HOME)) == [], "apart, or the home folder: none"
+    assert "Projects it knows: C:\\Users\\dev\\shop" in mcp_none(items, cwd=r"C:\x")
+    assert _near(r"C:\work", r"C:\work\pkg") == 1 and _near(r"C:\work\pkg", r"C:\work") == 2 and _near("C:\\", r"C:\work") == 0
+    hist = lambda since: [x for x in items if (x["entries"][0].get("started") or 0) >= since]  # noqa: E731
+    an = mcp_text("agents_now", {}, items, hist, now)
+    assert an.startswith("Claude Code in shop: finished") and "(session 1f2e3d4c-aaaa)" in an and "Result: Changed 1 file · Tests failed once, then passed" in an \
+        and "Now: " in an and "⚠ Tests passed only after they were changed" in an, an
+    ts = mcp_text("test_status", {"session": "5555"}, items, hist, now)
+    assert "Tests passed · 3 passed · billing.ts changed since: not tested" in ts, ts
+    g = {"branch": "feat/vat", "head": "abc1234", "changed": ["src/billing.ts"], "more": 0}
+    rm = mcp_text("ready_to_merge", {"session": "1f2e"}, items, hist, now, git=lambda c: g)
+    assert "On branch feat/vat at abc1234" in rm and "⚠ Not ready to merge" in rm and "✗ Not committed yet: src/billing.ts" in rm and rm.endswith(ONLY_THEIRS), rm
+    good["git"] = {**g, "changed": []}
+    assert "✅ Ready to merge" in mcp_text("ready_to_merge", {"branch": "feat/vat"}, items, hist, now), "found by the branch its request ended on"
+    assert since_of("100000000", now) == 0.0, "minutes reaching past 1970: from the start"
+    rc = mcp_text("recap", {"project": "shop", "since": "100000"}, items, hist, now)
+    assert rc.startswith("shop: 3 requests since") and "Files: billing.ts" in rc and "vat.test.js" in rc, rc
+    rs = mcp_text("risky_steps", {"session": "1f2e"}, items, hist, now)
+    assert rs.startswith("Nothing risky from Claude Code in shop"), rs
+    assert report_card(items + [{"key": "g.jsonl", "state": "idle", "summary": _new("Gemini CLI"), "mtime": now, "entries": []}]) == report_card(items), \
+        "an agent with no request in the period: no column"
+    assert token_line({"input": 0, "output": 0, "cache_read": 0, "cache_write": 0, "replies": 1}) == "", "nothing counted, nothing said"
+    card = report_card(items)
+    assert [(a["name"], a["requests"], a["changed"], a["held"], a["faked"], a["fix_tries"]) for a in card] == [("Claude Code", 3, 2, 1, 1, 2.0)], card
+    md = report_markdown("Agent report card", card)
+    assert "| Changed code, tested and passed | ⚠ 1 of 2 (50%) |" in md and "| Tests changed to pass | ⚠ 1 |" in md and "_3 requests ·" in md, md
+    assert report_markdown("x", []) == "## x\n\nNo agent work in this period."
+    bm = brief_markdown("Since yesterday", items)
+    assert "### shop" in bm and "- Did: 3 requests · 2 files changed" in bm and "- Failing now: Claude Code: Tests passed · 3 passed · billing.ts changed since" in bm \
+        and "- Worth a check: Claude Code: Fix the rounding: tests changed to pass" in bm, bm
+    try:
+        mcp_text("brief", {"period": "month"}, items, hist, now)
+        raise AssertionError("a period it doesn't know")
+    except ValueError:
+        pass
+    assert abs(since_of("90", now) - (now - 5400)) < 1 and since_of("2026-10-04T09:00") > 0
+    ok = mcp_check(items, now, session="1f2e")
+    assert ok.startswith("Looks done (Claude Code in shop, session 1f2e3d4c-aaaa): tests passed after the last change, nothing risky."), ok
+    no = mcp_check(items, now, session="5555")
+    assert no.startswith("Not done yet (Claude Code in shop, session 55554444-cccc):") and "✗ Changed billing.ts after the last test run" in no \
+        and no.endswith("Run the tests, then call check_my_work again."), no
+    assert mcp_check(items, now, cwd=r"C:\elsewhere") is None, "no session of its own here: Monday runs the project's tests instead"
+    # 2026-12-08 (Phase 3): the agents history window, on the same made-up sessions
+    e0 = items[0]["entries"][0]
+    md0 = request_markdown(e0, "Claude Code", "shop")
+    assert md0.startswith("### Fix the rounding\n\n_Claude Code · shop_") and "- ❌ " in md0 and "- ✅ " in md0 \
+        and md0.index("- ❌ ") < md0.index("- ✅ ") and "billing.ts (+1 −1)" in md0, ("each run, in order, with its evidence", md0)
+    assert "- ⚠ Tests passed only after they were changed" in request_markdown(items[1]["entries"][0]), "faked: said"
+    assert "- ⚪ Not run after the last change" in request_markdown(items[2]["entries"][0]), "changed after its last run: said"
+    assert _hit(e0, "ROUNDING billing") and not _hit(e0, "rounding nowhere"), "every word, in what was asked or a file's name"
+    row = session_row(items[0])
+    assert (row["agent"], row["project"], row["requests"], row["files"]) == ("Claude Code", "shop", 1, 1) and row["entries"][0]["lines"][0] \
+        == entry_sentence(e0) and session_row(items[0], "zzz")["requests"] == 0, row
+    ov = overview(items, now - 3600, now)
+    assert (ov["tiles"]["requests"], ov["tiles"]["changed"], ov["tiles"]["held"], ov["tiles"]["untested"]) == (3, 2, 1, 0),         ("the changed tiles count finished requests: the one still going isn't one", ov["tiles"])
+    assert sum(sum(d["agents"].values()) for d in ov["days"]) == 3 and ov["projects"] == [("shop", 3)], ov
+    assert sorted(x[2] for x in ov["lanes"]["Claude Code"]) == ["done", "held", "untested"], ov["lanes"]
+    mp = map_view(items, now - 3600)
+    assert [(c["path"].endswith("billing.ts"), len(c["sessions"])) for c in mp["crossed"]] == [(True, 2)], ("two sessions changed billing.ts", mp)
+    assert mp["trees"] == {"Claude Code": {"shop": ["src/billing.ts", "test/vat.test.js"]}}, mp["trees"]
+    assert map_view(items, now + 60)["crossed"] == [], "before the period: nothing"
+    fv = files_view(items[0]["entries"], good)
+    assert [(f["name"], f["added"], f["removed"], f["requests"], f["path"]) for f in fv] == \
+        [("billing.ts", 1, 1, [0], "C:\\Users\\dev\\shop\\src\\billing.ts")], fv
+    turns = [{"who": "you", "text": "hello"}, {"who": "Claude Code", "text": "hi"}, {"who": "you", "text": "Fix the  rounding"},
+             {"who": "steps", "text": "Ran npm test"}]
+    assert chapters([{"asked": "Fix the rounding"}, {"asked": "not in the log"}], turns) == [2, None], "matched by its words; one not there: None"
+    assert session_markdown("Claude Code", "shop", []) == "## Claude Code · shop\n\nNo requests in its log."
+    OFF.add("Claude Code")
+    try:
+        assert all(a != "Claude Code" for a, _p in log_files()), "an agent turned off: none of its logs"
+    finally:
+        OFF.discard("Claude Code")
+    assert "Claude Code" in AGENTS and "opencode" in AGENTS and "Copilot CLI" in AGENTS
+    # 2026-12-08 (Phase 4): GitHub Copilot CLI's session events, made up in its shape
+    ev = lambda t, at, **d: {"type": t, "timestamp": T(at), "data": d}  # noqa: E731
+    cp = copilot([ev("session.start", "00:00", context={"cwd": r"C:\Users\dev\shop"}), ev("user.message", "00:01", content="Fix the rounding"),
+                  ev("assistant.turn_start", "00:02"),
+                  ev("tool.execution_start", "00:03", toolName="report_intent", arguments={"intent": "Fixing"}, toolCallId="i1"),
+                  ev("tool.execution_start", "00:04", toolName="view", arguments={"path": r"C:\Users\dev\shop\src\billing.ts"}, toolCallId="v1"),
+                  ev("tool.execution_complete", "00:05", toolCallId="v1", success=True, result={"content": "floor(x)"}),
+                  ev("tool.execution_start", "00:06", toolName="edit", toolCallId="e1",
+                     arguments={"path": r"C:\Users\dev\shop\src\billing.ts", "old_str": "floor(x)", "new_str": "round(x)"}),
+                  ev("tool.execution_complete", "00:07", toolCallId="e1", success=True, result={"content": "ok"}),
+                  ev("assistant.turn_end", "00:08"), ev("assistant.turn_start", "00:09"),
+                  ev("tool.execution_start", "00:10", toolName="powershell", arguments={"command": "npm test", "description": "Run the tests"}, toolCallId="p1"),
+                  ev("tool.execution_complete", "00:11", toolCallId="p1", success=True, result={"content": red + "\n<shellId: 1 completed with exit code 1>"}),
+                  ev("tool.execution_start", "00:12", toolName="powershell", arguments={"command": "npm test", "description": "Run the tests"}, toolCallId="p2"),
+                  ev("tool.execution_complete", "00:13", toolCallId="p2", success=True, result={"content": green + "\n<shellId: 2 completed with exit code 0>"}),
+                  ev("assistant.message", "00:14", content="Fixed the rounding. Tests pass."), ev("assistant.turn_end", "00:15")])
+    ce = _entry(cp)
+    assert (cp["project"], cp["asked"], cp["test_runs"], ce["files"], ce["held"], ce["fix_tries"]) == ("shop", "Fix the rounding", [False, True],
+                                                                                                    {"billing.ts": [1, 1]}, True, [2]), (cp, ce)
+    assert [x["kind"] for x in cp["steps"]] == ["READ", "EDIT", "RUN", "RUN"] and cp["done_at"] == _ts(T("00:15")), "its intent isn't a step; done at its last turn's end"
+    assert copilot([ev("user.message", "00:01", content="x"), ev("assistant.turn_end", "00:02"), ev("assistant.turn_start", "00:03")])["done_at"] is None, \
+        "a turn ended between its tool calls: still working"
+    assert copilot_step("apply_patch", "*** Begin Patch\n*** Update File: a.py\n@@\n-x\n+y\n*** End Patch") == ("edit", "a.py") and \
+        copilot_step("powershell", {"command": "npm test", "description": "Run the tests"}) == ("run", "Run the tests") and copilot_step("read_powershell", {}) is None
+    # 2026-12-08 (Phase 4): any agent's own report, shown but untrusted (never on the report card, never a verdict)
+    INGESTED.clear()
+    t0 = _ts(T("00:00"))
+    k = ingest({"agent": "My<Bot>", "session": "s/1", "kind": "prompt", "text": "Fix the rounding", "cwd": r"C:\Users\dev\shop"}, t0)
+    ingest({"agent": "My<Bot>", "session": "s/1", "kind": "edit", "path": r"C:\Users\dev\shop\src\billing.ts"}, t0 + 1)
+    ingest({"agent": "My<Bot>", "session": "s/1", "kind": "run", "text": "npm test", "id": "r1"}, t0 + 2)
+    ingest({"agent": "My<Bot>", "session": "s/1", "kind": "result", "text": green, "id": "r1"}, t0 + 3)
+    ingest({"agent": "My<Bot>", "session": "s/1", "kind": "done"}, t0 + 4)
+    rs = INGESTED[k]["summary"]
+    assert k == "ingest:MyBot:s1" and rs["untrusted"] and rs["project"] == "shop" and rs["test_runs"] == [True] and rs["done_at"] == t0 + 4, rs
+    try:
+        ingest({"agent": "x", "kind": "delete everything"})
+        raise AssertionError("a kind it doesn't know")
+    except ValueError:
+        pass
+    seen = ingested(t0, t0 + 5)
+    assert any(x["key"] == k for x in seen) and report_card([{**x, "entries": [_entry(x["summary"])]} for x in seen if x["key"] == k]) == [], \
+        "shown with the sessions, never on the report card"
+    OFF.add("Any agent")
+    try:
+        assert ingested(t0, t0 + 5) == [], "Any agent turned off: none of it shown"
+    finally:
+        OFF.discard("Any agent")
+    for i in range(INGEST_MAX + 3):
+        ingest({"agent": "b", "session": str(i), "kind": "said", "text": "hi"}, t0 + 10 + i)
+    assert len(INGESTED) == INGEST_MAX and k not in INGESTED, "the newest INGEST_MAX kept, in memory only"
+    INGESTED.clear()
     print("watch self-check: OK")

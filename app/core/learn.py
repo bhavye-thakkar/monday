@@ -126,9 +126,6 @@ class Learn:
                 x["wins"], x["at"] = x.get("wins", 0) + 1, self.now()
         self.put("recipes", rs)
 
-    def forget_recipe(self, r):
-        self.put("recipes", [x for x in self.recipes() if not (x.get("app") == r.get("app") and x.get("goal") == r.get("goal"))])
-
     # -- the browser for a web address --------------------------------------------------------------------------------------------
     def browser_answer(self, whose):
         """One answer to "my Chrome, or your browser?" -> the browser that became the default right now, else None."""
@@ -203,7 +200,6 @@ if __name__ == "__main__":  # python -m core.learn: the rules, with a store in m
     assert L.recipe("please click my photo now", "camera") is not None, "filler words don't matter"
     assert L.learn_recipe("x", "camera", steps * 2) is None and L.learn_recipe("x", "camera", []) is None, "long or empty runs aren't recipes"
     r = L.recipe("click my photo", "camera"); L.recipe_worked(r); assert L.recipe("click my photo", "camera")["wins"] == 2
-    L.forget_recipe(r); assert L.recipe("click my photo", "camera") is None
     # the browser: three of the same answers in a row, then the default; a different answer breaks the streak
     assert L.browser_answer("owner") is None and L.browser_answer("monday") is None and L.browser_answer("owner") is None
     assert L.browser_answer("owner") is None and L.browser_answer("owner") == "owner" and L.browser_default() == "owner"

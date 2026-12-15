@@ -190,6 +190,19 @@ def verdict(checks_, tests=None, files=None):
     return {"state": "not-ready" if problems else "ready", "problems": problems, "checks": checks_}
 
 
+def readback(name, prompt, project, done):
+    """The plan read back before a coding task starts (2026-12-12, Phase 5; Dotpals' Talk's tasks), when the owner asked Monday to ask
+    before starting agents: who, what, where, and what done means. "Claude Code will fix the rounding, in shop. I'll call it done when
+    `pytest -q` passes."""
+    what = " ".join(str(prompt or "").split())
+    what = what[:1].lower() + what[1:] if what[:2] != what[:2].upper() else what  # ("README" stays as said)
+    what = (what[:300].rsplit(" ", 1)[0] + "…" if len(what) > 300 else what).rstrip(".")
+    items = [d["text"].replace(", run after the last change", "") for d in done or ()]
+    items = [t[:1].lower() + t[1:] if t[:1] != "`" else t for t in items]
+    return (f"{name} will {what}" + (f", in {project}" if project else "") + "."
+            + (f" I'll call it done when {'; '.join(items)}." if items else ""))
+
+
 def words(name, v):
     """What Monday says about it, in one sentence (Dotpals' verdictWords), then the checks in a line."""
     marks = " · ".join(("✓ " if c["ok"] else "✗ " if c["ok"] is False else "? ") + c["text"] for c in v["checks"])
@@ -211,6 +224,10 @@ if __name__ == "__main__":
     assert [x["kind"] for x in definition("only touch lib and docs, with tests")] == ["tests", "only", "tests-added"] and \
         definition("only touch lib and docs")[1]["paths"] == ["lib", "docs"]
     assert definition("make the button bigger")[0]["text"] == "The tests pass, run after the last change"
+    assert readback("Claude Code", "Fix the rounding in billing.py.", "shop", definition("Fix the rounding in billing.py", "pytest -q")) == \
+        "Claude Code will fix the rounding in billing.py, in shop. I'll call it done when `pytest -q` passes.", "read back before it starts"
+    assert readback("Codex", "README typos", None, definition("README typos, and commit it")) == \
+        "Codex will README typos. I'll call it done when the tests pass; the work is committed.", readback("Codex", "README typos", None, definition("README typos, and commit it"))
     b = bullets(d, "npm test")
     assert b.startswith("## Definition of done\n\n- `npm test` passes, run after your last change.\n- `npm run lint` passes") and \
         "- Don’t change anything in `migrations`." in b and "- Push when done." in b and b.endswith("then say what you changed and how the tests went."), b

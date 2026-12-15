@@ -120,6 +120,7 @@ NOT_SEEN_P = 0.2
 # change. Tests its change broke go back to the same agent at most TEST_REPAIRS times (settings "test_repairs", 0 turns it off).
 AGENT_STEPS = 40
 TEST_REPAIRS = 2
+TEST_REPAIRS_MAX = 5  # the most Settings offers
 _SIGNED_OUT = re.compile(r"\b(?:isn'?t|not)\s+(?:signed|logged)\s+in\b", re.I)
 OTHER_AIS = ("kilo", "antigravity", "codex", "xai")  # the owner's other AIs, asked in a chat when the chat models failed, before any model on this PC (the owner, 2026-11-10:
 #   "use other AIs like Kilo … if all the cloud or the model is offline, then and only then use local models", then "add both": Antigravity and Grok). The free ones
@@ -349,6 +350,11 @@ MEETING_MEMORY_CHARS = 900       # what was noted from a meeting the request nam
 M_SOURCE_WORDS = {"mic": "the microphone", "system": "the system audio"}
 WATCH_S = 3.0    # how often the owner's own coding agents' logs are looked at (core/watch.py; only a changed log is read)
 WATCH_MAX = 3    # sessions sent to the notch, newest first
+LOOP_KEPT = 500  # the fix loop's events kept (Dotpals'), in memory
+MCP_ARG_MAX = 500  # an MCP tool's argument (a project, a session, a time) at most this long
+MCP_CLIENTS = ("claude", "codex", "cursor", "gemini", "opencode", "copilot", "kilo")  # which agent asks, from its MCP client's name
+JEV_CHECKS_KEPT = 20  # Jev's double-checks remembered for Settings' health line
+GUARD_MINUTES, GUARD_MINUTES_MIN, GUARD_MINUTES_MAX = 10, 5, 60  # the two-agents guard's window (Settings: guard_minutes)
 NOTE_S, NOTE_CHARS = 1800.0, 4000  # the notch's "Write to": the owner's words wait this long for the session's hooks; this long at most
 CODEX_QUEUE_S = 30  # `codex queue` (Write to a Codex session) answers within this, or the words are copied instead
 ASK_TTL_S = 300  # an agent's permission request kept at most this long (its hook gives up after core/approve_hook.py WAIT_S)
@@ -417,6 +423,7 @@ RESTART_GRACE_S = 2.0            # between saying "restarting" and stopping, so 
 NAMES = router.AGENT_NAMES
 MODE_WORDS = {"pure_agent": "pure agent", "debug": "debug", "assistant": "assistant"}  # voices.MODES, as said and remembered
 DEFAULTS = {  # the owner's defaults (settings table); spec names -> stored keys
+    "can_act": ("can_act", True), "can_look": ("can_look", True),  # the master switches (Settings → Approvals, executor.switched_off; 2026-12-12)
     "save_folder": ("save_folder", None),  # where Monday keeps what it makes: its .monday folder goes inside (None: the owner's home; 2026-11-30)
     "default_chat_model": ("chat_model", "auto"), "default_coding_agent": ("default_coder", "deepseek_harness"),
     "default_computer_agent": ("default_computer_agent", "hermes"), "default_browser": ("default_browser", executor.DEFAULT_BROWSER),
@@ -428,7 +435,15 @@ DEFAULTS = {  # the owner's defaults (settings table); spec names -> stored keys
     "approval_mode": ("approval_mode", "ask"),  # Settings → Approvals (router.standing): ask | always | auto
     "restore_points": ("restore_points", False),  # Settings → Restore points (core/restore.py): off until the owner turns them on
     "vision_cloud": ("vision_cloud", False),  # Settings: a camera picture OpenCV can't name goes to a model that can see (its cloud): off
+    # a coding task's tests (2026-12-05: Core had them, no window reached them): how many times failing tests go back to the agent, and
+    # whether Jev double-checks a test run that can't be read (Dotpals' double-check; only when Jev is configured)
+    "test_repairs": ("test_repairs", TEST_REPAIRS), "tests_double_check": ("tests_double_check", True),
+    # the owner's own coding agents (Settings → Agents, 2026-12-05, Dotpals'): the fix loop, the two-agents guard, Share with your agents
+    "fix_loop": ("fix_loop", True), "guard_mode": ("guard_mode", "ask"), "guard_minutes": ("guard_minutes", GUARD_MINUTES),
+    "share_agents": ("share_agents", False),
+    "agents_off": ("agents_off", []),  # the agents Monday doesn't watch (Settings → Agents' switches, 2026-12-08): none of their logs is read
 }
+HOOK_TEST = "monday-test-"  # Settings → Agents' Send a test event: a made-up session's id (Monday.hook_test), answered at once
 # The command being handled: every reply it produces links back to it (voice speaks exactly those; latency traces end there).
 _command = contextvars.ContextVar("monday_command", default=None)
 _asked = contextvars.ContextVar("monday_asked", default=False)  # the command being answered is a question: its answer is said out loud
@@ -789,6 +804,14 @@ class Monday:
         self.copied, self.listeners = {}, {}  # words the notch copied instead (to show in its chat); the wake hooks listening, by log
         # (their own dict: self.waiters is the approvals' futures; one dict for both broke agent_waiting while an approval waited, 2026-10-26)
         self.alerted = {}  # Dotpals' alerts already told (stuck, two agents on one file): each once (_watch_loop)
+        # the fix loop (2026-12-05): its events (loop_event), each request's state (agent_tested), what was told once (agent_stop), the share
+        # notes given (agent_context), sessions put away with × (dismiss_session), and git as it stood when a session's request ended
+        self.loops, self.loop_state, self.loop_told, self.shared, self.dismissed, self.gits = [], {}, set(), {}, {}, {}
+        self.jev_checks = []  # Jev's double-checks of unclear test runs lately (Settings' health line: when, how long, what it said)
+        self.share_flag()
+        self.agents_off()
+        self.hook_tests = {}  # a test event's session id -> when its hook reached Core (hook_test)
+        self.history_keys = {}  # the sessions the history window last listed: key -> agent (GET /api/agents/history/session opens only these)
         self._eyes = None  # (when, the Ollama models that can see, cloud ones first): vision_model
         self.restore_points, self._roots, self._rewinding = self._restore_load(), {}, set()  # Dotpals' restore points (restore_tick)
         self.routines = routinemod.Routines(ROOT / "data" / "routines.json")  # OpenMausBot's routines (_routines_loop)
@@ -860,6 +883,7 @@ class Monday:
                              wake=lambda: self.name if self.voice_settings().get("wake") else None)  # "okay Monday" heard in the ear itself
         # the ear tried a lost microphone again by itself and has it back (hear.MIC_RETRY_S, 2026-10-27): the window listens again
         self.ear.on_microphone = lambda: self.emit("MICROPHONE", {"ok": True, "words": "the microphone is back"}, persist=False)
+        self.ear.fix_text = lambda t: voices.fix_words(t, self.voice_settings().get("fixes"))  # the owner's word list (2026-12-12)
         self.ear.on_barge = lambda: self.emit("VOICE_CONTROL", {"op": "stop_speaking", "by": "barge"}, persist=False)  # speech over Monday's voice: it stops at once (ADR-0032)
         # the owner's voice gates the wake phrase (only_me); on a locked PC it gates every way in, only_me or not (docs/adr/0045, _lock_watch)
         self.ear.voiceprint = lambda: self.db.setting("my_voiceprint") if self.voice_settings().get("only_me", True) or computer.locked() else None
@@ -1051,8 +1075,8 @@ class Monday:
         except Exception as e:  # the console's table only: never a reason for the rest of the warm-up (models, camera, watch) not to run
             print("start-up table failed:", repr(e))
         self.spawn(self.models())  # the model picker's lists (Grok's CLI, the APIs' /models), ready before the owner opens it
-        if self.vision.ready()[0]:
-            self.spawn(self.vision.warm())  # "what am I holding?" then waits only for the camera, not for OpenCV and two nets to load
+        # (2026-12-08: the camera's nets are no longer loaded at start, 59 MB held all day for a rare look: a look loads them while the camera
+        # opens, vision.Eyes.look)
         self.spawn(self._watch())
 
     async def ensure_ollama(self):
@@ -1552,44 +1576,243 @@ class Monday:
             s = watch.summary(str(p), self.watch_cache)
         return None if watch._mondays(s) else s
 
+    def loop_event(self, kind, text, s, key=None):
+        """What the fix loop did (Dotpals' loop events, 2026-12-05): told, retry, sent-back, blocked-ship, gave-up, ask-you, bluff or fixed, for
+        one of the owner's sessions: kept (the last LOOP_KEPT, in memory: they carry the owner's work), an AGENT_LOOP event for the notch, and
+        a receipt."""
+        ev = {"at": time.time(), "kind": kind, "text": text, "agent": s.get("agent"), "project": s.get("project"), "key": key}
+        self.loops.append(ev)
+        del self.loops[:-LOOP_KEPT]
+        self.emit("AGENT_LOOP", ev, persist=False)
+        self.receipt(None, "agent.fix_loop", "success", {"kind": kind, "agent": s.get("agent"), "project": s.get("project"), "text": text[:300]})
+        return ev
+
+    def _loop_on(self):
+        return self.setting("fix_loop", True) is not False  # (Settings → Agents: "Make agents fix failing tests", on unless turned off)
+
     async def agent_stop(self, d):
-        """Its Stop hook: {"reason"} sends it back to work (watch.stop_reason: Dotpals' fix loop and claim check), None lets it stop."""
+        """Its Stop hook: {"reason"} sends it back to work (watch.stop_check: Dotpals' fix loop and claim check), None lets it stop. What it
+        did is a loop event; letting go with the tests still failing (gave-up) or unreadable (ask-you) is told to the owner once a request."""
         from . import watch
+        if str(d.get("session_id") or "").startswith(HOOK_TEST):  # Send a test event (hook_test): received, and that's all
+            self.hook_tests[d["session_id"]] = time.time()
+            return {"reason": None}
         said = self.take_notes(d.get("transcript_path"))
         if said:  # the owner's words first; the fix loop looks again when this step ends
             return {"reason": said}
+        if not self._loop_on():
+            return {"reason": None}
         s = await asyncio.to_thread(self._session, d.get("transcript_path"))
         if not s:
             return {"reason": None}
         key = (str(d.get("transcript_path")), s.get("started"))
         tries = self.stops.get(key, 0)
-        why = watch.stop_reason(s, tries)
-        if why:
+        c = watch.stop_check(s, tries)
+        if c["reason"]:
             self.stops[key] = s["sent_back"] = tries + 1
             for k in list(self.stops)[:-200]:
                 del self.stops[k]
-            self.receipt(None, "agent.fix_loop", "success", {"agent": s["agent"], "project": s.get("project"), "try": tries + 1, "why": why[:300]})
-        return {"reason": why}
+        told = (key, c["kind"])
+        if c["kind"] and (c["reason"] or told not in self.loop_told):  # (a let-go is told once a request: its Stop hook runs at every stop)
+            self.loop_told.add(told)
+            self.loop_event(c["kind"], c["text"], s, key[0])
+        return {"reason": c["reason"]}
 
     async def agent_gate(self, d):
-        """Its PreToolUse hook on `git commit` / `git push`: {"decision": deny | ask | None, "reason"} (watch.gate_reason)."""
+        """Its PreToolUse hook on a commit, push, pull request or publish: {"decision": deny | ask | None, "reason"} (watch.gate_reason)."""
         from . import watch
+        if not self._loop_on():
+            return {"decision": None, "reason": None}
         s = await asyncio.to_thread(self._session, d.get("transcript_path"))
         got = watch.gate_reason(s, d.get("command") or "") if s else None
         if got:
             self.receipt(None, "agent.gate", got[0], {"agent": s["agent"], "project": s.get("project"), "why": got[1][:300]})
+            if got[0] == "deny":
+                self.loop_event("blocked-ship", f"Stopped {s['agent']} from shipping: the tests are failing.", s, str(d.get("transcript_path")))
         return {"decision": got[0], "reason": got[1]} if got else {"decision": None, "reason": None}
 
     async def agent_guard(self, d):
-        """Its PreToolUse hook on an edit: {"decision": "ask", "reason"} when another of the owner's sessions edited that file lately."""
+        """Its PreToolUse hook on an edit, when another of the owner's sessions edited that file in the last `guard_minutes` (Settings):
+        guard_mode "ask" -> {"decision": "ask", "reason"}; "tell" -> {"note"}: it goes on, told to read the file again; "off": nothing."""
         from . import watch
+        mode = self.setting("guard_mode", "ask")
+        if mode == "off":
+            return {"decision": None, "reason": None}
+        try:
+            window = 60.0 * min(GUARD_MINUTES_MAX, max(GUARD_MINUTES_MIN, int(self.setting("guard_minutes", GUARD_MINUTES))))
+        except (TypeError, ValueError):
+            window = 60.0 * GUARD_MINUTES
 
         def look():
             with self.watch_lock:
                 sessions = {it["key"]: it["summary"] for it in watch.scan(self.watch_cache)}
-            return watch.guard_reason(sessions, str(d.get("transcript_path") or ""), d.get("file_path"), time.time())
+            return watch.guard_reason(sessions, str(d.get("transcript_path") or ""), d.get("file_path"), time.time(), window)
         why = await asyncio.to_thread(look)
+        if why and mode == "tell":
+            return {"decision": None, "reason": None, "note": why.replace(" Edit it here too?", " Read it again before you edit it, and keep its changes.")}
         return {"decision": "ask" if why else None, "reason": why}
+
+    async def agent_tested(self, d):
+        """Claude Code's PostToolUse on a test run (core/agent_hooks.py post; Dotpals' loopTestRun, 2026-12-05): what its output says, told at
+        once as context. Failed: why, and fix it before finishing (or, failing before it changed anything: mention them); unreadable: run them
+        again without cutting the output, and a second one goes to the owner; passing only because the tests changed: put them back. An
+        unreadable run is double-checked by Jev first when the owner left that on. -> {"note"} (None: nothing to say)."""
+        from . import evidence, watch
+        cmd, out = str(d.get("command") or ""), str(d.get("output") or "")
+        if not self._loop_on() or d.get("interrupted") or not evidence.is_test(cmd):
+            return {"note": None}
+        s = await asyncio.to_thread(self._session, d.get("transcript_path"))
+        if not s:
+            return {"note": None}
+        who, path = s.get("agent") or "The agent", str(d.get("transcript_path"))
+        step = {"kind": "run", "at": time.time(), "done": True, "ok": d.get("ok"), "out": evidence.clip(evidence.redact(out)), "cmd": cmd}
+        v = evidence.verdict(step)
+        if v["state"] == "unclear" and v.get("reason") != "no-tests" and self._judging() and self.setting("tests_double_check", True) is not False:
+            r = await self.jev_check(evidence.for_jev(step))
+            if r.get("status") == "ok" and isinstance(r.get("p"), (int, float)):
+                p = r["p"]
+                step["check"] = {"by": "jev", "p": round(p, 3), "state": "passed" if p >= evidence.JEV_PASS else "failed" if p <= evidence.JEV_FAIL else "unsure"}
+                v = evidence.verdict(step)
+        st = self.loop_state.setdefault((path, s.get("started")), {"unclear": 0, "told": False, "bluff": False})
+        for k in list(self.loop_state)[:-200]:
+            del self.loop_state[k]
+        if v["state"] == "unclear" and v.get("reason") != "no-tests":
+            st["unclear"] += 1
+            note = v.get("note") or "its output doesn't show the result"
+            if st["unclear"] == 1:
+                self.loop_event("retry", f"Couldn't tell if {who}'s tests passed. Asked it to run them again.", s, path)
+                return {"note": f"Monday: it can't tell whether this test run passed: {note}. Run the tests again without cutting their output "
+                                "(no | tail, head or grep), so the counts and the exit code show."}
+            if st["unclear"] == 2:
+                self.loop_event("ask-you", f"Couldn't tell whether {who}'s tests passed (`{cmd[:80]}`: {note}). Please take a look.", s, path)
+                return {"note": "Monday: it still can't tell whether the tests passed, so it asked the owner to take a look. Tell them what you ran and what you saw."}
+            return {"note": None}
+        steps = watch._ev_steps(s) + [step]
+        if v["state"] == "passed":
+            weak = evidence.weakened(steps, s.get("cwd"))
+            if weak and not st["bluff"]:
+                st["bluff"] = True
+                self.loop_event("bluff", f"{who} changed the tests to make them pass: {weak['text']}.", s, path)
+                return {"note": f"Monday: the tests pass now, but only after you changed them: {weak['text']}. Don't weaken a test to make it pass: "
+                                "put it back and fix the code, or tell the owner why the test itself was wrong."}
+            if st["told"]:
+                st["told"] = False
+                self.loop_event("fixed", f"Fixed: {who}'s tests pass now ✓", s, path)
+            return {"note": None}
+        if v["state"] != "failed":
+            return {"note": None}
+        old = not step.get("check") and evidence.only_old(v, evidence.failing_before(steps, s.get("cwd")))
+        mine = not old and bool(watch._code(s))
+        r = evidence.reason(out)
+        why = f"{r['why']}{' (' + r['where'] + ')' if r.get('where') else ''}" if r else ""
+        words = "Jev thinks they failed" if step.get("check") else evidence.evidence_text(v) or "the command exited with an error"
+        st["told"] = True
+        self.loop_event("told", f"{who}'s tests failed ({words}){': ' + why if why else ''}." +
+                        (" They were failing before it changed anything." if old else " Told it to fix them." if mine else ""), s, path)
+        then = ("These tests were failing before this session changed anything, so they aren't yours to fix unless the owner asks: mention them."
+                if old else "Fix it before you finish; Monday checks again when you stop." if mine
+                else "If fixing it is part of this request, fix it and run the tests again.")
+        return {"note": f"Monday: this test run failed ({words}){': ' + why if why else ''}. {then}"}
+
+    async def agent_context(self, d):
+        """Dotpals' "Share with your agents" (Claude Code's SessionStart and UserPromptSubmit hooks, core/agent_hooks.py context; off until the
+        owner turns it on, `share_agents`): what the owner's other sessions did in the same project lately (watch.cross_recap), as context.
+        At a start the whole note; at a prompt, only when something is newer than the note it was given. -> {"note"}."""
+        from . import watch
+        if self.setting("share_agents", False) is not True:
+            return {"note": None}
+        path = str(d.get("transcript_path") or "")
+
+        def look():
+            with self.watch_lock:
+                return watch.scan(self.watch_cache)
+        items = await asyncio.to_thread(look)
+        r = watch.cross_recap(items, path, d.get("cwd"), time.time())
+        if not r:
+            return {"note": None}
+        if d.get("hook_event_name") == "UserPromptSubmit" and self.shared.get(path, 0) >= r["newest"]:
+            return {"note": None}
+        self.shared[path] = r["newest"]
+        for k in list(self.shared)[:-200]:
+            del self.shared[k]
+        return {"note": r["text"]}
+
+    def agents_off(self):
+        """The agents the owner turned off in Settings → Agents: none of their logs is read for the notch, the history, the brief or the MCP
+        tools (watch.OFF)."""
+        from . import watch
+        watch.OFF = set(self.setting("agents_off", []) or [])
+
+    async def hook_test(self):
+        """Settings → Agents' Send a test event (Dotpals'): Monday's Stop hook as the owner's Claude Code has it in its settings, run the way
+        Claude Code runs it, for a made-up session; Core marks it received (agent_stop) and answers at once, so nothing else happens.
+        -> {"ok", "text", "ms"}."""
+        from . import agent_hooks
+        try:
+            groups = (agent_hooks._read_settings(agent_hooks._settings_path(None)).get("hooks") or {}).get("Stop") or []
+        except (OSError, ValueError) as e:
+            return {"ok": False, "text": f"Your Claude Code's settings couldn't be read: {e}"}
+        hook = next((h for g in groups if isinstance(g, dict) for h in g.get("hooks") or [] if isinstance(h, dict) and agent_hooks._mode_of(h) == "stop"), None)
+        if not hook:
+            return {"ok": False, "text": "The fix loop's hook isn't in your Claude Code: Connect it above first."}
+        sid = f"{HOOK_TEST}{uuid.uuid4().hex[:8]}"
+        args = [str(a) for a in hook.get("args") or []]
+        argv = [str(hook.get("command"))] + args if args else str(hook.get("command"))  # (an older entry: the whole line in "command")
+        event = {"hook_event_name": "Stop", "session_id": sid, "transcript_path": "", "cwd": str(ROOT), "stop_hook_active": False}
+        t = time.time()
+        try:
+            p = await asyncio.to_thread(subprocess.run, argv, input=json.dumps(event).encode(), capture_output=True, timeout=30,
+                                        env=probes.worker_env(owner=True), creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        except (OSError, subprocess.TimeoutExpired) as e:
+            return {"ok": False, "text": f"The hook didn't run: {type(e).__name__}: {e}"}
+        ms = round((time.time() - t) * 1000)
+        if self.hook_tests.pop(sid, None):
+            return {"ok": True, "ms": ms, "text": f"Received: your Claude Code's Stop hook reached Monday ({ms} ms)."}
+        why = (p.stderr or b"").decode("utf-8", "replace").strip().splitlines()[-1:] or [f"exit {p.returncode}"]
+        return {"ok": False, "ms": ms, "text": f"The hook ran but Monday didn't hear from it ({why[0][:200]}). Is it another Monday's (its port)?"}
+
+    def share_flag(self):
+        """Share with your agents' flag for its hook (agent_hooks.SHARE): there only while it is on, so with it off a session's start or
+        prompt asks Core nothing."""
+        f = ROOT / "data" / f"share_agents-{os.environ.get('MONDAY_PORT', '8765')}.on"
+        try:
+            if self.setting("share_agents", False) is True:
+                f.parent.mkdir(parents=True, exist_ok=True)
+                f.write_text("1", encoding="utf-8")
+            else:
+                f.unlink(missing_ok=True)
+        except OSError as e:
+            print("share flag:", repr(e)[:160])
+
+    async def jev_check(self, evidence_):
+        """Jev's double-check of an unclear test run (jev.tests_met), kept for Settings' health line (the last JEV_CHECKS_KEPT)."""
+        t0 = time.monotonic()
+        r = await self.jev.tests_met(evidence_)
+        self.jev_checks.append({"at": time.time(), "ms": round((time.monotonic() - t0) * 1000), "status": r.get("status"), "p": r.get("p"),
+                                "error": (r.get("error") or r.get("detail")) if r.get("status") != "ok" else None})
+        del self.jev_checks[:-JEV_CHECKS_KEPT]
+        return r
+
+    def dismiss_session(self, key):
+        """× on one of the owner's sessions in the notch (Dotpals' dismiss): it leaves the notch until its log moves again. Nothing is deleted."""
+        w = next((x for x in self.watched or [] if x.get("key") == key), None)
+        if not w:
+            raise ValueError("That isn't a session Monday is watching now.")
+        self.dismissed[key] = time.time()
+        for k in list(self.dismissed)[:-200]:
+            del self.dismissed[k]
+        self.watched = [x for x in self.watched if x.get("key") != key]
+        self.emit("AGENT_WATCH", {"sessions": self.watched}, persist=False)
+        return True
+
+    async def compact_note(self, key):
+        """Copy /compact for a session the notch shows: a /compact command with a note on what to keep, read from its log (watch.compact_note)."""
+        from . import watch
+        w = next((x for x in self.watched or [] if x.get("key") == key), None)
+        if not w:
+            raise ValueError("That isn't a session Monday is watching now.")
+        _entries, s = await asyncio.to_thread(watch.story, key, w["agent"])
+        return {"text": watch.compact_note(s), "agent": w["agent"]}
 
     # -- the notch's "Write to" (the owner, 2026-10-17: "if the Claude is working ... we can write ... in that small window") ----------------
     def say_to_agent(self, key, text):
@@ -1933,6 +2156,38 @@ class Monday:
                      {"project": p["name"], "command": cmd, "exit_code": r["exit_code"], "verdict": v["state"]}, started_at=t0)
         return {"state": v["state"], "command": cmd, "project": p["name"], "text": f"{p['name']}: `{cmd}` · {evidence.evidence_text(v)}"}
 
+    async def mcp_answer(self, tool, args, cwd, client=""):
+        """The MCP server's tools (core/agent_hooks.py mcp; Dotpals' ten, 2026-12-05): read-only answers about the owner's agents from their own
+        logs (watch.mcp_text). check_my_work reads the asking agent's own session first (watch.mcp_check) and runs the project's tests only
+        when Monday can't find that session (check_work, as before); handoff_note is the session's hand-off note. -> {"text", "error"?}."""
+        from . import watch
+        now, a = time.time(), {k: str(v)[:MCP_ARG_MAX] for k, v in (args or {}).items() if isinstance(v, (str, int, float)) and str(v).strip()}
+        harness = next((h for h in MCP_CLIENTS if h in str(client or "").lower()), None)  # ("claude-code", "codex-mcp-client"…)
+
+        def live():  # (an agent's own report, POST /api/agents/ingest, is never an MCP answer's evidence: 2026-12-08)
+            with self.watch_lock:
+                return [x for x in watch.scan(self.watch_cache, now, recent=watch.MCP_RECENT_S) if not x["summary"].get("untrusted")]
+
+        def hist(since):
+            with self.watch_lock:
+                return [x for x in watch.history(self.watch_cache, since, now) if not x["summary"].get("untrusted")]
+        try:
+            items = await asyncio.to_thread(live)
+            if tool == "check_my_work":
+                text = await asyncio.to_thread(watch.mcp_check, items, now, cwd, a.get("project"), a.get("session"), harness, watch.git_now)
+                return {"text": text} if text is not None else await self.check_work(a.get("project") or cwd)
+            if tool == "handoff_note":
+                picked = watch.mcp_pick(items, a.get("project"), a.get("session"), cwd)
+                if not picked:
+                    return {"text": watch.mcp_none(items, a.get("project"), a.get("session"), cwd)}
+                it = picked[0]
+                entries, s = await asyncio.to_thread(watch.story, it["key"], it["summary"]["agent"])
+                note = watch.handoff_note(it["summary"]["agent"], entries, s)
+                return {"text": note or f"There's nothing in {watch._named(it)}'s session to hand off yet."}
+            return {"text": await asyncio.to_thread(watch.mcp_text, tool, a, items, hist, now, cwd, watch.git_now)}
+        except ValueError as e:
+            return {"text": str(e), "error": True}
+
     # -- OpenMausBot's routines (core/routines.py): a bot's prompt on a schedule, each run a receipt ------------------------------------------
     ROUTINE_STUCK_S = 6 * 3600  # a run with no outcome this long after it started is told as failed (nothing came back to say otherwise)
 
@@ -2027,6 +2282,8 @@ class Monday:
                 continue
             try:
                 items = await asyncio.to_thread(scan)
+                items = [it for it in items if (it["summary"].get("last") or 0) > self.dismissed.get(it["key"], 0)]  # (× until it moves again)
+                await asyncio.to_thread(self._git_seen, items)
                 now = [{"key": it["key"], "agent": it["summary"]["agent"], "state": it["state"], **dict(zip(("title", "lines"), watch.words(it))),
                         "name": it["summary"].get("name"),  # the session's name as its app shows it (the notch's title; the owner, 2026-10-20)
                         "diff": watch.diff_words(it),  # the notch's code card: the last edit, coloured
@@ -2035,7 +2292,9 @@ class Monday:
                         "where":{"entry": it["summary"].get("entry"), "cwd": it["summary"].get("cwd")},  # the notch's click goes there
                         "steps": watch.steps_views(it["summary"]), "done_at": it["summary"].get("done_at"),  # Dotpals' timeline, its filters
                         "end": (end := watch.ended(it)), "end_why": watch.why_stopped(it["summary"]) if end == "failed" else None,  # its pill's badge (2026-12-02)
-                        "rewind": self._rewind_view(it["key"])}  # its last request's restore point (Rewind…), if there is one
+                        "rewind": self._rewind_view(it["key"]),  # its last request's restore point (Rewind…), if there is one
+                        "compact": watch.compact_offer(it["summary"]),  # Copy /compact is worth offering (2026-12-05)
+                        "tokens": watch.token_line(watch.tokens(it["summary"])), "took": it["summary"].get("took")}
                        for it in items[:WATCH_MAX]]  # the key: its Story (GET /api/agents/story)
                 self.watched = now
                 if now != last:
@@ -2047,6 +2306,19 @@ class Monday:
                     await asyncio.to_thread(self.restore_tick, items)
             except Exception as e:  # a log in a shape it doesn't know must never stop the rest
                 print("agent watch:", repr(e)[:200])
+
+    def _git_seen(self, items):
+        """Git as it stood when each session's request ended (watch.git_now, read once per request: Ready to merge's "not committed yet")."""
+        from . import watch
+        for it in items:
+            s = it["summary"]
+            if it["state"] == "done" and s.get("done_at") and s.get("cwd") and watch._code(s):
+                k = (it["key"], s["done_at"])
+                if k not in self.gits:
+                    self.gits[k] = watch.git_now(s["cwd"])
+                    for x in list(self.gits)[:-100]:
+                        del self.gits[x]
+                s["git"] = self.gits[k]
 
     async def _lock_watch(self):
         """The ear told at once when the PC locks or unlocks (docs/adr/0045, the owner: "when the screen is locked i want it to work then too but for me
@@ -3744,7 +4016,8 @@ class Monday:
         """An unclear test run (piped, cut, its exit code unknown, its output and exit code disagreeing) double-checked by Jev when it is
         configured; its answer goes on the step (`check`) and decides only past evidence.JEV_PASS / JEV_FAIL. Never for "no tests ran"."""
         v = evidence.verdict(s)
-        if v["state"] != "unclear" or v.get("reason") == "no-tests" or s.get("check") or not self._judging():
+        if v["state"] != "unclear" or v.get("reason") == "no-tests" or s.get("check") or not self._judging() \
+                or self.db.setting("tests_double_check", True) is False:  # (Settings: the owner turned it off)
             return
         r = await self.jev.tests_met(evidence.for_jev(s))
         p = r.get("p")
@@ -3882,6 +4155,11 @@ class Monday:
             ok, why = await self.worker_ready(run.agent)
             if not ok:
                 raise WorkerError(why)
+            if run.agent == "hermes":  # Monday's agent works the screen (cua): it looks and acts, so both master switches hold it (2026-12-12)
+                off = executor.switched_off(self, {"tool": "computer", "action": "read_screen"}) or \
+                    executor.switched_off(self, {"tool": "computer", "action": "click"})
+                if off:
+                    raise WorkerError(off)
             if project and run.agent != "computer":
                 run.graphify = await self.graphify_context(run, project)
                 before = await probes.git_dirty(Path(project["path"]))
@@ -3891,9 +4169,13 @@ class Monday:
             # Starting a worker is routing, not permission (the owner's brief, 2026-10-05: no prompt for a harmless start; their log had
             # 14 "Start Computer for this?" prompts, all 14 approved). What asks first is a request that is itself risky, for every
             # worker that can't relay its own approvals mid-run. "ask before starting agents" brings the launch prompts back.
+            if run.agent in router.CODING_AGENTS and project and not mine:  # Dotpals' definition of done: what the owner's words ask,
+                test = (terminal.detect(project["path"], project.get("commands") or {}).get("test") or {}).get("command")  # told to the agent
+                run.done = dod.definition(task["prompt"], test)
+                run.prompt = f"{run.prompt}\n\n{dod.bullets(run.done, test)}"
             confirm = bool(self.db.setting("confirm_launch", False))
             if confirm and run.agent in NO_RELAY:
-                how = {"codex": f"codex exec --sandbox workspace-write -C {project['path']}",
+                how = {"codex": f"codex app-server, sandboxed to {project['path']}: it asks you before anything outside it",
                        "gemini_cli": f"gemini --approval-mode auto_edit (edits in {project['path']}, no shell commands)",
                        "grok_build": f"grok -p --permission-mode acceptEdits --cwd {project['path']} (edits yes, no commands)"}.get(
                            run.agent, f"{NAMES[run.agent]}'s own agent, in its own window on {project['path']}, with the permissions set inside {NAMES[run.agent]}")
@@ -3920,17 +4202,15 @@ class Monday:
                 # The owner approved this request as a whole, so Jev's score for it (already used for this gate) doesn't
                 # re-ask on every harmless step; permit()'s own rules (send, pay, delete, Enter in a chat…) still do.
                 run.request_approved = True
-            elif confirm and route.get("needs_approval") and run.agent not in NO_RELAY:
-                # Jev inferred this worker from a request that named none, and the owner asked to confirm launches.
+            elif confirm and run.agent not in NO_RELAY and (route.get("needs_approval") or run.done):
+                # Jev inferred this worker from a request that named none, or (2026-12-12, Phase 5; Dotpals' Talk's tasks) a coding task:
+                # the owner asked to confirm launches, so the plan is read back first (who, what, where, what done means)
                 j = route.get("jev") or {}
-                if not await run.ask("LAUNCH", f"Start {NAMES[run.agent]} for this?",
+                if not await run.ask("LAUNCH", f"Send it to {NAMES[run.agent]}?" if run.done else f"Start {NAMES[run.agent]} for this?",
+                                     dod.readback(NAMES[run.agent], task["prompt"], project["name"], run.done) if run.done else
                                      f"Jev read it as {j.get('intent')} ({round((j.get('confidence') or 0) * 100)}% sure): "
                                      f"{task['prompt'][:400]}"):
                     raise Denied("Launch was denied.")
-            if run.agent in router.CODING_AGENTS and project and not mine:  # Dotpals' definition of done: what the owner's words ask,
-                test = (terminal.detect(project["path"], project.get("commands") or {}).get("test") or {}).get("command")  # told to the agent
-                run.done = dod.definition(task["prompt"], test)
-                run.prompt = f"{run.prompt}\n\n{dod.bullets(run.done, test)}"
             run.prompt += apps_note(run.agent, route)
             async with self.lease(run):  # from here to the end of the `then` steps: the screen / the project is this task's alone
                 self.set_status(run, "RUNNING", started=True)
@@ -4077,8 +4357,10 @@ class Monday:
             r = task.get("route") or {}  # the owner's words it was read with, learned or just taught, are forgotten (ADR-0013)
             self.learn.forget_words(list(r.get("learned") or []) + list(r.get("taught") or []))
             who = "I" if run.agent in router.COMPUTER_AGENTS else name
-            self.reply(f"{name} failed {tid}: {error}" if run.agent not in router.COMPUTER_AGENTS else f"I couldn't do that: {error}",
-                       kind="error", task_id=tid, meta={**meta, "speak": f"{who} couldn't finish that. " + (
+            fix = agents.setup_help(error, name) if run.agent not in router.COMPUTER_AGENTS else None  # (2026-12-08) its sign-in, plan, region or
+            self.reply((f"{name} failed {tid}: {error}" if run.agent not in router.COMPUTER_AGENTS else f"I couldn't do that: {error}")  # service:
+                       + (f"\n\n{fix['words']}" if fix else ""), kind="error", task_id=tid, meta={**meta, **({"fix": fix} if fix else {}),  # said
+                       "speak": f"{who} couldn't finish that. " + (
                            "Something broke inside Monday; the details are on screen." if getattr(run, "crashed", False) else
                            # a plan's error lists what worked, then "Then: " what failed: say the failure
                            speech.brief(str(error or '').split('Then: ')[-1], 110))})
@@ -4530,6 +4812,7 @@ class Monday:
 
     async def cmd_stop(self, d):
         self.emit("SCREEN_MARKS", {"marks": []}, persist=False)  # what Monday marked on the screen goes too (the owner, 2026-10-29)
+        self.marked = None
         agent = d.get("target_agent") or next((k for k, e in self.engines.items()  # "stop DeepSeek Harness": an engine is named by its own
                                                if re.search(rf"\b{re.escape(e['name'])}\b", d.get("request") or "", re.I)), None)  # name
         talk = [t for t in self.talking if not t.done()] if d.get("all") or not (d.get("task_id") or agent or d.get("target_kind")) else []
@@ -4756,6 +5039,9 @@ class Monday:
         finally:
             self._setups.pop(key, None)
         agents._versions.clear()  # what is installed now answers its own --version
+        added = probes.refresh_path()  # (an installer that put its CLI on Windows' PATH: found now, not after a restart; 2026-12-08)
+        if added:
+            print(time.strftime("%H:%M:%S"), "PATH: added", "; ".join(added), flush=True)
         await self.refresh_tools()
         t = next((t for t in self.ai_tools or [] if t["key"] == key), None)
         ok = code == 0 and bool(t and t["installed"])
@@ -5549,6 +5835,19 @@ class Monday:
         if d["page"] in router.UI_PAGES:  # one of its window's pages ("open your Statistics page"): the window comes forward on it
             self.emit("UI_NAVIGATE", {"page": d["page"], "source": source}, persist=False)
             return self.reply(f"Here's my {router.UI_PAGES[d['page']]} page.", meta={"ui": d["page"]})
+        if d["page"] in ("marks_clear", "marks_keep"):  # "clear that" / "keep that": what it marked last (2026-12-12, Phase 5; Dotpals')
+            from .overlay import MARKED_S
+            last = getattr(self, "marked", None)
+            last = last if last and time.monotonic() - last["at"] < MARKED_S else None
+            if d["page"] == "marks_clear":
+                self.marked = None
+                self.emit("SCREEN_MARKS", {"marks": []}, persist=False)
+                return self.reply("Cleared." if last else "Nothing's marked on your screen.", meta={"ui": "marks_clear", "quiet": True})
+            if not last:
+                return self.reply("Nothing's marked on your screen to keep.", meta={"ui": "marks_keep", "quiet": True})
+            self.emit("SCREEN_MARKS", {"marks": last["marks"], "avoid": last.get("avoid"), "front": last.get("front"), "keep": True}, persist=False)
+            return self.reply("Keeping them on your screen until you say “clear that” or switch to another window.",
+                              meta={"ui": "marks_keep", "quiet": True})
         if d["page"] in ("pet", "pet_hide"):  # the pet lives in the notch, Monday's window closed (core/notch.py navigate)
             self.emit("UI_NAVIGATE", {"page": d["page"], "source": source}, persist=False)
             return self.reply("Showing my pet in the notch." if d["page"] == "pet" else "Hiding my pet.", meta={"ui": d["page"], "quiet": True})
@@ -5556,6 +5855,38 @@ class Monday:
                                     "Library, and you can ask me “what do you know about " + (d.get("focus") or "…") + "?”.",
                            "messages": "The phone's control center was removed when Monday became a desktop app only. Everything it showed "
                                        "is in the workspace: tasks, approvals and Activity."}[d["page"]], meta={"ui": d["page"]})
+
+    def pr_task(self, tid):
+        """The task "Open a PR" is for (2026-12-12, Phase 5; Dotpals' openPr): a coding task that finished in a project and checks out.
+        -> (task, None) or (None, why)."""
+        t = self.db.task(tid)
+        if not t:
+            return None, "No such task."
+        if t["status"] != "COMPLETED" or t["agent"] not in router.CODING_AGENTS or not t.get("project_path"):
+            return None, "Only a coding task that finished in a project can open a PR."
+        done = self.db.one("SELECT status FROM receipts WHERE task_id=? AND tool='verify.done' ORDER BY id DESC LIMIT 1", tid)
+        if (done or {}).get("status") == "failed" or (t.get("tests") or {}).get("state") == "failing":
+            return None, "It didn't check out (its definition of done or its tests), so it gets no PR: fix it first."
+        return t, None
+
+    def pr_body(self, t):
+        """The PR's description: what was asked, and what Monday checked (the definition of done, the tests), in Markdown."""
+        done = self.db.one("SELECT detail FROM receipts WHERE task_id=? AND tool='verify.done' ORDER BY id DESC LIMIT 1", t["id"])
+        checks = [f"- {'✓' if c.get('ok') else '✗' if c.get('ok') is False else '?'} {c.get('text')}"
+                  for c in ((done or {}).get("detail") or {}).get("checks") or [] if isinstance(c, dict)]
+        tests = (t.get("tests") or {}).get("line")
+        return "\n".join([str(t.get("prompt") or t["title"])[:2000], "", "## Checked by Monday", *checks, *([f"- {tests}"] if tests else []),
+                          "", f"Made by {NAMES.get(t['agent'], t['agent'])} through Monday ({t['id']})."])
+
+    async def dictate(self, text):
+        """The dictate key's words (2026-12-12, Phase 5): cleaned (voice.dictation) and put into the focused control by Monday's own hands
+        (computer.insert: typed, or pasted when long); never while the PC is locked. -> {"text", "how"}."""
+        words = voices.dictation(text)
+        if not words:
+            return {"text": "", "how": None}
+        if computer.locked():
+            raise computer.ComputerError("the PC is locked: unlock it and say it again")
+        return {"text": words, "how": await self.computer.insert(words)}
 
     async def cmd_voice(self, d, files=()):
         op, cur = d["op"], self.voice_settings()
@@ -5754,6 +6085,8 @@ class Monday:
             new["names"] = list(voices.set_names(changes["names"]))  # listed: every wake rule here and the ear's next sentence use them
         if changes.get("words") is not None:  # names the ear should spell right (2026-12-03): its next sentence expects them; they wake nothing
             new["words"] = voices.clean_names(changes["words"], voices.WORDS_MAX)
+        if changes.get("fixes") is not None:  # the owner's word list (2026-12-12): "dot pals → dotpals", applied to every sentence the ear reads
+            new["fixes"] = voices.clean_fixes(changes["fixes"])
         if changes.get("interaction_mode") is not None:
             if changes["interaction_mode"] not in voices.MODES:
                 raise ValueError(f"The interaction mode is one of {', '.join(voices.MODES)}.")
@@ -8003,9 +8336,10 @@ if __name__ == "__main__":  # python -m core.monday: the pure rules here (the re
                                             "where": {"cwd": r"C:\dev\shop"}},
                                            {"key": "idle.jsonl", "agent": "Claude Code", "state": "done"}, {"key": "c.jsonl", "agent": "Codex",
                                                                                                           "state": "working"}],
-                                  notes={}, stops={}, receipts=[], receipt=lambda *a, **k: m.receipts.append(a), copied={}, waiters={}, listeners={})
+                                  notes={}, stops={}, receipts=[], receipt=lambda *a, **k: m.receipts.append(a), copied={}, waiters={}, listeners={},
+                                  setting=lambda k, d=None: d, loop_told=set(), loops=[])  # (the fix loop on, as by default)
         for f in ("say_to_agent", "take_notes", "notes_waiting", "agent_stop", "_notes_flag", "agent_waiting", "_listening", "write_to",
-                  "_codex_queue"):
+                  "_codex_queue", "_loop_on"):
             setattr(m, f, types.MethodType(getattr(Monday, f), m))
         m._session = lambda p: None
         flag, globals()["NOTES_FILE"] = NOTES_FILE, Path(tempfile.mkdtemp(prefix="monday-notes-")) / "agent_notes.json"
@@ -8031,6 +8365,11 @@ if __name__ == "__main__":  # python -m core.monday: the pure rules here (the re
             assert got == {"reason": watch.NOTE_MARK + "\nuse port 9000"} and not any(n.get("waiting") for n in m.notes_waiting(key)) \
                 and not NOTES_FILE.exists(), got
             assert await m.agent_stop({"transcript_path": key}) == {"reason": None} and m.take_notes(key) is None, "handed over once"
+            m.hook_tests, test_sid = {}, HOOK_TEST + "ab12cd34"  # (2026-12-08) Settings → Agents' Send a test event
+            assert await m.agent_stop({"transcript_path": "", "session_id": test_sid}) == {"reason": None} and test_sid in m.hook_tests,                 "a test event's Stop: received, answered at once, nothing else"
+            Monday.agents_off(types.SimpleNamespace(setting=lambda k, d=None: ["Codex"]))
+            assert watch.OFF == {"Codex"}, "the agents turned off reach the watch"
+            watch.OFF = set()
             m.notes[_log_key(key)] = [{"text": "old", "at": time.time() - NOTE_S - 1}]
             assert m.take_notes(key) is None, "a note nobody asked for in NOTE_S is dropped, not handed over late"
             # its turn over (2026-10-22): the wake hook that waits since it ended takes the words and wakes it with them
@@ -8089,6 +8428,40 @@ if __name__ == "__main__":  # python -m core.monday: the pure rules here (the re
             shutil.rmtree(NOTES_FILE.parent, ignore_errors=True)
             globals()["NOTES_FILE"] = flag
     asyncio.run(note_checks())
+
+    async def loop_checks():  # 2026-12-05 (Phase 1, Dotpals' fix loop): told at once, retry, ask-you, the bluff, fixed; Stop's let-go told once
+        from . import watch
+        emitted = []
+        s = {**watch._new("Claude Code"), "cwd": r"C:\dev\shop", "project": "shop", "started": 1.0, "asked": "Fix the rounding",
+             "files": {"billing.ts": [1, 1]}, "test_runs": [], "steps": [{"kind": "EDIT", "label": "billing.ts", "ok": True, "id": "e1", "test": False,
+                                                                       "push": False, "at": 2.0, "took": 0, "cmd": None, "path": "C:/dev/shop/src/billing.ts"}]}
+        m = types.SimpleNamespace(setting=lambda k, d=None: d, loops=[], loop_state={}, loop_told=set(), stops={}, jev_checks=[],
+                                  emit=lambda t, d, persist=True: emitted.append((t, d)), receipt=lambda *a, **k: None, _judging=lambda: False,
+                                  take_notes=lambda p: None)
+        for f in ("agent_tested", "loop_event", "_loop_on", "agent_stop"):
+            setattr(m, f, types.MethodType(getattr(Monday, f), m))
+        m._session = lambda p: s
+        ev = lambda out, ok, cmd="npm test": {"transcript_path": "s.jsonl", "command": cmd, "output": out, "ok": ok}  # noqa: E731
+        r = await m.agent_tested(ev("FAIL test/a.test.js\n  ● vat › rounds\n\nTests:       1 failed, 2 passed, 3 total", False))
+        assert r["note"].startswith("Monday: this test run failed (1 failed, 2 passed: rounds)") and "Fix it before you finish" in r["note"], r
+        assert emitted[-1][0] == "AGENT_LOOP" and emitted[-1][1]["kind"] == "told" and "Told it to fix them" in emitted[-1][1]["text"], emitted[-1]
+        assert (await m.agent_tested(ev("whatever", True, "ls -la")))["note"] is None, "not a test run: nothing"
+        r1 = await m.agent_tested(ev("done", True, "npm test | tail -3"))
+        r2 = await m.agent_tested(ev("done", True, "npm test | tail -3"))
+        r3 = await m.agent_tested(ev("done", True, "npm test | tail -3"))
+        assert "without cutting their output" in r1["note"] and "asked the owner" in r2["note"] and r3["note"] is None, (r1, r2, r3)
+        assert [e["kind"] for e in m.loops[-2:]] == ["retry", "ask-you"], m.loops
+        r = await m.agent_tested(ev("Tests:       3 passed, 3 total", True))
+        assert r["note"] is None and m.loops[-1]["kind"] == "fixed" and "pass now" in m.loops[-1]["text"], ("told before, passing now: fixed", m.loops[-1])
+        m.setting = lambda k, d=None: False if k == "fix_loop" else d
+        assert (await m.agent_tested(ev("Tests: 1 failed", False)))["note"] is None, "the fix loop turned off: nothing told"
+        m.setting = lambda k, d=None: d
+        s.update(test_runs=[True], tests={"ok": True, "changed_since": ["billing.ts"], "evidence": "3 passed"}, code_after=["billing.ts"])
+        n = len(m.loops)
+        got = [await m.agent_stop({"transcript_path": "s.jsonl"}) for _ in range(4)]
+        assert [bool(g["reason"]) for g in got] == [True, True, False, False], got
+        assert [e["kind"] for e in m.loops[n:]] == ["sent-back", "sent-back", "gave-up"], ("sent back twice, then let go and told once", m.loops[n:])
+    asyncio.run(loop_checks())
 
     async def handoff_checks():  # Dotpals' Continue in: the note from a watched session's log, the next agent started in that session's folder
         with tempfile.TemporaryDirectory() as d:

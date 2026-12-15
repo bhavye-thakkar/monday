@@ -41,6 +41,26 @@ class Device {
     }
   }
 
+  /// A task finished on the PC, as a notification (one per task; tapping it opens Tasks). Never fails the caller.
+  static Future<void> notifyTask(String id, String title, String text) async {
+    try {
+      await _ch.invokeMethod('notifyTask', {'id': id, 'title': title, 'text': text});
+    } catch (_) {}
+  }
+
+  static bool _kept = false;
+
+  /// The app's process kept while it is out of sight ([text] the quiet line in the shade), so the PC's stream, and with it the
+  /// finished-task notifications, go on in the pocket; null lets it go. Android allows the start only while the app is in sight:
+  /// a refused start is tried again at the next call.
+  static Future<void> keep(String? text) async {
+    if ((text != null) == _kept) return;
+    try {
+      await _ch.invokeMethod('keep', {'text': text});
+      _kept = text != null;
+    } catch (_) {}
+  }
+
   /// The phone's own screen lock, asked for now -> yes | no | none (it has no lock) | busy. Whatever goes wrong is a no.
   static Future<String> confirmOwner(String title, String detail) async {
     try {

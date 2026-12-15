@@ -486,11 +486,11 @@ async def _cli_stream(provider, model, messages, timeout, info, research=False):
 
 
 async def _cli_run(provider, argv, stdin_text, timeout, info):
-    from .probes import worker_env
+    from .probes import OWN_KEYS, worker_env
     from .workers import kill_tree
     c = PROVIDERS[provider]
-    proc = await asyncio.create_subprocess_exec(
-        *argv, cwd=str(CLI_DIR), env=worker_env(), stdin=asyncio.subprocess.PIPE if stdin_text is not None else asyncio.subprocess.DEVNULL,
+    proc = await asyncio.create_subprocess_exec(  # (its own key only, when the owner set one in Windows' environment: probes.OWN_KEYS)
+        *argv, cwd=str(CLI_DIR), env=worker_env(keep=OWN_KEYS.get(c["dialect"], ())), stdin=asyncio.subprocess.PIPE if stdin_text is not None else asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, limit=1 << 24)  # a web page read can be one long line
     if stdin_text is not None:
         proc.stdin.write(stdin_text.encode("utf-8"))

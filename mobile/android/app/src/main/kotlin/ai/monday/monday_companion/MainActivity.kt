@@ -4,6 +4,7 @@ import android.app.KeyguardManager
 import android.content.ActivityNotFoundException
 import android.content.ContentValues
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -28,6 +29,15 @@ class MainActivity : FlutterActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         if (savedInstanceState == null) note(intent)
         super.onCreate(savedInstanceState)
+        // Android 13+ asks before an app may notify (finished tasks, Notes.kt); 12 and older allow it
+        if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission("android.permission.POST_NOTIFICATIONS") != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf("android.permission.POST_NOTIFICATIONS"), NOTIFY)
+        }
+    }
+
+    override fun onDestroy() {
+        if (isFinishing) keep(this, null) // (closed with Back: no screen, no stream to keep)
+        super.onDestroy()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -106,6 +116,14 @@ class MainActivity : FlutterActivity() {
                     "takeOpened" -> result.success(takeOpened())
                     "share" -> {
                         share(call.argument<String>("text")!!)
+                        result.success(null)
+                    }
+                    "notifyTask" -> {
+                        notifyTask(this, call.argument<String>("id")!!, call.argument<String>("title")!!, call.argument<String>("text") ?: "")
+                        result.success(null)
+                    }
+                    "keep" -> {
+                        keep(this, call.argument<String>("text"))
                         result.success(null)
                     }
                     "confirmOwner" -> confirmOwner(call.argument<String>("title"), call.argument<String>("detail"), result)
@@ -187,6 +205,7 @@ class MainActivity : FlutterActivity() {
         private const val FILES_PREFS = "monday_files"
         private const val UPDATE_COPY = "update_apk"
         private const val OWNER = 7013
+        private const val NOTIFY = 7014
         private val PAGES = setOf("chat", "screen", "tasks")
         const val TEXT = "monday.text"
         const val PAGE = "monday.page"

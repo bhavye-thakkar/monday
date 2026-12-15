@@ -1464,11 +1464,6 @@ class Minutes:
     def on(self):
         return self.state in ("starting", "recording", "paused")
 
-    @property
-    def speaking_allowed(self):
-        """Monday's voice stays off while a meeting records (the owner: "keep the recording process silent")."""
-        return not self.on
-
     def _spool(self, mid):
         return Path(self.core.db.path).parent / "meetings" / mid / "spool"
 
@@ -1499,8 +1494,9 @@ class Minutes:
         keep = "done" in extra or "started" in extra
         st = self.status()
         if keep:
-            st = {k: st.get(k) for k in ("on", "state", "paused", "meeting", "status", "note", "title", "seconds", "lines", "error", "reader")}  # (reader: the
-            # window starts Wispr Flow on the start event only when the owner chose it, flow.MomReader)
+            st = {k: st.get(k) for k in ("on", "state", "paused", "meeting", "status", "note", "title", "seconds", "lines", "error", "reader",
+                                         "record_from")}  # (reader and record_from: the
+            # window starts Wispr Flow on the start event only when the owner chose it and the MOM records the microphone, flow.MomReader)
         self.core.emit("MINUTES", {"state": st, **extra}, persist=keep)
 
     # -- start ----------------------------------------------------------------------------------------------------------------------------
@@ -2313,7 +2309,6 @@ for line in sys.stdin:
             assert st["on"] and st["paused"] and st["lines"] == 2 and st["sources"]["mic"]["words"] == "mic device" and not st["speakers"], st
             assert st["shown"][-1]["source"] == "system" and st["languages"] == ["hi", "en"] and st["language"] == "English", st
             assert st["shown"][0]["speaker"] == "Me" and st["shown"][1]["speaker"] == "Participants", ("no speaker model, an online meeting: said by the source", st["shown"])
-            assert not m.speaking_allowed, "Monday's voice stays off while it records"
             assert not glob.glob(str(m._spool(mid) / "*.pcm")), "a line stored: its audio is gone"
             assert (await m.resume_())["ok"] and m.state == "recording" and not (await m.resume_())["ok"]
             assert (await m.pause())["ok"] and not (await m.pause())["ok"]

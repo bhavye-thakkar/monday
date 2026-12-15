@@ -28,11 +28,13 @@ from .audio import AudioError, _check, _com, _enumerator, _guid, _release, avail
 
 BARS, READ_S, REOPEN_S = 9, 0.066, 5.0  # readings kept; how often one is taken; the device is opened again this often (the default can change)
 KEEP_S = 30 * 24 * 3600                 # a muted program that never came back is forgotten after this long
+DUCK = 1 / 3                            # while the owner speaks, another program plays at this share of its own level (Blu's duck, 2026-12-12)
 RETRY_S = 30.0                          # something is still muted (its program closed meanwhile, the device went): looked for again this often
 NEVER = {"monday.exe", "narrator.exe", "nvda.exe", "jfw.exe"}  # never muted: Monday's own processes and the screen readers
 HUSHED = Path(__file__).resolve().parent.parent / "data" / "hushed.json"
 IID_MANAGER2, IID_CONTROL2 = _guid("77AA99A0-1BD6-484F-8BC7-2C654C9A9B6F"), _guid("BFB7FF88-7239-4FC9-8FA2-07C950BE9C6D")
 IID_VOLUME, IID_METER = _guid("87CE5498-68D6-44E5-9215-6DA47EF883D8"), _guid("C02216F6-8C67-4B5B-9D00-D008E73E0064")
+IID_ENDPOINT = _guid("5CDF2C82-841E-4546-9722-0CF74078229A")  # IAudioEndpointVolume (endpointvolume.h): the speakers' own volume and mute
 
 
 def _device(flow, role):
@@ -48,6 +50,46 @@ def _activate(dev, iid):
     out = c_void_p()
     _check(_com(dev, 3, byref(iid), 23, None, byref(out), types=(c_void_p, c_uint32, c_void_p, c_void_p)), "The device didn't open")
     return out
+
+
+def _master_read():
+    dev = _device(0, 0)
+    try:
+        ep = _activate(dev, IID_ENDPOINT)
+        try:
+            v, m = c_float(), c_int32()
+            _check(_com(ep, 9, byref(v), types=(c_void_p,)), "The volume can't be read")  # GetMasterVolumeLevelScalar
+            _check(_com(ep, 15, byref(m), types=(c_void_p,)), "Mute can't be read")      # GetMute
+            return round(v.value * 100), bool(m.value)
+        finally:
+            _release(ep)
+    finally:
+        _release(dev)
+
+
+def _master_write(level, mute):
+    dev = _device(0, 0)
+    try:
+        ep = _activate(dev, IID_ENDPOINT)
+        try:
+            if level is not None:  # SetMasterVolumeLevelScalar
+                _check(_com(ep, 7, c_float(level / 100), None, types=(c_float, c_void_p)), "The volume didn't change")
+            if mute is not None:  # SetMute
+                _check(_com(ep, 14, int(bool(mute)), None, types=(c_int32, c_void_p)), "Mute didn't change")
+        finally:
+            _release(ep)
+    finally:
+        _release(dev)
+
+
+def master(level=None, mute=None, read=None, write=None):
+    """The speakers' own volume, as Windows' sound flyout shows it (2026-12-12, Phase 5; Blu's hands.js): a level 0-100 set exactly
+    and/or mute on or off, then read back -> (level, muted). AudioError when Windows has no speaker. read / write: stand-ins (the check)."""
+    if read is None and not available():
+        raise AudioError("Windows' sound isn't here")
+    if level is not None or mute is not None:
+        (write or _master_write)(None if level is None else max(0, min(100, round(level))), mute)
+    return (read or _master_read)()
 
 
 def _peak(meter):
@@ -260,11 +302,13 @@ class Hush:
             self._late.start()
 
     def _read(self):
+        """{its id: [when, its own level]} (a list from before 12-12: {its id: when}, a mute)."""
         try:
             d = json.loads(self.path.read_text("utf-8"))
         except (FileNotFoundError, ValueError):  # (one that can't be read now is no empty one: _safe tries again)
             return {}
-        return {k: t for k, t in d.items() if isinstance(t, (int, float))} if isinstance(d, dict) else {}
+        ok = lambda t: isinstance(t, (int, float)) or (isinstance(t, list) and len(t) == 2 and all(isinstance(x, (int, float)) for x in t))  # noqa: E731
+        return {k: t for k, t in d.items() if ok(t)} if isinstance(d, dict) else {}
 
     def _write(self, d):
         if not d:
@@ -279,11 +323,13 @@ class Hush:
         for s in self.sessions():
             try:
                 exe = s.exe
-                if s.system or not exe or s.pid == os.getpid() or exe in NEVER or s.muted():  # (a nameless one could be a screen reader)
+                if s.system or not exe or s.pid == os.getpid() or exe in NEVER or s.muted() or s.id in kept:  # (a nameless one could be a
+                    #                                                                    screen reader; one in the list is lowered already)
                     continue
-                kept[s.id] = now
-                self._write(kept)  # before the mute: a crash right after it is mended at the next start
-                s.muted(True)
+                level = s.volume()
+                kept[s.id] = [now, level]
+                self._write(kept)  # before it is lowered: a crash right after it is mended at the next start
+                s.volume(level * DUCK)  # (lowered, not muted: Blu's duck, 2026-12-12)
             except AudioError:  # (it closes just now: the others are quiet all the same)
                 continue
 
@@ -295,11 +341,12 @@ class Hush:
         for s in self.sessions():
             try:
                 if (k := s.id) in kept:
-                    s.muted(False)
+                    t = kept[k]
+                    s.volume(t[1]) if isinstance(t, list) else s.muted(False)  # (its own level back; an old list's mute undone)
                     back.add(k)
             except AudioError:  # (it closes just now: the others have theirs back all the same, and it is looked for again)
                 continue
-        left = {k: t for k, t in kept.items() if k not in back and time.time() - t < KEEP_S}
+        left = {k: t for k, t in kept.items() if k not in back and time.time() - (t[0] if isinstance(t, list) else t) < KEEP_S}
         self._write(left)
         if left:
             self._later()
@@ -354,44 +401,58 @@ def _selfcheck():
     time.sleep(.05)
     assert lv.bars() is None and len(reads) == n, "not wanted: not read"
 
-    with tempfile.TemporaryDirectory() as d:
+    with tempfile.TemporaryDirectory() as d:  # (2026-12-12, Phase 5) lowered to a third, not muted; given back to the level each had
         path = Path(d) / "hushed.json"
+        kept = lambda: json.loads(path.read_text("utf-8")) if path.exists() else {}  # noqa: E731
         skip = [Fake("monday.exe", os.getpid()), Fake("monday.exe", 5), Fake("x.exe", 6, system=True), Fake("vlc.exe", 9, muted=True), Fake("nvda.exe", 10),
                 Fake("", 11)]
-        play, gone = Fake("spotify.exe", 12), Fake("brave.exe", 13)
+        play, gone = Fake("spotify.exe", 12, vol=.6), Fake("brave.exe", 13, vol=.9)
+        for f in (play, gone, *skip):  # (each change of level logged with whether its old level was on disk first)
+            f.volume = lambda level=None, f=f: (f.log.append((round(level, 3), f.id in kept())) if level is not None else None,
+                                                 setattr(f, "_v", level) if level is not None else None, f._v)[2]
         here = [*skip, play, gone]
         h = Hush(path, lambda: list(here))
         h.hush().result(5)
-        assert play._m and gone._m and not any(x.log for x in skip), "only other programs, and only those that had sound"
-        assert play.log == [(True, True)], "on disk before the mute"
+        assert abs(play._v - .2) < 1e-6 and abs(gone._v - .3) < 1e-6 and not play._m and not gone._m and not any(x.log for x in skip), \
+            "only other programs that have sound, each lowered to a third of its own level, never muted"
+        assert play.log == [(.2, True)] and kept()[play.id][1] == .6, "its level on disk before it is lowered"
         h.hush().result(5)
-        assert len(play.log) == 1, "a second hush changes nothing that is hushed"
+        assert len(play.log) == 1, "a second hush changes nothing that is lowered"
         here.remove(gone)
         h.restore(5)
-        assert not play._m and skip[3]._m and list(json.loads(path.read_text("utf-8"))) == [gone.id], "gives back only Monday's; a closed one is kept"
+        assert play._v == .6 and skip[3]._m and list(kept()) == [gone.id], "gives back only Monday's, at their own levels; a closed one is kept"
         here.append(gone)
         Hush(path, lambda: list(here)).restore(5)  # the next start
-        assert not gone._m and not path.exists()
-        path.write_text(json.dumps({"old": time.time() - KEEP_S - 1, "bad": "x"}), "utf-8")
+        assert gone._v == .9 and not path.exists()
+        old = Fake("old.exe", 15, muted=True)  # (a list from before 12-12 held mutes: those are unmuted)
+        here.append(old)
+        path.write_text(json.dumps({old.id: time.time(), "gone": [time.time() - KEEP_S - 1, .5], "bad": "x"}), "utf-8")
         h.restore(5)
-        assert not path.exists(), "forgotten after a month"
-        shut, real = Fake("shut.exe", 14), globals()["RETRY_S"]  # (its line fails as it is given back: it was closing)
-        shut.muted = lambda to=None, one=shut.muted: one(to) if to is not False else (_ for _ in ()).throw(AudioError("closed", 0x88890004))
+        assert not old._m and not path.exists(), "an old mute given back; a month-old one forgotten"
+        here.remove(old)
+        shut, real = Fake("shut.exe", 14, vol=.3), globals()["RETRY_S"]  # (its line fails as it is given back: it was closing)
+        shut.volume = lambda level=None, one=shut: (_ for _ in ()).throw(AudioError("closed", 0x88890004)) if level == .3 else \
+            (setattr(one, "_v", level) if level is not None else None, one._v)[1]
         here.insert(0, shut)
         h = Hush(path, lambda: list(here))
         h.hush().result(5)
         globals()["RETRY_S"] = .02
         h.restore(5)
-        assert not play._m and not gone._m and shut._m and path.exists(), "one that fails keeps nobody else's back"
-        del shut.muted
-        assert until(lambda: not shut._m) and until(lambda: not path.exists()), "looked for again until it is given back, with no new sentence"
+        assert play._v == .6 and gone._v == .9 and abs(shut._v - .1) < 1e-6 and path.exists(), "one that fails keeps nobody else's back"
+        shut.volume = lambda level=None, one=shut: (setattr(one, "_v", level) if level is not None else None, one._v)[1]
+        assert until(lambda: shut._v == .3) and until(lambda: not path.exists()), "looked for again until it is given back, with no new sentence"
         here.remove(shut)
         globals()["RETRY_S"] = real
         path.write_text("{broken", "utf-8")
         h.hush().result(5)
-        assert play._m, "a broken list never stops it"
+        assert abs(play._v - .2) < 1e-6, "a broken list never stops it"
         h.restore(5)
-        assert not play._m and not path.exists()
+        assert play._v == .6 and not path.exists()
+    assert master(read=lambda: (40, False), write=lambda level, mute: None) == (40, False)
+    seen = []
+    assert master(70, read=lambda: (70, False), write=lambda level, mute: seen.append((level, mute))) == (70, False) and seen == [(70, None)]
+    assert master(150, mute=False, read=lambda: (100, False), write=lambda level, mute: seen.append((level, mute))) and seen[-1] == (100, False), \
+        "a level past 100 is 100"
     if available():  # the real walk, read only: no program is touched
         try:
             assert app_volume({"no-such.exe"}) is None

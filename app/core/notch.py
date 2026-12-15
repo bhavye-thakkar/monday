@@ -98,6 +98,10 @@ DP_SHAPES = {
 DP_EYES = {"dots": "Dots", "round": "Button", "googly": "Googly", "pixel": "Pixel", "visor": "Visor", "shades": "Shades"}
 DP_TOPS = {"none": "Nothing", "ears": "Cat ears", "horns": "Horns", "antenna": "Antenna", "sprout": "Sprout", "sparkle": "Sparkle", "bow": "Bow",
            "crown": "Crown", "beret": "Beret"}
+# its ten swatches (custom.js), by name for the builder's Colour (the retired notch had them as a tuple; back 2026-12-05)
+DP_COLOURS = {"#1E88FF": "Blue", "#8BE22E": "Green", "#FFC21A": "Yellow", "#FF2FC4": "Pink", "#9D6BFF": "Purple", "#FF7A2F": "Orange",
+              "#16C6AE": "Teal", "#EF4444": "Red", "#4C5566": "Slate", "#F2EFE9": "Cream"}
+DP_FLUFFY = 0.7  # Surprise me makes a fluffy pal this often (the retired builder's)
 DP_PRESETS = {  # Dotpals' characters as its builder's parts (Sunny's round glasses are Monday's own; Webby adds its legs and its thread)
     "blu": ("blob", "dots", "beret"), "hop": ("bean", "googly", "none"), "sunny": ("tall", "dots", "none"), "lovi": ("heart", "shades", "none"),
     "muse": ("tall", "dots", "sparkle"), "grok": ("square", "visor", "none"), "nova": ("round", "round", "antenna"),
@@ -156,6 +160,14 @@ PET_DEFAULTS = {"kind": "witch", "name": "Wisp", "body": "#F3F4F7", "accent": "#
 _KEY = re.compile(r"^[a-z0-9_]{1,40}$")
 # (the owner, 2026-10-16: "it should always be there, the pet or the notch, one of them; off we do manually")
 _HEX = re.compile(r"^#[0-9a-fA-F]{6}$")
+
+
+def surprise(rng=None):
+    """Dotpals' Surprise me (its custom.js; the retired builder's, back 2026-12-05): a whole pal at random, the owner's own (kind "pal")."""
+    import random
+    rng = rng or random
+    return {"kind": "pal", "shape": rng.choice(list(DP_SHAPES)), "eyes": rng.choice(list(DP_EYES)), "top": rng.choice(list(DP_TOPS)),
+            "body": rng.choice(list(DP_COLOURS)), "fur": rng.random() < DP_FLUFFY}
 
 
 def dragging(held_s, moved_px, least_px):
@@ -336,6 +348,13 @@ STATES = {  # state -> (pet mood, title, the dot's colour)
     "meeting": ("listening", "Recording MOM", BAD),
 }
 ALERT_S, BRIEF_S = 12.0, 10.0  # how long an alert and the morning brief stay in the notch
+# the fix loop's events (Monday.loop_event, 2026-12-05) as the notch titles them; gave-up, ask-you and a test changed to pass are a
+# notification too (LOOP_NOTIFY): those are for the owner to look at
+LOOP_TITLES = {"told": "Tests failed", "retry": "Tests unclear", "sent-back": "Sent back", "blocked-ship": "Commit stopped", "gave-up": "Still failing",
+               "ask-you": "Please take a look", "bluff": "Tests changed to pass", "fixed": "Fixed"}
+LOOP_NOTIFY = ("gave-up", "ask-you", "bluff")
+CTX_WARN, CTX_FULL = 0.8, 0.9   # a session's context this full: a line in the notch (Copy /compact), then a notification and a ping
+CTX_FRESH = 0.3                # ...and fallen back by this much: compacted ("Fresh context")
 NOTIFY_WAIT_S = 20.0           # an approval still waiting this long is also a Windows notification (at once while the notch is hidden)
 LONG_TASK_S = 60.0             # a task that took this long says it finished in a notification too
 # Dotpals' sounds (its bridge/index.html tone()): (Hz, ms) in turn, 0 Hz a pause. Played on a thread: winsound.Beep blocks
@@ -549,6 +568,8 @@ class State:
         elif k == "AGENT_ALERT" and d.get("text"):  # Dotpals' alerts: going in circles, two agents on one file
             who = f"{d.get('agent') or 'An agent'}" + (f" · {d['project']}" if d.get("project") else "")
             self.agent_result = ("alert", f"{who} may be stuck" if d.get("kind") == "stuck" else "Two agents, one file", d["text"], now, ALERT_S)
+        elif k == "AGENT_LOOP" and d.get("text"):  # Dotpals' fix loop (2026-12-05): what it told, sent back, stopped, gave up on, fixed
+            self.agent_result = ("done" if d.get("kind") == "fixed" else "alert", LOOP_TITLES.get(d.get("kind"), "Tests"), d["text"], now, ALERT_S)
         elif k == "AGENT_ASK_DONE":
             self.asks.pop(d.get("id"), None)
             if d.get("by"):  # answered by the owner's own standing yes (Settings → Approvals): shown, never silent
@@ -934,6 +955,9 @@ def agent_actions(w, live, tasks=0):
                    else ("rewind", "Rewind…", f"Put back what {who}'s last request changed ({n} file{'s' * (n != 1)}), after a look at what goes back"))
     if w.get("steps"):
         out.append(("steps", "Steps", f"What {who} did for this request, step by step: runs and edits, their tries and times"))
+    if w.get("key"):  # Dotpals' Continue in ▾ (Core since 2026-10-17; its menu lost with the WinForms notch, back 2026-12-05)
+        out.append(("handoff", "Continue in…", f"Hand {who}'s session to another agent here, with a note on what was done and what's left, "
+                                               "or copy the note"))
     return out
 
 
@@ -1005,6 +1029,11 @@ if __name__ == "__main__":
         q = prefs({"kind": "pal", "shape": "heart", "eyes": "visor", "top": "crown", "fur": False})
         assert (q["shape"], q["eyes"], q["top"], q["fur"]) == ("heart", "visor", "crown", False) and prefs({"shape": "cube", "eyes": "x"})["shape"] == "round", \
             "the builder's choices, each checked (Dotpals' cleanCustom)"
+        import random as _random
+        picks = [surprise(_random.Random(i)) for i in range(40)]
+        assert all(all(prefs(x)[k] == v for k, v in x.items()) and x["body"] in DP_COLOURS for x in picks) and \
+            len({(x["shape"], x["eyes"], x["top"], x["body"]) for x in picks}) > 30 and {x["fur"] for x in picks} == {True, False}, \
+            "Surprise me: a whole pal every time, each part one prefs keeps, rarely the same twice (Dotpals'; back 2026-12-05)"
         assert prefs({})["desk"] is True and prefs({"desk": False})["desk"] is False, "the pet on the desktop: there unless put away"
         assert prefs({})["lined"] is False and prefs({"lined": True})["lined"] is True and prefs({"lined": "yes"})["lined"] is False, \
             "the folded line: kept as a bool, off unless the owner folded it"
@@ -1275,8 +1304,9 @@ if __name__ == "__main__":
                         ["files", "Files 1", ["Changed · 1", "billing.ts  +1 −1"]]]}
         assert agent_words(w1) == "Claude Code · shop" and agent_words({}) == "Agent"
         acts = agent_actions(w1, [w1])
-        assert [x[:2] for x in acts] == [("story", "Story"), ("rewind", "Rewind…"), ("steps", "Steps")] and "(1 file)" in acts[1][2], acts
-        assert [x[0] for x in agent_actions({**w1, "steps": [], "rewind": None}, [w1, {"key": "b"}])] == ["next", "story"] and \
+        assert [x[:2] for x in acts] == [("story", "Story"), ("rewind", "Rewind…"), ("steps", "Steps"), ("handoff", "Continue in…")] and \
+            "(1 file)" in acts[1][2], acts
+        assert [x[0] for x in agent_actions({**w1, "steps": [], "rewind": None}, [w1, {"key": "b"}])] == ["next", "story", "handoff"] and \
             "this is 1 of 2" in agent_actions(w1, [w1, {"key": "b"}])[0][2], "Next agent only with several; no Rewind without a restore point, no Steps yet"
         assert agent_actions({**w1, "rewind": {"id": "r1", "files": 3, "rewound": True}}, [w1])[1][1] == "Rewound · Undo…"
         assert steps_view(w1, "problems") == ("problems", ["1 problem, fixed", "RUN · npm test · 1s ✗ fixed on try 2"],

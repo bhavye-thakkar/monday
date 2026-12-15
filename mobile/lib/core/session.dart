@@ -10,8 +10,11 @@ import 'dart:math';
 
 import 'package:flutter/foundation.dart';
 
+import 'package:flutter/widgets.dart';
+
 import 'api.dart';
 import 'credentials.dart';
+import 'device.dart';
 import 'models.dart';
 
 enum Connection {
@@ -163,6 +166,8 @@ class Session extends ChangeNotifier {
       _tries = 0;
       lastError = null;
       _set(Connection.connected);
+      final pc = hello!.pc.name.isNotEmpty ? hello!.pc.name : 'the PC';
+      unawaited(Device.keep('Connected to $pc: tells you when a task finishes'));
       unawaited(refreshModels());
       unawaited(refreshHome());
       await _openStream();
@@ -371,7 +376,10 @@ class Session extends ChangeNotifier {
       case 'TASK_INTERRUPTED':
       case 'TASK_WAITING':
         if (d['id'] != null) tasks[d['id'].toString()] = Task.fromJson(d);
-        if (ev.type == 'TASK_COMPLETED' || ev.type == 'TASK_FAILED') _homeChanged();
+        if (ev.type == 'TASK_COMPLETED' || ev.type == 'TASK_FAILED') {
+          _homeChanged();
+          _tell(ev.type == 'TASK_COMPLETED', d);
+        }
       case 'PERMISSION_REQUIRED':
         final a = Approval.fromJson(d);
         approvals.removeWhere((x) => x.id == a.id);
@@ -382,9 +390,16 @@ class Session extends ChangeNotifier {
         approvals.removeWhere((x) => x.id == d['id']?.toString());
         _homeChanged();
       case 'AGENTS':
+        final was = {for (final a in agents) a.id: a.state};
         agents = ((d['agents'] as List?) ?? const [])
             .map((a) => AgentRow.fromJson(Map<String, dynamic>.from(a)))
             .toList();
+        // the owner's own Claude Code / Codex sessions the PC watches finish no Monday task: their working -> done is the finish
+        for (final a in agents) {
+          if (a.kind == 'watched' && was[a.id] == 'working' && a.state == 'done') {
+            _notify(a.id, true, a.name, a.step);
+          }
+        }
       case 'CORE_STATE':
         if (hello != null && d['state'] != null) {
           hello = Hello(
@@ -420,11 +435,28 @@ class Session extends ChangeNotifier {
       case 'DEVICE_REVOKED':
         _cancelStream?.call();
         _set(Connection.authRequired, 'This phone was revoked on the PC.');
+        unawaited(Device.keep(null));
         return;
       default:
         return; // an event the phone does not show
     }
     notifyListeners();
+  }
+
+  final _told = <String>{}; // tasks already notified: a replay after a reconnect doesn't ring again
+
+  /// A finished task as a notification, only while Monday is out of sight (in sight, its card says it).
+  void _tell(bool done, Map<String, dynamic> d) {
+    final id = d['id']?.toString();
+    if (id == null || !_told.add(id)) return;
+    final t = Task.fromJson(d);
+    _notify(id, done, t.prompt.trim().isEmpty ? id : t.prompt.trim(), (done ? t.result : t.error)?.trim() ?? '');
+  }
+
+  void _notify(String id, bool done, String what, String more) {
+    if (WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed) return;
+    unawaited(Device.notifyTask(id, '${done ? 'Done' : 'Failed'}: ${what.length > 80 ? '${what.substring(0, 80)}…' : what}',
+        more.length > 400 ? '${more.substring(0, 400)}…' : more));
   }
 
   void _upsertMessage(Message m) {
@@ -769,6 +801,7 @@ class Session extends ChangeNotifier {
     _homeSoon = null;
     pending.clear();
     lastEventId = null;
+    unawaited(Device.keep(null));
     await _store.clear();
     _set(Connection.unpaired);
   }

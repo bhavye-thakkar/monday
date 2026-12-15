@@ -70,6 +70,31 @@ READERS = (("flow", "Wispr Flow (your dictation app)", "After its name, Monday s
 TONES = {"done": "ok", "bad": "bad", "wait": "wait", "busy": "info", "off": "off"}  # an activity row's tone -> its dot
 
 
+def fixes_words(fixes):
+    """The word list as the box shows it: "dot pals → dotpals; mondai → Monday"."""
+    return "; ".join(f"{a} → {b}" for a, b in fixes or [])
+
+
+def jev_check_words(d, err, now=None):
+    """Jev's double-check in a line (Dotpals' checker status): "Jev answered 4 min ago in 227 ms", "Jev isn't set up …", or why it didn't."""
+    if err:
+        return f"Couldn't be read: {err}"
+    d = d or {}
+    if not d.get("configured"):
+        return "Jev isn't set up (TYPESAFE_API_KEY in Monday\\.env): unclear test runs stay unclear."
+    last = (d.get("checks") or [None])[-1]
+    if not last:
+        return "Not asked yet since Monday started."
+    mins = round(((now or time.time()) - (last.get("at") or 0)) / 60)
+    when = "just now" if mins < 1 else f"{mins} min ago" if mins < 60 else f"{round(mins / 60)} h ago"
+    if last.get("status") == "ok":
+        return f"Jev answered {when} in {last.get('ms')} ms."
+    return f"Jev didn't answer ({when}): {str(last.get('error') or last.get('status') or 'no reason given').rstrip('.')}."
+
+
+PET_MOOD_PREVIEW = (("working", "working"), ("waiting", "needing you"), ("happy", "done"), ("sad", "after a failure"))
+
+
 def greeting(now=None):
     hour = time.localtime(now).tm_hour
     return next(words for end, words in GREETINGS if hour < end)
@@ -1039,6 +1064,8 @@ class Window(QMainWindow):
         bridge.waiting = lambda: self._starting() is not None  # (the supervisor starting Core: a page's call waits for it, 2026-10-28)
         self.install_package = self.restart_app = None  # (core/desktop.py's, when this is the app: Windows' installer, a fresh start)
         self.ear = Ear(bridge.core, self._mic_say, self._heard, self._send_spoken, self._woke, self._locked_say) if ear else None
+        if self.ear:
+            self.ear.typed = self._dictated
         self._locked_said = float("-inf")  # when "unlock it first" was last said out loud (_locked_say)
         self.default_stt = None  # the owner's choice in Who reads your words (Core's default_stt; _read_reader): "flow" has Wispr Flow read
         self.flow_box = self.mom_flow = None
@@ -1557,6 +1584,18 @@ class Window(QMainWindow):
                     self.notch.caption.whole(text)
                 self.notch.refresh()
         self.bridge.later(show)
+
+    def _dictated(self, text, marks, sid):
+        """The dictate key's sentence (its thread; 2026-12-12, Phase 5): typed where the owner's cursor is (Core: POST /api/dictate, its
+        ums dropped, "new line" and "scratch that" done); one that opens with Monday's name is said to Monday instead, as with the talk key."""
+        from .router import wake_rest
+        if wake_rest(text, self.status.get("name") or "Monday") is not None:
+            return self._send_spoken(text, marks, sid)
+
+        def got(d, err):
+            self._mic_say(f"Not typed: {err}" if err else f"{d.get('how') or 'Typed'}: {(d.get('text') or '')[:80]}" if d.get("text")
+                          else "Nothing to type: only ums and taken-back words were heard.")
+        self.bridge.later(lambda: self.bridge.post("/api/dictate", {"text": text}, got))
 
     def _send_spoken(self, text, marks, sid):
         """A sentence the ear heard whole (its thread): not Monday's own voice coming back, through the filming gate when that is on,
@@ -2296,7 +2335,7 @@ class WhereRow(QWidget):
         super().__init__()
         self.what, self.n, self.top, self.kind = what, n, top, kind
         self.setFixedHeight(30)
-        self.setAccessibleName(f"{what}: {n} {'times opened' if kind == 'opened' else 'tasks'}")
+        self.setAccessibleName(f"{what}: {n} {'times opened' if kind == 'opened' else kind}")
         self.setToolTip(self.accessibleName())
 
     def paintEvent(self, _e):
@@ -2310,7 +2349,7 @@ class WhereRow(QWidget):
         p.setPen(QColor(TEXT_3))
         p.setFont(font(12))
         p.drawText(QRectF(w * 0.5, 0, w * 0.5, 18), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight,
-                   f"{self.n} {'opened' if self.kind == 'opened' else 'tasks'}")
+                   f"{self.n} {self.kind}")
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(QColor(255, 255, 255, 15))
         p.drawRoundedRect(QRectF(0, 22, w, 6), 3, 3)
@@ -2780,16 +2819,68 @@ class AgentsScreen(Screen):
                   ("stop", "The fix loop", "a session that broke its tests goes back to them"),
                   ("pre", "The commit gate and the two-agents guard", "no commit while tests fail; one file, one agent"),
                   ("mcp", "check_my_work", "Claude Code can run a project's tests through Monday"),
-                  ("wake", "Write to, its turn over", "your words from the notch wake a session whose turn has ended"))
+                  ("wake", "Write to, its turn over", "your words from the notch wake a session whose turn has ended"),
+                  # 2026-12-05 (Phase 1, Dotpals')
+                  ("post", "Told when tests fail", "a failing or unreadable test run is explained to it at once"),
+                  ("context", "Share with your agents", "a session starting is told what your other agents did there (with the switch below)"),
+                  ("statusline", "Limits from its status line", "its 5-hour and weekly use, and how much its context holds, for the notch"))
+    CONNECTABLE = ("approvals", "stop", "pre", "wake", "post", "context", "statusline")  # (check_my_work is Claude Code's own `claude mcp add`)
+    GUARD_MINUTES = (5, 10, 15, 30, 60)
 
     def build(self):
         self.hero = Hero("Agents", "Claude Code, Codex and the other agents Monday can hand work to.", "steel", ("blue", "red", "green"))
         self.page.add(self.hero)
-        self.cc = Card("Claude Code", "Monday's hooks in your Claude Code. Read only: they change only when you change "
-                                      "~/.claude/settings.json yourself.", dot="off", out=True)
+        self.cc = Card("Claude Code", "Monday's hooks in your Claude Code. Connect or Disconnect each one: Monday keeps a dated copy of "
+                                      "~/.claude/settings.json first, and takes out only its own entries.", dot="off", out=True)
         self.hook_rows = Form(stretch=1)
         self.cc.lay.addWidget(self.hook_rows)
+        self.hooks_note = Notice("", "red")
+        self.cc.lay.addWidget(self.hooks_note)
         self.page.add(self.cc)
+        # the fix loop (2026-12-05, Dotpals'): on or off, the two-agents guard, Share with your agents, what it did lately
+        loop = Card("The fix loop", "How Monday checks your own agents' work, read from their logs.", out=True)
+        self.fix_loop = K.Toggle("Make agents fix failing tests: on or off")
+        self.fix_loop.toggled.connect(lambda on: self._save("fix_loop", on, self.fix_loop))
+        loop.row("Make agents fix failing tests", self.fix_loop, "Told at once when a test run fails; sent back at the end while its tests fail, "
+                 "weren't run after its change, or passed only because a test was changed; no commit or push while they fail.")
+        self.guard_mode = Segmented([("ask", "Ask"), ("tell", "Tell"), ("off", "Off")], "ask", "Two agents, one file: ask, tell or off")
+        self.guard_mode.changed.connect(lambda v: self._save("guard_mode", v))
+        self.guard_minutes = dropdown([(str(m), f"{m} min") for m in self.GUARD_MINUTES], "10", "How far back the two-agents guard looks", 110)
+        self.guard_minutes.activated.connect(lambda _i: self._save("guard_minutes", int(self.guard_minutes.currentData())))
+        gw = QWidget()
+        gh = QHBoxLayout(gw)
+        gh.setContentsMargins(0, 0, 0, 0)
+        gh.setSpacing(8)
+        gh.addWidget(self.guard_mode)
+        gh.addWidget(self.guard_minutes)
+        loop.row("Two agents, one file", gw, "Before an agent edits a file another session changed this recently: ask you first, or tell it "
+                 "to read the file again.")
+        self.share = K.Toggle("Share with your agents: on or off")
+        self.share.toggled.connect(lambda on: self._save("share_agents", on, self.share))
+        loop.row("Share with your agents", self.share, "A Claude Code session starting in a project is told what your other agents did "
+                 "there in the last 2 hours (its hook too).")
+        self.loop_rows = Form(stretch=2)  # (the words take the room)
+        loop.lay.addWidget(label("What it did lately", 13, 600))
+        loop.lay.addWidget(self.loop_rows)
+        self.loop_note = Notice("", "red")
+        loop.lay.addWidget(self.loop_note)
+        self.page.add(loop)
+        # 2026-12-08 (Phase 3, Dotpals'): which agents Monday watches, a test event through the hook, Monday's MCP server for any agent
+        mine = Card("Your agents", "Which agents Monday watches: their logs are read for the notch, Agent history, the brief and the MCP tools.",
+                    out=True)
+        self.watch_rows = Form(stretch=1)
+        mine.lay.addWidget(self.watch_rows)
+        self.watch_toggles: dict[str, QWidget] = {}
+        test = Button("Send a test event", "secondary", name="Send a test event through your Claude Code's hook")
+        test.clicked.connect(self._test_event)
+        mine.row("Test the hook", test, "Runs Monday's Stop hook the way your Claude Code runs it, for a made-up session, and says whether it "
+                 "reached Monday. Nothing else happens.")
+        self.test_line = label("", 12.5, 400, TEXT_2, wrap=True, select=True)
+        mine.lay.addWidget(self.test_line)
+        mine.lay.addWidget(label("Monday's MCP server in any agent (its ten tools: check_my_work, recap, report_card…)", 13, 600))
+        self.snippets = Form(stretch=1)
+        mine.lay.addWidget(self.snippets)
+        self.page.add(mine)
         who = Card("Who does the work", "Monday picks from these; a request can still name another (“ask Codex to …”).", out=True)
         self.comp = dropdown([("", "Reading…")], "", "Who does computer work")
         self.code = dropdown([("", "Reading…")], "", "Who writes code")
@@ -2828,8 +2919,11 @@ class AgentsScreen(Screen):
         self.bridge.get("/api/agents/hooks", self._got_hooks)
         self.bridge.get("/api/settings", self._got_settings)
         self.bridge.get("/api/ai-tools", self._got_tools)
+        self.bridge.get("/api/agents/loop?limit=8", self._got_loop)
 
     def on_event(self, ev):
+        if ev.get("type") == "AGENT_LOOP":
+            self.bridge.get("/api/agents/loop?limit=8", self._got_loop)
         if ev.get("type") == "TOOL_SETUP":
             d = ev.get("data") or {}
             line = self.setup_lines.get(d.get("key"))
@@ -2846,14 +2940,88 @@ class AgentsScreen(Screen):
             return self.hook_rows.add(label(f"Failed: {err or d['error']}", 12.5, 400, K.RED_TEXT, wrap=True), span_last=True)
         n = sum(bool(d.get(k)) for k, _n, _w in self.HOOK_WORDS)
         self.cc.title_dot.set("ok" if n == len(self.HOOK_WORDS) else "wait" if n else "bad")
+        self._got_agents(d)
         for k, name, what in self.HOOK_WORDS:
             on = bool(d.get(k))
+            act = None
+            if k in self.CONNECTABLE:
+                act = Button("Disconnect" if on else "Connect", "ghost" if on else "secondary", height=26, size=12,
+                             name=f"{'Disconnect' if on else 'Connect'} {name}")
+                act.clicked.connect(lambda _=False, k=k, on=on, name=name: self._hook(k, not on, name))
             self.hook_rows.add(name_dot(name, "ok" if on else "bad"), label(what, 12.5, 400, TEXT_2, wrap=True),
-                               label("Installed" if on else "Not installed", 12, 600, GREEN_TEXT if on else K.RED_TEXT))
+                               label("Installed" if on else "Not installed", 12, 600, GREEN_TEXT if on else K.RED_TEXT), act)
+
+    def _got_agents(self, d):
+        """Your agents (GET /api/agents/hooks): a switch per agent Monday can watch, and the MCP server's lines to paste into each kind."""
+        for agent in d.get("agents") or []:
+            if agent not in self.watch_toggles:
+                t = self.watch_toggles[agent] = K.Toggle(f"Monday watches {agent}: on or off")
+                t.toggled.connect(lambda _on: self._save("agents_off", [a for a, x in self.watch_toggles.items() if not x.isChecked()]))
+                self.watch_rows.add(label(agent, 13, 500), t)
+            self.watch_toggles[agent].set_quiet(agent not in (d.get("off") or []))
+        server = d.get("server") or {}
+        if not server or self.snippets.n:
+            return
+        import json
+        cmd, args = server.get("command") or "", list(server.get("args") or [])
+        for name, text in (("Claude Code", f'claude mcp add monday -- "{cmd}" ' + " ".join(f'"{a}"' if " " in a or "\\" in a else a for a in args)),
+                           ("Codex (~/.codex/config.toml)", "[mcp_servers.monday]\ncommand = '" + cmd + "'\nargs = [" +
+                            ", ".join(f"'{a}'" for a in args) + "]"),
+                           ("Any agent with mcpServers (Gemini CLI, Cursor, Kiro…)",
+                            json.dumps({"mcpServers": {"monday": {"command": cmd, "args": args}}}, indent=2))):
+            cp = K.IconButton("copy", f"Copy the lines for {name}", square=True)
+            cp.clicked.connect(lambda _=False, t=text: (QGuiApplication.clipboard().setText(t), self.test_line.setText("Copied.")))
+            self.snippets.add(label(name, 12.5, 500, TEXT_2, wrap=True), label(text, 12, 400, TEXT, wrap=True, mono=True, select=True), cp)
+
+    def _test_event(self):
+        """Send a test event (POST /api/agents/hooks/test): Core runs the hook as Claude Code would and says what came of it."""
+        self.test_line.setText("Sending…")
+        self.bridge.post("/api/agents/hooks/test", {}, lambda d, err: self.test_line.setText(
+            f"Not sent: {err}" if err else (("✓ " if (d or {}).get("ok") else "✗ ") + str((d or {}).get("text") or ""))), timeout=45)
+
+    def _hook(self, key, on, name):
+        """Connect / Disconnect one of Monday's hooks in the owner's Claude Code (their click, a dated copy kept first: POST /api/agents/hooks)."""
+        if not K.confirm(self, f"{'Connect' if on else 'Disconnect'} {name}?",
+                         ("Monday adds its entry to ~/.claude/settings.json, after keeping a dated copy in E:\\monday\\backup. Claude Code reads it "
+                          "at its next start." if on else "Monday takes its own entry out of ~/.claude/settings.json (a dated copy kept first); "
+                          "yours stay."), "Connect" if on else "Disconnect"):
+            return
+        self.bridge.post("/api/agents/hooks", {"which": [key], "on": on},
+                         lambda d, err: (self.hooks_note.say(f"Not changed: {err}") if err else self.hooks_note.say(""), self._got_hooks(d, None) if not err else None))
+
+    def _save(self, key, value, sw=None):
+        def done(_d, err):
+            if err:
+                self.loop_note.say(f"Not changed: {err}")
+                self.bridge.get("/api/settings", self._got_settings)
+            else:
+                self.loop_note.say("")
+        self.bridge.post("/api/settings", {key: value}, done)
+
+    def _got_loop(self, d, err):
+        """What the fix loop did lately (GET /api/agents/loop), newest first: when, what, whose."""
+        from .notch import LOOP_TITLES
+        self.loop_rows.clear()
+        evs = list(reversed((d or {}).get("events") or [])) if not err else []
+        if err:
+            return self.loop_rows.add(label(f"Couldn't be read: {err}", 12.5, 400, K.RED_TEXT, wrap=True), span_last=True)
+        if not evs:
+            return self.loop_rows.add(label("Nothing yet since Monday started: it tells, sends back or stops a commit only when a test run calls "
+                                            "for it.", 12.5, 400, TEXT_3, wrap=True), span_last=True)
+        for e in evs:
+            when = time.strftime("%H:%M", time.localtime(e.get("at") or 0))
+            self.loop_rows.add(label(when, 12, 500, TEXT_3), label(LOOP_TITLES.get(e.get("kind"), "Tests"), 12.5, 600),
+                               label(e.get("text") or "", 12.5, 400, TEXT_2, wrap=True))
 
     def _got_settings(self, d, err):
         self.settings = d or {}
         self.who_note.say(f"Who does the work couldn't be read: {err}" if err else "")
+        if not err:
+            self.fix_loop.set_quiet(self.settings.get("fix_loop") is not False)
+            self.share.set_quiet(self.settings.get("share_agents") is True)
+            self.guard_mode.set_value(self.settings.get("guard_mode") or "ask")
+            i = self.guard_minutes.findData(str(self.settings.get("guard_minutes") or 10))
+            self.guard_minutes.setCurrentIndex(i if i >= 0 else 1)
 
     def _got_tools(self, d, err):
         from .native import AGENT_NAMES, tool_buttons, tool_dot, tool_line, tool_rows
@@ -3014,6 +3182,25 @@ class SettingsScreen(Screen):
         self.restore = K.Toggle("Restore points: on or off")
         self.restore.toggled.connect(lambda on: self._set("restore_points", on, self.restore))
         c.row("Restore points", self.restore, "Before an agent changes a project, Monday keeps a way back (git).")
+        # a coding task's tests (2026-12-05: Core's test_repairs and Jev's double-check had no control here)
+        self.repairs = dropdown([("0", "Never"), ("1", "Once"), ("2", "Twice"), ("3", "3 times"), ("4", "4 times"), ("5", "5 times")], None,
+                                "How many times failing tests go back to the agent")
+        self.repairs.activated.connect(lambda _i: self._set("test_repairs", int(self.repairs.currentData()), None))
+        c.row("Failing tests go back", self.repairs, "When a coding task's change breaks its tests, the same agent gets the failure to fix, at "
+              "most this many times.")
+        self.double = K.Toggle("Jev double-checks unclear test runs: on or off")
+        self.double.toggled.connect(lambda on: self._set("tests_double_check", on, self.double))
+        c.row("Jev double-checks unclear tests", self.double, "A test run Monday can't read (cut short, piped, its exit code unknown) is "
+              "looked at by Jev, when Jev is set up.")
+        self.jev_line = label("Reading…", 12.5, 400, TEXT_2, wrap=True)
+        jev_test = Button("Test connection", "ghost", height=26, size=12, name="Ask Jev once about a made-up test run")
+        jev_test.clicked.connect(self._jev_test)
+        jw = QWidget()
+        jh = QHBoxLayout(jw)
+        jh.setContentsMargins(0, 0, 0, 0)
+        jh.addWidget(self.jev_line, 1)
+        jh.addWidget(jev_test)
+        c.row("Its double-check lately", jw, "When Jev last answered, how long it took, or why it didn't.")
         self.cloud_eyes = K.Toggle("A vision model looks at the camera: on or off")
         self.cloud_eyes.toggled.connect(lambda on: self._set("vision_cloud", on, self.cloud_eyes))
         c.row("A vision model sees what OpenCV can't", self.cloud_eyes, "When the camera can't name what you show it, the picture goes to your "
@@ -3034,6 +3221,15 @@ class SettingsScreen(Screen):
         self.mode_words = a.row("How Monday asks", self.mode, "…").hint
         a.lay.addWidget(label("Deleting, installing, paying, sending, publishing and anything outside a project ask every time, in every "
                               "mode.", 12, 400, TEXT_3, wrap=True))
+        # the master switches (2026-12-12, Phase 5; Dotpals' hands): on until the owner turns one off
+        self.can_act = K.Toggle("Monday can do things on my computer: on or off")
+        self.can_act.toggled.connect(lambda on: self._set("can_act", on, self.can_act))
+        a.row("Do things on my computer", self.can_act, "Off: Monday and its agent don't open, click, type, move windows or run commands; "
+              "they say so instead. Dictating still types what you say.")
+        self.can_look = K.Toggle("Monday can look at my screen: on or off")
+        self.can_look.toggled.connect(lambda on: self._set("can_look", on, self.can_look))
+        a.row("Look at my screen", self.can_look, "Off: no screenshots, no “what's on my screen”, no circling things for you. What you "
+              "circle yourself is still sent.")
         self.grants = Form()
         a.lay.addWidget(self.grants)
         self.page.add(a)
@@ -3078,6 +3274,18 @@ class SettingsScreen(Screen):
                                               "Wispr Flow and MOM have their own.")
         self.words_note = Notice("", "red")
         m.lay.addWidget(self.words_note)
+        # the owner's word list (2026-12-12, Phase 5; Blu's): what the ear hears, written as they mean it, in every sentence it reads
+        self.fixes_box = field("dot pals → dotpals; mondai = Monday", "Words to correct", width=240)
+        fix = Button("Save", "save", height=26)
+        fix.clicked.connect(self._save_fixes)
+        self.fixes_box.returnPressed.connect(fix.click)
+        fb = QWidget()
+        fh = QHBoxLayout(fb)
+        fh.setContentsMargins(0, 0, 0, 0)
+        fh.addWidget(self.fixes_box)
+        fh.addWidget(fix)
+        m.row("Words to correct", fb, f"What the ear hears → what you mean, semicolons between them (up to {voices.FIXES_MAX}). Applied to every "
+                                      "sentence it reads, as whole words.")
         self.only_me = K.Toggle("Only my voice wakes Monday: on or off", True)
         self.only_me.toggled.connect(lambda on: self._voice({"only_me": on}))
         self.only_me_row = m.row("Only my voice wakes Monday", self.only_me, "Once it knows your voice: name yourself “Me” in a MOM's Speakers. Then the room saying its name doesn't wake it.")
@@ -3114,7 +3322,12 @@ class SettingsScreen(Screen):
             self.name_box.setText(d.get("assistant_name") or "")
         self.jev_pics.set_quiet(bool(d.get("jev_images")))
         self.restore.set_quiet(bool(d.get("restore_points")))
+        self.can_act.set_quiet(d.get("can_act") is not False)
+        self.can_look.set_quiet(d.get("can_look") is not False)
         self.cloud_eyes.set_quiet(bool(d.get("vision_cloud")))
+        self.repairs.setCurrentIndex(self.repairs.findData(str(d.get("test_repairs", 2))))
+        self.double.set_quiet(d.get("tests_double_check") is not False)
+        self.bridge.get("/api/agents/checks", self._got_checks)
         choice = d.get("default_stt") or "browser"
         i = self.reader.findData(choice if choice in ("local", "flow") else "google")
         self.reader.setCurrentIndex(i)
@@ -3168,6 +3381,18 @@ class SettingsScreen(Screen):
                           "Monday answers to its own name only.", "red" if err else "green")
         self.bridge.post("/api/voice/settings", {"names": self.names_box.text()}, done)
 
+    def _save_fixes(self):
+        """The owner's word list (voice setting `fixes`; an empty box: none). Core cleans it and the box shows what it kept."""
+        def done(d, err):
+            fixes = ((d or {}).get("settings") or {}).get("fixes")
+            if not err and fixes is None:
+                err = "Monday's Core is from before this setting; it takes it after its next restart"
+            if not err:
+                self.fixes_box.setText(fixes_words(fixes))
+            self.words_note.say(f"Not changed: {err}." if err else f"Corrected from now on: {fixes_words(fixes)}." if fixes else "No corrections: the ear's words as read.",
+                                "red" if err else "green")
+        self.bridge.post("/api/voice/settings", {"fixes": self.fixes_box.text()}, done)
+
     def _save_words(self):
         """The names the ear should spell right (voice setting `words`; an empty box: none). Core cleans the list and the box shows what it kept."""
         def done(d, err):
@@ -3180,11 +3405,22 @@ class SettingsScreen(Screen):
                                 "red" if err else "green")
         self.bridge.post("/api/voice/settings", {"words": self.words_box.text()}, done)
 
+    def _got_checks(self, d, err):
+        """Jev's double-check lately (GET /api/agents/checks): set up or not, when it last answered and in how long, or why it didn't."""
+        self.jev_line.setText(jev_check_words(d, err))
+
+    def _jev_test(self):
+        self.jev_line.setText("Asking Jev…")
+        self.bridge.post("/api/agents/checks/test", {}, lambda _d, err: self.bridge.get("/api/agents/checks", self._got_checks) if not err
+                         else self.jev_line.setText(f"Not asked: {err}"))
+
     def _set(self, key, value, sw):
         def done(d, err):
             if err:
                 if sw is not None:
                     sw.set_quiet(not value)
+                else:  # (a list: shown as Core still has it)
+                    self.bridge.get("/api/settings", self._got_settings)
                 self.note.say(f"Not changed: {err}")
             else:
                 self.note.say((d or {}).get("text") or "", "green")
@@ -3223,6 +3459,8 @@ class SettingsScreen(Screen):
             self.names_box.setText(", ".join(s.get("names") or []))
         if not self.words_box.hasFocus():
             self.words_box.setText(", ".join(s.get("words") or []))
+        if not self.fixes_box.hasFocus():
+            self.fixes_box.setText(fixes_words(s.get("fixes")))
         i = self.voice_mode.findData(s.get("interaction_mode"))
         self.voice_mode.setCurrentIndex(i)
         self.spoken.set_quiet(s.get("enabled") is not False)
@@ -3474,11 +3712,36 @@ class GeneralScreen(_PrefRows, Screen):
         top = QHBoxLayout()
         top.setSpacing(24)
         self.preview = Pet(96, PetArt(self.win.pet_prefs), live=True, name="The pet, as it will look")
-        top.addWidget(self.preview, 0, Qt.AlignmentFlag.AlignTop)
+        side = QVBoxLayout()
+        side.setSpacing(8)
+        side.addWidget(self.preview, 0, Qt.AlignmentFlag.AlignHCenter)
+        moods = QHBoxLayout()  # (Dotpals' builder previews its pal thinking, working, needing you and done: Monday's moods for those)
+        moods.setSpacing(2)
+        self.mood_pets = [Pet(40, PetArt(self.win.pet_prefs), m, name=f"The pet {words_}") for m, words_ in PET_MOOD_PREVIEW]
+        for mp in self.mood_pets:
+            mp.setToolTip(mp.accessibleName())
+            moods.addWidget(mp)
+        side.addLayout(moods)
+        side.addStretch(1)
+        top.addLayout(side)
         form = QVBoxLayout()
         form.setSpacing(12)
         self.kind = dropdown([(k, v[0]) for k, v in PETS.items()], None, "Which pet", 240)
         self.kind.activated.connect(lambda _i: self._draft("kind", self.kind.currentData()))
+        # Dotpals' "Make your own pal" (its custom.js): the retired notch's builder, lost with it 2026-10-19, back 2026-12-05; for "My own pal"
+        from .notch import DP_COLOURS, DP_EYES, DP_SHAPES, DP_TOPS
+        self.shape = dropdown([(k, v[0]) for k, v in DP_SHAPES.items()], None, "Your pal's body", 240)
+        self.eyes = dropdown(list(DP_EYES.items()), None, "Your pal's eyes", 240)
+        self.top = dropdown(list(DP_TOPS.items()), None, "What your pal has on top", 240)
+        self.colour = dropdown(list(DP_COLOURS.items()), None, "Your pal's colour", 240)
+        for box, k in ((self.shape, "shape"), (self.eyes, "eyes"), (self.top, "top"), (self.colour, "body")):
+            box.activated.connect(lambda _i, b=box, k=k: self._draft(k, b.currentData()))
+        self.fur = K.Toggle("Your pal is fluffy: on or off")
+        self.fur.toggled.connect(lambda on: self._draft("fur", on))
+        self.surprise = Button("Surprise me", "secondary", height=26, name="Surprise me: a whole pal at random (body, eyes, top, colour)")
+        self.surprise.clicked.connect(self._surprise)
+        builder = (self.shape, self.eyes, self.top, self.colour, self.fur, self.surprise)
+        self.builder_rows = []
         self.pet_name = field("Its name", "The pet's name", width=240)
         self.pet_name.editingFinished.connect(lambda: self._draft("name", self.pet_name.text().strip()))
         self.idle = dropdown(list(IDLE.items()), None, "How it rests", 240)
@@ -3489,18 +3752,24 @@ class GeneralScreen(_PrefRows, Screen):
         self.temper.activated.connect(lambda _i: self._draft("temper", self.temper.currentData()))
         self.wear = dropdown(list(WEAR.items()), None, "What it wears", 240)
         self.wear.activated.connect(lambda _i: self._draft("wear", self.wear.currentData()))
-        for words_, box in (("Pet", self.kind), ("Name", self.pet_name), ("At rest", self.idle), ("When clicked", self.interact),
-                            ("Its face", self.temper), ("Wears", self.wear)):
+        for words_, box in (("Pet", self.kind), ("Its body", self.shape), ("Its eyes", self.eyes), ("On top", self.top),
+                            ("Colour", self.colour), ("Fluffy", self.fur), ("", self.surprise), ("Name", self.pet_name),
+                            ("At rest", self.idle), ("When clicked", self.interact), ("Its face", self.temper), ("Wears", self.wear)):
+            hair = None
             if form.count():
-                form.addWidget(K._Hairline())
+                hair = K._Hairline()
+                form.addWidget(hair)
             line = QWidget()
             r = QHBoxLayout(line)
             r.setContentsMargins(0, 0, 0, 0)
             w.parts.append((label(words_, 13.5, 600), line))
             r.addWidget(w.parts[-1][0], 1)
-            box.setFixedHeight(30 if box is self.pet_name else 26)
+            if not isinstance(box, K.Toggle):
+                box.setFixedHeight(30 if box is self.pet_name else 26)
             r.addWidget(box)
             form.addWidget(line)
+            if box in builder:
+                self.builder_rows += [x for x in (hair, line) if x is not None]
         top.addLayout(form, 1)
         w.lay.addLayout(top)
         self.page.add(w)
@@ -3523,9 +3792,7 @@ class GeneralScreen(_PrefRows, Screen):
         self.volume.blockSignals(False)
         self.volume.setEnabled(p["sounds"])
         self.auto.setCurrentIndex(self.auto.findData(str(p["autoclose"])))
-        for box, k in ((self.kind, "kind"), (self.idle, "idle"), (self.interact, "interact"), (self.temper, "temper"), (self.wear, "wear")):
-            box.setCurrentIndex(box.findData(p[k]))
-        self.pet_name.setText(p["name"])
+        self._fill_pet(p)
         self.pref_fill()
         self.looks_card.fill()
         from . import desktop
@@ -3606,12 +3873,35 @@ class GeneralScreen(_PrefRows, Screen):
         self.pref_fill()
         self.note.say("The notch is back while the pet is away: one of them is always there." if back else "", "amber")
 
+    def _fill_pet(self, p):
+        """The pet's rows as the prefs have them; the builder's shown for "My own pal" only."""
+        for box, k in ((self.kind, "kind"), (self.idle, "idle"), (self.interact, "interact"), (self.temper, "temper"), (self.wear, "wear"),
+                       (self.shape, "shape"), (self.eyes, "eyes"), (self.top, "top"), (self.colour, "body")):
+            box.setCurrentIndex(box.findData(p[k]))
+        self.fur.set_quiet(bool(p["fur"]))
+        self.pet_name.setText(p["name"])
+        for row in self.builder_rows:
+            row.setVisible(p["kind"] == "pal")
+        for pet in (self.preview, *self.mood_pets):
+            pet.art.set(p)
+            pet.update()
+
     def _draft(self, k, v):
         self.p = self.win.keep_pet(("name", "body", "accent") if k == "kind" else (), **{k: v})  # (a kind brings its own name and colours)
         if k == "kind":
-            self.pet_name.setText(self.p["name"])
-        self.preview.art.set(self.p)
-        self.preview.update()
+            self._fill_pet(self.p)
+        for pet in (self.preview, *self.mood_pets):
+            pet.art.set(self.p)
+            pet.update()
+        self.win.rail.pet.art.set(self.p)
+        self.win.rail.pet.update()
+
+    def _surprise(self, rng=None):
+        """Dotpals' Surprise me: a whole pal at random (notch.surprise); one picked from another pet takes the pal's own name."""
+        from .notch import surprise
+        was_pal = self.p.get("kind") == "pal"
+        self.p = self.win.keep_pet(() if was_pal else ("name", "accent"), **surprise(rng))
+        self._fill_pet(self.p)
         self.win.rail.pet.art.set(self.p)
         self.win.rail.pet.update()
 
@@ -5761,7 +6051,7 @@ class TaskCard(Card):
     as it stands was tested (Core's line), "N steps · took", Stop while it runs."""
     COLORS = {"AZURE": K.BLUE, "AMBER": K.AMBER, "GOOD": GREEN_TEXT, "BAD": K.RED_TEXT, "GREY": TEXT_3, "MUTED": TEXT_3}
 
-    def __init__(self, t, stop, rate=None):
+    def __init__(self, t, stop, rate=None, pr=None):
         super().__init__(pad=16)
         self.lay.setSpacing(4)
         self.verdict = None  # the owner's 👍 "good" / 👎 "bad" once Core kept it (2026-12-01)
@@ -5785,6 +6075,11 @@ class TaskCard(Card):
             b.setToolTip(words_)
             b.clicked.connect(lambda _=False, v=v: rate and rate(t["id"], v))
             row.addWidget(b)
+        # a finished coding task's changes as a pull request (2026-12-12, Phase 5): what it will do first, then the owner's click
+        self.pr = Button("Open a PR…", "secondary", icon_name="github", height=28, name=f"Open a pull request: {t.get('title') or ''}")
+        self.pr.clicked.connect(lambda: pr and pr(t["id"]))
+        self.pr.setVisible(False)
+        row.addWidget(self.pr)
         self.lay.addLayout(row)
         self.lines: list = []
 
@@ -5819,6 +6114,7 @@ class TaskCard(Card):
         self.stop.setVisible(running)
         for b in self.thumbs.values():
             b.setVisible(not running and bool(t.get("status")))
+        self.pr.setVisible(t.get("status") == "COMPLETED" and bool(t.get("files_changed")) and bool(t.get("project_id")))
         if t.get("verdict") != self.verdict:
             self.rated(t.get("verdict"))
         self.setAccessibleName(f"Task: {self.title.text()}, {words_}")
@@ -6500,7 +6796,12 @@ class ChatScreen(Screen):
         copy.clicked.connect(lambda: QGuiApplication.clipboard().setText(plain(text) or text))
         foot.addWidget(copy)
         asked = self.said.get(meta.get("reply_to"))
-        if err and asked:
+        fix = meta.get("fix") if isinstance(meta.get("fix"), dict) else {}
+        if err and fix.get("button") and fix.get("page"):  # (2026-12-08) its setup's failure: where to fix it, not Try again (agents.setup_help)
+            go = Button(fix["button"], "link", height=22, name=f"{fix['button'].rstrip('…')} in Settings → Agents")
+            go.clicked.connect(lambda _=False, p=fix["page"]: self.win.show_page(p))
+            foot.addWidget(go)
+        elif err and asked:
             again = Button("Try again", "link", height=22, name=f"Send it again: {asked[:80]}")
             again.clicked.connect(lambda: self.send(asked))
             foot.addWidget(again)
@@ -6541,7 +6842,7 @@ class ChatScreen(Screen):
         self.tasks[t["id"]] = t
         card = self.cards.get(t["id"])
         if card is None and new and self.viewing is None:
-            card = self.cards[t["id"]] = self._add(TaskCard(t, self._stop, self._rate))
+            card = self.cards[t["id"]] = self._add(TaskCard(t, self._stop, self._rate, self._pr))
             from .chat import plan_lines, step_lines
             card.lines = plan_lines(t["plan"]) if t.get("plan") else step_lines(t.get("steps"))
         if card is not None:
@@ -6578,6 +6879,25 @@ class ChatScreen(Screen):
 
     def _stop(self, tid):
         self.bridge.post(f"/api/tasks/{tid}/stop", None, lambda _d, err: self._say(f"Couldn't stop it: {err}") if err else None)
+
+    def _pr(self, tid):
+        """"Open a PR…" on a task's card: Core's preview (the base, the branch, the task's files) in a dialog; only Open does it, and Core
+        says each step in the chat."""
+        def opened(_d, err):
+            self._say(f"The PR wasn't opened: {err}" if err else "")
+
+        def previewed(p, err):
+            if err or not (p or {}).get("ok"):
+                return self._say(f"No PR: {err or (p or {}).get('why')}")
+            files = "\n".join(f"  {f}" for f in p["files"][:12]) + (f"\n  … and {len(p['files']) - 12} more" if len(p["files"]) > 12 else "")
+            text = (f"“{p['title']}”\n\n" + (f"A new branch {p['branch']}, from {p['base']}." if p["new_branch"] else
+                                                  f"The branch it's on, {p['branch']}, into {p['base']}.")
+                    + (f"\n\nCommitted, only these files:\n{files}" if p["files"] else "")
+                    + (f"\n\nAlso {p['ahead']} commit{'s' if p['ahead'] != 1 else ''} already ahead of {p['base']}." if p["ahead"] else "")
+                    + "\n\nThen pushed to origin and opened on GitHub as you (gh).")
+            if K.confirm(self, "Open a pull request?", text, "Open the PR"):
+                self.bridge.post(f"/api/tasks/{tid}/pr", {}, opened, timeout=240)
+        self.bridge.get(f"/api/tasks/{tid}/pr", previewed)
 
     def _rate(self, tid, v):
         """The owner's 👍 / 👎 on a task's card: the thumb lights only once Core kept it (the lit thumb is the answer; a failure is said)."""
@@ -7686,6 +8006,559 @@ class ActivityScreen(Screen):
             self.empty.say("Nothing of this kind in what is shown. Show older to look further back.", "idle")
 
 
+# -- Agent history: Dotpals' dashboard, in Monday's window (2026-12-08, Phase 3; PLAN.md §2.5 C) ----------------------------------------
+HISTORY_VIEWS = (("sessions", "Sessions"), ("overview", "Overview"), ("report", "Report card"), ("map", "Map"), ("recap", "Recap"))
+SESSION_VIEWS = (("requests", "Requests"), ("files", "Files"), ("log", "Log"), ("replay", "Replay"))
+REPLAY_MS = 700           # the replay's pace while it plays: a turn of the log this often
+TURNS_SHOWN = 300         # a session's Log lists at most its last this many turns (Core sends up to watch.LOG_TURNS)
+AGENT_TINTS = (ORANGE, K.BLUE, K.GREEN, "#a78bfa", "#22d3ee", K.AMBER, "#f472b6", "#94a3b8")  # an agent's colour in the charts
+END_TINTS = {"held": K.GREEN, "failed": K.RED, "untested": K.AMBER, "working": K.BLUE, "done": "#6b7280"}
+END_WORDS = {"held": "changed code, tested and passed", "failed": "its tests failed", "untested": "changed code, not tested after",
+             "working": "still working", "done": "no code changed, or nothing to test"}
+
+
+def legend(items):
+    """A chart's key: each name after a square of its colour."""
+    w = QWidget()
+    h = QHBoxLayout(w)
+    h.setContentsMargins(0, 0, 0, 0)
+    h.setSpacing(6)
+    for text, colour in items:
+        h.addWidget(label("■", 12, 400, colour))
+        h.addWidget(label(text, 12, 400, TEXT_3))
+        h.addSpacing(8)
+    h.addStretch(1)
+    return w
+
+
+def agent_tint(agent, agents):
+    return AGENT_TINTS[list(agents).index(agent) % len(AGENT_TINTS)] if agent in agents else TEXT_3
+
+
+def turn_line(i, t):
+    """One turn of a session's log, numbered (Go to step's number)."""
+    who = {"you": "You", "steps": "Steps", "thinking": "Thinking"}.get(t.get("who"), t.get("who") or "")
+    return f"{i + 1} · {who}: {t.get('text') or ''}"
+
+
+def tree_text(paths):
+    """Files as a tree: each folder once, its files under it, indented by depth."""
+    out, last = [], []
+    for p in sorted(paths):
+        parts = p.split("/")
+        folders = parts[:-1]
+        same = 0
+        while same < min(len(folders), len(last)) and folders[same] == last[same]:
+            same += 1
+        out += ["    " * d + folders[d] + "/" for d in range(same, len(folders))]
+        out.append("    " * len(folders) + parts[-1])
+        last = folders
+    return "\n".join(out)
+
+
+def when_words(t, now=None):
+    """A time as the history says it: 14:05 today, else Mon 14:05."""
+    lt = time.localtime(t or 0)
+    return time.strftime("%H:%M" if time.strftime("%Y%m%d", lt) == time.strftime("%Y%m%d", time.localtime(now or time.time())) else "%a %H:%M", lt)
+
+
+class AgentDays(QWidget):
+    """Requests per day by agent (Dotpals' overview): a stacked bar a day, each agent its colour; the series is its accessible description."""
+
+    def __init__(self):
+        super().__init__()
+        self.days, self.agents = [], []
+        self.setMinimumHeight(180)
+        self.setAccessibleName("Requests per day, by agent")
+
+    def set(self, days, agents):
+        self.days, self.agents = days or [], list(agents or [])
+        self.setAccessibleDescription("; ".join(f"{d['date']}: " + (", ".join(f"{a} {n}" for a, n in d["agents"].items()) or "none")
+                                                for d in self.days) or "No days")
+        self.update()
+
+    def paintEvent(self, _e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        r = QRectF(self.rect()).adjusted(4, 8, -4, -24)
+        n = max(1, len(self.days))
+        top = max([sum(d["agents"].values()) for d in self.days] + [1])
+        slot = r.width() / n
+        for i, d in enumerate(self.days):
+            x, y = r.left() + i * slot + slot * 0.2, r.bottom()
+            for a, k in sorted(d["agents"].items()):
+                h = r.height() * k / top
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(QColor(agent_tint(a, self.agents)))
+                p.drawRect(QRectF(x, y - h, slot * 0.6, h))
+                y -= h
+            if not d["agents"]:
+                p.fillRect(QRectF(x, r.bottom() - 1, slot * 0.6, 1), QColor(DIVIDER))
+            p.setPen(QColor(TEXT_3))
+            p.setFont(font(11))
+            p.drawText(QRectF(r.left() + i * slot, r.bottom() + 4, slot, 18), Qt.AlignmentFlag.AlignCenter,
+                       time.strftime("%a" if n <= 7 else "%d", time.strptime(d["date"], "%Y-%m-%d")))
+        p.end()
+
+
+class AgentLanes(QWidget):
+    """Each agent's lane over the period (Dotpals' lanes): a bar a request, from when it was asked to when it ended, coloured by how it
+    ended (END_TINTS); a request too short to see is a mark."""
+    LANE = 26
+
+    def __init__(self):
+        super().__init__()
+        self.lanes, self.since, self.now = {}, 0.0, 1.0
+        self.setAccessibleName("Each agent's requests over time")
+
+    def set(self, lanes, since, now):
+        self.lanes, self.since, self.now = lanes or {}, since, max(now, since + 1)
+        self.setMinimumHeight(max(1, len(self.lanes)) * self.LANE + 22)
+        self.setAccessibleDescription("; ".join(f"{a}: {len(v)} request{'s' if len(v) != 1 else ''}" for a, v in self.lanes.items()) or "No requests")
+        self.update()
+
+    def paintEvent(self, _e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        name_w, w = 120.0, float(self.width())
+        span = self.now - self.since
+        for row, (agent, reqs) in enumerate(sorted(self.lanes.items())):
+            y = row * self.LANE
+            p.setPen(QColor(TEXT_2))
+            p.setFont(font(12))
+            p.drawText(QRectF(0, y, name_w - 8, self.LANE), Qt.AlignmentFlag.AlignVCenter, agent)
+            p.fillRect(QRectF(name_w, y + self.LANE / 2, w - name_w, 1), QColor(DIVIDER))
+            for start, end, how in reqs:
+                x0 = name_w + (w - name_w) * (start - self.since) / span
+                x1 = name_w + (w - name_w) * (end - self.since) / span
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(QColor(END_TINTS.get(how, TEXT_3)))
+                p.drawRoundedRect(QRectF(x0, y + 7, max(3.0, x1 - x0), self.LANE - 14), 2, 2)
+        p.setPen(QColor(TEXT_3))
+        p.setFont(font(11))
+        y = len(self.lanes) * self.LANE + 2
+        p.drawText(QRectF(name_w, y, 200, 18), Qt.AlignmentFlag.AlignLeft, when_words(self.since, self.now))
+        p.drawText(QRectF(w - 200, y, 200, 18), Qt.AlignmentFlag.AlignRight, "now")
+        p.end()
+
+
+class AgentHistoryScreen(Screen):
+    """Agent history (Dotpals' dashboard, natively in Qt; PLAN.md §2.5 C, 2026-12-08): the owner's own agents' sessions of the last day or
+    week, read from their logs on each ask (GET /api/agents/history; nothing kept). Sessions: search, by agent, a session's Requests (Simple:
+    its result; Detailed: its own turns), Files, Log (Go to step), Replay (play, drag, jump between requests), Copy as Markdown, Export
+    Markdown or JSON. Overview, Report card, Map (where agents crossed, each agent's files), Recap (the morning brief or the week's)."""
+    key, icon, name, section = "history", "history", "Agent history", "Monday"
+    also = "dashboard sessions report card recap brief replay map dotpals agents"
+
+    def build(self):
+        self.data, self.detail, self.open_key, self.view_now, self.session_view, self.detailed = {}, None, None, "sessions", "requests", False
+        self.days = Segmented([("1", "Today"), ("7", "7 days")], "1", "Show the last day or the last 7 days")
+        self.days.changed.connect(lambda _v: self.load())
+        self.page.add(Hero("Agent history", "What your coding agents did, read from their own logs: what you asked, the tests, the files.",
+                           "steel", ("blue", "orange"), action=self.days))
+        bar = QHBoxLayout()
+        bar.setSpacing(8)
+        self.view = Segmented(list(HISTORY_VIEWS), "sessions", "Which view of the history")
+        self.view.changed.connect(self._view)
+        bar.addWidget(self.view)
+        bar.addStretch(1)
+        self.agent = dropdown([("", "Every agent")], "", "Which agent's sessions", 150)
+        self.agent.activated.connect(lambda _i: self.load())
+        self.search = field("Search what was asked, files, replies", "Search the requests", width=260)
+        self.search.returnPressed.connect(self.load)
+        bar.addWidget(self.agent)
+        bar.addWidget(self.search)
+        self.page.lay.addLayout(bar)
+        self.note = Notice("", "red")
+        self.page.add(self.note)
+        self.cards = {}
+        # Sessions: the list, or one session open
+        c = self.cards["sessions"] = Card(up=True)
+        self.list_rows = Form(stretch=1, lines=True)
+        c.lay.addWidget(self.list_rows)
+        self.list_empty = Empty("No session of your agents in this period. Their sessions show here as they work.", "idle")
+        c.lay.addWidget(self.list_empty)
+        self.page.add(c)
+        c = self.cards["session"] = Card(up=True)
+        head = QHBoxLayout()
+        head.setSpacing(8)
+        back = Button("Back", "ghost", icon_name="back", name="Back to the sessions")
+        back.clicked.connect(self._close)
+        head.addWidget(back)
+        self.s_title = label("", 15, 700)
+        head.addWidget(self.s_title, 1)
+        md = Button("Export Markdown", "secondary", name="Save this session as Markdown")
+        md.clicked.connect(lambda: self._export("md"))
+        js = Button("Export JSON", "ghost", name="Save this session as JSON")
+        js.clicked.connect(lambda: self._export("json"))
+        head.addWidget(md)
+        head.addWidget(js)
+        c.lay.addLayout(head)
+        sub = QHBoxLayout()
+        sub.setSpacing(8)
+        self.s_views = Segmented(list(SESSION_VIEWS), "requests", "Which part of the session")
+        self.s_views.changed.connect(self._session_view)
+        self.depth = Segmented([("simple", "Simple"), ("detailed", "Detailed")], "simple", "Each request as its result, or its own turns")
+        self.depth.changed.connect(lambda v: (setattr(self, "detailed", v == "detailed"), self._fill_session()))
+        self.goto = field("Go to step", "Go to a step of the log by its number", width=110)
+        self.goto.returnPressed.connect(self._goto)
+        sub.addWidget(self.s_views)
+        sub.addWidget(self.depth)
+        sub.addStretch(1)
+        sub.addWidget(self.goto)
+        c.lay.addLayout(sub)
+        self.s_body = QVBoxLayout()
+        self.s_body.setSpacing(10)
+        c.lay.addLayout(self.s_body)
+        # the replay: its own controls, its turn under them
+        self.replay = QWidget()
+        rv = QVBoxLayout(self.replay)
+        rv.setContentsMargins(0, 0, 0, 0)
+        rh = QHBoxLayout()
+        rh.setSpacing(8)
+        self.r_prev = K.IconButton("left", "Back to the previous request", square=True)
+        self.r_play = Button("Play", "secondary", icon_name="play", name="Play the session")
+        self.r_next = K.IconButton("right", "On to the next request", square=True)
+        self.r_bar = K.slider(0, "Where in the session", 360)
+        self.r_at = label("", 12, 500, TEXT_3)
+        for w in (self.r_prev, self.r_play, self.r_next, self.r_bar, self.r_at):
+            rh.addWidget(w)
+        rh.addStretch(1)
+        rv.addLayout(rh)
+        self.r_turn = label("", 13, 400, TEXT, wrap=True, select=True)
+        rv.addWidget(self.r_turn)
+        c.lay.addWidget(self.replay)
+        self.r_timer = QTimer(self)
+        self.r_timer.setInterval(REPLAY_MS)
+        self.r_timer.timeout.connect(lambda: self._replay_to(self.r_bar.value() + 1, stop_at_end=True))
+        self.r_play.clicked.connect(self._play)
+        self.r_prev.clicked.connect(lambda: self._mark(-1))
+        self.r_next.clicked.connect(lambda: self._mark(1))
+        self.r_bar.valueChanged.connect(self._replay_to)
+        self.page.add(c)
+        # Overview
+        c = self.cards["overview"] = Card(up=True)
+        self.tiles = QGridLayout()
+        self.tiles.setSpacing(10)
+        c.lay.addLayout(self.tiles)
+        c.lay.addWidget(label("Requests per day, by agent", 13, 600))
+        self.per_day = AgentDays()
+        c.lay.addWidget(self.per_day)
+        self.legend = QVBoxLayout()
+        c.lay.addLayout(self.legend)
+        c.lay.addWidget(label("Each agent's requests over time", 13, 600))
+        self.lanes = AgentLanes()
+        c.lay.addWidget(self.lanes)
+        c.lay.addWidget(legend([(w, END_TINTS[k]) for k, w in END_WORDS.items()]))
+        c.lay.addWidget(label("By project", 13, 600))
+        self.by_project = QVBoxLayout()
+        self.by_project.setSpacing(6)
+        c.lay.addLayout(self.by_project)
+        self.page.add(c)
+        # Report card, Map, Recap
+        c = self.cards["report"] = Card(up=True)
+        rh = QHBoxLayout()
+        rh.addWidget(label("Each agent's numbers, from what it did: its steps and test output, not what it said.", 12.5, 400, TEXT_2, wrap=True), 1)
+        copy = Button("Copy as Markdown", "secondary", icon_name="copy", name="Copy the report card as Markdown")
+        copy.clicked.connect(lambda: self._copy((self.data.get("report") or {}).get("markdown") or ""))
+        rh.addWidget(copy)
+        c.lay.addLayout(rh)
+        self.report = Form(stretch=0, lines=True)
+        c.lay.addWidget(self.report)
+        self.page.add(c)
+        c = self.cards["map"] = Card(up=True)
+        c.lay.addWidget(label("Where agents crossed: a file more than one session changed", 13, 600))
+        self.crossed = Form(stretch=1, lines=True)
+        c.lay.addWidget(self.crossed)
+        c.lay.addWidget(label("The files each agent changed", 13, 600))
+        self.trees = QVBoxLayout()
+        self.trees.setSpacing(10)
+        c.lay.addLayout(self.trees)
+        self.page.add(c)
+        c = self.cards["recap"] = Card(up=True)
+        rh = QHBoxLayout()
+        rh.addStretch(1)
+        copy = Button("Copy as Markdown", "secondary", icon_name="copy", name="Copy the recap as Markdown")
+        copy.clicked.connect(lambda: self._copy(self.data.get("recap") or ""))
+        rh.addWidget(copy)
+        c.lay.addLayout(rh)
+        self.recap = Paper("", "The recap")
+        c.lay.addWidget(self.recap)
+        self.page.add(c)
+        self.page.lay.addStretch(1)
+        self._view("sessions")
+        self._fill_session()
+
+    def load(self):
+        super().load()
+        q = urllib.parse.urlencode({k: v for k, v in (("days", self.days.value), ("agent", self.agent.currentData() or ""),
+                                                      ("q", self.search.text().strip())) if v})
+        self.bridge.call("GET", f"/api/agents/history?{q}", None, self._got, 60)  # (a week's logs: a few seconds the first time)
+
+    def on_event(self, ev):
+        if ev.get("type") == "AGENT_WATCH" and self.open_key is None:
+            self.stale(every=60)
+
+    def _view(self, v):
+        self.view_now = v
+        for k, c in self.cards.items():
+            c.setVisible(k == v and k not in ("sessions", "session"))
+        self.cards["sessions"].setVisible(v == "sessions" and self.open_key is None)
+        self.cards["session"].setVisible(v == "sessions" and self.open_key is not None)
+
+    def _got(self, d, err):
+        if err or not isinstance(d, dict):
+            self.note.say(f"The history couldn't be read: {err}")
+            return
+        self.note.say("")
+        self.data = d
+        agents = d.get("agents") or []
+        if self.agent.count() != len(agents) + 1:
+            keep = self.agent.currentData()
+            self.agent.clear()
+            self.agent.addItem("Every agent", "")
+            for a in agents:
+                self.agent.addItem(a, a)
+            self.agent.setCurrentIndex(max(0, self.agent.findData(keep)))
+        self._fill_list(d.get("sessions") or [])
+        self._fill_overview(d.get("overview") or {}, agents)
+        self._fill_report(d.get("report") or {})
+        self._fill_map(d.get("map") or {})
+        self.recap.set(d.get("recap") or "")
+
+    def _fill_list(self, rows):
+        self.list_rows.clear()
+        now = time.time()
+        for r in rows:
+            meta = " · ".join(x for x in (f"{r['requests']} request{'s' if r['requests'] != 1 else ''}" if r["requests"] else
+                                          "working on a request from before this period",
+                                          f"{r['files']} file{'s' if r['files'] != 1 else ''}" if r.get("files") else None,
+                                          r.get("tests"), r.get("tokens"), f"last {when_words(r.get('mtime'), now)}") if x)
+            words = QWidget()
+            v = QVBoxLayout(words)
+            v.setContentsMargins(0, 0, 0, 0)
+            v.setSpacing(2)
+            v.addWidget(label((r.get("asked") or [r.get("name") or "No request in this period"])[-1], 13, 500, TEXT, wrap=True))
+            v.addWidget(label(meta, 12, 400, TEXT_3, wrap=True))
+            who = name_dot(f"{r.get('agent')} · {r.get('project') or 'a folder'}" + (" · its own report" if r.get("untrusted") else ""),
+                           "wait" if r.get("state") == "working" else "off",
+                           "Reported by the agent itself (POST /api/agents/ingest), not read from a log: never counted as evidence" if r.get("untrusted") else "")
+            go = Button("Open", "secondary", height=26, size=12, name=f"Open the session: {r.get('agent')} in {r.get('project')}")
+            go.clicked.connect(lambda _=False, k=r["key"], t=f"{r.get('agent')} · {r.get('project') or 'a folder'}": self._open(k, t))
+            self.list_rows.add(who, words, go)
+        self.list_empty.setVisible(not rows)
+        self.list_empty.say("No request of this period has those words." if self.search.text().strip() else
+                            "No session of your agents in this period. Their sessions show here as they work.", "idle")
+
+    def _open(self, key, title):
+        self.open_key, self.detail = key, None
+        self.s_title.setText(title)
+        clear_layout(self.s_body)
+        self.s_body.addWidget(label("Reading its log…", 12.5, 400, TEXT_3))
+        self._view("sessions")
+        self.bridge.call("GET", f"/api/agents/history/session?key={urllib.parse.quote(key, safe='')}", None, self._got_session, 60)
+
+    def _close(self):
+        self.r_timer.stop()
+        self.open_key, self.detail = None, None
+        self._view("sessions")
+
+    def _got_session(self, d, err):
+        if err or not isinstance(d, dict):
+            clear_layout(self.s_body)
+            self.s_body.addWidget(label(f"Its log couldn't be read: {err}", 12.5, 400, K.RED_TEXT, wrap=True))
+            return
+        self.detail = d
+        self.r_bar.setRange(0, max(0, len(d.get("turns") or []) - 1))
+        self.r_bar.setValue(0)
+        self._replay_to(0)
+        self._fill_session()
+
+    def _session_view(self, v):
+        self.session_view = v
+        self.r_timer.stop()
+        self._fill_session()
+
+    def _fill_session(self):
+        d = self.detail
+        v = self.session_view
+        self.depth.setVisible(v == "requests")
+        self.goto.setVisible(v == "log")
+        self.replay.setVisible(v == "replay" and bool(d))
+        clear_layout(self.s_body)
+        if not d:
+            return
+        if v == "requests":
+            turns = d.get("turns") or []
+            places = [r.get("turn") for r in d.get("requests") or []]
+            for i, r in enumerate(d.get("requests") or []):
+                box = QWidget()
+                bv = QVBoxLayout(box)
+                bv.setContentsMargins(0, 6, 0, 6)
+                bv.setSpacing(3)
+                top = QHBoxLayout()
+                top.addWidget(label(f"{i + 1}. {r.get('asked') or 'A request'}", 13.5, 600, TEXT, wrap=True, select=True), 1)
+                cp = Button("Copy as Markdown", "ghost", icon_name="copy", height=26, size=12, name=f"Copy request {i + 1} as Markdown")
+                cp.clicked.connect(lambda _=False, t=r.get("markdown") or "": self._copy(t))
+                top.addWidget(cp)
+                bv.addLayout(top)
+                if self.detailed and r.get("turn") is not None:
+                    later = [p for p in places if p is not None and p > r["turn"]]
+                    for j in range(r["turn"], later[0] if later else len(turns)):
+                        bv.addWidget(label(turn_line(j, turns[j]), 12.5, 400, TEXT_2, wrap=True, select=True))
+                else:
+                    if self.detailed:
+                        bv.addWidget(label("Its turns aren't in the part of the log Monday read: its result instead.", 12, 400, TEXT_3, wrap=True))
+                    for ln in r.get("lines") or []:
+                        bv.addWidget(label(ln, 12.5, 400, K.AMBER if ln.startswith("⚠") else TEXT_2, wrap=True, select=True))
+                    if r.get("said"):
+                        bv.addWidget(label(f"Its last words: {r['said'][:400]}", 12, 400, TEXT_3, wrap=True, select=True))
+                self.s_body.addWidget(box)
+            if not d.get("requests"):
+                self.s_body.addWidget(label("No request in its log" + ("" if d.get("readable") else ": this agent keeps no log of turns Monday "
+                                                                        "can read") + ".", 12.5, 400, TEXT_3, wrap=True))
+        elif v == "files":
+            f = Form(stretch=1, lines=True)
+            for x in d.get("files") or []:
+                n = len(x["requests"])
+                name = label(x["name"], 13, 500)
+                name.setToolTip(x.get("path") or x["name"])
+                f.add(name, label(f"+{x['added']} −{x['removed']}", 12.5, 500, TEXT_2),
+                      label(f"in {n} request{'s' if n != 1 else ''}" + (f": {x['path']}" if x.get("path") else ""), 12, 400, TEXT_3, wrap=True))
+            self.s_body.addWidget(f if d.get("files") else label("No file changed in its requests.", 12.5, 400, TEXT_3))
+        elif v == "log":
+            turns = d.get("turns") or []
+            first = max(0, len(turns) - TURNS_SHOWN)
+            if first:
+                self.s_body.addWidget(label(f"Its last {TURNS_SHOWN} turns of {len(turns)}.", 12, 400, TEXT_3))
+            self.log_rows = {}
+            for i in range(first, len(turns)):
+                w = label(turn_line(i, turns[i]), 12.5, 400, TEXT if turns[i]["who"] == "you" else TEXT_2, wrap=True, select=True)
+                self.log_rows[i] = w
+                self.s_body.addWidget(w)
+            if not turns:
+                self.s_body.addWidget(label("No turns in the part of its log Monday read.", 12.5, 400, TEXT_3))
+
+    def _goto(self):
+        try:
+            i = int(self.goto.text().strip()) - 1
+        except ValueError:
+            return self.note.say("Go to step takes a step's number.", "amber")
+        w = getattr(self, "log_rows", {}).get(i)
+        if w is None:
+            return self.note.say(f"Step {i + 1} isn't in the turns shown.", "amber")
+        self.note.say("")
+        self.glide(w)
+
+    def _replay_to(self, i, stop_at_end=False):
+        turns = (self.detail or {}).get("turns") or []
+        if not turns:
+            self.r_at.setText("")
+            return self.r_turn.setText("No turns to replay.")
+        if i >= len(turns):
+            self.r_timer.stop()
+            self.r_play.setText("Play")
+            return
+        i = max(0, i)
+        if self.r_bar.value() != i:
+            self.r_bar.setValue(i)  # (valueChanged comes back here with the same i)
+            return
+        self.r_at.setText(f"Step {i + 1} of {len(turns)}")
+        self.r_turn.setText(turn_line(i, turns[i]))
+
+    def _play(self):
+        if self.r_timer.isActive():
+            self.r_timer.stop()
+            self.r_play.setText("Play")
+        else:
+            if self.r_bar.value() >= self.r_bar.maximum():
+                self.r_bar.setValue(0)
+            self.r_timer.start()
+            self.r_play.setText("Pause")
+
+    def _mark(self, step):
+        marks = (self.detail or {}).get("marks") or []
+        at = self.r_bar.value()
+        nxt = [m for m in marks if (m > at if step > 0 else m < at)]
+        if nxt:
+            self.r_bar.setValue(nxt[0] if step > 0 else nxt[-1])
+
+    def _export(self, kind):
+        d = self.detail
+        if not d:
+            return
+        stem = re.sub(r"[^\w.-]+", "-", f"{d.get('agent')}-{d.get('project') or 'session'}").strip("-")
+        path, _ = QFileDialog.getSaveFileName(self, "Export this session", f"{stem}.{kind}",
+                                              "Markdown (*.md)" if kind == "md" else "JSON (*.json)")
+        if not path:
+            return
+        import json
+        text = (d.get("markdown") or "") if kind == "md" else json.dumps(d, indent=1, ensure_ascii=False)
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(text)
+            self.note.say(f"Saved: {path}", "green")
+        except OSError as e:
+            self.note.say(f"Not saved: {e}")
+
+    def _copy(self, text):
+        QGuiApplication.clipboard().setText(text or "")
+        self.note.say("Copied." if text else "Nothing to copy yet.", "green" if text else "amber")
+
+    def _fill_overview(self, ov, agents):
+        clear_layout(self.tiles)
+        t = ov.get("tiles") or {}
+        tiles = (("Sessions", t.get("sessions", 0), "with a request in this period"), ("Requests", t.get("requests", 0), "asked of your agents"),
+                 ("Changed code", t.get("changed", 0), f"{t.get('held', 0)} tested and passed · {t.get('untested', 0)} not tested after"),
+                 ("Files", t.get("files", 0), "changed"), ("Tokens", t.get("tokens") or "N/A", "new tokens, as their logs count them"))
+        for i, (name, n, sub) in enumerate(tiles):
+            c = Card(up=True)
+            c.lay.setContentsMargins(14, 10, 14, 10)
+            c.lay.setSpacing(2)
+            c.lay.addWidget(label(name, 12, 400, K.TEXT_HINT))
+            c.lay.addWidget(label(str(n), 22, 700))
+            c.lay.addWidget(label(sub, 11.5, 400, TEXT_3, wrap=True))
+            c.setAccessibleName(f"{name}: {n}, {sub}")
+            self.tiles.addWidget(c, 0, i)
+        shown = sorted({a for d in ov.get("days") or [] for a in d["agents"]})
+        self.per_day.set(ov.get("days") or [], agents)
+        clear_layout(self.legend)
+        self.legend.addWidget(legend([(a, agent_tint(a, agents)) for a in shown]) if shown else label("No requests in this period.", 12, 400, TEXT_3))
+        self.lanes.set(ov.get("lanes") or {}, ov.get("since") or 0, ov.get("now") or time.time())
+        clear_layout(self.by_project)
+        top = max([n for _p, n in ov.get("projects") or []] + [1])
+        for p, n in (ov.get("projects") or [])[:8]:
+            self.by_project.addWidget(WhereRow(p, n, top, "requests"))
+
+    def _fill_report(self, rep):
+        self.report.clear()
+        names = rep.get("agents") or []
+        if not names:
+            return self.report.add(label("No agent work in this period.", 12.5, 400, TEXT_3), span_last=True)
+        self.report.add(None, *[label(n, 13, 600) for n in names])
+        for name, cells in rep.get("rows") or []:
+            self.report.add(label(name, 12.5, 500, TEXT_2, wrap=True),
+                            *[label(("⚠ " if warn else "") + text, 12.5, 600 if warn else 400, K.AMBER if warn else TEXT) for text, warn in cells])
+
+    def _fill_map(self, m):
+        self.crossed.clear()
+        for c in (m.get("crossed") or [])[:30]:
+            who = " → ".join(f"{s['agent']} ({s.get('project') or 'a folder'}, {when_words(s.get('at'))})" for s in c["sessions"])
+            name = label(os.path.basename(c["path"]), 13, 500)
+            name.setToolTip(c["path"])
+            self.crossed.add(name, label(who, 12, 400, TEXT_2, wrap=True))
+        if not m.get("crossed"):
+            self.crossed.add(label("No file was changed by two sessions in this period.", 12.5, 400, TEXT_3), span_last=True)
+        clear_layout(self.trees)
+        for agent, projects in (m.get("trees") or {}).items():
+            self.trees.addWidget(label(agent, 13, 600))
+            for proj, paths in projects.items():
+                self.trees.addWidget(label(f"{proj}/\n" + "\n".join("    " + ln for ln in tree_text(paths).splitlines()), 12, 400, TEXT_2,
+                                           mono=True, select=True))
+        if not m.get("trees"):
+            self.trees.addWidget(label("No file changed in this period.", 12.5, 400, TEXT_3))
+
+
 # -- Library: what Monday remembers, the projects, what it learned ----------------------------------------------------------------
 LIBRARY_SHOWN = 150  # memory lines drawn at once (Core sends up to 500): the filter finds the others
 
@@ -8370,6 +9243,10 @@ class RoutinesScreen(Screen):
             txt = K.Elided(run_line(run), 12.5, 400, TEXT_2)
             txt.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
             lh.addWidget(txt, 1)
+            if run.get("status") in ("queued", "running", "waiting"):  # (Core's endpoint was there, nothing called it: 2026-12-05)
+                stop = Button("Cancel", "ghost", height=24, size=12, name=f"Cancel this run of {run.get('name') or 'the routine'}")
+                stop.clicked.connect(lambda _=False, rid=run["id"]: self.cancel_run(rid))
+                lh.addWidget(stop)
             self.receipts.addWidget(line)
         if not self.view.get("runs"):
             self.receipts.addWidget(label("No runs this week yet.", 12.5, 400, TEXT_3))
@@ -8458,6 +9335,14 @@ class RoutinesScreen(Screen):
                 self.new()
             self.load()
         self.bridge.call(method, path, body, done)
+
+    def cancel_run(self, run_id):
+        """A queued run never starts; a run going is cancelled and its task stopped (Core: POST /api/routines/runs/{id}/cancel)."""
+        def done(d, err):
+            self.note.say(f"Not cancelled: {err}" if err else "Cancelled, and its task stopped." if (d or {}).get("task_stopped") else "Cancelled.",
+                          "red" if err else "green")
+            self.load()
+        self.bridge.post(f"/api/routines/runs/{run_id}/cancel", None, done)
 
 
 # -- Camera: Monday's eyes (core/vision.py) ---------------------------------------------------------------------------------------
@@ -8659,6 +9544,8 @@ class BotsScreen(Screen):
         QShortcut(QKeySequence("Ctrl+N"), self, activated=self.new_bot, context=ctx)
         for i in range(9):
             QShortcut(QKeySequence(f"Ctrl+{i + 1}"), self, activated=lambda i=i: self._nth(i), context=ctx)
+        for seq, d in (("Ctrl+Shift+[", -1), ("Ctrl+Shift+]", 1)):  # OpenMausBot's; the WinForms tab had them, lost with it 2026-10-19
+            QShortcut(QKeySequence(seq), self, activated=lambda d=d: self._step(d), context=ctx)
         self._dirty = QTimer(self)  # a bot's state or unread may have changed: Core read again, at most every 1.5 s
         self._dirty.setSingleShot(True)
         self._dirty.setInterval(1500)
@@ -8922,6 +9809,13 @@ class BotsScreen(Screen):
         if i < len(names):
             self._chosen(names[i])
             self.show()
+
+    def _step(self, d):
+        """Ctrl+Shift+[ or ]: the bot before or after the chosen one, round the roster (bots only: a room is chosen by a click)."""
+        names = [b["name"] for b in self.data.get("bots") or [] if self.show_hidden or not b.get("hidden")]
+        if names:
+            i = names.index(self.pick) if self.pick in names else (-1 if d > 0 else 0)
+            self._nth((i + d) % len(names))
 
     def _chosen(self, key):
         if key.startswith("room:"):
@@ -9519,8 +10413,10 @@ def tiles(widgets, cols):
 def clear_layout(lay):
     while lay.count():
         it = lay.takeAt(0)
-        if it.widget() is not None:
-            it.widget().deleteLater()
+        w = it.widget()
+        if w is not None:
+            w.setParent(None)  # (off the page now, as Form.clear's: not left drawn under what replaces it until the event loop turns)
+            w.deleteLater()
         elif it.layout() is not None:
             clear_layout(it.layout())
 
@@ -11004,7 +11900,7 @@ class WhiteboardScreen(Screen):
                          lambda _d, err: self.state.setText(f"Couldn't ask Monday: {err}") if err else self.ask.clear())
 
 
-SCREENS = (HomeScreen, ChatScreen, TasksScreen, MinutesScreen, WhiteboardScreen, BrowserScreen, ActivityScreen, StatsScreen, SettingsScreen, LibraryScreen, BotsScreen,
+SCREENS = (HomeScreen, ChatScreen, TasksScreen, MinutesScreen, WhiteboardScreen, BrowserScreen, ActivityScreen, AgentHistoryScreen, StatsScreen, SettingsScreen, LibraryScreen, BotsScreen,
            RoutinesScreen, TestsScreen, CameraScreen, GeneralScreen, PetsScreen, PillsScreen, AgentsScreen, IntegrationsScreen, McpScreen, PhoneScreen, ShortcutsScreen)
 # -- running it -----------------------------------------------------------------------------------------------------------------
 def shots(folder, base=None, size=QSize(1534, 794)):
@@ -11222,6 +12118,21 @@ def _check():
     ch.on_event({"type": "MESSAGE_CREATED", "data": {"message": {"id": 41, "role": "monday", "kind": "text", "text": "Pro is $20 a month.",
                                                                  "meta": {"reply_to": 1}}}})
     check("…and goes when the answer comes", ch.reading is None and 41 in ch.shown)
+    # (2026-12-08) a task its agent's setup failed: where to fix it (Settings → Agents), not Try again; any other failure keeps Try again
+    from .agents import setup_help
+    agains = lambda: sum(1 for b in ch.column.findChildren(Button) if b.accessibleName().startswith("Send it again"))  # noqa: E731
+    before = agains()
+    for mid, err_text in ((42, "Codex failed TASK-9: Invalid API key · Please run /login"), (43, "Codex failed TASK-9: Tests: 3 failed")):
+        fix = setup_help(err_text, "Codex")
+        ch.on_event({"type": "MESSAGE_CREATED", "data": {"message": {"id": mid, "role": "monday", "kind": "error", "text": err_text,
+                                                                     "meta": {"reply_to": 1, **({"fix": fix} if fix else {})}}}})
+    links = [b.accessibleName() for b in ch.column.findChildren(Button) if b.accessibleName().startswith(("Sign in in", "Send it again"))]
+    signin = next((b for b in ch.column.findChildren(Button) if b.accessibleName() == "Sign in in Settings → Agents"), None)
+    if signin:
+        signin.click()
+    check("chat: a failure its agent's setup can fix offers Sign in… (Settings → Agents), not Try again; another failure keeps Try again",
+          links.count("Sign in in Settings → Agents") == 1 and agains() == before + 1 and win.current == "agents", f"{links} {before} {win.current}")
+    win.show_page("chat")
     ch.on_event({"type": "MESSAGE_DELTA", "data": {"stream_id": "s1", "delta": "Work"}})
     ch.on_event({"type": "MESSAGE_DELTA", "data": {"stream_id": "s1", "delta": "ing…"}})
     check("chat: deltas wait for the frame, then draw together", "s1" not in ch.streams and ch._flush.isActive() and ch._delta["s1"] == "Working…")
@@ -11291,6 +12202,17 @@ def _check():
     t1d.fill({**t, "status": "COMPLETED", "verdict": "bad"})
     check("chat: a card drawn with Core's verdict shows its thumb lit", t1d.verdict == "bad" and t1d.thumbs["bad"].kind == "secondary"
           and t1d.thumbs["good"].kind == "ghost")
+    t1p = TaskCard(t, ch._stop, ch._rate, ch._pr)
+    t1p.fill({**t, "status": "COMPLETED", "files_changed": ["a.py"], "project_id": "p1"})
+    shown_pr = not t1p.pr.isHidden()
+    t1p.fill({**t, "status": "COMPLETED", "files_changed": [], "project_id": "p1"})
+    check("chat: Open a PR… only on a finished task with changed files in a project (2026-12-12)", shown_pr and t1p.pr.isHidden())
+    core.answers = {"/api/tasks/t1/pr": ({"ok": False, "why": "The project isn't a git repository."}, None), **core.answers}  # (before "/api/tasks")
+    t1p.pr.setVisible(True)
+    t1p.pr.click()
+    bridge.settle()
+    check("chat: Open a PR… asks Core first and says why there's none, nothing posted", ch.note.text() == "No PR: The project isn't a git repository."
+          and not any(c[0] == "POST" and c[1] == "/api/tasks/t1/pr" for c in core.calls))
     ch.cards["t1"] = t1d
     core.answers["/api/feedback"] = (None, "No such task.")
     t1d.thumbs["good"].click()
@@ -11498,11 +12420,134 @@ def _check():
     win.show_page("agents")
     bridge.settle()
     ag = win.screens["agents"]
-    check("agents: the five hooks as Claude Code's settings say (3 of 5)", ag.cc.title_dot.state == "wait" and ag.hook_rows.n == 5)
+    check("agents: the hooks as Claude Code's settings say (3 of 8; 2026-12-05: Told when tests fail, Share with your agents, the status line)",
+          ag.cc.title_dot.state == "wait" and ag.hook_rows.n == 8)
+    # 2026-12-05 (Phase 1): Connect / Disconnect, the fix loop's switches, what it did lately; Settings' line on Jev's double-check
+    t_now = time.time()
+    core.answers["/api/agents/loop"] = {"events": [{"at": t_now - 60, "kind": "sent-back", "text": "Claude Code changed billing.ts after the last "
+                                                     "test run. Sent it back to run them.", "agent": "Claude Code"}], "on": True}
+    ag._got_settings({"fix_loop": True, "share_agents": False, "guard_mode": "tell", "guard_minutes": 30}, None)
+    shown_loop = (ag.fix_loop.isChecked(), ag.share.isChecked(), ag.guard_mode.value, ag.guard_minutes.currentData())
+    ag.bridge.get("/api/agents/loop?limit=8", ag._got_loop)
+    bridge.settle()
+    loop_rows = ag.loop_rows.n
+    real_confirm, K.confirm = K.confirm, lambda *a, **kw: True
+    try:
+        core.answers["/api/agents/hooks"] = {"approvals": True, "stop": True, "pre": True, "mcp": False, "post": True, "changed": ["post:PostToolUse"]}
+        connect = next(b for b in ag.findChildren(Button) if b.accessibleName() == "Connect Told when tests fail")
+        connect.click()
+        bridge.settle()
+    finally:
+        K.confirm = real_confirm
+    ag.share.click()
+    ag.guard_mode.changed.emit("off")
+    ag.guard_minutes.setCurrentIndex(ag.guard_minutes.findData("15"))
+    ag.guard_minutes.activated.emit(ag.guard_minutes.currentIndex())
+    bridge.settle()
+    check("agents: Connect puts the hook in through Core (the owner's click, confirmed); the fix loop's switches shown from Core and posted; what it "
+          "did lately listed (2026-12-05)",
+          ("POST", "/api/agents/hooks", {"which": ["post"], "on": True}) in core.calls and shown_loop == (True, False, "tell", "30") and loop_rows == 1
+          and ("POST", "/api/settings", {"share_agents": True}) in core.calls and ("POST", "/api/settings", {"guard_mode": "off"}) in core.calls
+          and ("POST", "/api/settings", {"guard_minutes": 15}) in core.calls, f"{shown_loop} {loop_rows}")
+    del core.answers["/api/agents/loop"]
+    assert jev_check_words({"configured": False}, None).startswith("Jev isn't set up")
+    assert jev_check_words({"configured": True, "checks": []}, None) == "Not asked yet since Monday started."
+    assert jev_check_words({"configured": True, "checks": [{"at": t_now - 240, "ms": 227, "status": "ok"}]}, None, t_now) == "Jev answered 4 min ago in 227 ms."
+    assert jev_check_words({"configured": True, "checks": [{"at": t_now, "status": "error", "error": "TypeSafe didn't accept the key"}]}, None, t_now) \
+        == "Jev didn't answer (just now): TypeSafe didn't accept the key."
     ag.code.setCurrentIndex(ag.code.findData("codex"))
     ag._pick("default_coding_agent", ag.code)
     bridge.settle()
     check("agents: picking the coder posts it", ("POST", "/api/settings", {"default_coding_agent": "codex"}) in core.calls)
+    # 2026-12-08 (Phase 3): Your agents (a switch each, Send a test event, the MCP server's lines), then Agent history on Core's answers
+    from PySide6.QtWidgets import QLabel
+    ag._got_agents({"agents": ["Claude Code", "Codex"], "off": ["Codex"], "server": {"command": "pythonw.exe", "args": [r"E:\m\agent_hooks.py", "mcp"]}})
+    shown_on = {a: t.isChecked() for a, t in ag.watch_toggles.items()}
+    ag.watch_toggles["Codex"].click()
+    hooks_answer = core.answers.pop("/api/agents/hooks")
+    core.answers["/api/agents/hooks/test"] = {"ok": True, "ms": 41, "text": "Received: your Claude Code's Stop hook reached Monday (41 ms)."}
+    core.answers["/api/agents/hooks"] = hooks_answer
+    ag._test_event()
+    bridge.settle()
+    snips = [w.text() for w in ag.snippets.findChildren(QLabel)]
+    check("agents: a switch per agent as Core says (Codex off), turning one on posts the list; Send a test event says what Core found; the MCP "
+          "server's lines for Claude Code, Codex and any agent (2026-12-08)",
+          shown_on == {"Claude Code": True, "Codex": False} and ("POST", "/api/settings", {"agents_off": []}) in core.calls
+          and ("POST", "/api/agents/hooks/test", {}) in core.calls and ag.test_line.text().startswith("✓ Received")
+          and any(t.startswith('claude mcp add monday -- "pythonw.exe" "E:\\m\\agent_hooks.py" mcp') for t in snips)
+          and any(t.startswith("[mcp_servers.monday]") for t in snips) and any('"mcpServers"' in t for t in snips), f"{shown_on} {snips[:2]}")
+    del core.answers["/api/agents/hooks/test"]
+    assert tree_text(["src/a.py", "src/b/c.py", "x.md"]) == "src/\n    a.py\n    b/\n        c.py\nx.md", tree_text(["src/a.py", "src/b/c.py", "x.md"])
+    e1 = {"asked": "Fix the rounding", "started": t_now - 600, "done_at": t_now - 300, "said": "Fixed.", "files": {"billing.ts": [1, 1]},
+          "lines": ["Changed 1 file · Tests failed once, then passed", "⚠ Says the tests pass"], "markdown": "### Fix the rounding\n\n- ✅ npm test: passed",
+          "turn": 0}
+    e2 = {**e1, "asked": "thanks", "lines": ["No files changed"], "markdown": "### thanks", "turn": 3}
+    core.answers["/api/agents/history/session"] = {
+        "agent": "Claude Code", "project": "shop", "readable": True, "requests": [e1, e2],
+        "files": [{"name": "billing.ts", "path": "C:\\shop\\billing.ts", "added": 1, "removed": 1, "requests": [0]}],
+        "turns": [{"who": "you", "text": "Fix the rounding"}, {"who": "steps", "text": "Ran npm test"}, {"who": "Claude Code", "text": "Fixed."},
+                  {"who": "you", "text": "thanks"}], "marks": [0, 3], "markdown": "## Claude Code · shop\n\n### Fix the rounding"}
+    core.answers["/api/agents/history"] = {
+        "days": 1, "since": t_now - 86400, "agents": ["Claude Code", "Codex"], "off": [],
+        "sessions": [{"key": r"C:\u\.claude\projects\shop\1.jsonl", "agent": "Claude Code", "project": "shop", "state": "done", "mtime": t_now - 300,
+                      "requests": 2, "files": 1, "tests": "Tests passed", "tokens": None, "asked": ["Fix the rounding", "thanks"], "entries": [e1, e2]}],
+        "overview": {"since": t_now - 86400, "now": t_now, "days": [{"date": time.strftime("%Y-%m-%d"), "agents": {"Claude Code": 2}}],
+                     "lanes": {"Claude Code": [[t_now - 600, t_now - 300, "held"], [t_now - 200, t_now - 100, "done"]]}, "projects": [["shop", 2]],
+                     "tiles": {"sessions": 1, "requests": 2, "files": 1, "changed": 1, "held": 1, "untested": 0, "tokens": None}},
+        "map": {"crossed": [{"path": r"C:\shop\billing.ts", "sessions": [{"agent": "Claude Code", "project": "shop", "at": t_now - 900},
+                                                                    {"agent": "Codex", "project": "shop", "at": t_now - 300}]}],
+                "trees": {"Claude Code": {"shop": ["src/billing.ts", "test/vat.test.js"]}}},
+        "report": {"agents": ["Claude Code"], "rows": [["Requests", [["2", False]]], ["Changed code, not tested after", [["1", True]]]],
+                   "markdown": "## Agent report card"},
+        "recap": "## Morning brief\n\n### shop\n- Did: 2 requests"}
+    win.show_page("history")
+    bridge.settle()
+    hi = win.screens["history"]
+    listed = hi.list_rows.n
+    next(b for b in hi.findChildren(Button) if b.accessibleName().startswith("Open the session: Claude Code")).click()
+    bridge.settle()
+    texts = lambda: [w.text() for w in hi.cards["session"].findChildren(QLabel) if w.isVisibleTo(hi)]  # noqa: E731
+    simple = texts()
+    hi.depth.changed.emit("detailed")
+    detailed = texts()
+    hi.s_views.changed.emit("files")
+    files = texts()
+    hi.s_views.changed.emit("log")
+    hi.goto.setText("3")
+    hi.goto.returnPressed.emit()
+    log_n = len(hi.log_rows)
+    hi.s_views.changed.emit("replay")
+    first = (hi.r_at.text(), hi.r_turn.text())
+    hi._mark(1)
+    on_mark = hi.r_turn.text()
+    check("history: the sessions listed from GET /api/agents/history; Open reads the session (its key quoted); Simple shows each request's result, "
+          "Detailed its own turns up to the next request's; Files; Log with Go to step; Replay from the first turn, jumping to the next request "
+          "(2026-12-08, Dotpals')",
+          listed == 1 and any(c[1].startswith("/api/agents/history?days=1") for c in core.calls)
+          and any(c[1] == "/api/agents/history/session?key=" + urllib.parse.quote(r"C:\u\.claude\projects\shop\1.jsonl", safe="") for c in core.calls)
+          and not hi.cards["sessions"].isVisibleTo(hi) and hi.cards["session"].isVisibleTo(hi)
+          and "1. Fix the rounding" in simple and "⚠ Says the tests pass" in simple and "2. thanks" in simple
+          and "1 · You: Fix the rounding" in detailed and "3 · Claude Code: Fixed." in detailed and detailed.index("2. thanks") > detailed.index("3 · Claude Code: Fixed.")
+          and "billing.ts" in files and "+1 −1" in files and log_n == 4 and first == ("Step 1 of 4", "1 · You: Fix the rounding")
+          and on_mark == "4 · You: thanks", f"{listed} {simple} {detailed} {files} {log_n} {first} {on_mark}")
+    hi._close()
+    hi.view.changed.emit("overview")
+    tiles = hi.tiles.count()
+    hi.view.changed.emit("report")
+    report = [w.text() for w in hi.cards["report"].findChildren(QLabel)]
+    hi.view.changed.emit("map")
+    mapped = [w.text() for w in hi.cards["map"].findChildren(QLabel)]
+    hi.view.changed.emit("recap")
+    hi._copy("x")
+    check("history: Overview's five tiles, lanes and days; the report card's rows, a warning marked; the map's crossed file and each agent's tree; "
+          "the recap as written; Copy puts it on the clipboard",
+          tiles == 5 and list(hi.lanes.lanes) == ["Claude Code"] and len(hi.per_day.days) == 1 and hi.cards["recap"].isVisibleTo(hi)
+          and not hi.cards["sessions"].isVisibleTo(hi) and "⚠ 1" in report and "Claude Code" in report and "billing.ts" in mapped
+          and any("Claude Code (shop" in t and "→ Codex (shop" in t for t in mapped) and any("src/" in t and "billing.ts" in t for t in mapped)
+          and hi.recap.text == "## Morning brief\n\n### shop\n- Did: 2 requests" and QGuiApplication.clipboard().text() == "x",
+          f"{tiles} {report} {mapped[:4]}")
+    hi.view.changed.emit("sessions")
+    del core.answers["/api/agents/history"], core.answers["/api/agents/history/session"]
     core.answers["/api/ai-tools"]["tools"].append({"key": "myagent", "name": "My agent", "kind": "coding agent", "status": "available",
                                                    "installed": True, "custom": True, "setup": {}})
     core.answers["/api/engines"] = {"key": "openclaw"}
@@ -12274,6 +13319,15 @@ def _check():
     se._pick_mode("auto")
     bridge.settle()
     check("settings: a mode change posts approval_mode", ("POST", "/api/settings", {"approval_mode": "auto"}) in core.calls)
+    se._got_settings({"test_repairs": 3, "tests_double_check": False}, None)
+    shown_tests = (se.repairs.currentData(), se.double.isChecked())
+    se.repairs.setCurrentIndex(se.repairs.findData("1"))
+    se.repairs.activated.emit(se.repairs.currentIndex())
+    se.double.click()
+    bridge.settle()
+    check("settings: how many times failing tests go back, and Jev's double-check, shown from Core and posted (2026-12-05)",
+          shown_tests == ("3", False) and ("POST", "/api/settings", {"test_repairs": 1}) in core.calls
+          and ("POST", "/api/settings", {"tests_double_check": True}) in core.calls, str(shown_tests))
     se.names_box.setText("Jarvis,  Friday")
     se._save_names()
     bridge.settle()
@@ -12341,6 +13395,35 @@ def _check():
     ge._pref("desk", False)
     check("general: the pet put away with the notch off brings the notch back", win.store["pet"]["desk"] is False
           and win.store["pet"]["visible"] is True and ge.visible.isChecked())
+    # Dotpals' pal builder (lost with the WinForms notch 2026-10-19, back 2026-12-05): its rows for "My own pal" only, each choice kept;
+    # Surprise me a whole pal; the preview in four moods
+    import random as _random
+    pet_was = dict(win.store["pet"])
+    ge._fill_pet(win.store["pet"])
+    hidden_first = not any(r.isVisibleTo(ge) for r in ge.builder_rows)
+    ge.kind.setCurrentIndex(ge.kind.findData("pal"))
+    ge.kind.activated.emit(ge.kind.currentIndex())
+    shown_pal = all(r.isVisibleTo(ge) for r in ge.builder_rows) and len(ge.builder_rows) == 12
+    for box, val in ((ge.shape, "heart"), (ge.eyes, "visor"), (ge.top, "crown"), (ge.colour, "#16C6AE")):
+        box.setCurrentIndex(box.findData(val))
+        box.activated.emit(box.currentIndex())
+    ge.fur.click()
+    built = {k: win.store["pet"][k] for k in ("kind", "shape", "eyes", "top", "body", "fur")}
+    ge._surprise(_random.Random(5))
+    sp = win.store["pet"]
+    surprised = sp["kind"] == "pal" and ge.shape.currentData() == sp["shape"] and ge.eyes.currentData() == sp["eyes"] \
+        and ge.top.currentData() == sp["top"] and ge.colour.currentData() == sp["body"] and ge.fur.isChecked() == sp["fur"]
+    ge.kind.setCurrentIndex(ge.kind.findData("witch"))
+    ge.kind.activated.emit(ge.kind.currentIndex())
+    check("general: the pal builder (Dotpals'; back 2026-12-05): its rows only for My own pal; body, eyes, top, colour and fur each kept; "
+          "Surprise me a whole pal, the rows showing it; another pet hides them; the preview in four moods",
+          hidden_first and shown_pal and built == {"kind": "pal", "shape": "heart", "eyes": "visor", "top": "crown", "body": "#16C6AE",
+                                                   "fur": not pet_was.get("fur", True)}
+          and surprised and not any(r.isVisibleTo(ge) for r in ge.builder_rows) and win.store["pet"]["kind"] == "witch"
+          and [m.accessibleName() for m in ge.mood_pets] == ["The pet working", "The pet needing you", "The pet done", "The pet after a failure"],
+          f"{hidden_first} {shown_pal} {built} {surprised} {[m.accessibleName() for m in ge.mood_pets]}")
+    win.store["pet"] = pet_was
+    ge._fill_pet(pet_was)
     # the Whiteboard (core/board.py, 2026-11-26): a board kept in a note opens drawn; what the owner adds is saved back into that note; Draw asks Monday
     _wb_board = BD.layout(BD.clean({"nodes": [{"id": "a", "text": "Idea"}, {"id": "b", "text": "Build", "kind": "box"}], "edges": [{"from": "a", "to": "b"}]}))
     core.answers = {"/api/notes?tag=whiteboard": {"notes": [{"id": "wb1", "title": "Launch"}]},
@@ -12981,12 +14064,19 @@ def _check():
                       "schedule": {"type": "daily", "time": "08:30", "weekdays": [1, 2, 3, 4, 5]}, "when": "Weekdays at 08:30",
                       "next_at": now + 3600, "bot_missing": False}],
         "runs": [{"id": "x1", "name": "Morning brief", "bot": "Scout", "status": "completed", "scheduled_for": now - 3600,
-                  "output": "Three emails need you.", "minutes": 30}],
+                  "output": "Three emails need you.", "minutes": 30},
+                 {"id": "x2", "name": "Morning brief", "bot": "Scout", "status": "running", "scheduled_for": now - 60, "minutes": 30}],
         "ahead": [{"at": now + 3600, "name": "Morning brief", "minutes": 30}], "start": start, "end": start + 7 * 86400, "bots": ["Scout", "Pixel"]}
     win.show_page("routines")
     bridge.settle()
     ro = win.screens["routines"]
-    check("routines: the list, the bots, this week's receipt", ro.list_rows.count() == 1 and ro.r_bot.count() == 2 and ro.receipts.count() == 1)
+    check("routines: the list, the bots, this week's receipts", ro.list_rows.count() == 1 and ro.r_bot.count() == 2 and ro.receipts.count() == 2)
+    cancels = [b for i in range(ro.receipts.count()) for b in ro.receipts.itemAt(i).widget().findChildren(Button) if b.text() == "Cancel"]
+    if len(cancels) == 1:
+        cancels[0].click()
+        bridge.settle()
+    check("routines: only a run still going has Cancel, and it cancels that run through Core (its task stopped there; 2026-12-05)",
+          len(cancels) == 1 and ("POST", "/api/routines/runs/x2/cancel", {}) in core.calls, f"{len(cancels)} {core.calls[-3:]}")
     ro.list_rows.itemAt(0).widget().click()
     check("routines: choosing one fills its editor", ro.r_name.text() == "Morning brief" and ro.r_time.text() == "08:30"
           and ro.r_days[1].isChecked() and not ro.r_days[0].isChecked())
@@ -13038,6 +14128,24 @@ def _check():
     rows[1].click()
     check("bots: choosing one fills its editor", bo.b_name.text() == "Scout" and bo.b_role.text() == "researcher"
           and bo.b_buttons["pin"].text() == "Unpin" and bo.editor.isVisibleTo(bo))
+    from PySide6.QtTest import QTest as _QT
+    bo.show_hidden, stepped, _mods, _shown = True, [], Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier, win.isVisible()
+    win.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)  # (a shortcut needs its window active: shown off the screen)
+    win.show()
+    K.QApplication.setActiveWindow(win)
+    app.processEvents()
+    bo.b_name.setFocus()
+    # (on Windows Qt's key mapper offers a held Ctrl+Shift+[ as its unshifted key, "[", which these shortcuts match; the offscreen platform
+    # has no layout to do that, so "{" is never tried here, and a second "Ctrl+{" shortcut would make the real press ambiguous: neither fires)
+    for key in (Qt.Key.Key_BracketRight, Qt.Key.Key_BracketLeft, Qt.Key.Key_BracketLeft):
+        _QT.keyClick(bo.b_name, key, _mods)
+        stepped.append(bo.pick)
+    if not _shown:
+        win.hide()
+    bo.show_hidden = False
+    bo._chosen("Scout")
+    check("bots: Ctrl+Shift+] and [ choose the bot after and before, round the roster (lost with WinForms, back 2026-12-05)",
+          stepped == ["Pixel", "Scout", "Pixel"], str(stepped))
     bo.b_role.setText("lead researcher")
     bo.apply("save")
     bridge.settle()

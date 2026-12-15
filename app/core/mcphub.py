@@ -323,6 +323,20 @@ def category(tool):
         re.search(r"\b(?:delete|drop|truncate|destroy|purge|trash|remove|wipe|erase|reset)\b", said)))
 
 
+# Never, even after a yes, for Monday's own planner (2026-12-12, Phase 5; Dotpals' connectors.js `never`): a tool of the owner's apps that
+# sends, replies, posts, publishes, shares, invites, deletes or pays. Monday drafts instead and the owner does that part in the app (or runs
+# the tool themselves in Settings → Connectors). Agents keep their own per-call asks; Monday's built-in browser tools are its own steps.
+NEVER = re.compile(r"\b(?:send|reply|forward|post|publish|share|invite|tweet|delete|remove|destroy|trash|purge|pay|charge|refund|purchase|"
+                   r"buy|transfer)\b")
+NEVER_WORDS = "sends, posts, shares, deletes or pays"
+
+
+def never(tool):
+    """Whether a tool is on the never-list: its name's or its title's words."""
+    a = tool.get("annotations") or {}
+    return bool(NEVER.search(f"{words_of(tool.get('name'))} {words_of(a.get('title') or tool.get('title') or '')}"))
+
+
 def suspicious(tool):
     """Why a tool's description looks like orders to a model rather than a description (None: it doesn't)."""
     text = f"{tool.get('description') or ''} {json.dumps(tool.get('input_schema') or {})}"
@@ -1216,7 +1230,12 @@ class Hub:
     def _usable(self, sid, t, who=None):
         cfg = self.servers_cfg.get(sid) or {}
         return (t["category"] in (cfg.get("grants") or ()) and t["name"] not in (cfg.get("disabled_tools") or ())
-                and (not t["suspicious"] or t["name"] in (cfg.get("enabled_tools") or ())) and (who is None or self.allowed(sid, who)))
+                and (not t["suspicious"] or t["name"] in (cfg.get("enabled_tools") or ())) and (who is None or self.allowed(sid, who))
+                and not (who is not None and self.never_for(sid, t, who)))
+
+    def never_for(self, sid, t, who):
+        """The never-list applies: Monday's own planner (not an agent, not the owner's click) and one of the owner's connectors."""
+        return sid != BUILTIN and who != "owner" and "monday" in self.roles_of(who) and never(t)
 
     def usable_tools(self, sid, who=None):
         c = self.conns.get(sid)
@@ -1322,6 +1341,9 @@ class Hub:
                 return t, f"{name} is switched off on {cfg['name']}."
             if t["suspicious"] and name not in (cfg.get("enabled_tools") or ()):
                 return t, f"{name} is off: {t['suspicious']}."
+            if self.never_for(sid, t, who):
+                return t, (f"{name} {NEVER_WORDS}: Monday never does that itself, even after a yes. Draft it instead, and the owner "
+                           f"finishes it in {cfg['name']}.")
         if not isinstance(args, dict):
             return t, "The arguments must be a JSON object."
         errs = schema_errors(t["input_schema"], args)
@@ -1755,6 +1777,14 @@ def _when(text):
         return None
 
 
+# One click (2026-12-12, Phase 5; Dotpals' connectors.js PRESETS): each service's own hosted server, signed in on its own page (OAuth)
+PRESETS = tuple(catalog_entry({"server": {"name": n, "title": t, "description": d, "websiteUrl": w,
+                                          "remotes": [{"type": "streamable-http", "url": u}]}}, "preset") for n, t, d, w, u in (
+    ("com.notion/mcp", "Notion", "Your Notion pages and databases: find, read and draft.", "https://www.notion.so", "https://mcp.notion.com/mcp"),
+    ("app.linear/linear", "Linear", "Your Linear issues, projects and comments.", "https://linear.app", "https://mcp.linear.app/mcp"),
+    ("io.sentry/sentry", "Sentry", "Your Sentry errors and issues: what broke, and where.", "https://sentry.io", "https://mcp.sentry.dev/mcp")))
+
+
 def connector_config(e, pick, values=None):
     """(the config Hub.add takes, {secret name: value} for the vault) for a directory entry's remote endpoint ("remote", i) or package
     ("package", i), with the owner's answers to what it declares. Invalid when a required one is missing."""
@@ -1908,7 +1938,8 @@ class Catalog:
         popular = sorted(self.curated, key=lambda e: -(e.get("stars") or 0))
         updated = sorted((e for e in self.curated if (e.get("stars") or 0) >= 100), key=lambda e: -(e.get("updated") or 0))
         new = one_each(sorted((e for e in self.fresh if e["icon"] and e["description"]), key=lambda e: -(e.get("published") or 0)))
-        return [("popular", "Popular connectors", "On GitHub's MCP registry, by GitHub stars", popular),
+        return [("presets", "One click", "Their own servers, signed in on their own page", list(PRESETS)),
+                ("popular", "Popular connectors", "On GitHub's MCP registry, by GitHub stars", popular),
                 ("updated", "Recently updated", "On GitHub's MCP registry with 100+ stars, by when its code last changed", updated),
                 ("new", "New connectors", f"Published to the official MCP Registry in the last {NEW_HOURS} hours, with a logo and a "
                                           "description: community servers", new)]
@@ -1940,7 +1971,7 @@ class Catalog:
 
     async def get(self, source, name):
         """An entry from Core's own copies (the lists, or a search Core ran), else read from the official registry; None when gone."""
-        for e in (self.curated if source == "github" else self.fresh):
+        for e in (self.curated if source == "github" else PRESETS if source == "preset" else self.fresh):
             if e["name"] == name:
                 return e
         if source != "official":
@@ -2768,6 +2799,11 @@ async def _check():
     assert category({"name": "delete_everything", "annotations": {"read_only_hint": True}}) == ("db_write", True), "hints never loosen"
     assert category({"name": "sendMessage"})[0] == "communication" and category({"name": "list_issues"})[0] == "read"
     assert category({"name": "get_file_contents"})[0] == "files" and category({"name": "frobnicate"})[0] == "db_write"
+    assert never({"name": "sendMessage"}) and never({"name": "create_page", "annotations": {"title": "Publish page"}}) and \
+        never({"name": "delete_issue"}) and not never({"name": "create_draft"}) and not never({"name": "get_posts"}) and \
+        not never({"name": "list_shared_drives"}), "the never-list: what sends, posts, shares, deletes or pays; drafts and reads stay"
+    assert [e["title"] for e in PRESETS] == ["Notion", "Linear", "Sentry"] and all(
+        e["source"] == "preset" and e["remotes"][0]["url"].startswith("https://mcp.") and e["remotes"][0]["type"] == "http" for e in PRESETS), PRESETS
     assert category({"name": "search", "annotations": {"read_only_hint": True, "open_world_hint": True}})[0] == "network"
     got = parse_import(json.dumps({"mcpServers": {"gh": {"command": "npx", "args": ["x"], "env": {"GITHUB_TOKEN": "ghp_abcdefghijklmnopqrstu"}},
                                                   "remote": {"url": "https://example.com/sse"}}}))

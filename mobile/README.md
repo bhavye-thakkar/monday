@@ -20,6 +20,10 @@ from the PC (Settings → Files and updates: the newest APK in `E:\monday\releas
   `lib/theme.dart` (the tokens, dark and light).
 - `test/`: `flutter test` with the files' names; the `live_*` ones need a test Core. `contrast_test.dart` reads every colour in both looks,
   `look_test.dart` a small phone with big text.
+- `tool/scroll_specks.py`: grey/dead pixels while scrolling, on the phone attached with adb (lossless screenshots during a slow drag,
+  each checked against the frames beside it); `--self-test` checks the checker.
+- Finished tasks notify the phone (`android/.../Notes.kt`): Monday's tasks and the AI sessions the PC watches (Claude Code, Codex, Gemini CLI, Kilo Code, Kiro, Antigravity, Cursor, opencode), only while
+  Monday is out of sight; a quiet "Connected to …" line keeps the app listening in the pocket until it is swiped away.
 
 Build (this PC: `E:\flutter`; Gradle needs IPv4 and its home on E:):
 

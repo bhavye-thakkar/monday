@@ -209,8 +209,10 @@ class MomReader:
         self.since, self.lines, self.busy, self.recording, self.said_off = None, 0, False, False, False
 
     def update(self, st):
-        """A MINUTES state from Core: Flow starts with the recording, is collected at a pause, and once more when the MOM pauses or stops."""
-        self.recording = st.get("state") == "recording" and self.chosen(st)
+        """A MINUTES state from Core: Flow starts with the recording, is collected at a pause, and once more when the MOM pauses or stops.
+        Only a MOM that records the microphone: Flow hears nothing else, so a MOM of the computer's sound alone ("system") never starts it
+        (2026-12-08: it did, its bar sat on the owner's screen for each MOM and every collection came back with 0 words)."""
+        self.recording = st.get("state") == "recording" and self.chosen(st) and (st.get("record_from") or "both") != "system"
         lines = int(st.get("lines") or 0)
         new_line, self.lines = lines > self.lines, lines
         if self.busy:
@@ -316,7 +318,9 @@ if __name__ == "__main__":  # python -m core.flow: the rules, with stand-ins for
     up[0] = True
     mr.update({"state": "recording", "lines": 0, "reader": "pc"})
     assert not mk, "this PC chosen: Flow never touched"
-    mr.update({"state": "recording", "lines": 0})
+    mr.update({"state": "recording", "lines": 0, "record_from": "system"})
+    assert not mk and mr.since is None, "a MOM of the computer's sound alone: Flow can't hear it, never pressed (no bar on the screen)"
+    mr.update({"state": "recording", "lines": 0, "record_from": "mic"})
     assert mk == [SHORTCUT] and mposts == [{"open": True}] and mr.since == 100.0, (mk, mposts)
     t[0] = 110.0
     mr.update({"state": "recording", "lines": 1})

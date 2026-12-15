@@ -542,10 +542,6 @@ def google_said(body):
     return "", None
 
 
-def google_best(body):
-    return google_said(body)[0]
-
-
 def google_read(audio, lang="en-US", sure=False, timeout=GOOGLE_TIMEOUT_S):
     """One phrase (16 kHz float samples) through Google's free recognizer -> (its reading, None), "" when it heard no words, or
     (None, why) when it couldn't be asked or didn't answer. `sure`: (reading, Google's confidence or None, why) for a caller that weighs it (MOM)."""
@@ -1370,7 +1366,7 @@ if __name__ == "__main__":
 
         body = ('{"result":[]}\n{"result":[{"alternative":[{"transcript":"open Notepad","confidence":0.88},{"transcript":"open note pad"}],'
                 '"final":true}],"result_index":0}\n')  # Google's answer, as it came 2026-10-15
-        assert google_best(body) == "open Notepad" and google_best('{"result":[]}\n') == "" and google_best("not json") == ""
+        assert google_said("not json") == ("", None), "an answer that isn't JSON: no words"
         assert google_said(body) == ("open Notepad", 0.88) and google_said('{"result":[]}\n') == ("", None), "MOM weighs Google's own confidence (docs/adr/0044)"
         import numpy as np  # the reader on the Engine (no model, no microphone, no network): Google's readings are the sentence
         answers = iter([("open Notepad", None), (None, "Google's recognizer said HTTP 429")])

@@ -21,15 +21,17 @@ import time
 from pathlib import Path
 
 from . import qtkit as K  # noqa: F401  (puts PySide6 on the path first)
-from .overlay import (CLICK_PX, DIM_ALPHA, DRAW_S, FADE_S, FRAME_MS, GRACE_S, MARKS_S, SHOTS, crop_rect, extent, fit_size, label_spots,
+from .overlay import (CLICK_PX, DIM_ALPHA, DRAW_S, FADE_S, FRAME_MS, GRACE_S, KEEP_S, MARKS_S, SHOTS, crop_rect, extent, fit_size, label_spots,
                       mark_points, partial, prune, stroke_box)
 from .qtkit import EDGE, TEXT, font
 from PySide6.QtCore import QPointF, QRect, QRectF, Qt, QTimer
-from PySide6.QtGui import QColor, QCursor, QFontMetrics, QGuiApplication, QImage, QPainter, QPen, QPixmap, QPolygonF
+from PySide6.QtGui import QColor, QCursor, QFont, QFontDatabase, QFontMetrics, QGuiApplication, QImage, QPainter, QPen, QPixmap, QPolygonF
 from PySide6.QtWidgets import QWidget
 
+HIGHLIGHT, HAND = QColor(230, 196, 64, 105), "#1F3A93"  # a teacher's: a muted yellow highlighter and a dark-blue hand (D8, 2026-12-12)
+HAND_FONTS = ("Segoe Print", "Ink Free", "Comic Sans MS")  # handwriting, as Windows has it (the first one here)
 ACCENT = "#E5484D"   # the ink: a red pen, as a person marks a page (2026-10-29, the owner: "dont use the neon colors"; was cyan with a glow)
-KINDS = ("circle", "box", "underline", "arrow")
+from .overlay import KINDS  # noqa: E402  (one list: highlight and write came 2026-12-12)
 
 
 def scale():
@@ -114,9 +116,11 @@ class Marks(QWidget):
         self.setGeometry(QRect(x0, y0, int(x1 - x0), int(y1 - y0)))
         self.lines = [[[(px - x0, py - y0) for px, py in poly] for poly in p] for p in polys]
         self.labels = [(w or None, sp and (sp[0] - x0, sp[1] - y0)) for w, sp in zip(words, spots)]
+        self.kinds, self.texts = [m["kind"] for m in marks], [str(m.get("text") or "") for m in marks]
+        self.heights = [m["rect"][3] / s for m in marks]  # (a highlighter's band and a hand's letters: as tall as what they mark)
         return True
 
-    def show_marks(self, marks, avoid=None, front=None, hold=None, staged=False):
+    def show_marks(self, marks, avoid=None, front=None, hold=None, staged=False, keep=False):
         """front: the window the marks are about (a look at the screen's): they fade once another app's window comes in front. hold: how
         long they stay once drawn (MARKS_S; a look's: the time to read its explanation, or while Monday says it). staged: none is drawn
         until reveal(i) (a look said out loud: each as its part is said). Nothing to draw: what was there goes (Core's "stop")."""
@@ -124,7 +128,8 @@ class Marks(QWidget):
             self.clear()
             return False
         now, n = time.monotonic(), len(self.lines)
-        self.t0, self.parts, self.front, self.talking = now, [0.0] * n, front, False
+        self.t0, self.parts, self.front, self.talking, self.kept = now, [0.0] * n, front, False, keep  # (kept: "keep that", 2026-12-12)
+        hold = KEEP_S if keep else hold
         self.starts = [None] * n if staged else [now + i * DRAW_S for i in range(n)]  # when each mark is drawn (None: not yet)
         self.end = now + (0 if staged else n * DRAW_S) + (MARKS_S if hold is None else float(hold))  # when they start to fade
         self.setWindowOpacity(1.0)
@@ -154,8 +159,8 @@ class Marks(QWidget):
 
     def speaking(self, on):
         """Monday's voice started or stopped: the marks stay while it speaks (it is saying what they're about), and go GRACE_S after; a
-        mark still waiting when it stops comes then (all of it was said)."""
-        if not self.isVisible():
+        mark still waiting when it stops comes then (all of it was said). Kept marks ("keep that") stay."""
+        if not self.isVisible() or getattr(self, "kept", False):
             return
         if on:
             self.talking = True
@@ -192,8 +197,27 @@ class Marks(QWidget):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         p.setFont(font(12, 600))
-        for polys, part, (label, spot) in zip(self.lines, self.parts, self.labels):
-            draw_marker(p, partial(polys, part))
+        kinds = getattr(self, "kinds", None) or ["circle"] * len(self.lines)
+        texts, heights = getattr(self, "texts", None) or [""] * len(self.lines), getattr(self, "heights", None) or [20.0] * len(self.lines)
+        for polys, part, (label, spot), kind, words_, h in zip(self.lines, self.parts, self.labels, kinds, texts, heights):
+            if kind == "highlight":  # (2026-12-12) one translucent band along it, as a highlighter goes
+                pen = QPen(HIGHLIGHT, max(6.0, h * 0.95))
+                pen.setCapStyle(Qt.PenCapStyle.FlatCap)
+                p.setPen(pen)
+                for poly in partial(polys, part):
+                    if len(poly) >= 2:
+                        p.drawPolyline(QPolygonF([QPointF(x, y) for x, y in poly]))
+            elif kind == "write":  # its letters as far as the pen has gone, in a hand (HAND_FONTS), dark blue
+                shown = words_[:int(round(len(words_) * part))]
+                if shown and polys and polys[0]:
+                    f = QFont(next((n for n in HAND_FONTS if n in QFontDatabase.families()), HAND_FONTS[-1]))
+                    f.setPixelSize(max(12, int(h * 0.62)))
+                    p.setFont(f)
+                    p.setPen(QColor(HAND))
+                    p.drawText(QPointF(polys[0][0][0], polys[0][0][1]), shown)
+                    p.setFont(font(12, 600))
+            else:
+                draw_marker(p, partial(polys, part))
             if label and spot and part >= 1:  # (where overlay.label_spots put it: off the words, other labels and other marks)
                 words = str(label)
                 tw, th = p.fontMetrics().horizontalAdvance(words) + 16, 24

@@ -460,8 +460,9 @@ def launch_qt():
     notch.toast = lambda title, words: tray.showMessage(title, words, QSystemTrayIcon.MessageIcon.Information, 8000)
     win.ptt_ok = keys.status("talk")[0] == "on"
     # push-to-talk: the ear opens while the keys are held, the sentence ends when they're let go (native.Ear, Core's microphone)
-    keys.fired.connect(lambda a: win.ear.hold() if a == "talk" and win.ear else None)
-    keys.released.connect(lambda a: threading.Thread(target=win.ear.release, daemon=True).start() if a == "talk" and win.ear else None)
+    keys.fired.connect(lambda a: win.ear.hold(dictate=a == "dictate") if a in ("talk", "dictate") and win.ear else None)  # (dictate: typed
+    keys.released.connect(lambda a: threading.Thread(target=win.ear.release, daemon=True).start()  # at the cursor, 2026-12-12)
+                          if a in ("talk", "dictate") and win.ear else None)
 
     class Relay(QObject):  # the Supervisor's thread -> the app's
         state = Signal(str, str)

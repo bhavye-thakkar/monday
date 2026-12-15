@@ -475,6 +475,12 @@ def hook_remove(db, hid):
     return True
 
 
+def hooks_for(db, b):
+    """The webhooks whose words go to this bot ("Scout, summarize this issue"): a webhook names its bot in its words (bots.address).
+    For a bot's delete (2026-12-05): its webhooks are turned off with it, never left to fire at no one."""
+    return [h for h in hooks(db) if address(h["prompt"], [b])]
+
+
 def hook_check(h, secret):
     """The secret matches (compared in constant time)."""
     import hmac
@@ -638,6 +644,11 @@ if __name__ == "__main__":  # python -m core.bots
                 raise AssertionError("a webhook needs words")
             except ValueError:
                 pass
+        forge_h, _ = hook_new(db, "ask Forge to build the release notes")
+        loose_h, _ = hook_new(db, "summarize what is posted")
+        assert [x["id"] for x in hooks_for(db, {"name": "Scout"})] == [h["id"]], "Scout's own webhook, not Forge's nor one for no bot"
+        assert [x["id"] for x in hooks_for(db, {"name": "forge"})] == [forge_h["id"]]
+        assert hook_remove(db, forge_h["id"]) and hook_remove(db, loose_h["id"])
         assert hook_remove(db, h["id"]) and not hooks(db) and not hook_remove(db, h["id"])
         db.c.close()  # Windows won't remove an open database file
     print("bots self-check: OK", f"(templates: {', '.join(t['name'] for t in TEMPLATES.values())})")

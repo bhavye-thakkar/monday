@@ -433,14 +433,6 @@ class Cleaner:
         self.tail = t[HOP:].copy()
         return t[:HOP]
 
-    def noise_db(self):
-        """The noise this source's suppressor has tracked, as an RMS level in dBFS (the status line's "room" level). None before it has any."""
-        if not self.frames:
-            return None
-        e = float(self.noise.sum() * 2 / (FRAME * self.win.dot(self.win)))
-        return round(10 * self.np.log10(max(e, 1e-12)), 1)
-
-
 def loud(audio, np):
     """A turn brought to the level the recognizers were made for: its speech (the loudest frames) at TARGET_DB, its peak under PEAK_DB, by one
     gain over the whole turn, so nothing pumps inside it. A turn with no sound stays as it is."""
@@ -616,7 +608,7 @@ if __name__ == "__main__":
         hummy = rms(room[RATE * 2:RATE * 3]) / max(rms(out[RATE * 2:RATE * 3]), 1e-9)
         kept = rms(out[int(RATE * 3.5):int(RATE * 4.5)]) / rms(tone[int(RATE * 3.5):int(RATE * 4.5)])
         assert hummy > 4 and 0.6 < kept < 1.2, ("the hum and hiss go down, a voice's band stays", hummy, kept)
-        assert np.isfinite(out).all() and cl.noise_db() is not None
+        assert np.isfinite(out).all()
         z = loud((0.003 * np.sin(2 * np.pi * 300 * t)).astype(np.float32), np)
         assert abs(20 * np.log10(rms(z)) - TARGET_DB) < 1.0, "a quiet turn comes up to the target"
         assert float(np.abs(loud((0.9 * np.sign(np.sin(2 * np.pi * 300 * t))).astype(np.float32), np)).max()) <= 10 ** (PEAK_DB / 20) + 1e-3, "never past the peak"

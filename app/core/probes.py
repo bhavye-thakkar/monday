@@ -37,12 +37,59 @@ OLLAMA_CLOUD = ("gpt-oss:120b-cloud", "gpt-oss:20b-cloud", "gemma4:31b-cloud", "
 # - a parent Claude Code session's variables (the worker would wait for host-supplied auth), and
 # - Monday's own secrets (the Jev key belongs to Monday Core, not to agents that can run shell commands).
 _STRIP_ENV = re.compile(r"^(CLAUDE_CODE_|CLAUDECODE$|CLAUDE_AGENT_SDK_VERSION$|CLAUDE_PID$|TYPESAFE_|JEV_)")
+# - AI providers' and paid services' keys set in Windows' own environment (2026-12-05, after OpenMausBot giving each engine only its own):
+#   an agent runs shell commands and tests it wrote, so a key another provider's would reach it. Each agent keeps its own (OWN_KEYS); a
+#   console the owner works in keeps everything. Monday's own keys live in Monday\.env and never enter Core's environment.
+#   ponytail: names only (…_API_KEY, …_AUTHTOKEN, Hugging Face's); a key under another name passes. Add a name here when one turns up.
+_KEY_ENV = re.compile(r"(_API_KEY|_AUTHTOKEN)$|^(ANTHROPIC_AUTH_TOKEN|HF_TOKEN|HUGGING_FACE_HUB_TOKEN)$", re.I)
+OWN_KEYS = {  # the keys each agent may sign in with, when the owner set one in Windows' environment
+    "claude": ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"), "codex": ("OPENAI_API_KEY", "CODEX_API_KEY"),
+    "gemini": ("GEMINI_API_KEY", "GOOGLE_API_KEY"), "agy": ("GEMINI_API_KEY", "GOOGLE_API_KEY"), "grok": ("XAI_API_KEY",),
+    "kilo": ("KILO_API_KEY",), "harness": ("OLLAMA_API_KEY", "KILO_API_KEY", "FREELLMAPI_API_KEY"),  # (monday-acp.patch.yml's apiKeyEnv)
+    # the built-in ACP engines (2026-12-08): Droid may sign in with its key; Kimi Code on its own sign-in, no API key (a
+    # stray one would move them from the owner's plan to pay-as-you-go: OpenMausBot's transformEnv)
+    "droid": ("FACTORY_API_KEY",), "kimi": (),
+}
 
 
-def worker_env(owner=False):
-    """A child's environment, Claude Code's own variables taken out. MONDAY_WORKER marks Monday's workers, which Claude Code's hooks for the
-    owner's own sessions leave alone (core/agent_hooks.py); owner=True: a console the owner works in themselves (no mark)."""
-    return {**{k: v for k, v in os.environ.items() if not _STRIP_ENV.match(k)}, **({} if owner else {"MONDAY_WORKER": "1"})}
+def refresh_path(read=None):
+    """PATH as Windows has it now (the user's and the machine's, from the registry): its folders this process doesn't have yet are added,
+    so a CLI an installer just put on PATH is found without restarting Monday (2026-12-08, Phase 4; OpenMausBot's env-path.ts). read: a
+    stand-in for the registry (the self-check). -> the folders added."""
+    def registry():
+        import winreg
+        out = []
+        for hive, sub in ((winreg.HKEY_CURRENT_USER, "Environment"),
+                          (winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment")):
+            try:
+                with winreg.OpenKey(hive, sub) as k:
+                    out.append(str(winreg.QueryValueEx(k, "Path")[0]))
+            except OSError:
+                pass
+        return out
+    if read is None and sys.platform != "win32":
+        return []
+    norm = lambda p: os.path.normcase(os.path.normpath(p.strip()))  # noqa: E731
+    have, new = {norm(p) for p in os.environ.get("PATH", "").split(os.pathsep) if p.strip()}, []
+    for raw in (read or registry)():
+        for p in os.path.expandvars(raw).split(os.pathsep):
+            if p.strip() and norm(p) not in have:
+                have.add(norm(p))
+                new.append(p.strip())
+    if new:
+        os.environ["PATH"] = os.pathsep.join([os.environ.get("PATH", "").rstrip(os.pathsep)] + new)
+    return new
+
+
+def worker_env(owner=False, keep=()):
+    """A child's environment, Claude Code's own variables taken out, and providers' keys too except `keep` (the agent's own, OWN_KEYS).
+    MONDAY_WORKER marks Monday's workers, which Claude Code's hooks for the owner's own sessions leave alone (core/agent_hooks.py);
+    owner=True: a console the owner works in themselves (no mark, every key kept)."""
+    keep = {k.upper() for k in keep}
+    ours = {"OPENBLAS_NUM_THREADS", "MONDAY_BLAS_CAP"} if os.environ.get("MONDAY_BLAS_CAP") else ()  # core/__init__.py's cap, not the owner's
+    return {**{k: v for k, v in os.environ.items()
+               if k not in ours and not _STRIP_ENV.match(k) and (owner or not _KEY_ENV.search(k) or k.upper() in keep)},
+            **({} if owner else {"MONDAY_WORKER": "1"})}
 
 
 TERMINALS = (("gnome-terminal", ("--",)), ("konsole", ("-e",)), ("xfce4-terminal", ("-x",)), ("x-terminal-emulator", ("-e",)),
@@ -782,6 +829,33 @@ if __name__ == "__main__":  # python -m core.probes: the checks that need no ser
     # key's value in an answer. The Claude desktop app's session is another context: a worker's environment carries nothing of it.
     os.environ["CLAUDE_CODE_SELF_CHECK"] = "1"
     assert "CLAUDE_CODE_SELF_CHECK" not in worker_env() and worker_env()["MONDAY_WORKER"] == "1", "a worker inherits no session of Claude's"
+    _keys = {"GROQ_API_KEY": "g", "OPENAI_API_KEY": "o", "NGROK_AUTHTOKEN": "n", "HF_TOKEN": "h", "GH_TOKEN": "gh", "MONDAY_SELF_CHECK_PATH": "p"}
+    os.environ.update(_keys)
+    try:  # (2026-12-05) providers' keys from Windows' environment: only the agent's own reaches it; the owner's console keeps them all
+        plain, codex, own = worker_env(), worker_env(keep=OWN_KEYS["codex"]), worker_env(owner=True)
+        assert not {"GROQ_API_KEY", "OPENAI_API_KEY", "NGROK_AUTHTOKEN", "HF_TOKEN"} & set(plain), "no provider's key reaches a worker"
+        assert plain["GH_TOKEN"] == "gh" and plain["MONDAY_SELF_CHECK_PATH"] == "p", "only providers' keys go: git's token and the rest stay"
+        assert codex["OPENAI_API_KEY"] == "o" and "GROQ_API_KEY" not in codex, "an agent keeps its own key and no one else's"
+        assert all(own[k] == v for k, v in _keys.items()) and "MONDAY_WORKER" not in own, "the owner's own console keeps everything"
+    finally:
+        for _k in _keys:
+            os.environ.pop(_k, None)
+    _path = os.environ.get("PATH", "")
+    try:  # (2026-12-08) a CLI just installed: its folder from Windows' PATH added to this process's, each once; what is there stays
+        first = os.environ["PATH"].split(os.pathsep)[0]
+        assert refresh_path(lambda: [r"C:\new-tool-xyz\bin;" + first + ";", r"C:\new-tool-xyz\bin"]) == [r"C:\new-tool-xyz\bin"]
+        assert os.environ["PATH"].endswith(os.pathsep + r"C:\new-tool-xyz\bin") and refresh_path(lambda: [r"C:\new-tool-xyz\bin"]) == []
+    finally:
+        os.environ["PATH"] = _path
+    _blas = {k: os.environ.get(k) for k in ("OPENBLAS_NUM_THREADS", "MONDAY_BLAS_CAP")}
+    try:  # (2026-12-08) Monday's BLAS cap (core/__init__.py) stays Monday's: an agent's numpy keeps every thread; the owner's own value goes on
+        os.environ.update(OPENBLAS_NUM_THREADS="1", MONDAY_BLAS_CAP="1")
+        assert all(not {"OPENBLAS_NUM_THREADS", "MONDAY_BLAS_CAP"} & set(e) for e in (worker_env(), worker_env(owner=True))), "Monday's cap stays"
+        os.environ.pop("MONDAY_BLAS_CAP")
+        assert worker_env()["OPENBLAS_NUM_THREADS"] == "1", "the owner's own OPENBLAS_NUM_THREADS reaches their agents"
+    finally:
+        for _k, _v in _blas.items():
+            os.environ.pop(_k, None) if _v is None else os.environ.__setitem__(_k, _v)
     assert claude_version(r"C:\Users\x\AppData\Roaming\Claude\claude-code\2.0.37\claude.exe") == "2.0.37"
     assert claude_version(r"C:\Users\x\.local\bin\claude.exe") is None and claude_version(r"C:\x\claude.exe", "2.1.0 (Claude Code)") == "2.1.0"
     _run, _claude_exe, _codex_exe, _bundles, said = run, claude_exe, codex_exe, claude_bundles, {}

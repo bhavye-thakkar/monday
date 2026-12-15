@@ -459,10 +459,6 @@ class Google:
                     url=f"https://docs.google.com/document/d/{doc_id}/edit") if kept else failed(
                         f"I added it to “{title}”, but reading the document back didn't show it as expected. Please look at it.")
 
-    async def doc_read(self, doc_id):
-        d = await self.api("docs", "GET", f"{DOCS}/{doc_id}")
-        return done(f"{d.get('title')}\n\n{doc_text(d)[:6000]}", verified=True, title=d.get("title"), doc_id=doc_id)
-
     async def find_files(self, query=None, days=None, docs_only=False, limit=FIND_MAX):
         """Files by name and date, newest first. With Drive connected: all of yours; with only Docs: the ones Monday made."""
         service = "drive" if self.granted("drive") and self.enabled("drive") else "docs"
@@ -820,7 +816,7 @@ if __name__ == "__main__":  # python -m core.google: offline (a fake Google over
             g._access = None  # Google revoked it at their end: the next call says so, and Connections shows it
             g._save({**g.account(), "refresh_token": "revoked"})
             try:
-                await g.doc_read("d1")
+                await g.api("docs", "GET", f"{DOCS}/d1")
                 raise AssertionError("an ended connection still worked")
             except GoogleError as e:
                 assert "Reconnect" in str(e) and g.status()["state"] == "expired"
@@ -828,7 +824,7 @@ if __name__ == "__main__":  # python -m core.google: offline (a fake Google over
             assert out["had_account"] and fake.revoked == ["revoked"] and g.status()["state"] == "not_connected"
             assert not Path(d, "data", "google", "token.bin").exists()
             try:
-                await g.doc_read("d1")
+                await g.api("docs", "GET", f"{DOCS}/d1")
                 raise AssertionError("worked after disconnect")
             except GoogleError as e:
                 assert "isn't connected" in str(e)

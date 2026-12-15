@@ -336,6 +336,7 @@ def _edit_patch(inp):
 class Worker:
     key = ""
     proc = None
+    keys = ()  # its own provider keys, when the owner set one in Windows' environment (probes.OWN_KEYS); no one else's reach it
 
     async def run(self, run):
         raise NotImplementedError
@@ -351,8 +352,26 @@ CLAUDE_KIND = {"Bash": "RUN_COMMAND", "PowerShell": "RUN_COMMAND", "Write": "WRI
 CLAUDE_WRITES = ("Write", "Edit", "MultiEdit", "NotebookEdit")
 
 
+async def ask_questions(run, agent, questions):
+    """An agent's question put to the owner as the notch's question card (Monday.ask_open: the card the owner's own Claude Code sessions
+    have had since 10-20; 2026-12-08, Phase 4, for Monday's own tasks): questions in Claude Code's shape [{"question", "header", "options":
+    [{"label", "description"}], "multiSelect"}] -> {question: the owner's pick}, or None (declined, no answer within ASK_TIMEOUT_S, or no
+    Core to ask)."""
+    core = getattr(run, "core", None)
+    if core is None or not hasattr(core, "ask_open") or not questions:
+        return None
+    aid = core.ask_open({"tool_name": "AskUserQuestion", "tool_input": {"questions": questions}, "cwd": run.cwd, "agent": agent,
+                         "wait_s": ASK_TIMEOUT_S})
+    end, d = time.monotonic() + ASK_TIMEOUT_S, None
+    while d is None and time.monotonic() < end:
+        d = await core.ask_wait(aid, 25.0)
+    if d is None:
+        core.ask_answer(aid, "gone")  # (the card goes: an answer after this would reach no one)
+    return (core.asks.get(aid) or {}).get("answers") if d == "allow" else None
+
+
 class ClaudeCode(Worker):
-    key = "claude_code"
+    key, keys = "claude_code", probes.OWN_KEYS["claude"]
     cfg_file = None
 
     async def run(self, run):
@@ -363,12 +382,16 @@ class ClaudeCode(Worker):
         # commands, network and anything else still come back to the owner as permission requests.
         args = [exe, "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
                 "--permission-mode", "acceptEdits", "--append-system-prompt", WORKER_NOTE]
+        route = getattr(run, "route", None) or {}
+        resume = route.get("acp_session") if route.get("resumed_from") else None
+        if resume:  # (2026-12-08) an INTERRUPTED task of its: the same session goes on, with its own record of what it did
+            args += ["--resume", str(resume)]
         cfg, entries = gateway_file(self.key, run.cwd)
         if cfg:  # the owner gave Claude Code integrations: Monday's gateway, this task's token
             args += ["--mcp-config", str(cfg)]
             MCP_HUB.bind(entries, run.task_id)
         self.cfg_file = cfg
-        self.proc = proc = await spawn(args, run.cwd)
+        self.proc = proc = await spawn(args, run.cwd, env=probes.worker_env(keep=self.keys))
         err = []
         drain = asyncio.create_task(_drain(proc.stderr, err))
         pending = set()
@@ -383,6 +406,13 @@ class ClaudeCode(Worker):
             if tool.startswith(f"mcp__{GATEWAY}__"):  # Monday's own gateway rules on each of these calls itself (and asks the owner then)
                 send({"type": "control_response", "response": {"subtype": "success", "request_id": ev["request_id"],
                                                                 "response": {"behavior": "allow", "updatedInput": inp}}})
+                return await proc.stdin.drain()
+            if tool == "AskUserQuestion":  # (2026-12-08) its question: the owner's pick on the notch's card is the answer it gets
+                answers = await ask_questions(run, "Claude Code", inp.get("questions"))
+                resp = ({"behavior": "allow", "updatedInput": {**inp, "answers": answers}} if answers
+                        else {"behavior": "deny", "message": "The owner didn't answer this in Monday: choose what fits the request, and say "
+                                                             "what you chose and why in your final message."})
+                send({"type": "control_response", "response": {"subtype": "success", "request_id": ev["request_id"], "response": resp}})
                 return await proc.stdin.drain()
             target = inp.get("file_path") or inp.get("path") or inp.get("notebook_path")
             outside = bool(target) and not _under(target, run.cwd)
@@ -406,7 +436,8 @@ class ClaudeCode(Worker):
                 continue
             t = ev.get("type")
             if t == "system" and ev.get("subtype") == "init":
-                run.started(model=ev.get("model"), session=ev.get("session_id"), permission_mode=ev.get("permissionMode"))
+                run.started(model=ev.get("model"), session=ev.get("session_id"), permission_mode=ev.get("permissionMode"),
+                            resumable=True, resumed=bool(resume) or None)  # (its session kept on the task: an interrupted one goes on in it)
             elif t == "assistant":
                 if ev.get("error"):
                     run.log(f"Claude Code error: {ev['error']}")
@@ -464,24 +495,193 @@ class ClaudeCode(Worker):
 
 
 # -- Codex -------------------------------------------------------------------------
+CODEX_ASK = {"item/commandExecution/requestApproval": "RUN_COMMAND", "execCommandApproval": "RUN_COMMAND",
+             "item/fileChange/requestApproval": "WRITE", "applyPatchApproval": "WRITE"}  # its approval requests (v2, and v1's names)
+CODEX_QUESTION = ("Monday doesn't put a question to the owner in the middle of a task: choose what fits the request, and say what you chose "
+                  "and why in your final message.")  # (its request_user_input, answered at once: the owner reads the reply)
+CODEX_INIT_S = 60  # its app-server answers initialize within this, or its exec mode runs the task instead
+
+
+class NoAppServer(Exception):
+    """Codex's app-server didn't start (an older Codex, or its experimental server changed): its exec mode runs the task."""
+
+
 class Codex(Worker):
-    key = "codex"
+    """Codex over its app-server since 2026-12-08 (Phase 4; OpenMausBot's drivers/codex.ts), checked against codex-cli 0.164.0's own schema
+    (`codex app-server generate-json-schema`): JSON-RPC on stdio, the project's workspace-write sandbox, approvals on request: a command or a
+    change outside what the sandbox allows comes to the owner mid-run (run.ask: Allow / Deny), not refused. Its thread is kept on the task
+    (Run.started resumable): an INTERRUPTED task carries on in the same thread (thread/resume). Its exec mode (as before 12-08, no approvals
+    mid-run) when the app-server doesn't start. A request that is itself risky is still asked before launch (monday.py, NO_RELAY)."""
+    key, keys = "codex", probes.OWN_KEYS["codex"]
 
     async def run(self, run):
         exe = probes.codex_exe()
         if not exe:
             raise WorkerError("Codex is not installed.")
-        # Prompt goes over stdin ("-"): no command-line quoting or length limits.
-        args = [exe, "exec", "--json", "--skip-git-repo-check", "--sandbox", "workspace-write", "-C", run.cwd]
+        conf = []
         entries = gateway(self.key)
         if entries:  # the owner gave Codex integrations: Monday's gateway (TOML values through -c), this task's token
             e = entries[0]
             env = "{" + ", ".join(f"{v['name']} = {json.dumps(v['value'])}" for v in e["env"]) + "}"
-            args += ["-c", f"mcp_servers.{GATEWAY}.command={json.dumps(e['command'])}", "-c", f"mcp_servers.{GATEWAY}.args={json.dumps(e['args'])}",
-                     "-c", f"mcp_servers.{GATEWAY}.env={env}"]
+            conf = ["-c", f"mcp_servers.{GATEWAY}.command={json.dumps(e['command'])}", "-c", f"mcp_servers.{GATEWAY}.args={json.dumps(e['args'])}",
+                    "-c", f"mcp_servers.{GATEWAY}.env={env}"]
             MCP_HUB.bind(entries, run.task_id)
-        args.append("-")
-        self.proc = proc = await spawn(args, run.cwd)
+        try:
+            return await self._app_server(run, exe, conf)
+        except NoAppServer as e:
+            run.log(f"Codex's app-server didn't start ({e}): its exec mode instead, without approvals mid-run")
+            return await self._exec(run, exe, conf)
+
+    async def _app_server(self, run, exe, conf):
+        self.proc = proc = await spawn([exe, "app-server", *conf], run.cwd, env=probes.worker_env(keep=self.keys))
+        loop, err, calls, n = asyncio.get_running_loop(), [], {}, [0]
+        st = {"final": "", "failure": None, "error": None, "usage": None, "changes": {}, "done": loop.create_future()}
+        drain = asyncio.create_task(_drain(proc.stderr, err))
+
+        async def send(msg):
+            proc.stdin.write((json.dumps(msg) + "\n").encode())
+            await proc.stdin.drain()
+
+        async def call(method, params):
+            n[0] += 1
+            calls[n[0]] = fut = loop.create_future()
+            await send({"jsonrpc": "2.0", "id": n[0], "method": method, "params": params})
+            return await fut
+
+        async def answer(msg):
+            m, p = msg["method"], msg.get("params") or {}
+            if m in CODEX_ASK:
+                kind = CODEX_ASK[m]
+                if kind == "RUN_COMMAND":
+                    cmd = p.get("command")
+                    detail = evidence.shown(" ".join(map(str, cmd)) if isinstance(cmd, list) else str(cmd or "")) or "a command"
+                else:
+                    paths = [c.get("path") for c in st["changes"].get(p.get("itemId")) or []] or list((p.get("fileChanges") or {}).keys())
+                    detail = ", ".join(map(str, paths)) or "files"
+                if p.get("reason"):
+                    detail += f"\n\nIts reason: {str(p['reason'])[:300]}"
+                if p.get("grantRoot"):
+                    detail += f"\n\nIt asks to write under {p['grantRoot']} for the rest of this task"
+                ok = await run.ask(kind, "Codex wants to " + ("run a command" if kind == "RUN_COMMAND" else "change files"), detail,
+                                   outside_project=bool(p.get("grantRoot")) and not _under(p["grantRoot"], run.cwd), timeout=ASK_TIMEOUT_S)
+                legacy = m in ("execCommandApproval", "applyPatchApproval")
+                result = {"decision": ("approved" if ok else "denied") if legacy else ("accept" if ok else "decline")}
+            elif m == "item/tool/requestUserInput":
+                qs = [q for q in p.get("questions") or [] if isinstance(q, dict) and q.get("id")]
+                picks = None if any(q.get("isSecret") for q in qs) else await ask_questions(  # (a secret never goes on a card)
+                    run, "Codex", [{"question": q.get("question") or q.get("header") or "?", "header": q.get("header") or "",
+                                    "options": q.get("options") or [], "multiSelect": False} for q in qs])
+                if not picks:
+                    run.log("Codex asked a question mid-task and it wasn't answered: it was told to choose and say why in its reply")
+                result = {"answers": {q["id"]: {"answers": [(picks or {}).get(q.get("question") or q.get("header") or "?") or CODEX_QUESTION]} for q in qs}}
+            else:  # (its other asks: an MCP server's form, wider permissions, its own sign-in refresh: not Monday's to grant)
+                return await send({"jsonrpc": "2.0", "id": msg["id"], "error": {"code": -32601, "message": f"Monday doesn't answer {m}"}})
+            await send({"jsonrpc": "2.0", "id": msg["id"], "result": result})
+
+        def note(m, p):
+            item = p.get("item") or {}
+            t, iid = item.get("type"), item.get("id")
+            if m == "turn/started":
+                run.action("Thinking")
+            elif t == "commandExecution" and m == "item/started":
+                cmd = str(item.get("command") or "")
+                run.action(f"$ {evidence.shown(cmd)[:160]}")  # its PowerShell wrapper off: the command as read
+                run.tool(iid, "run", cmd=cmd)
+            elif t == "commandExecution" and m == "item/completed":
+                cmd, code = str(item.get("command") or ""), item.get("exitCode")
+                run.log(f"$ {evidence.shown(cmd)[:200]} -> " + ("declined" if item.get("status") == "declined" else f"exit {code}"))
+                run.tool_done(iid, None if code is None else code == 0, item.get("aggregatedOutput"), code, cmd=cmd)
+            elif t == "fileChange":
+                st["changes"][iid] = item.get("changes") or []
+                if m == "item/completed" and item.get("status") not in ("declined", "failed"):
+                    for ch in item.get("changes") or []:
+                        k = ch.get("kind")
+                        run.file(ch.get("path"))
+                        run.tool(f"{iid}:{ch.get('path')}", "edit", path=ch.get("path"))  # Codex says which file, not the text
+                        run.log(f"{k.get('type') if isinstance(k, dict) else k or 'change'}: {ch.get('path')}")
+            elif t == "agentMessage" and m == "item/completed" and str(item.get("text") or "").strip():
+                st["final"] = item["text"]
+                run.say(item["text"])
+            elif t == "reasoning" and m == "item/started":
+                run.action("Reasoning")
+            elif t == "reasoning" and m == "item/completed":
+                _live(run, "think", "\n".join(map(str, item.get("summary") or item.get("content") or [])))
+            elif t == "webSearch" and m == "item/started":
+                run.action(f"Searching: {str(item.get('query') or '')[:120]}")
+            elif t == "mcpToolCall" and m == "item/started":
+                run.action(f"{item.get('server', '')}.{item.get('tool', '')}")
+            elif m == "thread/tokenUsage/updated":
+                tot = (p.get("tokenUsage") or {}).get("total") or {}
+                st["usage"] = {"input_tokens": tot.get("inputTokens"), "cached_input_tokens": tot.get("cachedInputTokens"), "output_tokens": tot.get("outputTokens")}
+            elif m == "error":
+                e = p.get("error") if isinstance(p.get("error"), dict) else p
+                st["error"] = str(e.get("message") or "")[:400] or st["error"]
+            elif m == "turn/completed":
+                turn = p.get("turn") or {}
+                if turn.get("status") != "completed":
+                    st["failure"] = (turn.get("error") or {}).get("message") or st["error"] or f"Codex's turn ended {turn.get('status') or 'without finishing'}."
+                if not st["done"].done():
+                    st["done"].set_result(True)
+
+        async def reader():
+            async for raw in proc.stdout:
+                try:
+                    msg = json.loads(raw)
+                except ValueError:
+                    continue
+                if "id" in msg and not msg.get("method"):
+                    fut = calls.pop(msg["id"], None)
+                    if fut and not fut.done():
+                        if "error" in msg:
+                            fut.set_exception(WorkerError(f"Codex: {(msg['error'] or {}).get('message')}"))
+                        else:
+                            fut.set_result(msg.get("result") or {})
+                elif "id" in msg:
+                    asyncio.create_task(answer(msg))
+                elif msg.get("method"):
+                    note(msg["method"], msg.get("params") or {})
+            for fut in calls.values():  # the process ended: anything still waiting fails
+                if not fut.done():
+                    fut.set_exception(WorkerError("Codex's app-server ended. " + "".join(err)[-400:].strip()))
+            if not st["done"].done():
+                st["done"].set_result(False)
+
+        rd = asyncio.create_task(reader())
+        try:
+            try:
+                await asyncio.wait_for(call("initialize", {"clientInfo": {"name": "monday-core", "title": "Monday", "version": "0.1"}}), CODEX_INIT_S)
+            except (WorkerError, asyncio.TimeoutError) as e:
+                raise NoAppServer(str(e) or "no answer to initialize") from None
+            await send({"jsonrpc": "2.0", "method": "initialized", "params": {}})
+            route = getattr(run, "route", None) or {}
+            resume, th, model = route.get("acp_session") if route.get("resumed_from") else None, None, None
+            if resume:
+                try:
+                    th = (await call("thread/resume", {"threadId": resume})).get("thread") or {"id": resume}
+                except WorkerError as e:
+                    run.log(f"Codex's thread {resume} couldn't be opened again ({e}): a new one")
+            if not th:
+                r = await call("thread/start", {"cwd": run.cwd, "sandbox": "workspace-write", "approvalPolicy": "on-request"})
+                th, model = r.get("thread") or {}, r.get("model")
+            run.started(session=th.get("id"), model=model, resumable=True, resumed=bool(resume and th.get("id") == resume) or None)
+            await call("turn/start", {"threadId": th.get("id"), "input": [{"type": "text", "text": run.prompt}]})
+            ended = await st["done"]
+        finally:
+            if proc.returncode is None:  # (its app-server never ends by itself)
+                proc.kill()
+            await proc.wait()
+            rd.cancel()
+            drain.cancel()
+        if st["usage"]:
+            run.usage(usage=st["usage"])
+        if st["failure"] or not ended:
+            raise WorkerError(st["failure"] or ("Codex's app-server ended before its turn did. " + "".join(err)[-400:].strip()))
+        return st["final"]
+
+    async def _exec(self, run, exe, conf):
+        # Prompt goes over stdin ("-"): no command-line quoting or length limits.
+        args = [exe, "exec", "--json", "--skip-git-repo-check", "--sandbox", "workspace-write", "-C", run.cwd, *conf, "-"]
+        self.proc = proc = await spawn(args, run.cwd, env=probes.worker_env(keep=self.keys))
         err = []
         drain = asyncio.create_task(_drain(proc.stderr, err))
         proc.stdin.write(run.prompt.encode())
@@ -664,7 +864,7 @@ class Acp(Worker):
         raise NotImplementedError
 
     def env(self):
-        return probes.worker_env()
+        return probes.worker_env(keep=self.keys)
 
     def mcp(self):
         return []
@@ -1095,12 +1295,13 @@ class AcpEngine(Acp):
     def __init__(self, entry):
         super().__init__()
         self.entry, self.key, self.label = entry, entry["key"], entry["name"]
+        self.keys = probes.OWN_KEYS.get(self.key, probes.OWN_KEYS["harness"])  # (a built-in engine's own; else DeepSeek Harness' providers)
 
     def argv(self):
         return self.entry.get("argv")
 
     def env(self):
-        env = {**probes.worker_env(), **(self.entry.get("env") or {})}
+        env = {**probes.worker_env(keep=self.keys), **(self.entry.get("env") or {})}
         if env.get("DSH_HOME") and "FREELLMAPI_API_KEY" not in env:  # its `freellmapi` provider's key (monday-acp.patch.yml), from Monday\.env:
             from . import providers                                  # in its environment only, never written to its home (2026-11-29)
             key = providers.key_for("freellmapi")
@@ -1280,7 +1481,7 @@ class JsonCli(Worker):
         entry = self.entry()
         if not entry:
             raise WorkerError(f"{self.name} is not installed.")
-        self.proc = proc = await spawn(self.argv(run, entry), run.cwd)
+        self.proc = proc = await spawn(self.argv(run, entry), run.cwd, env=probes.worker_env(keep=self.keys))
         err, state = [], {"final": "", "failure": None, "text": []}
         drain = asyncio.create_task(_drain(proc.stderr, err))
         data = self.stdin(run)
@@ -1317,6 +1518,7 @@ class JsonCli(Worker):
 class GeminiCLI(JsonCli):
     """`gemini` headless: prompt on stdin, --output-format stream-json, --approval-mode auto_edit (edits yes, shell no)."""
     key, name, npm = "gemini_cli", "Gemini CLI", "gemini"
+    keys = probes.OWN_KEYS["gemini"]
 
     def argv(self, run, entry):
         return [*entry, "--output-format", "stream-json", "--approval-mode", "auto_edit", "-p", WORKER_NOTE]
@@ -1401,7 +1603,7 @@ def kilo_env(env):
 class KiloCode(Acp):
     """Kilo 7 (`kilo acp`, opencode-based): driven over ACP like Hermes, so its approvals reach the owner mid-run. 2026-10-15: Kilo 0.x's
     `--auto --json` flags are gone (Kilo 7 has `run` and `acp`); its handshake answered here as "Kilo 7.8.3", protocol 1."""
-    key, label = "kilo", "Kilo Code"
+    key, label, keys = "kilo", "Kilo Code", probes.OWN_KEYS["kilo"]
 
     def argv(self):
         from .agents import npm_entry  # agents imports this module
@@ -1433,7 +1635,7 @@ class GrokBuild(JsonCli):
     command would need an approval headless mode can't give, so none runs (Monday asked the owner before launch).
     Event format captured from grok 1.0.44 on 2026-09-30: `text` / `thought` pieces, `usage`, `tool_call`
     (toolName, kind, rawInput), `tool_call_update` (status, content), `end` (stopReason, total_cost_usd)."""
-    key, name = "grok_build", "Grok Build"
+    key, name, keys = "grok_build", "Grok Build", probes.OWN_KEYS["grok"]
 
     def entry(self):
         exe = shutil.which("grok")
@@ -1707,22 +1909,51 @@ if __name__ == "__main__":  # python -m core.workers  -> JSON-lines adapters aga
 import json, sys
 def send(o): sys.stdout.write(json.dumps(o) + "\n"); sys.stdout.flush()
 sys.stdin.readline(); sys.stdin.readline()
-send({"type": "system", "subtype": "init", "model": "m", "session_id": "s1"})
+send({"type": "system", "subtype": "init", "model": "m", "session_id": sys.argv[sys.argv.index("--resume") + 1] if "--resume" in sys.argv else "s1"})
+send({"type": "control_request", "request_id": "q1", "request": {"subtype": "can_use_tool", "tool_name": "AskUserQuestion", "input": {"questions": [
+    {"question": "Which file?", "header": "File", "options": [{"label": "a.js", "description": ""}, {"label": "b.js", "description": ""}], "multiSelect": False}]}}})
+ans = json.loads(sys.stdin.readline())["response"]["response"]
+picked = (ans.get("updatedInput") or {}).get("answers", {}).get("Which file?") if ans["behavior"] == "allow" else "none"
 send({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "t1", "name": "Edit", "input": {"file_path": "src/a.js", "old_string": "a - b", "new_string": "a + b"}}]}})
 send({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t1", "content": "edited"}]}})
 send({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "t2", "name": "Bash", "input": {"command": "npm test"}}]}})
 send({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t2", "is_error": True, "content": [{"type": "text", "text": "Tests: 1 failed, 1 total"}]}]}})
-send({"type": "result", "subtype": "success", "result": "done", "num_turns": 2})
+send({"type": "result", "subtype": "success", "result": "done, picked " + str(picked) + (" (resumed)" if "--resume" in sys.argv else ""), "num_turns": 2})
 '''
     FAKE_CODEX = r'''
-import json, sys
-sys.stdin.read()
+import json, os, sys
 def send(o): sys.stdout.write(json.dumps(o) + "\n"); sys.stdout.flush()
-send({"type": "thread.started", "thread_id": "th1"})
-send({"type": "item.started", "item": {"id": "c1", "type": "command_execution", "command": "pytest -q"}})
-send({"type": "item.completed", "item": {"id": "c1", "type": "command_execution", "command": "pytest -q", "exit_code": 1, "aggregated_output": "1 failed, 2 passed in 0.1s"}})
-send({"type": "item.completed", "item": {"id": "f1", "type": "file_change", "changes": [{"path": "src/a.py", "kind": "update"}]}})
-send({"type": "item.completed", "item": {"id": "m1", "type": "agent_message", "text": "Fixed."}})
+if "app-server" not in sys.argv:  # its exec mode: the prompt on stdin, its events out
+    sys.stdin.read()
+    send({"type": "thread.started", "thread_id": "th1"})
+    send({"type": "item.started", "item": {"id": "c1", "type": "command_execution", "command": "pytest -q"}})
+    send({"type": "item.completed", "item": {"id": "c1", "type": "command_execution", "command": "pytest -q", "exit_code": 1, "aggregated_output": "1 failed, 2 passed in 0.1s"}})
+    send({"type": "item.completed", "item": {"id": "f1", "type": "file_change", "changes": [{"path": "src/a.py", "kind": "update"}]}})
+    send({"type": "item.completed", "item": {"id": "m1", "type": "agent_message", "text": "Fixed."}})
+    sys.exit(0)
+if os.environ.get("FAKE_NO_APP_SERVER"):
+    sys.exit(2)
+read = lambda: json.loads(sys.stdin.readline())
+m = read(); assert m["method"] == "initialize", m; send({"id": m["id"], "result": {"userAgent": "fake"}})
+read()
+m = read(); assert m["method"] == "thread/start" and m["params"]["approvalPolicy"] == "on-request" and m["params"]["sandbox"] == "workspace-write", m
+send({"id": m["id"], "result": {"thread": {"id": "th1"}, "model": "gpt-fake"}})
+m = read(); assert m["method"] == "turn/start" and m["params"]["input"][0]["text"] == "fix it", m
+send({"id": m["id"], "result": {"turn": {"id": "u1", "status": "inProgress"}}})
+send({"method": "turn/started", "params": {}})
+send({"method": "item/started", "params": {"item": {"id": "c1", "type": "commandExecution", "command": "pytest -q"}}})
+send({"id": 90, "method": "item/commandExecution/requestApproval", "params": {"itemId": "c1", "threadId": "th1", "turnId": "u1", "startedAtMs": 0, "command": "pytest -q", "reason": "it needs the network"}})
+r = read(); assert r["id"] == 90, r
+send({"method": "item/completed", "params": {"item": {"id": "c1", "type": "commandExecution", "command": "pytest -q", "exitCode": 1, "aggregatedOutput": "1 failed, 2 passed in 0.1s", "status": "completed"}}})
+send({"id": 91, "method": "item/tool/requestUserInput", "params": {"itemId": "q1", "threadId": "th1", "turnId": "u1", "questions": [{"id": "which", "header": "File", "question": "Which file?", "options": [{"label": "a.py", "description": ""}]}]}})
+q = read(); assert q["id"] == 91 and q["result"]["answers"]["which"]["answers"][0].startswith("Monday doesn't put a question"), q
+send({"id": 92, "method": "mcpServer/elicitation/request", "params": {}})
+e = read(); assert e["id"] == 92 and e["error"]["code"] == -32601, e
+send({"method": "item/completed", "params": {"item": {"id": "f1", "type": "fileChange", "status": "completed", "changes": [{"path": "src/a.py", "kind": {"type": "update"}, "diff": ""}]}}})
+send({"method": "item/completed", "params": {"item": {"id": "m1", "type": "agentMessage", "text": "Fixed, decision=" + r["result"]["decision"]}}})
+send({"method": "thread/tokenUsage/updated", "params": {"tokenUsage": {"total": {"inputTokens": 10, "cachedInputTokens": 4, "outputTokens": 3}}}})
+send({"method": "turn/completed", "params": {"turn": {"id": "u1", "status": "completed"}}})
+sys.stdin.readline()  # (an app-server never ends by itself: Monday ends it)
 '''
 
     async def streams():
@@ -1733,16 +1964,70 @@ send({"type": "item.completed", "item": {"id": "m1", "type": "agent_message", "t
                     ("claude", FAKE_CLAUDE, ClaudeCode, [("t1", "edit"), ("t2", "run")], [("t1", True, "edited", None), ("t2", False, "Tests: 1 failed, 1 total", None)]),
                     ("codex", FAKE_CODEX, Codex, [("c1", "run"), ("f1:src/a.py", "edit")], [("c1", False, "1 failed, 2 passed in 0.1s", 1)])):
                 (Path(d) / f"{name}.py").write_text(script, encoding="utf-8")
-                spawn = lambda args, cwd, env=None, limit=STREAM_LIMIT, s=Path(d) / f"{name}.py": real_spawn([sys.executable, str(s)], cwd)  # noqa: E731
+                spawn = lambda args, cwd, env=None, limit=STREAM_LIMIT, s=Path(d) / f"{name}.py": real_spawn([sys.executable, str(s), *args[1:]], cwd)  # noqa: E731
                 probes.claude_exe = probes.codex_exe = lambda: sys.executable
                 run.tools.clear(), run.dones.clear()
-                r = types.SimpleNamespace(**{**vars(run), "cwd": d, "prompt": "fix it", "ask": None})
+                asked, said, began = [], [], []
+
+                async def ask(kind, title, detail, **_k):
+                    asked.append((kind, title, detail))
+                    return True
+                r = types.SimpleNamespace(**{**vars(run), "cwd": d, "prompt": "fix it", "ask": ask, "say": said.append,
+                                             "started": lambda **k: began.append(k)})
                 try:
-                    await asyncio.wait_for(worker().run(r), 30)
+                    out = await asyncio.wait_for(worker().run(r), 30)
                 finally:
                     spawn, probes.claude_exe, probes.codex_exe = real_spawn, real_claude, real_codex
                 assert [t[:2] for t in run.tools] == want_tools and run.dones == want_dones, (name, run.tools, run.dones)
+                if name == "claude":  # (2026-12-08) no Core to ask (this stand-in): its question declined, said so; its session kept as resumable
+                    assert out == "done, picked none" and began[-1]["session"] == "s1" and began[-1]["resumable"], (out, began)
+                if name == "codex":  # (2026-12-08) its app-server: the approval asked of the owner mid-run and its answer sent; the question answered
+                    assert asked == [("RUN_COMMAND", "Codex wants to run a command", "pytest -q\n\nIts reason: it needs the network")] and \
+                        out == "Fixed, decision=accept" and began[-1]["session"] == "th1" and began[-1]["resumable"], (asked, out, began)
             assert run.tools[0][2]["cmd"] == "pytest -q"
+            # (2026-12-08) Monday's own Claude Code task asking the owner: the notch's card (Monday.ask_open) and the owner's pick, and an
+            # interrupted task going on in its own session (--resume)
+            cards = []
+
+            class Core:  # a stand-in for Monday's ask_open / ask_wait: the owner picks b.js
+                asks = {}
+
+                def ask_open(self, d):
+                    cards.append(d)
+                    self.asks["a1"] = {"answers": {q["question"]: "b.js" for q in d["tool_input"]["questions"]}}
+                    return "a1"
+
+                async def ask_wait(self, aid, wait):
+                    return "allow"
+
+                def ask_answer(self, aid, decision):
+                    pass
+            (Path(d) / "claude.py").write_text(FAKE_CLAUDE, encoding="utf-8")
+            spawn = lambda args, cwd, env=None, limit=STREAM_LIMIT, s=Path(d) / "claude.py": real_spawn([sys.executable, str(s), *args[1:]], cwd)  # noqa: E731
+            probes.claude_exe = lambda: sys.executable
+            began = []
+            try:
+                r = types.SimpleNamespace(**{**vars(run), "cwd": d, "prompt": "fix it", "core": Core(), "started": lambda **k: began.append(k),
+                                             "route": {"resumed_from": "T1", "acp_session": "s-kept"}})
+                out = await asyncio.wait_for(ClaudeCode().run(r), 30)
+            finally:
+                spawn, probes.claude_exe = real_spawn, real_claude
+            assert out == "done, picked b.js (resumed)" and cards[0]["tool_name"] == "AskUserQuestion" and cards[0]["agent"] == "Claude Code" \
+                and began[-1]["session"] == "s-kept" and began[-1]["resumed"], (out, cards, began)
+            os.environ["FAKE_NO_APP_SERVER"] = "1"  # a Codex without its app-server: its exec mode does the task, as before 12-08
+            try:
+                (Path(d) / "codex.py").write_text(FAKE_CODEX, encoding="utf-8")
+                spawn = lambda args, cwd, env=None, limit=STREAM_LIMIT, s=Path(d) / "codex.py": real_spawn([sys.executable, str(s), *args[1:]], cwd)  # noqa: E731
+                probes.codex_exe = lambda: sys.executable
+                run.tools.clear(), run.dones.clear()
+                logs = []
+                r = types.SimpleNamespace(**{**vars(run), "cwd": d, "prompt": "fix it", "log": logs.append})
+                out = await asyncio.wait_for(Codex().run(r), 30)
+            finally:
+                os.environ.pop("FAKE_NO_APP_SERVER", None)
+                spawn, probes.codex_exe = real_spawn, real_codex
+            assert out == "Fixed." and [t[:2] for t in run.tools] == [("c1", "run"), ("f1:src/a.py", "edit")] and any("exec mode" in x for x in logs), \
+                ("no app-server: its exec mode", out, run.tools, logs)
     asyncio.run(streams())
     a = gb.argv(types.SimpleNamespace(prompt="p", cwd="."), ["grok"])
     assert "--always-approve" in a and "run_terminal_command" not in a[a.index("--tools") + 1], "file tools only, never commands"

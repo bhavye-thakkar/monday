@@ -134,6 +134,12 @@ class Routines:
         self.save()
         return r
 
+    def pause_bot(self, bot):
+        """The bot is gone (deleted): each of its routines still on is paused (its queued runs cancelled), so none comes due for no one.
+        -> the routines paused. (2026-12-05: they stayed on and failed at every time, after OpenMausBot's delete.)"""
+        mine = [r for r in self.routines if r["bot"].lower() == (bot or "").strip().lower() and r["enabled"]]
+        return [self.update(r["id"], {"enabled": False}) for r in mine]
+
     def remove(self, rid):
         r = self.get(rid)
         if not r:
@@ -289,6 +295,10 @@ if __name__ == "__main__":
         week = datetime(2026, 10, 19).timestamp()
         runs, ahead = R2.between(week, week + 7 * 86400)
         assert [a["at"] for a in ahead] == [datetime(2026, 10, 21, 18, 0).timestamp()] and len(runs) >= 3, (ahead, runs)
+        queued = R2.run_now(brief["id"])  # Scout is deleted while a run of its waits: its routines pause, the run is cancelled, Forge's stay
+        paused = R2.pause_bot("scout")
+        assert [r["id"] for r in paused] == [brief["id"]] and not R2.get(brief["id"])["enabled"] and R2.find(queued["id"])["status"] == "cancelled"
+        assert R2.pause_bot("Scout") == [] and R2.get(once["id"])["bot"] == "Forge", "already paused: nothing more; another bot's untouched"
         assert R2.remove(brief["id"]) and not R2.remove(brief["id"]) and R2.get(brief["id"]) is None
     print("routines self-check: OK (checked on the way in; once and every day on chosen weekdays; due, one run at a time per bot, waiting, done, "
           "cancelled; missed when Monday was off; lost to a restart; paused, changed, deleted; the week's calendar)")

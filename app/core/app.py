@@ -25,13 +25,13 @@ from urllib.parse import unquote, urlsplit
 
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response, StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from . import bots, chrome, google, memory, notes, probes, providers, router, side, speech, tools
 from . import files as files_mod
 from .db import ACTIVE as TASK_ACTIVE
 from . import jev as jevmod  # app.py has an endpoint named jev
-from .monday import ROOT, TEST, VERSION, Monday
+from .monday import GUARD_MINUTES_MAX, GUARD_MINUTES_MIN, ROOT, TEST, TEST_REPAIRS_MAX, VERSION, Monday
 
 PORT = int(os.environ.get("MONDAY_PORT", "8765"))
 HOST = "127.0.0.1"  # this computer only (2026-10-15: no phone, no LAN, no tunnel)
@@ -53,6 +53,9 @@ SSE_PING_S = 15
 PROXY_HEADERS = ("x-forwarded-for", "forwarded", "cf-connecting-ip", "x-real-ip")
 ALLOWED_HOSTS = {"localhost", "127.0.0.1", "::1"}
 ACTIVITY_MAX = 200
+TTS_MAX = 500  # characters /api/tts reads in one call (the window sends pieces of at most native.PIECE_MAX, 220)
+HOOK_OUTPUT_MAX = 40_000  # a test run's output a hook may pass on (agent_hooks keeps its start and end: evidence.clip)
+LOOP_SHOWN = 500  # the fix loop's events GET /api/agents/loop gives at most
 WINDOW_HEADER = "x-monday-window"  # the window token: core/native.py's Core client sends it on every call, from window.token
 
 core: Monday = None
@@ -193,16 +196,6 @@ async def status(request: Request):
     return snap
 
 
-@app.get("/api/system")
-async def system():
-    return core.system or await core.metrics.sample()
-
-
-@app.get("/api/hermes")
-async def hermes():
-    return core.hermes_view()
-
-
 @app.get("/api/jev")
 async def jev():
     """Jev health, latency percentiles, distributions, recent decisions and the policy thresholds. Never the key."""
@@ -237,11 +230,22 @@ class SettingsIn(BaseModel):
     minutes_reader: Literal["flow", "google", "pc"] | None = None  # who reads what a MOM hears: Wispr Flow over Google (the default, docs/adr/0043, 0044), Google alone, or this PC's Whisper
     stt_language: str | None = None  # the language the owner speaks to Monday in, as Google's recognizer names it (en-IN, hi-IN, gu-IN…)
     jev_images: bool | None = None  # Jev may look at pictures of the screen (its image pack): checking work, finding icons
+    can_act: bool | None = None   # "Monday can do things on my computer" (executor.switched_off; 2026-12-12): the owner's window only
+    can_look: bool | None = None  # "Monday can look at my screen"
     restore_points: bool | None = None  # Dotpals' restore points (core/restore.py): a request's files at its start and end, to rewind
     approval_mode: Literal["ask", "always", "auto"] | None = None  # router.standing; only from Monday's own window
     vision_cloud: bool | None = None  # a camera picture OpenCV can't name goes to a model that can see (Ollama's cloud): off by default
     save_folder: str | None = None  # where Monday keeps what it makes: its .monday folder goes inside (a drive or folder; the owner's E:\\)
     remote_access: bool | None = None  # the phone companion's listener (core/remote.py, docs/adr/0009): off by default; the window only
+    test_repairs: int | None = None  # times a coding task's failing tests go back to its agent (0 to TEST_REPAIRS_MAX); the window only
+    tests_double_check: bool | None = None  # Jev double-checks a test run that can't be read (when Jev is configured); the window only
+    # the owner's own coding agents (2026-12-05, Dotpals'): the fix loop, the two-agents guard (ask / tell / off, and its window in minutes),
+    # Share with your agents; each the window only
+    fix_loop: bool | None = None
+    guard_mode: Literal["ask", "tell", "off"] | None = None
+    guard_minutes: int | None = None
+    share_agents: bool | None = None
+    agents_off: list[str] | None = None  # the agents Monday doesn't watch (2026-12-08); the window only
 
 
 @app.get("/api/settings")
@@ -282,6 +286,8 @@ async def settings(body: SettingsIn, request: Request):
         owner_only(request, "change how approvals work")
     if body.remote_access is not None:  # a way in: the owner's window only, like approvals
         owner_only(request, "turn phone access on or off")
+    if body.can_act is not None or body.can_look is not None:  # what Monday may do here: the owner's window only, like approvals
+        owner_only(request, "change what Monday may do on this PC")
     if body.assistant_name is not None:
         name = re.sub(r"\s+", " ", body.assistant_name).strip()[:24]
         if not name:
@@ -324,7 +330,18 @@ async def settings(body: SettingsIn, request: Request):
             raise HTTPException(400, f"Monday can't make its .monday folder in {where}: {e.strerror or e}.")
         core.db.set_setting("save_folder", str(where))
         changed["save_folder"] = str(where)
-    for key in ("jev_images", "approval_mode", "restore_points", "vision_cloud"):
+    if any(getattr(body, k) is not None for k in ("test_repairs", "tests_double_check", "fix_loop", "guard_mode", "guard_minutes", "share_agents",
+                                                    "agents_off")):
+        owner_only(request, "change how a coding task's tests are checked")  # how an agent's work is checked: never an agent's own call
+        if body.guard_minutes is not None and not GUARD_MINUTES_MIN <= body.guard_minutes <= GUARD_MINUTES_MAX:
+            raise HTTPException(400, f"The two-agents guard looks back {GUARD_MINUTES_MIN} to {GUARD_MINUTES_MAX} minutes.")
+        if body.test_repairs is not None and not 0 <= body.test_repairs <= TEST_REPAIRS_MAX:
+            raise HTTPException(400, f"Failing tests go back to the agent 0 to {TEST_REPAIRS_MAX} times.")
+        from . import watch
+        if body.agents_off is not None and not set(body.agents_off) <= set(watch.AGENTS):
+            raise HTTPException(400, f"Monday watches only these agents: {', '.join(watch.AGENTS)}.")
+    for key in ("can_act", "can_look", "jev_images", "approval_mode", "restore_points", "vision_cloud", "test_repairs", "tests_double_check", "fix_loop", "guard_mode",
+                "guard_minutes", "share_agents", "agents_off"):
         if getattr(body, key) is not None:
             core.db.set_setting(key, getattr(body, key))
             changed[key] = getattr(body, key)
@@ -335,6 +352,10 @@ async def settings(body: SettingsIn, request: Request):
             await core.remote.start()  # False with core.remote.error in words: GET /api/remote shows it; the setting stays theirs
         else:
             await core.remote.stop()
+    if "share_agents" in changed:
+        core.share_flag()
+    if "agents_off" in changed:
+        core.agents_off()
     if changed:
         core.receipt(None, "settings.update", "success", changed)
         core.emit("SETTINGS_CHANGED", {"defaults": core.defaults()})
@@ -436,6 +457,12 @@ class HookEventIn(BaseModel):  # what core/agent_hooks.py passes on from Claude 
     stop_hook_active: bool = False
     command: str = ""
     file_path: str = ""
+    # a test run that just ended (PostToolUse, 2026-12-05): its output (the hook keeps its start and end), how it exited; SessionStart's cwd
+    output: str = Field("", max_length=HOOK_OUTPUT_MAX)
+    ok: bool | None = None
+    interrupted: bool = False
+    cwd: str = ""
+    hook_event_name: str = ""
 
 
 @app.post("/api/agents/stop")
@@ -451,20 +478,65 @@ async def agents_gate(body: HookEventIn):
     return await core.agent_gate(body.model_dump())
 
 
+@app.post("/api/agents/tested")
+async def agents_tested(body: HookEventIn):
+    """Its PostToolUse hook on a test run (Dotpals' fix loop): what the output says, told to it at once as context ({"note"}), or nothing."""
+    return await core.agent_tested(body.model_dump())
+
+
+@app.post("/api/agents/context")
+async def agents_context(body: HookEventIn):
+    """Its SessionStart / UserPromptSubmit hook: Share with your agents (off unless the owner turned it on): {"note"} or nothing."""
+    return await core.agent_context(body.model_dump())
+
+
+@app.get("/api/agents/loop")
+async def agents_loop(limit: int = 100):
+    """What the fix loop did lately (Monday.loop_event), newest last: told, retry, sent back, stopped a commit, gave up, asked you, fixed."""
+    return {"events": core.loops[-max(1, min(limit, LOOP_SHOWN)):], "on": core.setting("fix_loop", True) is not False}
+
+
+class SessionKeyIn(BaseModel):
+    key: str
+
+
+@app.post("/api/agents/dismiss")
+async def agents_dismiss(body: SessionKeyIn, request: Request):
+    """× on one of the owner's sessions in the notch: it leaves until its log moves again (nothing deleted). Monday's window only."""
+    owner_only(request, "put a session away")
+    try:
+        return {"ok": core.dismiss_session(body.key)}
+    except ValueError as e:
+        raise HTTPException(404, str(e))
+
+
+@app.get("/api/agents/compact")
+async def agents_compact(key: str):
+    """Copy /compact for a session the notch shows: a /compact command with a note on what to keep, from its own log."""
+    try:
+        return await core.compact_note(key)
+    except ValueError as e:
+        raise HTTPException(404, str(e))
+
+
 @app.post("/api/agents/guard")
 async def agents_guard(body: HookEventIn):
     """Its PreToolUse hook on an edit: ask the owner first when another of their sessions edited that file in the last watch.GUARD_S."""
     return await core.agent_guard(body.model_dump())
 
 
-class CheckIn(BaseModel):
-    cwd: str = ""
+class McpIn(BaseModel):
+    tool: str = Field(max_length=40)
+    args: dict = {}
+    cwd: str = Field("", max_length=1000)
+    client: str = Field("", max_length=200)
 
 
-@app.post("/api/agents/check")
-async def agents_check(body: CheckIn):
-    """Claude Code's "check my work" (an MCP tool): Monday runs a known project's tests and says what they show."""
-    return await core.check_work(body.cwd)
+@app.post("/api/agents/mcp")
+async def agents_mcp(body: McpIn):
+    """The MCP server's tools (core/agent_hooks.py mcp, 2026-12-05): read-only answers about the owner's agents from their own logs;
+    check_my_work may still run a known project's tests, as before (router.permit SAFE only)."""
+    return await core.mcp_answer(body.tool, body.args, body.cwd, body.client)
 
 
 class AskAnswerIn(BaseModel):
@@ -541,8 +613,60 @@ async def agents_waiting(body: WaitIn):
 async def agents_hooks():
     """Which of Monday's hooks the owner's Claude Code has (core/agent_hooks.py installed: approvals from the notch, the Stop fix loop,
     the commit gate, the MCP check), read only, for the notch's Home card and Settings."""
+    from . import agent_hooks, watch
+    return {**await asyncio.to_thread(agent_hooks.installed), "agents": list(watch.AGENTS), "off": sorted(watch.OFF),
+            "server": {"command": agent_hooks.PYTHONW, "args": [agent_hooks.SCRIPT, "mcp"]}}  # (Settings → Agents' snippets for any agent)
+
+
+@app.post("/api/agents/hooks/test")
+async def agents_hooks_test(request: Request):
+    """Settings → Agents' Send a test event: Monday's Stop hook run as the owner's Claude Code runs it, for a made-up session (Monday.hook_test)."""
+    owner_only(request, "send a test event through your Claude Code's hook")
+    return await core.hook_test()
+
+
+class HooksIn(BaseModel):
+    which: list[str]   # keys of agent_hooks.HOOKS, or "statusline"
+    on: bool = True
+
+
+@app.post("/api/agents/hooks")
+async def agents_hooks_set(body: HooksIn, request: Request):
+    """Connect / Disconnect Monday's hooks in the owner's Claude Code (Settings → Agents, 2026-12-05, Dotpals'): their click each time, a
+    dated copy of the file kept first, merged with their own entries; taken out, only Monday's go. This computer and Monday's window only."""
+    if not is_local(request):
+        raise HTTPException(403, "Claude Code's hooks are changed on this computer only.")
+    owner_only(request, "change Claude Code's hooks")
     from . import agent_hooks
-    return await asyncio.to_thread(agent_hooks.installed)
+    which = [w for w in body.which if w in agent_hooks.HOOKS or w == "statusline"]
+    if not which:
+        raise HTTPException(400, "Name a hook Monday knows.")
+    hooks = [w for w in which if w in agent_hooks.HOOKS]
+    try:
+        done = await asyncio.to_thread(agent_hooks.install if body.on else agent_hooks.uninstall, hooks) if hooks else []
+        if "statusline" in which:
+            await asyncio.to_thread(agent_hooks.statusline_set, body.on)
+            done.append("statusline")
+    except (ValueError, OSError) as e:
+        raise HTTPException(409, f"Claude Code's settings weren't changed: {e}")
+    core.receipt(None, "agent.hooks", "success", {"on": body.on, "which": which, "changed": done})
+    return {**await asyncio.to_thread(agent_hooks.installed), "changed": done}
+
+
+@app.get("/api/agents/checks")
+async def agents_checks():
+    """Jev's double-checks of unclear test runs lately (Settings' health line), and whether Jev is set up at all."""
+    return {"checks": core.jev_checks, "configured": core.jev.configured(), "on": core.setting("tests_double_check", True) is not False}
+
+
+@app.post("/api/agents/checks/test")
+async def agents_checks_test(request: Request):
+    """Test connection: Jev asked once about a made-up unclear test run (the owner's click: a Jev call costs a little)."""
+    owner_only(request, "test Jev's double-check")
+    from . import evidence
+    r = await core.jev_check(evidence.for_jev({"cmd": "npm test | tail -3", "ok": True, "out": "PASS src/a.test.js\nTests: 3 passed, 3 total"}))
+    return {"status": r.get("status"), "p": r.get("p"), "ms": core.jev_checks[-1]["ms"] if core.jev_checks else None,
+            "error": core.jev_checks[-1]["error"] if core.jev_checks else None}
 
 
 @app.get("/api/agents/brief")
@@ -624,13 +748,17 @@ async def routine_run(rid: str, request: Request):
 
 @app.post("/api/routines/runs/{run_id}/cancel")
 async def routine_cancel(run_id: str, request: Request):
-    """A run cancelled: one still queued never starts; one going is marked cancelled (its task has its own Stop)."""
+    """A run cancelled: one still queued never starts; one going is marked cancelled and its task stopped (2026-12-05, after OpenMausBot's
+    cancel, which interrupts the turn: before, only the receipt said cancelled while the task went on)."""
     owner_only(request, "cancel a routine's run")
+    was = core.routines.find(run_id) or {}
+    tid = was.get("task_id") if was.get("status") in ("running", "waiting") else None
     run = core.routines.cancel(run_id)
     if not run:
         raise HTTPException(404, "That run isn't queued or going.")
+    stopped = bool(tid) and await core.stop_task(tid, source_of(request))
     core.emit("ROUTINE_RUN", {"run": run}, persist=False)
-    return run
+    return {**run, "task_stopped": stopped}
 
 
 @app.get("/api/rewind")
@@ -707,8 +835,98 @@ async def agents_story(key: str):
         raise HTTPException(404, "That isn't a session Monday is watching now.")
     from . import watch
     entries, s = await asyncio.to_thread(watch.story, key, agent)
-    return {"agent": agent, "project": s.get("project"), "requests": len(entries),
-            "lines": watch.story_words(agent, entries, s, shown=watch.STORY_SHOWN), "text": "\n".join(watch.story_words(agent, entries, s))}
+    with core.watch_lock:  # (Dotpals' crossing note: a file another of the owner's sessions changed close by; 2026-12-05)
+        cross = watch.crossings(watch.scan(core.watch_cache), key, time.time())
+    lines = watch.story_words(agent, entries, s, shown=watch.STORY_SHOWN) + [f"! {c}" for c in cross]
+    return {"agent": agent, "project": s.get("project"), "requests": len(entries), "lines": lines,
+            "text": "\n".join(watch.story_words(agent, entries, s) + [f"! {c}" for c in cross])}
+
+
+class DictateIn(BaseModel):
+    text: str = Field(max_length=20000)
+
+
+@app.post("/api/dictate")
+async def dictate(body: DictateIn, request: Request):
+    """The dictate key's words typed where the owner's cursor is (2026-12-12, Phase 5; Dotpals' dictate): Monday's own window only."""
+    from .computer import ComputerError
+    owner_only(request, "type dictated words")
+    try:
+        return await core.dictate(body.text)
+    except ComputerError as e:
+        raise HTTPException(409, str(e))
+
+
+class IngestIn(BaseModel):
+    agent: str = Field(max_length=200)
+    session: str = Field("", max_length=200)
+    kind: str = Field(max_length=20)
+    text: str = Field("", max_length=20000)
+    cwd: str = Field("", max_length=1000)
+    path: str = Field("", max_length=1000)
+    id: str = Field("", max_length=200)
+    ok: bool | None = None
+
+
+@app.post("/api/agents/ingest")
+async def agents_ingest(body: IngestIn):
+    """Any agent (Dotpals' generic adapter, 2026-12-08): an agent Monday has no reader for reports its own activity (this computer only, as
+    every route). Shown with the owner's sessions, marked untrusted: never a gate's, check_my_work's, an MCP answer's or the report card's
+    evidence (watch.ingest). Off while the owner turns "Any agent" off in Settings → Agents."""
+    from . import watch
+    if "Any agent" in watch.OFF:
+        raise HTTPException(403, "Monday doesn't take agents' own reports now: \"Any agent\" is off in Settings → Agents.")
+    try:
+        key = watch.ingest(body.model_dump())
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return {"key": key, "untrusted": True}
+
+
+HISTORY_DAYS = (1, 7)  # the agents history window: the last day or the last week
+
+
+@app.get("/api/agents/history")
+async def agents_history(days: int = 1, agent: str | None = None, q: str | None = None):
+    """The agents history window (Dotpals' dashboard, 2026-12-08): the owner's sessions of the last day or week, read from the agents' own
+    logs on this ask (never stored): each session with its requests (those `q` finds), the overview, the report card, the map and the recap."""
+    if days not in HISTORY_DAYS:
+        raise HTTPException(400, "days: 1 or 7.")
+    from . import watch
+    now = time.time()
+    since = now - days * 86400
+
+    def read():
+        with core.watch_lock:
+            return watch.history(core.watch_cache, since, now)
+    items = [it for it in await asyncio.to_thread(read) if not agent or it["summary"].get("agent") == agent]
+    core.history_keys = {it["key"]: it["summary"].get("agent") for it in items}
+    rows = [r for r in (watch.session_row(it, q) for it in items) if r["requests"] or (not q and r["state"] == "working")]  # (a log that only
+    #       changed: listed while it works on a request from before the period)
+    card, title = watch.report_card(items), "the last 24 hours" if days == 1 else "the last 7 days"
+    return {"days": days, "since": since, "agents": list(watch.AGENTS), "off": sorted(watch.OFF), "sessions": rows,
+            "overview": watch.overview(items, since, now), "map": watch.map_view(items, since),
+            "report": {"agents": [a["name"] for a in card], "rows": watch.report_rows(card),
+                       "markdown": watch.report_markdown(f"Agent report card, {title}", card)},
+            "recap": watch.brief_markdown(f"{'Morning brief' if days == 1 else 'Weekly recap'}, {title}", items)}
+
+
+@app.get("/api/agents/history/session")
+async def agents_history_session(key: str):
+    """One session of the history, its log read whole on this ask (never stored): every request (Simple: its result; Detailed: its turns in
+    the log), its files, its log's last turns (each a step to jump to; the requests' places are the replay's marks), its Markdown. The key
+    must be one the history just listed: matched, never opened as given."""
+    agent = core.history_keys.get(key)
+    if not agent:
+        raise HTTPException(404, "Open it from the history's list first.")
+    from . import watch
+    entries, s = await asyncio.to_thread(watch.requests_of, key, agent)
+    turns = (await asyncio.to_thread(watch.chat_view, key, agent, watch.LOG_TURNS))["turns"] if s and not key.startswith("ingest:") else []
+    places, project = watch.chapters(entries, turns), (s or {}).get("project")
+    return {"agent": agent, "project": project, "cwd": (s or {}).get("cwd"), "readable": s is not None,
+            "requests": [{**watch.entry_view(e, agent, project), "turn": t} for e, t in zip(entries, places)],
+            "files": watch.files_view(entries, s), "turns": turns, "marks": [t for t in places if t is not None],
+            "markdown": watch.session_markdown(agent, project, entries)}
 
 
 @app.get("/api/ai-tools")
@@ -1546,13 +1764,21 @@ async def team_import(request: Request):
 @app.delete("/api/bots/{name}")
 async def bot_remove(name: str, request: Request):
     owner_only(request, "change a bot")
+    b = bots.find(core.db, name)
     try:
         bots.remove(core.db, name)
     except KeyError as e:
         raise HTTPException(404, e.args[0])
-    core.receipt(None, "bots.remove", "success", {"name": name})
+    # (2026-12-05) its routines and webhooks go off with it: left on, each fired at no one and failed at every time
+    paused = [r["name"] for r in core.routines.pause_bot(b["name"])]
+    hooks_off = [h["name"] for h in bots.hooks_for(core.db, b) if h.get("enabled") and bots.hook_update(core.db, h["id"], enabled=False)]
+    core.receipt(None, "bots.remove", "success", {"name": name, "routines_paused": paused, "webhooks_off": hooks_off})
     core.emit("BOTS_CHANGED", {"bots": bots.all_(core.db)}, persist=False)
-    return {"bots": bots.all_(core.db)}
+    if paused:
+        core.emit("ROUTINES_CHANGED", {}, persist=False)
+    if hooks_off:
+        core.emit("WEBHOOKS_CHANGED", {}, persist=False)
+    return {"bots": bots.all_(core.db), "routines_paused": paused, "webhooks_off": hooks_off}
 
 
 @app.delete("/api/engines/{key}")
@@ -1565,15 +1791,6 @@ async def engine_remove(key: str, request: Request):
     except KeyError as e:
         raise HTTPException(404, e.args[0])
     return {"removed": key}
-
-
-@app.get("/api/apps")
-async def apps(q: str | None = None, limit: int = 300):
-    items = await core.computer.apps.all()
-    if q:
-        hit = await core.computer.apps.find(q)
-        return {"match": hit and {k: hit.get(k) for k in ("name", "kind", "running", "launch_path")}}
-    return {"apps": [{k: a.get(k) for k in ("name", "kind", "running")} for a in items[:max(1, min(limit, 1000))]], "count": len(items)}
 
 
 # -- voice ---------------------------------------------------------------------------------------------------------
@@ -1596,6 +1813,7 @@ class VoiceSettingsIn(BaseModel):
     wake_sure: float | None = None  # 0-1: how sure Jev must be that a sentence after the bare name was said to Monday (core/voice.py DEFAULT)
     only_me: bool | None = None  # the wake phrase only in the owner's voice, once Monday has it (core/hear.py same_voice)
     names: list[str] | str | None = None  # what else Monday answers to, typed ("Buddy, Jarvis") or listed (core/voice.py clean_names; 2026-11-20)
+    fixes: list[list[str]] | str | None = None  # the owner's word list: "dot pals → dotpals; mondai = Monday" (voice.clean_fixes; 2026-12-12)
     words: list[str] | str | None = None  # names the ear should spell right (Settings → Words Monday should know; Monday.ear_vocab; 2026-12-03)
 
 
@@ -1624,8 +1842,13 @@ class SpeakIn(BaseModel):
 
 
 @app.post("/api/tts")
-async def tts(body: SpeakIn):
-    """Audio of `text` in a server-side voice (Gemini, Google Cloud). The browser's own voices never come here."""
+async def tts(body: SpeakIn, request: Request):
+    """Audio of `text` in a server-side voice (Gemini, Google Cloud). The browser's own voices never come here.
+    Monday's window only, at most TTS_MAX characters a call (2026-12-05, after OpenMausBot's 500 cap): these voices are paid, and any
+    process on this PC could otherwise make them read without end. The window's Speaker sends pieces of at most native.PIECE_MAX."""
+    owner_only(request, "speak in a paid voice")
+    if len(body.text) > TTS_MAX:
+        raise HTTPException(413, f"At most {TTS_MAX} characters at a time.")
     s = core.voice_settings()
     pid = body.provider or s["tts_provider"]
     pick = (s.get("choices") or {}).get(pid) or {}
@@ -1844,10 +2067,32 @@ async def task(tid: str):
     return t
 
 
-@app.get("/api/tasks/{tid}/events")
-async def task_events(tid: str, after: int = 0):
-    _task_or_404(tid)
-    return {"events": core.db.task_events(tid, after)}
+@app.get("/api/tasks/{tid}/pr")
+async def task_pr_plan(tid: str):
+    """What "Open a PR" will do for this task, or why it can't (core/pr.py; 2026-12-12, Phase 5). Reads only."""
+    from . import pr
+    t, why = core.pr_task(tid)
+    if not t:
+        return {"ok": False, "why": why}
+    return await asyncio.to_thread(pr.plan, t["project_path"], t["title"], t.get("files_changed") or [], tid)
+
+
+@app.post("/api/tasks/{tid}/pr")
+async def task_pr_open(tid: str, request: Request):
+    """The owner's click on "Open a PR": the branch, the task's files committed, pushed, `gh pr create`, each step said ✓ or ✗ in the chat.
+    It publishes, so only Monday's own window may ask (never an agent, never the phone)."""
+    from . import pr
+    owner_only(request, "open a pull request")
+    t, why = core.pr_task(tid)
+    if not t:
+        raise HTTPException(409, why)
+    p = await asyncio.to_thread(pr.plan, t["project_path"], t["title"], t.get("files_changed") or [], tid)
+    if not p["ok"]:
+        raise HTTPException(409, p["why"])
+    r = await asyncio.to_thread(pr.open_pr, t["project_path"], p, core.pr_body(t))
+    core.receipt(tid, "github.pr", "success" if r["ok"] else "failed", {"url": r["url"], "branch": p["branch"], "steps": r["steps"]})
+    core.reply(("Opened the PR:\n" if r["ok"] else "The PR wasn't opened:\n") + pr.words(r), task_id=tid)
+    return r
 
 
 @app.get("/api/tasks/{tid}/trace")
@@ -1857,17 +2102,6 @@ async def task_trace(tid: str):
     if not t:
         raise HTTPException(404, "No such task.")
     return t
-
-
-@app.get("/api/tasks/{tid}/changes")
-async def task_changes(tid: str):
-    t = core.db.task(tid)
-    if not t:
-        raise HTTPException(404, "No such task.")
-    files = t["files_changed"] or []
-    diff = await probes.git_diff(Path(t["project_path"]), files) if t.get("project_path") and files else None
-    return {"files": files, "git": diff is not None, "stat": (diff or {}).get("stat"),
-            "patch": (diff or {}).get("patch"), "truncated": (diff or {}).get("truncated", False)}
 
 
 @app.post("/api/tasks/{tid}/stop")
@@ -1916,12 +2150,6 @@ class MeetingSaveIn(BaseModel):
 
 class MeetingFindIn(BaseModel):
     q: str
-
-
-class MeetingCompareIn(BaseModel):
-    a: str | None = None         # two meetings' ids; or the words that name them ("today's with the previous one")
-    b: str | None = None
-    q: str | None = None
 
 
 class SpeakerIn(BaseModel):
@@ -2073,12 +2301,6 @@ async def meeting_upload(body: UploadIn, request: Request):
     return r
 
 
-@app.get("/api/meetings/uploads", dependencies=[Depends(_mom_owner)])
-async def meeting_uploads():
-    """The recordings waiting and the one being read, each with its step and how far that step is."""
-    return core.uploads.status()
-
-
 @app.post("/api/meetings/find", dependencies=[Depends(_mom_owner)])
 async def meetings_find(body: MeetingFindIn):
     """ "Find the meeting where we discussed…": the meetings that speak of it, each with the moments that do. The record, looked up: no model."""
@@ -2096,19 +2318,6 @@ async def meetings_pending():
     rows = core.db.all("SELECT i.*, m.title AS meeting FROM meeting_items i JOIN meetings m ON m.id=i.meeting_id WHERE i.kind='action' AND i.done_at IS NULL "
                        "ORDER BY m.started_at DESC, i.id LIMIT 200")
     return {"answer": meeting.pending_words(core.db), "items": rows}
-
-
-@app.post("/api/meetings/compare", dependencies=[Depends(_mom_owner)])
-async def meetings_compare(body: MeetingCompareIn):
-    """Two meetings side by side, from their records alone: by their ids, or by the words that name them."""
-    from . import meeting
-    if body.a and body.b:
-        pair = sorted([_meeting_or_404(body.a), _meeting_or_404(body.b)], key=lambda m: meeting.held(m) or m["started_at"])
-    else:
-        pair = meeting.pick_two(core.db, body.q or "", body.a or core.db.setting("meeting_last"))
-    if not pair or pair[0]["id"] == pair[1]["id"]:
-        raise HTTPException(400, "Two saved meetings are needed to compare.")
-    return {"earlier": pair[0]["id"], "later": pair[1]["id"], "text": meeting.compare(core.db, pair[0]["id"], pair[1]["id"])}
 
 
 @app.get("/api/meetings/{mid}", dependencies=[Depends(_mom_owner)])
@@ -2718,17 +2927,6 @@ async def browser_stream():
 
 
 # -- sleep and wake (core/wake.py) -------------------------------------------------------------------------------------------
-@app.post("/api/wake")
-async def wake_now():
-    """Wake Monday (a tap on its face): the same as clapping twice."""
-    await core.wake_up("asked")
-    return {"asleep": core.asleep}
-
-
-@app.post("/api/sleep")
-async def sleep_now():
-    await core.go_to_sleep("button")
-    return {"asleep": core.asleep}
 
 
 # -- Monday's eyes: this PC's camera through OpenCV (core/vision.py) --------------------------------------------------------

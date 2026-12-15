@@ -97,8 +97,30 @@ def _speakable(lines, limit=READ_SPOKEN_LINES):
     return head + (f"; and {len(lines) - limit} more lines." if len(lines) > limit else ".")
 
 
+LOOKS = {("computer", a) for a in ("read_screen", "screenshot", "point", "inspect")}  # what looks at the screen
+READS = {("computer", a) for a in ("windows", "processes", "now_playing", "wait")}    # what only reads the PC's state
+ACT_OFF = "You turned off “Monday can do things on my computer” (Settings → Approvals), so it didn't. Turn it on there to let it."
+LOOK_OFF = "You turned off “Monday can look at my screen” (Settings → Approvals), so it didn't look. Turn it on there to let it."
+
+
+def switched_off(core, s):
+    """The owner's master switches (2026-12-12, Phase 5; Dotpals' hands): the words why this step can't run, or None. "Monday can look at
+    my screen" off: no look at it; "Monday can do things on my computer" off: none of its hands' steps (apps, clicks, typing, keys,
+    windows, the volume, commands) but what only reads. Both on until the owner turns one off."""
+    setting = getattr(core, "setting", None) or (lambda _k, d=None: d)
+    key = (s["tool"], s["action"])
+    if key in LOOKS:
+        return LOOK_OFF if setting("can_look", True) is False else None
+    if s["tool"] in ("computer", "applications", "terminal") and key not in READS and setting("can_act", True) is False:
+        return ACT_OFF
+    return None
+
+
 async def _gate(run, s, ctx=None):
-    """router.permit on one step: SAFE goes, ASK waits for the owner, BLOCK stops. Returns the ruling."""
+    """router.permit on one step: SAFE goes, ASK waits for the owner, BLOCK stops. Returns the ruling. The owner's master switches first."""
+    off = switched_off(run.core, s)
+    if off:
+        raise WorkerError(off)
     jev_risk = None if getattr(run, "request_approved", False) else run.route.get("jev_risk")
     ruling = router.permit(s, ctx, jev_risk=jev_risk)
     s["risk"] = ruling["tier"]  # kept on the step: the task's plan shows what each step was rated
@@ -1009,6 +1031,7 @@ async def _act(core, run, s, previous):
                 x, y, w, h = r["marks"][0]["rect"]
                 if core.bus.subs:
                     core.emit("SCREEN_MARKS", {"marks": r["marks"]}, persist=False)
+                    core.marked = {"at": time.monotonic(), "marks": r["marks"]}  # ("clear that", "keep that")
                 r["text"] += " It's circled on your screen." if core.bus.subs else \
                     f" It's at {x + w // 2}, {y + h // 2} on your screen; Monday's window isn't open to circle it."
             return r
@@ -1332,7 +1355,10 @@ async def _explain_screen(core, run, c):
     lines = shot.get("lines") or []
     secret = any(shows_secret(ln["text"]) for ln in lines)
     lines = [{**ln, "text": "[hidden: a key or card number]"} if shows_secret(ln["text"]) else ln for ln in lines]
-    asked, reply, by = overlay.look_input(run.prompt, lines), None, None
+    before = getattr(core, "marked", None)  # what it marked just before ("circle each of them": those; 2026-12-12, Phase 5)
+    marked = [m.get("label") or m.get("text") or m["kind"] for m in before["marks"]] \
+        if before and time.monotonic() - before["at"] < overlay.MARKED_S else None
+    asked, reply, by = overlay.look_input(run.prompt, lines, marked=marked), None, None
     if shot.get("picture") and not secret:
         reply, by = await core.see(overlay.LOOK_PROMPT, asked, [shot["picture"]])
     if not reply:
@@ -1353,6 +1379,9 @@ async def _explain_screen(core, run, c):
         core.emit("SCREEN_EXPLAIN", {"task": getattr(run, "task_id", None), "say": said, "at": at, "marks": marks,  # fade once another
                                      "avoid": [[round(ln[k]) for k in ("x", "y", "w", "h")] for ln in lines], "front": shot.get("front"),
                                      "hold": overlay.read_s(words)}, persist=False)  # app's is in front) and how long to read it
+        if marks:  # ("clear that", "keep that", and the next question's "them")
+            core.marked = {"at": time.monotonic(), "marks": marks, "front": shot.get("front"),
+                           "avoid": [[round(ln[k]) for k in ("x", "y", "w", "h")] for ln in lines]}
     how = f"{by} looked at your screen" if by else "From the words read off your screen" + (
         ": a key or card number was showing, so its picture stayed on this PC" if secret else "")
     return done(f"{words}\n\n({how}{'; the numbers are marked on it' if drawn else ''}.)", verified=True, detail_text=read, marks=marks)
@@ -3284,6 +3313,13 @@ if __name__ == "__main__":  # python -m core.executor  -> offline check of the p
     obs = {"targets": {"E2": {"element": {"name": "Send", "element_token": "t"}}, "T1": {"point": (5, 5), "text": "Log in"}}}
     s, t = _proposal({"action": "click", "target": "e2"}, obs)
     assert (s["action"], s["args"]["target"], router.permit(s)["decision"]) == ("click", "Send", "ASK")
+    # the owner's master switches (2026-12-12): off, Monday's hands or its looks stop with why; on (or unknown), nothing changes
+    _hands_off = types.SimpleNamespace(setting=lambda k, d=None: {"can_act": False}.get(k, d))
+    _looks_off = types.SimpleNamespace(setting=lambda k, d=None: {"can_look": False}.get(k, d))
+    assert switched_off(_hands_off, {"tool": "computer", "action": "click"}) == ACT_OFF and switched_off(_hands_off, {"tool": "terminal", "action": "run"}) == ACT_OFF
+    assert switched_off(_hands_off, {"tool": "computer", "action": "windows"}) is None and switched_off(_hands_off, {"tool": "computer", "action": "read_screen"}) is None
+    assert switched_off(_looks_off, {"tool": "computer", "action": "point"}) == LOOK_OFF and switched_off(_looks_off, {"tool": "computer", "action": "open"}) is None
+    assert switched_off(types.SimpleNamespace(), {"tool": "computer", "action": "click"}) is None, "a core without the setting: on"
     s, t = _proposal({"action": "type", "target": "T1", "text": "hello"}, obs)
     assert s["args"] == {"text": "hello", "field": "Log in"} and t["text"] == "Log in"
     s, _ = _proposal({"action": "key", "keys": ["1", "2", "*", "7"]}, obs)

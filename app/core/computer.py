@@ -158,6 +158,58 @@ PASTE_SETTLE_S = 0.4     # the app takes the paste a moment after Ctrl+V; the cl
 MOUSE_MOVE, LEFT_DOWN, LEFT_UP, RIGHT_DOWN, RIGHT_UP, WHEEL, HWHEEL = 0x1, 0x2, 0x4, 0x8, 0x10, 0x800, 0x1000
 SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOWNOACTIVATE, SW_SHOWMINNOACTIVE = 3, 6, 9, 4, 7
 WM_CLOSE = 0x0010
+NUDGE_PX, SIZE_STEP, MIN_SIZE = 80, 1.25, (320, 240)  # a window nudged this far; made bigger / smaller by this; never smaller (physical px)
+PLACES = ("left", "right", "center", "smaller", "bigger", "up", "down", "nudge_left", "nudge_right")  # (2026-12-12, Phase 5: Blu's windowRect)
+PLACE_WORDS = {"left": "on the left half", "right": "on the right half", "center": "in the middle", "smaller": "smaller", "bigger": "bigger",
+               "up": "up a little", "down": "down a little", "nudge_left": "left a little", "nudge_right": "right a little"}
+
+
+def placed(op, rect, work):
+    """Where a window goes: op, its visible rectangle and its screen's work area (the taskbar left out), each (left, top, right, bottom) ->
+    its new visible rectangle, always inside the work area. Pure (the check calls it)."""
+    l, t, r, b = rect
+    wl, wt, wr, wb = work
+    W, H, ww, wh = r - l, b - t, wr - wl, wb - wt
+    if op in ("left", "right"):
+        return (wl, wt, wl + ww // 2, wb) if op == "left" else (wl + ww // 2, wt, wr, wb)
+    if op in ("smaller", "bigger"):
+        f = SIZE_STEP if op == "bigger" else 1 / SIZE_STEP
+        nw, nh = max(MIN_SIZE[0], min(ww, round(W * f))), max(MIN_SIZE[1], min(wh, round(H * f)))
+        l, t, W, H = (l + r) // 2 - nw // 2, (t + b) // 2 - nh // 2, nw, nh  # (about its own middle)
+    elif op == "center":
+        l, t = wl + (ww - W) // 2, wt + (wh - H) // 2
+    else:
+        dx, dy = {"up": (0, -NUDGE_PX), "down": (0, NUDGE_PX), "nudge_left": (-NUDGE_PX, 0), "nudge_right": (NUDGE_PX, 0)}[op]
+        l, t = l + dx, t + dy
+    W, H = min(W, ww), min(H, wh)
+    l, t = max(wl, min(l, wr - W)), max(wt, min(t, wb - H))
+    return (l, t, l + W, t + H)
+
+
+def _frame(hwnd):
+    """(GetWindowRect, its visible part): Windows 10/11 draw an invisible resize border around a window (DWMWA_EXTENDED_FRAME_BOUNDS)."""
+    r, v = wintypes.RECT(), wintypes.RECT()
+    user32.GetWindowRect(hwnd, ctypes.byref(r))
+    if dwmapi.DwmGetWindowAttribute(hwnd, 9, ctypes.byref(v), ctypes.sizeof(v)) != 0:
+        v = r
+    return (r.left, r.top, r.right, r.bottom), (v.left, v.top, v.right, v.bottom)
+
+
+def _work(hwnd):
+    """The work area of the screen the window is on: that screen less its taskbar."""
+    class MONITORINFO(ctypes.Structure):
+        _fields_ = [("cbSize", wintypes.DWORD), ("rcMonitor", wintypes.RECT), ("rcWork", wintypes.RECT), ("dwFlags", wintypes.DWORD)]
+    near, info = user32.MonitorFromWindow, user32.GetMonitorInfoW
+    near.argtypes, near.restype = (wintypes.HWND, wintypes.DWORD), ctypes.c_void_p
+    info.argtypes = (ctypes.c_void_p, ctypes.POINTER(MONITORINFO))
+    mi = MONITORINFO()
+    mi.cbSize = ctypes.sizeof(mi)
+    info(near(hwnd, 2), ctypes.byref(mi))  # (MONITOR_DEFAULTTONEAREST)
+    w = mi.rcWork
+    return (w.left, w.top, w.right, w.bottom)
+
+
+VOLUME_STEP = 10  # "louder" / "quieter": this many points of Windows' volume (its keys moved 2 a press, five presses)
 VK = {"backspace": 0x08, "tab": 0x09, "enter": 0x0D, "return": 0x0D, "shift": 0x10, "ctrl": 0x11, "control": 0x11, "alt": 0x12,
       "capslock": 0x14, "esc": 0x1B, "escape": 0x1B, "space": 0x20, "pageup": 0x21, "pagedown": 0x22, "end": 0x23, "home": 0x24,
       "left": 0x25, "up": 0x26, "right": 0x27, "down": 0x28, "insert": 0x2D, "delete": 0x2E, "del": 0x2E, "win": 0x5B,
@@ -1671,6 +1723,20 @@ class Computer:
         w, app = await self.target_window(target)
         if not w:
             return failed(f"{target or 'That window'} isn't open.")
+        if op in PLACES:  # (2026-12-12) a half of the screen, the middle, smaller or bigger, a nudge: read back from Windows
+            if user32.IsZoomed(w.hwnd) or user32.IsIconic(w.hwnd):
+                user32.ShowWindow(w.hwnd, SW_RESTORE)
+                await asyncio.sleep(0.2)
+            outer, vis = _frame(w.hwnd)
+            want = placed(op, vis, _work(w.hwnd))
+            il, it, ir, ib = vis[0] - outer[0], vis[1] - outer[1], outer[2] - vis[2], outer[3] - vis[3]
+            user32.SetWindowPos(w.hwnd, None, want[0] - il, want[1] - it, want[2] - want[0] + il + ir, want[3] - want[1] + it + ib, 0x0014)
+            await asyncio.sleep(0.15)  # (SWP_NOZORDER | SWP_NOACTIVATE: where it is in front stays as it was)
+            got = _frame(w.hwnd)[1]
+            ok = all(abs(a - b) <= 8 for a, b in zip(got, want))
+            verb = "Made" if op in ("smaller", "bigger") else "Put" if op in ("left", "right", "center") else "Moved"
+            return done(f"{verb} {w.title} {PLACE_WORDS[op]}." + ("" if ok else " (It didn't take that size or place all the way.)"),
+                        verified=ok, window=w.view())
         user32.ShowWindow(w.hwnd, {"minimize": SW_MINIMIZE, "maximize": SW_MAXIMIZE, "restore": SW_RESTORE}[op])
         await asyncio.sleep(0.2)
         ok = {"minimize": bool(user32.IsIconic(w.hwnd)), "maximize": bool(user32.IsZoomed(w.hwnd)),
@@ -2066,6 +2132,23 @@ class Computer:
         return done(f"Scrolled {direction} in {w.title}.", verified=None, window=w.view())
 
     async def volume(self, op, level=None):
+        """Windows' own volume, exactly (2026-12-12, Phase 5; Blu's hands.js): set to a level, up or down VOLUME_STEP, mute and unmute as
+        said (not a toggle), each read back and said with where it was ("Volume 40% → 30%"). Windows' volume keys when its speakers can't
+        be read (no audio device, not Windows)."""
+        from . import mixer
+        try:
+            was, muted = await asyncio.to_thread(mixer.master)
+            if op == "mute":
+                now, m = await asyncio.to_thread(mixer.master, None, True)
+                return done("Muted." if m else "Windows didn't mute.", verified=m)
+            if op == "unmute":
+                now, m = await asyncio.to_thread(mixer.master, None, False)
+                return done(f"Unmuted (volume {now}%)." if not m else "Windows didn't unmute.", verified=not m)
+            want = level if op == "set" else was + (VOLUME_STEP if op == "up" else -VOLUME_STEP)
+            now, m = await asyncio.to_thread(mixer.master, want, False if muted and op != "down" else None)  # (louder from mute: heard)
+            return done(f"Volume {was}% → {now}%" + (" (it's muted)." if m else "."), verified=now == max(0, min(100, round(want))))
+        except (mixer.AudioError, OSError):
+            pass  # (no speakers Windows can read: its volume keys, as before)
         if op == "set":
             tap(VK["volume_down"], 50)  # Windows' volume keys move 2 points each: to 0, then up
             tap(VK["volume_up"], round((level or 0) / 2))
@@ -2508,6 +2591,29 @@ if __name__ == "__main__":  # python -m core.computer [--live]
         activate = lambda h: True  # noqa: E731
         _tc = Computer()
         _tc.driver.call = _tcall
+        # (2026-12-12, Phase 5) a window moved by voice: halves meet in the middle, nothing leaves the work area, smaller keeps its middle
+        _wk = (0, 0, 1920, 1040)
+        assert placed("left", (100, 100, 900, 700), _wk) == (0, 0, 960, 1040) and placed("right", (100, 100, 900, 700), _wk) == (960, 0, 1920, 1040)
+        assert placed("center", (0, 0, 800, 600), _wk) == (560, 220, 1360, 820) and placed("up", (100, 30, 900, 630), _wk)[1] == 0, "never off the top"
+        assert placed("smaller", (100, 100, 1100, 900), _wk) == (200, 180, 1000, 820) and placed("bigger", (0, 0, 1900, 1030), _wk) == (0, 0, 1920, 1040)
+        assert placed("nudge_right", (1500, 100, 1900, 500), _wk) == (1520, 100, 1920, 500) and placed("smaller", (0, 0, 300, 200), _wk)[2:] == (320, 240)
+        # (2026-12-12, Phase 5) the volume as Windows has it, exactly: set, louder / quieter, mute and unmute as said, read back
+        from . import mixer as _mx
+        _spk, _real_master = {"level": 40, "muted": False}, _mx.master
+
+        def _fake_master(level=None, mute=None):
+            if level is not None:
+                _spk["level"] = max(0, min(100, round(level)))
+            if mute is not None:
+                _spk["muted"] = bool(mute)
+            return _spk["level"], _spk["muted"]
+        _mx.master = _fake_master
+        try:
+            _v = [asyncio.run(_tc.volume(op, lvl)) for op, lvl in (("set", 30), ("up", None), ("mute", None), ("down", None), ("unmute", None))]
+        finally:
+            _mx.master = _real_master
+        assert [r["text"] for r in _v] == ["Volume 40% → 30%.", "Volume 30% → 40%.", "Muted.", "Volume 40% → 30% (it's muted).", "Unmuted (volume 30%)."] \
+            and all(r["verified"] for r in _v), [(r["text"], r["verified"]) for r in _v]
 
         async def _tab_checks():
             r = await _tc.select_tab(_bw, 2)

@@ -36,7 +36,8 @@ _KILL = re.compile(r"^(?:please\s+)?(?:kill|force[\s-]?(?:close|quit)|end\s+(?:t
 _TASK_WORDS = re.compile(r"^(?:it|that|this|them|everything|all|all\s+tasks|(?:the\s+)?(?:current\s+|running\s+)?(?:task|job|agent)s?|task-\d.*|"
                          r"claude(?:\s+code)?|codex|gemini(?:\s+cli)?|kilo(?:\s*code)?|hermes|computer\s+use)$", re.I)
 # Voice control, not task control: "stop talking" must never stop a running task.
-_SHUSH = re.compile(r"^(?:(?:stop|quit)\s+(?:talking|speaking|reading)(?:\s+(?:out\s+loud|aloud))?|(?:be\s+)?quiet|shut\s+up|shh+|"
+_SHUSH = re.compile(r"^(?:(?:stop|quit)\s+(?:talking|speaking|reading)(?:\s+(?:out\s+loud|aloud))?|(?:be\s+)?quiet|shut\s+up|shh+|hush|"
+                    r"that(?:'?s|\s+is)\s+(?:all|enough)|enough|"  # (2026-12-12, Phase 5: Blu's words to hush it; its "go away" is the pet's here)
                     r"(?P<pause>pause|hold\s+on)(?:\s+(?:speaking|talking|reading|your\s+voice))?|(?P<resume>resume|continue|go\s+on|keep\s+going)"
                     r"(?:\s+(?:speaking|talking|reading))?)$", re.I)
 # Filming mode (Monday.prepass): the mic stays open and Monday answers only what is clearly said to it. Hard rules, never
@@ -277,6 +278,13 @@ _UI = [
     ("home", re.compile(r"^(?:go\s+(?:back\s+)?home|(?:go\s+)?back\s+to\s+(?:the\s+)?(?:home|hud|main\s+(?:screen|view))|"
                         r"close\s+(?:the\s+)?(?:brain|messages|overlay|panel|control\s+cent(?:er|re))|"
                         r"(?:show|open)\s+(?:me\s+)?(?:yourself|your\s+(?:window|app|chat)))$", re.I)),
+    # what Monday marked on the screen (2026-12-12, Phase 5; Dotpals' clear / keep): whole sentences only ("keep that in mind" is memory's,
+    # a bare "leave it" means never mind)
+    ("marks_clear", re.compile(r"^(?:clear|wipe|erase|rub\s+out)\s+(?:that|this|it|them|those|(?:all\s+)?(?:the|your)\s+(?:marks?|markings?|"
+                               r"drawings?|scribbles?|circles?|writing|annotations?))(?:\s+(?:off|away|out))?(?:\s+(?:from|off)\s+(?:the|my)\s+screen)?$", re.I)),
+    ("marks_keep", re.compile(r"^(?:keep\s+(?:that|those|them|(?:the|your)\s+(?:marks?|markings?|drawings?|writing|circles?))"
+                              r"(?:\s+(?:up|there|showing|on(?:\s+(?:the|my))?\s+screen))?|"
+                              r"(?:keep|leave)\s+(?:it|that|those|them|(?:the|your)\s+(?:marks?|drawings?|writing))\s+(?:up|there|on(?:\s+(?:the|my))?\s+screen))$", re.I)),
     # Monday's own pet in the notch (core/notch.py), not a program to start: 2026-10-15 "open your pet for me" looked for an app "your pet"
     ("pet", re.compile(r"^(?:open|show|bring\s+(?:back|up)|call|summon|wake\s+up)\s+(?:me\s+)?(?:your|the|my|monday'?s)\s+"
                        r"(?:pet|mascot|buddy|companion|pal|notch)(?:\s+(?:again|back|up))?$|"
@@ -799,6 +807,14 @@ _EDIT_KEYS = re.compile(r"^(?P<op>copy|cut|paste|select\s+all|undo|redo)(?:\s+(?
 _EDIT_COMBO = {"copy": ["ctrl", "c"], "cut": ["ctrl", "x"], "paste": ["ctrl", "v"], "select all": ["ctrl", "a"], "undo": ["ctrl", "z"],
                "redo": ["ctrl", "y"]}
 _DRAG = re.compile(r"^drag\s+(?:the\s+)?(?P<src>.+?)\s+(?:to|onto|into|over\s+to)\s+(?:the\s+)?(?P<dst>.+)$", re.I)
+# A window moved by voice (2026-12-12, Phase 5; Blu's hands.js windowRect): a half of the screen, the middle, smaller or bigger, a nudge.
+# "move the mouse left" stays the mouse's (_MOUSE comes first); "make the text bigger" is no window.
+_NOT_A_WINDOW = r"(?!(?:the\s+)?(?:mouse|cursor|pointer|text|font|letters|words|zoom|volume|sound|brightness|screen)\b)"
+_PLACE = re.compile(rf"^(?:(?:snap|move|put|send|dock)\s+{_NOT_A_WINDOW}(?P<x1>.+?)\s+(?:to|on|onto)\s+(?:the\s+)?(?P<side>left|right)"
+                    rf"(?:\s+(?:half|side))?(?:\s+of\s+(?:the|my)\s+screen)?|"
+                    rf"(?:center|centre)\s+{_NOT_A_WINDOW}(?P<x2>.+?)|(?:put|move)\s+{_NOT_A_WINDOW}(?P<x3>.+?)\s+in\s+the\s+(?:center|centre|middle)|"
+                    rf"make\s+{_NOT_A_WINDOW}(?P<x4>.+?)\s+(?P<size>smaller|bigger|larger)|"
+                    rf"(?:move|nudge|shift)\s+{_NOT_A_WINDOW}(?P<x5>.+?)\s+(?P<dir>up|down|left|right)(?:\s+a\s+(?:bit|little(?:\s+bit)?)|\s+slightly)?)$", re.I)
 _MOUSE = re.compile(r"^move\s+(?:the\s+)?(?:mouse|cursor|pointer)\s+(?:to\s+|over\s+)?(?:(?P<x>\d{1,5})\s*[, ]\s*(?P<y>\d{1,5})|(?:the\s+)?(?P<target>.+))$", re.I)
 _PROCS = re.compile(r"^(?:what(?:'s|\s+is)\s+using\s+(?:the\s+most\s+|all\s+(?:my\s+|the\s+)?|my\s+)?(?P<res>memory|ram|cpu)|"
                     r"(?:list|show)\s+(?:me\s+)?(?:the\s+|all\s+(?:the\s+)?)?(?:running\s+)?processes|what\s+processes\s+are\s+running|"
@@ -984,6 +1000,16 @@ def parse_step(c, projects=(), first=True):
         if m["x"]:
             return step("computer", "move_mouse", f"Move the mouse to {m['x']}, {m['y']}", x=int(m["x"]), y=int(m["y"]))
         return step("computer", "move_mouse", f"Move the mouse to “{m['target']}”", target=m["target"])
+    m = _PLACE.match(c)
+    if m:
+        op = (m["side"] or ("center" if (m["x2"] or m["x3"]) else None) or ({"larger": "bigger"}.get((m["size"] or "").lower(), (m["size"] or "").lower()) or None)
+              or {"left": "nudge_left", "right": "nudge_right"}.get((m["dir"] or "").lower(), (m["dir"] or "").lower())).lower()
+        target = next(x for x in (m["x1"], m["x2"], m["x3"], m["x4"], m["x5"]) if x).strip()
+        target = None if target.lower() in ("it", "this", "that", "window", "this window", "the window", "that window") else target
+        words = {"left": "to the left half", "right": "to the right half", "center": "to the middle", "smaller": "smaller", "bigger": "bigger",
+                 "up": "up a little", "down": "down a little", "nudge_left": "left a little", "nudge_right": "right a little"}[op]
+        return step("computer", "window", f"Move {target or 'the window'} {words}" if op not in ("smaller", "bigger") else
+                    f"Make {target or 'the window'} {words}", op=op, target=target)
     m = _PROCS.match(c)
     if m:
         res = (m["res"] or m["res2"] or "memory").lower()
@@ -3758,6 +3784,16 @@ if __name__ == "__main__":  # python -m core.router  -> self-check of the routin
         assert r["intent"] == "TOOL" and wants_jev(r), (text, r)
         return [(s["tool"], s["action"], s["args"]) for s in r["steps"]]
 
+    # (2026-12-12, Phase 5) a window moved by voice: halves, the middle, smaller or bigger, a nudge; the mouse and the text stay theirs
+    for said, want in (("snap Chrome to the left", ("left", "Chrome")), ("put this window on the right half", ("right", None)),
+                       ("move notepad to the right side of the screen", ("right", "notepad")), ("center this window", ("center", None)),
+                       ("centre VS Code", ("center", "VS Code")), ("make it bigger", ("bigger", None)), ("make notepad smaller", ("smaller", "notepad")),
+                       ("move notepad up a bit", ("up", "notepad")), ("nudge it left", ("nudge_left", None)), ("put Spotify in the middle", ("center", "Spotify"))):
+        got = tool(said)
+        assert len(got) == 1 and got[0][:2] == ("computer", "window") and (got[0][2]["op"], got[0][2].get("target")) == want, (said, got)
+    assert route("move the mouse left", P)["steps"][0]["action"] == "move_mouse", "the mouse stays the mouse's"
+    assert not any(s.get("action") == "window" for s in route("make the text bigger", P).get("steps") or []), "text is no window"
+
     assert tool("Monday, open Chrome.") == [("computer", "open", {"target": "Chrome"})]
     assert tool("Monday, open VS Code.") == [("computer", "open", {"target": "VS Code"})]
     assert tool("Monday, take a screenshot.") == [("computer", "screenshot", {})]
@@ -3968,7 +4004,8 @@ if __name__ == "__main__":  # python -m core.router  -> self-check of the routin
     assert tool("open chrome and search for TypeSafe JEV and summarize it")[-1][:2] == ("analysis", "explain"), "'summarize it' still reads the page"
     assert route("open WhatsApp and message Sam that I'm late", P)["intent"] == "TASK", "a message is still never a plan step"
     fast = {"Monday, stop.": ("STOP", None), "Monday, cancel that.": ("STOP", None), "never mind": ("STOP", None),
-            "stop talking": ("VOICE", "stop_speaking"), "pause": ("VOICE", "pause"), "Monday, change your voice.": ("VOICE", "change"),
+            "stop talking": ("VOICE", "stop_speaking"), "pause": ("VOICE", "pause"), "hush": ("VOICE", "stop_speaking"),
+            "Monday, that's all.": ("VOICE", "stop_speaking"), "enough": ("VOICE", "stop_speaking"),"Monday, change your voice.": ("VOICE", "change"),
             "Monday, show me the available voices.": ("VOICE", "list"), "Monday, use the second female voice.": ("VOICE", "select"),
             "use the natural female voice": ("VOICE", "select"), "use the offline voice": ("VOICE", "select"),
             "make your voice faster": ("VOICE", "faster"), "speak slower": ("VOICE", "slower"), "what time is it": ("TIME", None),
@@ -3986,7 +4023,9 @@ if __name__ == "__main__":  # python -m core.router  -> self-check of the routin
             "open your statistics page": ("UI", "stats"), "Monday, show Monday's active pills": ("UI", "pills"),
             "open your pets page": ("UI", "pets"), "show me your mini and pets": ("UI", "pets"), "open your pet": ("UI", "pet"),
             "open your connectors page": ("UI", "mcp"), "open your phone settings": ("UI", "phone"), "open Monday's MOM page": ("UI", "minutes"),
-            "go to your whiteboard page": ("UI", "whiteboard"),
+            "go to your whiteboard page": ("UI", "whiteboard"), "clear that": ("UI", "marks_clear"), "Monday, wipe the marks off.": ("UI", "marks_clear"),
+            "erase your drawing from the screen": ("UI", "marks_clear"), "keep that": ("UI", "marks_keep"), "keep those on screen": ("UI", "marks_keep"),
+            "Monday, leave it up.": ("UI", "marks_keep"),
             "go to your settings": ("UI", "settings"), "take me to your agents tab": ("UI", "agents"), "open your chat": ("UI", "chat"),
             "Monday, what AI tools are installed?": ("AI_TOOLS", "all"), "Monday, which coding agents are available?": ("AI_TOOLS", "coding"),
             "Monday, check whether Cursor is available.": ("AI_TOOLS", "check"), "use JEV for routing": ("ROUTING", None),
@@ -3994,6 +4033,8 @@ if __name__ == "__main__":  # python -m core.router  -> self-check of the routin
             "Use FastAPI for Monday backend.": ("REMEMBER", "decision"), "remember that staging runs on port 8080": ("REMEMBER", "fact"),
             "we're filming": ("VOICE", "filming_on"), "Monday, filming mode.": ("VOICE", "filming_on"), "filming mode off": ("VOICE", "filming_off"),
             "Monday, stop filming.": ("VOICE", "filming_off"), "we're done filming": ("VOICE", "filming_off"), "show me the judge": ("JUDGE_DEMO", None)}
+    for said in ("keep that in mind", "leave it", "keep it", "clear the chat history", "clear my downloads folder"):  # (not the marks)
+        assert route(said, P).get("page") not in ("marks_clear", "marks_keep"), said
     for text, (intent, extra) in fast.items():
         r = route(text, P)
         got = r.get("op") or r.get("page") or r.get("kind")

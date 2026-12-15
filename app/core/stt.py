@@ -132,6 +132,7 @@ class Local:
         self.woke = collections.OrderedDict()  # sid -> True: the ear heard the wake phrase in that sentence (Monday.for_me trusts it)
         self.patience = patience          # the owner's listening patience (core/voice.py PATIENCE): how long a pause ends a sentence
         self.vocab, self.vocab_last = vocab, ""  # the names to expect (Monday.ear_vocab, a coroutine), and the last ones known
+        self.fix_text = None  # the owner's word list, applied to the words read (Monday sets it: voice.fix_words, 2026-12-12)
         self.committed = {}                      # sid -> what the ear read carefully of that sentence (careful()); never in status()
         self.proc = self.reader = self.starting = None
         self.model, self.failed = None, None   # the model that loaded; (monotonic time, words) of the last failed start
@@ -274,6 +275,8 @@ class Local:
             self.on_locked_out()
         if t == "speech" and ev.get("before_wake"):  # counted as evidence, never shown: before the phrase, nothing was heard for Monday
             return
+        if t in ("partial", "final") and isinstance(ev.get("text"), str) and self.fix_text:  # the owner's word list (2026-12-12, voice.fix_words)
+            ev["text"] = self.fix_text(ev["text"])
         self._push(sid, {"type": t, **ev})
         if t == "end" and sid == self.sid:
             self._close(None)

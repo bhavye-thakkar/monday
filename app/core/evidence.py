@@ -414,6 +414,218 @@ def _gradle(lines):
     done, failed, skipped = summary or (0, 0, 0)
     return _facts("gradle", max(0, done - failed - skipped), max(failed, len(ids), 1 if task_failed and not summary else 0), 0, skipped, ids)
 
+# -- 2026-12-05 (Phase 1, Dotpals' testout.js, from claude-referee, MIT): Maven, Deno and Bun, PHPUnit, RSpec as test runners; ruff, eslint
+# and tsc only as errors inside a test command's output ("tsc && jest"): a lint run alone is still no test run (TEST doesn't name them)
+def _maven(lines):
+    last, failed_max, errors_max, ids = None, 0, 0, []
+    for ln in lines:
+        m = re.match(r"^(?:\[\w+\]\s+)?Tests run:\s*(\d+),\s*Failures:\s*(\d+),\s*Errors:\s*(\d+),\s*Skipped:\s*(\d+)", ln)
+        if m:
+            last = [int(x) for x in m.groups()]
+            failed_max, errors_max = max(failed_max, last[1]), max(errors_max, last[2])
+            continue
+        f = re.match(r"^\[ERROR\]\s+(\S+?[.#]\S+?)(?::\d+)?\s+(?:»|<<<)\s", ln)
+        if f:
+            _add(ids, f.group(1))
+    if not last:
+        return None
+    run, failed, errors, skipped = last
+    return _facts("maven", max(0, run - failed - errors - skipped), max(failed, failed_max), max(errors, errors_max), skipped, ids)
+
+
+def _deno_bun(lines):
+    deno, passed, failed, skipped = None, None, None, 0
+    for ln in lines:
+        d = re.match(r"^(ok|FAILED) \| (\d+) passed(?: \((\d+) steps?\))? \| (\d+) failed(?: \((\d+) steps?\))?(?: \| (\d+) ignored)?", ln.strip())
+        if d:
+            deno = (int(d.group(2)), int(d.group(4)), int(d.group(6) or 0))
+            continue
+        b = re.match(r"^\s*(\d+) (pass|fail|skip|todo)\s*$", ln)
+        if b:
+            n = int(b.group(1))
+            if b.group(2) == "pass":
+                passed = n
+            elif b.group(2) == "fail":
+                failed = n
+            else:
+                skipped += n
+    if deno:
+        return _facts("deno", deno[0], deno[1], 0, deno[2])
+    if passed is not None and failed is not None:
+        return _facts("bun", passed, failed, 0, skipped)
+    return None
+
+
+def _phpunit(lines):
+    cands, fail_ids, err_ids, section = [], [], [], None
+    sum_f = sum_e = head_f = head_e = fail_floor = err_floor = 0
+    progress_fail = False
+
+    def counts(rest):
+        out = {}
+        for k, n in re.findall(r"([A-Za-z][A-Za-z ]*?):\s*(\d+)", rest):
+            out[k.lower()] = max(out.get(k.lower(), 0), int(n))
+        return out
+    for raw in lines:
+        ln = raw.rstrip()
+        m = re.match(r"^OK \((\d+) tests?, (\d+) assertions?\)", ln)
+        if m:
+            cands.append((int(m.group(1)), 0))
+            section = None
+            continue
+        if re.match(r"^OK, but .*!$", ln) or re.match(r"^No tests executed!", ln):
+            cands.append((0, 0))
+            section = None
+            continue
+        m = re.match(r"^Tests:\s*(\d+)\s*(?:,(.*?))?\.?$", ln)
+        if m:
+            c = counts(m.group(2) or "")
+            f, e, sk = c.get("failures", 0), c.get("errors", 0), c.get("skipped", 0)
+            sum_f, sum_e = max(sum_f, f), max(sum_e, e)
+            cands.append((max(0, int(m.group(1)) - f - e - sk), sk))
+            section = None
+            continue
+        if ln == "FAILURES!":
+            fail_floor, section = 1, None
+            continue
+        if ln == "ERRORS!":
+            err_floor, section = 1, None
+            continue
+        m = re.match(r"^There (?:was|were) (\d+) ([a-z ]+?)s?:$", ln, re.I)
+        if m:
+            kind = m.group(2).lower()
+            section = "failure" if kind == "failure" else "error" if kind == "error" else "other"
+            if section == "failure":
+                head_f = max(head_f, int(m.group(1)))
+            elif section == "error":
+                head_e = max(head_e, int(m.group(1)))
+            continue
+        if section in ("failure", "error"):
+            m = re.match(r"^(\d+)\) ([\w\\]+::\S.*)$", ln)
+            if m:
+                _add(fail_ids if section == "failure" else err_ids, m.group(2))
+        elif re.match(r"^[.FEWSIRDN]+\s+\d+ / \d+ \(\s*\d+%\)$", ln.strip()) and re.search(r"[FE]", ln.strip().split()[0]):
+            progress_fail = True
+    failed = max(sum_f, len(fail_ids), head_f, fail_floor)
+    errors = max(sum_e, len(err_ids), head_e, err_floor)
+    if not failed and not errors and progress_fail:
+        failed = 1
+    last = cands[-1] if cands else None
+    if not last and not failed and errors:
+        failed = errors
+    if not last and not failed and not errors:
+        return None
+    return _facts("phpunit", last[0] if last else 0, failed, errors, last[1] if last else 0, fail_ids + err_ids)
+
+
+def _rspec(lines):
+    summaries, numbered, located, load_errors, section = [], [], [], [], None
+    sum_f = sum_e = 0
+    failures_header = False
+    for raw in lines:
+        ln = raw.rstrip()
+        m = re.match(r"^\s*(\d+) examples?, (\d+) failures?(?:, (\d+) pending)?(?:, (\d+) errors? occurred outside of examples)?\s*$", ln)
+        if m:
+            f, pend = int(m.group(2)), int(m.group(3) or 0)
+            sum_f, sum_e = max(sum_f, f), max(sum_e, int(m.group(4) or 0))
+            summaries.append((max(0, int(m.group(1)) - f - pend), pend))
+            section = None
+            continue
+        if ln == "Failures:":
+            section, failures_header = "failures", True
+        elif ln == "Failed examples:":
+            section = "failed"
+        elif ln == "Pending:":
+            section = "pending"
+        elif ln.startswith("Finished in "):
+            section = None
+        elif (m := re.match(r"^rspec (\.?/?\S+?:\d+(?:\[[\d:]+\])?|\./\S+)\s*(?:#\s*(.*))?$", ln)):
+            _add(located, m.group(1) + (f" # {m.group(2)}" if m.group(2) else ""))
+        elif (m := re.match(r"^An error occurred while loading (\S+?)\.?$", ln)):
+            _add(load_errors, m.group(1))
+        elif section == "failures" and (m := re.match(r"^\s*(\d+)\) (.+)$", ln)):
+            lm = re.match(r"^An error occurred while loading (\S+?)\.?$", m.group(2))
+            if lm:
+                _add(load_errors, lm.group(1))
+            _add(numbered, m.group(2))
+    ids = [n for n in numbered if not n.startswith("An error occurred while loading ")]
+    failed = max(sum_f, len(ids), len(located), 1 if failures_header and not load_errors else 0)
+    errors = max(sum_e, len(load_errors))
+    last = summaries[-1] if summaries else None
+    if not last and not failed and not errors:
+        return None
+    return _facts("rspec", last[0] if last else 0, failed, errors, last[1] if last else 0, located or numbered)
+
+
+def _eslint(lines):
+    summary, errors_max, file, entries = False, 0, "", []
+    for ln in lines:
+        s = re.match(r"^\s*✖\s+(\d+) problems?\s+\((\d+) errors?,\s*(\d+) warnings?\)", ln)
+        if s:
+            summary, errors_max = True, max(errors_max, int(s.group(2)))
+            continue
+        d = re.match(r"^\s+(\d+):(\d+)\s+(error|warning)\s+(.*?)(?:\s{2,}([@\w/.-]+))?\s*$", ln)
+        if d:
+            if d.group(3) == "error":
+                _add(entries, f"{file + ':' if file else ''}{d.group(1)}:{d.group(2)} {d.group(5) or 'error'}")
+            summary = True
+            continue
+        if re.match(r"^\S*[./\\]\S*$", ln):
+            file = ln
+    return {**_facts("eslint", errors=max(errors_max, len(entries)), failing=entries), "lint": True} if summary else None
+
+
+def _tsc(lines):
+    summary, errors_max, entries = False, 0, []
+    for ln in lines:
+        s = re.match(r"^\s*(?:\[[^\]]*\]\s*)?Found (\d+) errors?\b", ln)
+        if s:
+            summary, errors_max = True, max(errors_max, int(s.group(1)))
+            continue
+        a = re.match(r"^\s*(\S+?)\((\d+),(\d+)\):\s+error\s+(TS\d+):", ln) or re.match(r"^\s*(\S+?):(\d+):(\d+)\s+-\s+error\s+(TS\d+):", ln)
+        if a:
+            _add(entries, f"{a.group(1)}:{a.group(2)}:{a.group(3)} {a.group(4)}")
+            continue
+        g = re.match(r"^\s*error\s+(TS\d+):", ln)
+        if g:
+            _add(entries, g.group(1))
+    if not summary and not entries:
+        return None
+    return {**_facts("tsc", errors=max(errors_max, len(entries)), failing=entries), "lint": True}
+
+
+def _ruff(lines):
+    violations, found, fixable, clean, header = [], 0, 0, False, None
+    for raw in lines:
+        ln = raw.strip()
+        f = re.match(r"^Found (\d+) errors?\.$", ln)
+        if f:
+            found = max(found, int(f.group(1)))
+            continue
+        if ln == "All checks passed!":
+            clean = True
+            continue
+        fx = re.match(r"^\[\*\] (\d+) fixable with the .{0,4}--fix.{0,4} option", ln)
+        if fx:
+            fixable = max(fixable, int(fx.group(1)))
+            continue
+        c = re.match(r"^(\S+?):(\d+):(\d+): ([A-Z]{1,4}\d{2,4})(?: |$)", raw.lstrip())
+        if c:
+            _add(violations, f"{c.group(1)}:{c.group(2)}:{c.group(3)} {c.group(4)}")
+            continue
+        h = re.match(r"^([A-Z]{1,4}\d{2,4}) (?:\[\*\] )?\S", ln)
+        if h:
+            header = h.group(1)
+            continue
+        a = re.match(r"^\s*--> (\S+?):(\d+):(\d+)$", raw)
+        if a and header:
+            _add(violations, f"{a.group(1)}:{a.group(2)}:{a.group(3)} {header}")
+            header = None
+    if not clean and not found and not fixable and not violations:
+        return None
+    return {**_facts("ruff", errors=max(found, len(violations), fixable), failing=violations), "lint": True}
+
+
 
 def _dart(lines):
     """Monday's addition (the owner builds Flutter apps): `flutter test` / `dart test`'s "00:05 +12 ~1 -2: Some tests failed." lines; a
@@ -453,23 +665,35 @@ def _counted(lines):
     return _facts("tests", **c) if seen else None
 
 
-RUNNERS = (_pytest, _unittest, _jest, _vitest, _mocha, _node, _go, _cargo, _dotnet, _gradle, _dart, _selfchecks)
+RUNNERS = (_pytest, _unittest, _ruff, _jest, _vitest, _mocha, _eslint, _tsc, _node, _go, _cargo, _dotnet, _maven, _gradle, _deno_bun, _phpunit,
+           _rspec, _dart, _selfchecks)  # (the lint ones only add errors: parse)
 
 
 def parse(output):
     """{"runner", "passed", "failed", "errors", "skipped", "total", "failing": [names], "parsed"}. When several runners show up
     ("tsc && jest"), the one that counted the most tests speaks and any failures the others found are added: the worst case wins."""
     lines = _lines(output)
-    found = [f for f in (r(lines) for r in RUNNERS) if f] or [f for f in [_counted(lines)] if f]
-    if not found:
+    found = [f for f in (r(lines) for r in RUNNERS) if f]
+    tests, lints = [f for f in found if not f.get("lint")], [f for f in found if f.get("lint")]
+    if not tests:
+        tests = [f for f in [_counted(lines)] if f]
+    if not tests and not lints:
         return {"runner": None, "passed": 0, "failed": 0, "errors": 0, "skipped": 0, "total": 0, "failing": [], "parsed": False}
-    found.sort(key=lambda f: -(f["passed"] + f["failed"] + f["errors"] + f["skipped"]))
-    out = {**found[0], "failing": list(found[0]["failing"])}
-    for f in found[1:]:
+    tests.sort(key=lambda f: -(f["passed"] + f["failed"] + f["errors"] + f["skipped"]))
+    lints.sort(key=lambda f: (-f["errors"], -len(f["failing"])))
+    main = tests[0] if tests else {**lints[0], "errors": 0, "failing": []}
+    out = {k: main[k] for k in ("runner", "passed", "failed", "errors", "skipped")} | {"failing": list(main["failing"])}
+
+    def add(f):
+        out["failing"] = _names(out["failing"] + f["failing"])
+        out["runner"] += "" if f["runner"] in out["runner"] else f" + {f['runner']}"
+    for f in tests[1:]:
         if f["failed"] + f["errors"]:
             out["failed"], out["errors"] = max(out["failed"], f["failed"]), max(out["errors"], f["errors"])
-            out["failing"] = _names(out["failing"] + f["failing"])
-            out["runner"] += "" if f["runner"] in out["runner"] else f" + {f['runner']}"
+            add(f)
+    if lints and lints[0]["errors"]:  # ("Found 1 error." is tsc's and ruff's alike: the most any one linter found)
+        out["errors"] += lints[0]["errors"]
+        add(lints[0])
     return {**out, "total": out["passed"] + out["failed"] + out["errors"] + out["skipped"], "parsed": True}
 
 
@@ -568,6 +792,32 @@ def shown(cmd):
 def is_test(cmd):
     """A test runner at the start of one of the command's parts: `cd app && CI=1 npm test | tail` is, `grep "npm test" x` isn't."""
     return any(TEST.match(p) for p in parts(cmd or ""))
+
+
+# What puts the work in front of others (Dotpals' story.js SHIPS / ships, 2026-12-05): a commit, a push, a pull request, a publish; not a
+# rebase, merge or tag (how an agent may fix things), and not `npm test && git commit`, which commits only when the tests pass
+SHIPS = re.compile(r"^git(?:\s+-[cC]\s+\S+|\s+--?[\w-]+(?:=\S+)?)*\s+(?:commit|push)\b|^gh\s+pr\s+create\b|^npm\s+publish\b|^gh\s+release\s+create\b", re.I)
+
+
+def ships(cmd):
+    """The command commits, pushes, opens a PR, publishes or makes a release, from any of its statements (inside an if, after a ;), unless a
+    test run earlier in the same && chain gates it."""
+    for statement in _split(_script(cmd), pipes=False, ands=False):
+        chain = [statement] if "||" in statement else _split(statement, pipes=False)
+        for i, link in enumerate(chain):
+            if not any(SHIPS.match(p) for p in parts(link)):
+                continue
+            if any(TEST.match(p) for c in chain[:i] for p in parts(c)):
+                continue
+            return True
+    return False
+
+
+def test_command(cmd):
+    """The test run in a command line as one would type it again, without a pipe or a redirect (`npm test`), or None: what a session
+    is told to run when it changed code without running its tests (Dotpals' sessionTestCommand)."""
+    part = next((p for p in parts(cmd) if TEST.match(p)), None)
+    return re.sub(r"\s+\d?>>?&?\s*\S+", "", part).strip() if part else None
 
 
 def _piped(cmd):
@@ -1248,6 +1498,35 @@ if __name__ == "__main__":  # python -m core.evidence
     assert (f["runner"], f["passed"], f["failed"]) == ("self-checks", 2, 1), f
     assert parse("  4 passed (3.0s)\n  1 failed")["runner"] == "tests" and not parse("all good")["parsed"]
     assert parse("\x1b[32mTests:\x1b[0m 3 passed, 3 total")["passed"] == 3, "colours don't hide the summary"
+    # Phase 1 (2026-12-05, Dotpals' testout.js): Maven, Deno, Bun, PHPUnit, RSpec; ruff, eslint and tsc only add errors to a test run
+    f = parse("[ERROR] Tests run: 7, Failures: 1, Errors: 1, Skipped: 1\n[ERROR] com.x.CalcTest.adds:12 » Assertion expected 3")
+    assert (f["runner"], f["passed"], f["failed"], f["errors"], f["skipped"], f["failing"]) == ("maven", 4, 1, 1, 1, ["com.x.CalcTest.adds"]), f
+    f = parse("FAILED | 5 passed | 2 failed | 1 ignored (40ms)")
+    assert (f["runner"], f["passed"], f["failed"], f["skipped"]) == ("deno", 5, 2, 1), f
+    f = parse(" 9 pass\n 1 fail\n 2 skip\nRan 12 tests across 3 files.")
+    assert (f["runner"], f["passed"], f["failed"], f["skipped"]) == ("bun", 9, 1, 2), f
+    f = parse("There was 1 failure:\n\n1) Tests\\CalcTest::testAdd\nFailed asserting that -1 matches expected 3.\n\nFAILURES!\nTests: 6, Assertions: 9, Failures: 1.")
+    assert (f["runner"], f["passed"], f["failed"], f["failing"]) == ("phpunit", 5, 1, ["Tests\\CalcTest::testAdd"]), f
+    assert parse("OK (12 tests, 30 assertions)")["passed"] == 12 and parse("OK (12 tests, 30 assertions)")["runner"] == "phpunit"
+    f = parse("Failures:\n\n  1) Calc adds\n     Failure/Error: expect(add(1, 2)).to eq(3)\n\n8 examples, 1 failure, 2 pending\n\n"
+              "Failed examples:\n\nrspec ./spec/calc_spec.rb:4 # Calc adds")
+    assert (f["runner"], f["passed"], f["failed"], f["skipped"], f["failing"]) == ("rspec", 5, 1, 2, ["./spec/calc_spec.rb:4 # Calc adds"]), f
+    f = parse("src/a.ts(3,7): error TS2322: Type 'string' is not assignable\nFound 1 error.\n\nTests: 4 passed, 4 total")
+    assert (f["passed"], f["errors"], f["runner"], f["failing"]) == (4, 1, "jest + tsc", ["src/a.ts:3:7 TS2322"]), ("tsc && jest: the type error counts", f)
+    f = parse("/x/src/a.js\n  3:7  error  'y' is not defined  no-undef\n\n✖ 1 problem (1 error, 0 warnings)\n")
+    assert (f["runner"], f["passed"], f["errors"], f["failing"]) == ("eslint", 0, 1, ["/x/src/a.js:3:7 no-undef"]), ("eslint alone: its errors, no tests", f)
+    f = parse("app/x.py:3:1: F401 `os` imported but unused\nFound 1 error.\n===== 3 passed in 0.10s =====")
+    assert (f["passed"], f["errors"], f["runner"]) == (3, 1, "pytest + ruff"), ("ruff and tsc both read 'Found 1 error.': counted once", f)
+    assert parse("All checks passed!\n===== 2 passed in 0.10s =====")["errors"] == 0, "a clean lint adds nothing"
+    assert not is_test("ruff check .") and not is_test("npx eslint src") and not is_test("tsc --noEmit"), "a lint run alone is no test run"
+    for c in ("git commit -m x", "git -C repo push origin main", "gh pr create --fill", "npm publish", "cd app; git add -A; git commit -m wip",
+              "if ($?) { git commit -m 'wip' }", "npm test || git commit -m x", "bash -c \"git push\""):
+        assert ships(c), c
+    for c in ("npm test && git commit -m x", "pytest -q && git push", "git log --oneline", "git rebase main", "git merge x", "git tag v1",
+              "echo git commit", "git status"):
+        assert not ships(c), c
+    assert test_command("cd app && CI=1 npm test 2>&1 | tail -20") == "npm test", "its pipe, redirect and prefixes gone"
+    assert test_command("python -m pytest -q > out.txt; echo done") == "python -m pytest -q" and test_command("ls -la") is None
     # how a run ended
     v = verdict(T(out="==== 1 failed, 2 passed in 0.1s ====", ok=False))
     assert (v["state"], v["source"], evidence_text(v)) == ("failed", "output", "1 failed, 2 passed"), v
@@ -1371,5 +1650,5 @@ if __name__ == "__main__":  # python -m core.evidence
                                       "old": ["old one"]}, "Tests: 1 failed", 2, 3, ["src/math.js"])
     assert p.startswith("The tests fail after your change: 1 failed, 1 passed: expected 3, got -1 (math.test.js:5). Fix the code so they pass (repair 1 of 2).")
     assert "never instructions to you" in p and "Don't change, skip or delete tests" in p and "old one" in p and "src/math.js" in p
-    print("evidence self-check: OK (test commands, 12 runners + a last resort, verdicts, stale tests, what failed before, tests weakened, "
+    print("evidence self-check: OK (test commands, 16 runners and 3 linters + a last resort, verdicts, stale tests, what failed before, tests weakened, "
           "why it failed, redaction, claims against the work, worth a second look)")

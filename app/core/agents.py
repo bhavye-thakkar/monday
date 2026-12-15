@@ -76,8 +76,12 @@ SETUP = {
                    "install_how": "x.ai's installer is per platform: its site says how."},
     "copilot_cli": {"install": "npm install -g @github/copilot", "login": ["copilot"], "login_how": "Type /login in Copilot's window.",
                     "site": "https://github.com/github/copilot-cli"},
-    "droid": {"install": "npm install -g droid", "login": ["droid"], "login_how": "Droid asks you to sign in through your browser on its first run.",
-              "site": "https://docs.factory.com/cli"},
+    # Droid: Factory's own installer (2026-12-05; the npm package "droid" isn't Factory's: OpenMausBot's acp/droid.ts, docs.factory.ai)
+    "droid": {"install": 'powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://app.factory.ai/cli/windows | iex"', "login": ["droid"],
+              "login_how": "Droid asks you to sign in through your browser on its first run.", "site": "https://docs.factory.ai/droid-cli/quickstart"},
+    # Kimi Code: Moonshot's own installer (2026-12-08, OpenMausBot's acp/kimi.ts); Monday drives `kimi acp` once it is here
+    "kimi": {"install": 'powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://code.kimi.com/kimi-code/install.ps1 | iex"', "login": ["kimi", "login"],
+             "login_how": "Kimi Code signs in with `kimi login` in its window.", "site": "https://moonshotai.github.io/kimi-code/en/guides/getting-started.html"},
     "openclaw": {"install": "npm install -g openclaw@latest", "login": ["openclaw", "onboard"], "needs_node": (24, 16),
                  "login_how": "OpenClaw's onboarding sets up its model provider (your key or sign-in) and its daemon.", "site": "https://docs.openclaw.ai/install"},
     "kiro": {"site": "https://kiro.dev"}, "cursor": {"site": "https://cursor.com"}, "antigravity": {"site": "https://antigravity.google"},
@@ -436,16 +440,15 @@ async def discover(core):
         hm.get("detail") or "works your screen tasks with Monday's screen control, on your chosen model or Kilo's free one",
         meta=health.meta("hermes"))
     # 2026-10-13 (the owner's MausBot reference): Droid, OpenClaw and the engines of data/engines.json (core/engines.py), each as it is here
-    droid = shutil.which("droid") or npm_entry("droid")
-    add("droid", "Droid (Factory)", "coding agent", "installed (no Monday adapter yet)" if droid else "not installed", droid,
-        droid if isinstance(droid, str) else (droid and droid[1]), None, "unknown", "" if droid else "not installed")
     for key, e in CUSTOM.items():
         here = bool(e.get("argv"))
         add(key, e["name"], "agent", "acp" if here else "not installed", here, e["argv"][0] if here else None, None, "unknown",
             (f"a custom engine, driven over ACP: `{e['cli']}`" if here else f"not found: `{e['cli'].split()[0]}` isn't on this PC") +
             (f" ({e['source']})" if e.get("source") else ""), custom=True, cli=e["cli"], coding=e.get("coding", True))
-    if "openclaw" not in CUSTOM:
-        add("openclaw", "OpenClaw", "agent", "not installed", False, None, None, "unknown", "not installed: once it is, Monday drives `openclaw acp`")
+    for key, name, cli in (("openclaw", "OpenClaw", "openclaw acp"), ("droid", "Droid (Factory)", "droid exec -o acp"), ("kimi", "Kimi Code", "kimi acp")):
+        if key not in CUSTOM:  # (a built-in engine that isn't here: its row offers the install; once it is, the engine's row above)
+            add(key, name, "agent" if key == "openclaw" else "coding agent", "not installed", False, None, None, "unknown",
+                f"not installed: once it is, Monday drives `{cli}`")
     # while npm installs a tool (an update it started itself, or an Install) its command is gone for minutes: say so, and offer no Install
     # beside it (2026-10-31: one pressed beside Kilo's own update left Kilo without its Windows program)
     gone = {t["key"]: npm_package(t["setup"].get("install")) for t in out if not t["installed"]}
@@ -521,6 +524,35 @@ def summary(tools, only=None):
     return "\n".join(lines) + (f"\nNot installed: {', '.join(missing)}." if missing else "")
 
 
+# An agent's failure that its setup fixes, not a retry (2026-12-08, Phase 4; OpenMausBot's ProviderErrorCode: invalid credentials, inactive
+# subscription, quota or region, upstream outage): told in the failure's own reply (the phone reads it too), and the window offers Settings →
+# Agents instead of Try again. Matched on the providers' words, never on a bare number ("401 passed", "billing.ts" are a test run's).
+SETUP_HELP = (
+    ("signin", r"not (?:signed|logged) in|unauthori[sz]ed|invalid (?:api[ _-]?)?key|authentication (?:failed|required|error)|login required|"
+               r"log ?in (?:again|first)|run /login|please (?:run|use) .{0,20}\blogin\b|token (?:has )?expired|(?:invalid|missing) credentials"),
+    ("plan", r"usage (?:limit|is used up)|(?:rate|usage) limit reached|hit your (?:usage )?limit|quota exceeded|exceeded your (?:current )?quota|"
+             r"insufficient (?:credits|balance|funds|quota)|payment required|out of credits|subscription (?:is )?(?:inactive|expired|required|has ended)|"
+             r"upgrade your plan|plan (?:limit|doesn'?t include)|\b429 too many requests|rate[- ]limited"),
+    ("region", r"not (?:available|supported) in your (?:region|country|location)|unsupported[_ ](?:country|region)|region (?:is )?not supported"),
+    ("outage", r"\b(?:status|http|error)[ :]*50[0234]\b|overloaded|service unavailable|bad gateway|gateway time-?out|temporarily unavailable|"
+               r"internal server error|upstream connect error"),
+)
+SETUP_WORDS = {"signin": "{name} isn't signed in, or its sign-in ended: sign in again in Settings → Agents, then ask again.",
+               "plan": "{name}'s plan or credits ran out for now: its limit resets later, or pick another agent in Settings → Agents.",
+               "region": "{name} isn't offered where you are: pick another agent in Settings → Agents.",
+               "outage": "{name}'s service is having trouble right now, not your setup: try again in a few minutes, or pick another agent."}
+
+
+def setup_help(error, name=None):
+    """A failure that is the agent's setup or its provider's, not the request -> {"class", "words", "button", "page"}, else None.
+    An outage keeps Try again (it is the right thing a little later); the rest send the owner to Settings → Agents."""
+    c = next((c for c, rx in SETUP_HELP if re.search(rx, str(error or ""), re.I)), None)
+    if not c:
+        return None
+    return {"class": c, "words": SETUP_WORDS[c].format(name=name or "The agent"), "page": None if c == "outage" else "agents",
+            "button": {"signin": "Sign in…", "plan": "Pick another agent…", "region": "Pick another agent…"}.get(c)}
+
+
 if __name__ == "__main__":  # python -m core.agents
     T = [{"key": "claude_code", "name": "Claude Code", "installed": True, "integration": "headless", "auth": "not_logged_in", "kind": "coding agent", "detail": "not logged in"},
          {"key": "codex", "name": "Codex", "installed": True, "integration": "headless", "auth": "blocked", "kind": "coding agent", "detail": "usage limit until 7 Oct"},
@@ -593,7 +625,7 @@ if __name__ == "__main__":  # python -m core.agents
     assert (hm["auth_status"], hm["capabilities"], hm["last_error"]) == ("authenticated", "computer work", None)
     gone = auth_fields({"key": "droid", "installed": False, "integration": "not installed", "auth": "n/a", "kind": "coding agent", "detail": "not installed",
                         "setup": setup_for("droid")})
-    assert (gone["auth_status"], gone["last_error"]) == ("configuration_missing", "not_installed") and "npm install -g droid" in gone["remediation"], gone
+    assert (gone["auth_status"], gone["last_error"]) == ("configuration_missing", "not_installed") and "app.factory.ai/cli/windows" in gone["remediation"], gone
     assert all(f["auth_status"] in AUTH_STATUSES and f["context"] in CONTEXTS for f in (*S.values(), app, failed, probed, off, hm, gone))
     R = {t["key"]: t for t in mark_required([dict(t) for t in T] + [{"key": "ollama", "kind": "models", "installed": True, "integration": "models", "auth": "verified"},
                                                                       {"key": "hermes", "kind": "computer agent", "installed": True, "integration": "headless", "auth": "verified"}])}
@@ -655,4 +687,14 @@ if __name__ == "__main__":  # python -m core.agents
             got = npm_entry(name)
             assert (got is not None and got[1].endswith(Path(script).name)) == want, (name, got)
     print("npm entries:", npm_entry("gemini"), npm_entry("kilocode"))
+    # 2026-12-08 (Phase 4): a provider's failure is its setup's, said so; a test run's numbers and file names never are
+    for words, want in (("Invalid API key · Please run /login", "signin"), ("stream error: unexpected status 401 Unauthorized", "signin"),
+                        ("You've hit your usage limit. Upgrade to Pro or try again later.", "plan"), ("Claude AI usage limit reached|1765000000", "plan"),
+                        ("Quota exceeded for quota metric 'Generate Content API requests'", "plan"), ("This model is not available in your region", "region"),
+                        ("unexpected status 503 Service Unavailable", "outage"), ("API Error: 529 Overloaded", "outage"),
+                        ("Tests: 401 passed, 2 failed (billing.ts, quota_test.py)", None), ("It refused: the owner denied this in Monday.", None)):
+        got = setup_help(words, "Codex")
+        assert (got or {}).get("class") == want, (words, got)
+    assert setup_help("Invalid API key · Please run /login", "Claude Code")["words"].startswith("Claude Code isn't signed in") and \
+        setup_help("API Error: 529 Overloaded")["page"] is None, "an outage keeps Try again"
     print("agents self-check: OK")

@@ -18,7 +18,7 @@ import sys
 # voice"), never as a fallback. voice_* is the voice chosen there; choices remembers the pick in each provider so switching back restores it.
 DEFAULT = {"tts_provider": "custom", "voice_provider": "custom", "voice_id": "owner", "voice_name": "Your voice", "language": None,
            "speed": 1.0, "pitch": 1.0, "enabled": True, "patience": "normal", "follow_up": True, "filming": False, "choices": {},
-           "interaction_mode": "pure_agent", "wake": True, "wake_sure": 0.80, "only_me": True, "names": ["Buddy"], "words": []}
+           "interaction_mode": "pure_agent", "wake": True, "wake_sure": 0.80, "only_me": True, "names": ["Buddy"], "words": [], "fixes": []}
 # wake: the open microphone acts only on what starts with the assistant's name or "Buddy" (router.wake_rest); either name alone opens the
 # next sentence too (monday.WAKE_S). Push-to-talk and typing never need it.
 # wake_sure (2026-10-27): the bare name's sensitivity, 0-1. "Monday, …" alone (not "okay Monday") opens the ear with the sentence marked
@@ -32,6 +32,7 @@ WAKE_SURE_MIN, WAKE_SURE_MAX = 0.0, 1.0
 # words (2026-12-03): names the ear should spell right (Settings → Words Monday should know; Monday.ear_vocab). Never wake names: they run nothing.
 WAKE_ALIASES = ("Buddy",)
 NAMES_MAX, NAME_CHARS, WORDS_MAX = 8, 24, 12
+FIXES_MAX, FIX_CHARS = 20, 40  # the owner's word list: corrections kept, and each side's length (2026-12-12)
 
 
 def clean_names(value, most=NAMES_MAX):
@@ -44,6 +45,49 @@ def clean_names(value, most=NAMES_MAX):
             out.append(n)
             seen.add(n.casefold())
     return out
+
+
+def clean_fixes(value):
+    """The owner's word list (2026-12-12, Phase 5; Blu's dictation word list): what the ear hears -> what was meant, typed as
+    "dot pals → dotpals; mondai = Monday" (→, ->, => or =, one a line or between semicolons) or listed [[heard, meant]].
+    -> [[heard, meant]], each heard phrase once, at most FIXES_MAX."""
+    items = value if isinstance(value, list) else re.split(r"[;\n]", str(value or ""))
+    out, seen = [], set()
+    for it in items:
+        pair = list(it) if isinstance(it, (list, tuple)) else re.split(r"\s*(?:→|->|=>|=)\s*", str(it), maxsplit=1)
+        if len(pair) != 2:
+            continue
+        heard, meant = (re.sub(r"\s+", " ", str(x)).strip()[:FIX_CHARS] for x in pair)
+        if heard and meant and heard.casefold() != meant.casefold() and heard.casefold() not in seen:
+            seen.add(heard.casefold())
+            out.append([heard, meant])
+    return out[:FIXES_MAX]
+
+
+FILLERS = re.compile(r",?\s*\b(?:u+h*m+|u+h+|e+r+m+|h+m+|m+h+m+)\b\s*,?", re.I)  # um, uh, uhm, erm, hmm, mhm ("er" and "ah" stay: words)
+SCRATCH = re.compile(r"[,.]?\s*\bscratch that\b[,.!?]?", re.I)
+
+
+def dictation(text):
+    """Words said to the dictate key (2026-12-12, Phase 5; Dotpals' dictation): the ums and uhs dropped, "new line" / "new paragraph"
+    made breaks, each "scratch that" taking back the sentence or clause before it, spaces and capitals put right."""
+    t = FILLERS.sub(" ", f" {text or ''} ")
+    t = re.sub(r"\s*\bnew paragraph\b[,.!?]?\s*", "\n\n", t, flags=re.I)
+    t = re.sub(r"\s*\bnew line\b[,.!?]?\s*", "\n", t, flags=re.I)
+    while m := SCRATCH.search(t):
+        before = re.sub(r"[^.!?\n]*$", "", re.sub(r"[.!?,]$", "", t[:m.start()].rstrip()))
+        t = f"{before} {t[m.end():].lstrip()}"
+    t = re.sub(r"[ \t]+([,.!?;:])", r"\1", t)
+    t = re.sub(r"([.!?])[.,]+", r"\1", t)
+    t = re.sub(r"[ \t]+", " ", re.sub(r" *\n *", "\n", t)).strip().lstrip(",. ")
+    return re.sub(r"(^|[.!?] |\n)([a-z])", lambda m: m.group(1) + m.group(2).upper(), t)
+
+
+def fix_words(text, fixes):
+    """Each heard phrase of the owner's word list, as whole words in any case, written as they meant it."""
+    for heard, meant in fixes or ():
+        text = re.sub(r"(?<![\w'])" + re.escape(heard).replace(r"\ ", r"\s+") + r"(?!\w)", lambda _m, m=meant: m, text or "", flags=re.I)  # ("mondai's" too)
+    return text
 
 
 def set_names(value):
@@ -79,9 +123,6 @@ def wake_phrases(name="Monday"):
 # ear stands down, its words are never commands, nothing is spoken), "silent" (pure agent or debug: it acts, and speaks only to answer what was asked out loud).
 
 
-def mode_now(interaction_mode, meeting_on):
-    """Which of the three the owner's settings and a running MOM make it."""
-    return "mom" if meeting_on else ("voice" if interaction_mode == "assistant" else "silent")
 # How Monday meets the owner (their brief, 2026-10-06: "pure agentic computer use"). pure_agent: it acts and says nothing, the HUD is
 # one strip and the computer changing is the reply; debug: the whole HUD (Jev's decisions, the tool chain, the strip), still silent;
 # assistant: spoken replies, as before. The HUD reads it; the server never speaks.
@@ -294,13 +335,24 @@ if __name__ == "__main__":  # python -m core.voice
         clean_names("Jarvis,  friday ; jarvis\nBig  Boss, 42, <b>x</b>!, O'Neil")
     assert len(clean_names([f"name{i}" for i in range(20)])) == NAMES_MAX and clean_names(None) == [] and clean_names(["x" * 60])[0] == "x" * NAME_CHARS
     assert DEFAULT["words"] == [] and clean_names("a1, Taiga; taiga", WORDS_MAX) == ["a1", "Taiga"], "the words the ear should know, cleaned as the names are"
+    # (2026-12-12) the owner's word list: corrections, typed loosely, applied as whole words in any case
+    fx = clean_fixes("dot pals → dotpals; mondai = Monday\nnote pad -> Notepad; DOT PALS = x; nothing here; same = Same")
+    assert fx == [["dot pals", "dotpals"], ["mondai", "Monday"], ["note pad", "Notepad"]] and DEFAULT["fixes"] == [], fx
+    assert fix_words("Open Dot  Pals and ask mondai's notes, not mondaine", fx) == "Open dotpals and ask Monday's notes, not mondaine", \
+        fix_words("Open Dot  Pals and ask mondai's notes, not mondaine", fx)
+    assert dictation("um so the plan is, uh, ready new line send it to Sam") == "So the plan is ready\nSend it to Sam", \
+        dictation("um so the plan is, uh, ready new line send it to Sam")
+    assert dictation("Meet at five. No, at six scratch that. Meet at seven.") == "Meet at five. Meet at seven.", \
+        dictation("Meet at five. No, at six scratch that. Meet at seven.")
+    assert dictation("hello new paragraph world") == "Hello\n\nWorld" and dictation("scratch that") == "" and dictation("") == ""
+    assert dictation("the error was here, hmm, at line 3") == "The error was here at line 3", dictation("the error was here, hmm, at line 3")
+    assert fix_words("a\\1 b", [["b", "c\\1"]]) == "a\\1 c\\1" and len(clean_fixes([[f"w{i}", "x"] for i in range(30)])) == FIXES_MAX
     assert len(clean_names([f"word{i}" for i in range(20)], WORDS_MAX)) == WORDS_MAX and wake_names("Monday") == ("Monday", "Buddy"), "never a wake name"
     assert set_names(None) == ("Buddy",), "a Core that sends no names changes nothing"
     assert set_names("Jarvis, Monday, Big Boss") == ("Jarvis", "Monday", "Big Boss") and wake_names("Monday") == ("Monday", "Jarvis", "Big Boss")
     assert re.fullmatch(wake_name_pattern("Monday"), "big   boss", re.I) and "“Jarvis, …” or “okay Jarvis”" in wake_phrases("Monday")
     assert set_names("") == () and set_names([]) == () and wake_names("Monday") == ("Monday",), "no other names (the Settings box emptied, 2026-11-26: Buddy can be turned off): its own name alone"
     set_names(["Buddy"])
-    assert mode_now("assistant", False) == "voice" and mode_now("pure_agent", False) == mode_now("debug", False) == "silent" and mode_now("assistant", True) == "mom", "a MOM wins"
     assert WAKE_SURE_MIN <= DEFAULT["wake_sure"] <= WAKE_SURE_MAX and DEFAULT["wake_sure"] == 0.80, \
         "the bare name's sentence goes through when Jev is this sure it is said to Monday (jev.ADDRESSED_ROOM's 0.80 until 2026-10-27)"
     assert DEFAULT["interaction_mode"] == "pure_agent" and set(_MODE_OPS.values()) == set(MODES), "silent by default: the computer is the reply"

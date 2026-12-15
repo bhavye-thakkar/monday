@@ -1713,18 +1713,6 @@ def cited_times(answer, db, mid, slack=3.0):
     return re.sub(r"\s+([.,;])", r"\1", out).strip(), sorted(keep, key=lambda k: k["t"])
 
 
-def many_prompt(db, q, hits):
-    """-> the user message for a question that spans meetings: each meeting `find` named, with its notes and the lines that speak of it."""
-    out = []
-    for h in hits:
-        m = h["meeting"]
-        when = _stamp(held(m), False) if held(m) else "date not identified"
-        lines = "\n".join(f"[{clock(x['t'])}] {'on screen: ' if x['shown'] else x['speaker'] + ': '}{x['text']}" for x in moments(db, m["id"], q, limit=ASK_LINES // 3))
-        out.append(f"## {m['title']} ({when})\nNotes:\n{_notes_of(db, m['id'], True)[:ASK_MAX_CHARS // (2 * len(hits))] or '(none)'}\nLines:\n{lines or '(none)'}")
-    end = f"\n\nQuestion: {q}"
-    return "\n\n".join(out)[:max(0, ASK_MAX_CHARS - len(end))] + end
-
-
 def pick_two(db, q, current=None):
     """The two meetings a "compare … with …" means -> (the earlier one, the later one), or None when there aren't two. Each side by its own words (a date word, a
     title); "the previous / last / earlier one" is the meeting before the other; with nothing said, the latest two."""

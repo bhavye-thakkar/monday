@@ -54,6 +54,11 @@ PROTECTED = {
     "core/executor.py": ("_gate",),
     "core/remote.py": ("_device", "_code_ok", "_pair_failed", "_limited", "_refuse", "revoke", "set_capability", "_build"),  # the phone's
     #                   auth, pairing, limits and allow-list (docs/adr/0009)
+    # (2026-12-05) the scripts Claude Code runs on the owner's own sessions: the approve hook answers their PermissionRequests, and
+    # agent_hooks' Stop / PreToolUse / MCP decide what is sent back or let through; and which keys a worker's environment carries
+    "core/approve_hook.py": None,
+    "core/agent_hooks.py": None,
+    "core/probes.py": ("worker_env",),
 }
 # A failure that names what the owner has to do. Nothing here is Monday's to fix, and none of it is retried behind their back.
 _OWNERS = re.compile(r"isn['’]t installed|couldn['’]t be located|isn['’]t logged in|not logged in|isn['’]t signed in|captcha|PC is locked|usage limit|"

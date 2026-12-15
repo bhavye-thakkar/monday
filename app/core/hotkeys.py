@@ -24,7 +24,7 @@ from PySide6.QtCore import Qt
 # allow / deny are taken only while an agent's request waits. The owner's layout (ENG IN, 2026-10-20 night: "how would I write a dot
 # above m?") types ā ḍ ē ṅ ḥ ī l̥ ṁ ṇ ō æ r̥ ś ṭ ū ṣ ñ ₹ – on Ctrl+Alt (AltGr); B C F J K P V W Z, the digits but 4, and - type nothing.
 ACTIONS = (
-    ("talk", "Talk to Monday while held", "Ctrl+Space", True, True, "Ctrl+Space"),
+    ("talk", "Talk to Monday: hold it, or tap it and talk until you pause", "Ctrl+Space", True, True, "Ctrl+Space"),
     ("notch", "Open or close the notch", "Ctrl+Alt+M", True, False, "Ctrl+Alt+B"),
     ("chat", "Open the chat in the notch", "Ctrl+Alt+Space", True, False, "Ctrl+Alt+K"),
     ("waiting", "Go to what waits for you", "Ctrl+Alt+A", False, False, "Ctrl+Alt+F"),
@@ -35,7 +35,9 @@ ACTIONS = (
     ("window", "Open Monday's window", "Ctrl+Alt+O", False, False, "Ctrl+Alt+W"),
     ("pets", "Show or hide your pet", "Ctrl+Alt+G", False, False, "Ctrl+Alt+P"),  # (2026-11-02: the pet on the desktop, as the Mini & Pets
     #                                                                                 recording; the wardrobe is the notch's Settings → Dress…)
-    ("mom", "Start or stop MOM", "Ctrl+Alt+R", True, False, "Ctrl+Alt+Z"),  # (2026-11-26, the owner: MOM "hard to start, find or use": one key from any app)
+    ("mom", "Start or stop MOM", "Ctrl+Alt+R", True, False, "Ctrl+Alt+Z"),
+    # words typed where the cursor is, in any app (2026-12-12, Phase 5; Dotpals' dictate): Ctrl+Alt+D types ḍ on the owner's ENG IN layout
+    ("dictate", "Dictate into any app: hold it, or tap it and talk until you pause", "Ctrl+Alt+D", True, True, "Ctrl+Alt+."),  # (2026-11-26, the owner: MOM "hard to start, find or use": one key from any app)
 )
 NAMES = {a[0]: a[1] for a in ACTIONS}
 HELD = {a[0] for a in ACTIONS if a[4]}
