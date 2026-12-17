@@ -111,6 +111,12 @@ def names(*groups, limit=VOCAB_MAX):
     return ", ".join(out)
 
 
+# Monday's engines (this ear, MOM's, its voice) start with no window and at below-normal priority (2026-12-17, the owner: "the videos
+# and photos are taking too much time to load"): the ear runs Whisper on 4 cores for every phrase the room says, and the owner's own
+# apps (a browser playing a video, Photos) now get the processor first. It only waits when the processor is busy.
+ENGINE_FLAGS = 0x08000000 | 0x00004000 if sys.platform == "win32" else 0  # CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS
+
+
 class Local:
     """Monday's own ear (core/hear.py): the microphone and Silero VAD on this PC; the words read by Google's free recognizer (reader
     "google", the default since 2026-10-15) or by Whisper on this PC ("whisper": nothing leaves it); WhisperLiveKit and Groq's Whisper large went
@@ -168,7 +174,7 @@ class Local:
         budget = ENGINE_LOAD_S if self.ready_once else ENGINE_COLD_S
         self.proc = await asyncio.create_subprocess_exec(self.python, *self.argv, cwd=ROOT, env=env, stdin=asyncio.subprocess.PIPE,
                                                          stdout=asyncio.subprocess.PIPE,
-                                                         creationflags=0x08000000 if sys.platform == "win32" else 0)  # CREATE_NO_WINDOW
+                                                         creationflags=ENGINE_FLAGS)
         try:
             line = await asyncio.wait_for(self.proc.stdout.readline(), budget)
             ev = json.loads(line) if line else {"message": f"it exited (code {await self.proc.wait()})"}

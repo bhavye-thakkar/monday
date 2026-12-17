@@ -1345,8 +1345,9 @@ async def spawn_engine(python=None):
         return None, why
     env = engine_env()
     root = str(Path(__file__).resolve().parent.parent)
+    from .stt import ENGINE_FLAGS  # (no window, below-normal priority: the owner's own apps first)
     proc = await asyncio.create_subprocess_exec(python, "-m", "core.minutes", cwd=root, env=env, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-                                                limit=2 ** 22, creationflags=0x08000000 if sys.platform == "win32" else 0)
+                                                limit=2 ** 22, creationflags=ENGINE_FLAGS)
     try:
         line = await asyncio.wait_for(proc.stdout.readline(), ENGINE_LOAD_S)
         ev = json.loads(line) if line else {"message": f"it exited (code {await proc.wait()})"}

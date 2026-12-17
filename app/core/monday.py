@@ -490,7 +490,7 @@ MONDAY_SELF_CHECKS = ("python -m core.router && python -m core.probes && python 
                       "python -m core.wake && python -m core.recorder && python -m core.native --check && python -m core.hear --check && "
                       "python -m core.notch --check && python -m core.chat --check && python -m core.goals && python -m core.watch && "
                       "python -m core.monday && python -m core.research && python -m core.evidence && python -m core.bots && "
-                      "python -m core.agent_hooks --check && python -m core.approve_hook --check && python -m core.overlay --check && python -m core.restore && python -m core.done && python -m core.routines && "
+                      "python -m core.agent_hooks --check && python -m core.approve_hook --check && python -m core.overlay --check && python -m core.restore && python -m core.done && python -m core.pr && python -m core.routines && "
                       "python -m core.qtkit --check && python -m core.qtwindow --check && python -m core.qtnotch --check && python -m core.hotkeys --check && "
                       "python -m core.qtoverlay --check && python -m core.power && python -m core.github && python -m core.island --check && "
                       "python -m core.office && python -m core.pictures && python -m core.remote && python -m core.update && python -m core.usage && "

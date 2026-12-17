@@ -554,9 +554,10 @@ class Natural:
         env = {k: v for k, v in os.environ.items() if not k.startswith("CLAUDE_CODE_")}
         env.update(PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1", OPENBLAS_NUM_THREADS="1")
         from .desktop import named_python
+        from .stt import ENGINE_FLAGS  # (no window, below-normal priority: the owner's own apps first)
         proc = await asyncio.create_subprocess_exec(named_python(setting("MONDAY_VOICE_PYTHON") or VOICE_PYTHON), "-m", "core.say", cwd=str(ROOT), env=env, stdin=asyncio.subprocess.PIPE,
                                                     stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL, limit=2 ** 25,
-                                                    creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0)
+                                                    creationflags=ENGINE_FLAGS)
         try:
             line = await asyncio.wait_for(proc.stdout.readline(), NATURAL_START_S)
             ev = json.loads(line) if line else {"message": "it exited"}
