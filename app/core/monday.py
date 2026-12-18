@@ -422,6 +422,21 @@ RESTART_EXIT = 75                # Monday's exit code when it restarts itself: "
 RESTART_GRACE_S = 2.0            # between saying "restarting" and stopping, so the words reach every open page
 NAMES = router.AGENT_NAMES
 REACTIONS = ("👍", "❤️", "😂", "🎉", "🤔", "👎")  # a message's reactions (Monday.react; 2026-12-18, Phase 6)
+# Bots as a team (2026-12-18, Phase 7; OpenMausBot's bot-to-bot tools): a bot's agent reaches the other bots through Monday's MCP gateway,
+# one step only (a bot another bot asked gets no team tools), each contact after the owner's yes (or their Always allow for it)
+TEAM = "team"
+TEAM_ASK_S = 240.0     # ask_bot waits this long for the other bot's answer
+TEAM_DELEGATES = 4     # delegate_bot at most this many times in one task
+TEAM_TOOLS = (
+    ("list_bots", "The owner's other bots: each one's name and role.", {}, []),
+    ("ask_bot", "Ask another of the owner's bots a question and wait for its answer (up to 4 minutes). The owner approves it first.",
+     {"bot": {"type": "string", "description": "The bot's name"}, "question": {"type": "string", "description": "What to ask it"}},
+     ["bot", "question"]),
+    ("delegate_bot", "Hand a piece of work to another of the owner's bots; it works on it in its own conversation, you don't wait. "
+                     "At most 4 in one task. The owner approves it first.",
+     {"bot": {"type": "string", "description": "The bot's name"}, "task": {"type": "string", "description": "The work, in full"}},
+     ["bot", "task"]),
+)
 MODE_WORDS = {"pure_agent": "pure agent", "debug": "debug", "assistant": "assistant"}  # voices.MODES, as said and remembered
 DEFAULTS = {  # the owner's defaults (settings table); spec names -> stored keys
     "can_act": ("can_act", True), "can_look": ("can_look", True),  # the master switches (Settings → Approvals, executor.switched_off; 2026-12-12)
@@ -2972,6 +2987,8 @@ class Monday:
         if bot:
             _bot.set(bot[0])
             text = bot[1]
+            if not _room_id():  # its own conversation (2026-12-18, Phase 7): what the owner says to it and what it answers, read apart
+                self.db.update("messages", "id", msg["id"], meta={**(msg.get("meta") or {}), "to_bot": bot[0]["name"]})
         _asked.set(router.is_question(router.normal(text), self.name))  # (the owner's short forms read as words: "wht time is it")
         ms = lambda: round(time.time() * 1000)  # noqa: E731
         try:
@@ -4638,6 +4655,85 @@ class Monday:
             return None
         return r["text"] if r.get("ok") and r.get("verified") else None
 
+    async def bot_stop_all(self, b):
+        """A bot being deleted (2026-12-18, Phase 7; the plan's §2.3 #3): its waiting approvals (its contacts with other bots among them)
+        denied and its running tasks stopped, before it goes. -> (task ids stopped, approval ids denied)."""
+        tids = {r["ref"] for r in self.db.all("SELECT ref FROM side WHERE kind='task' AND group_id=?", b.get("group_id"))}
+        tids |= {t["id"] for t in self.db.all("SELECT id FROM tasks WHERE json_extract(route, '$.rule') = ?", f"bot:{b['name']}")}
+        denied = [p["id"] for p in self.db.all("SELECT id, task_id FROM permissions WHERE status='PENDING'") if p["task_id"] in tids]
+        for pid in denied:
+            self.decide_permission(pid, False, "bot deleted")
+        stopped = [tid for tid in tids if tid in self.runs]
+        for tid in stopped:
+            await self.stop_task(tid, by="bot deleted")
+        return stopped, denied
+
+    def team_bot(self, holder):
+        """The bot a gateway session works for, and why it may not reach the other bots (None: it may). Sender checks: only a bot's own
+        task (route "bot:<name>"), never one another bot asked (its task's source "bot:<name>": one step only)."""
+        t = self.db.task(holder.get("task")) if holder and holder.get("task") else None
+        rule = str(((t or {}).get("route") or {}).get("rule") or "")
+        b = bots.find(self.db, rule[4:]) if rule.startswith("bot:") else None
+        if not b:
+            return None, "Only one of the owner's bots can reach the other bots."
+        if str(t.get("source") or "").startswith("bot:"):
+            return b, f"{b['name']} was asked by another bot: it can't contact a third (one step only)."
+        return b, None
+
+    def team_tools(self, holder):
+        """The team tools a gateway lists: for a bot's own task while it has other bots to reach."""
+        import mcp_types as types
+        b, why = self.team_bot(holder)
+        if not b or why or len(bots.all_(self.db)) < 2:
+            return []
+        return [types.Tool(name=f"{TEAM}{mcphub.SEP}{n}", description=f"[Your team via Monday] {does}",
+                           input_schema={"type": "object", "properties": props, "required": need}).model_dump(mode="json", by_alias=True, exclude_none=True)
+                for n, does, props, need in TEAM_TOOLS]
+
+    async def team_call(self, holder, run, name, args, said):
+        """One team tool call (list_bots, ask_bot, delegate_bot) from a bot's gateway: checked, asked of the owner, then the other bot gets
+        the words as a request of its own (source "bot:<asker>", so it can't go further), shown in the chat."""
+        b, why = self.team_bot(holder)
+        if why:
+            return said(why)
+        tool, args = name.split(mcphub.SEP, 1)[1], args if isinstance(args, dict) else {}
+        others = [x for x in bots.all_(self.db) if x["name"].lower() != b["name"].lower()]
+        if tool == "list_bots":
+            return said("\n".join(f"{x['name']}: {x.get('role') or 'no role'}" for x in others) or "The owner has no other bots.", False)
+        if tool not in ("ask_bot", "delegate_bot"):
+            return said(f"There is no team tool called {tool}.")
+        to = next((x for x in others if x["name"].lower() == str(args.get("bot") or "").strip().lower()), None)
+        what = " ".join(str(args.get("question" if tool == "ask_bot" else "task") or "").split())[:4000]
+        if not to:
+            return said(f"No other bot called {args.get('bot')!r}. The owner's other bots: {', '.join(x['name'] for x in others) or 'none'}.")
+        if not what:
+            return said("Say what to ask it." if tool == "ask_bot" else "Say what to hand over.")
+        if tool == "delegate_bot" and getattr(run, "delegated", 0) >= TEAM_DELEGATES:
+            return said(f"{b['name']} has handed over {TEAM_DELEGATES} pieces of work in this task already: that's the most.")
+        if not await run.ask("BOT", f"{b['name']} wants to {'ask' if tool == 'ask_bot' else 'hand work to'} {to['name']}", what):
+            return said(f"The owner said no: {b['name']} didn't contact {to['name']}.")
+        r = await self.command(f"{to['name']}, {what}", source=f"bot:{b['name']}")
+        mid = (r.get("message") or {}).get("id")
+        if tool == "delegate_bot":
+            run.delegated = getattr(run, "delegated", 0) + 1
+            return said(f"Handed to {to['name']}: it works on it in its own conversation.", False)
+        reply = await self.team_reply(mid)
+        return said(f"{to['name']} answered: {reply}", False) if reply else \
+            said(f"{to['name']} hadn't answered within {TEAM_ASK_S:.0f} s; its answer will be in its own conversation.")
+
+    async def team_reply(self, mid, wait=TEAM_ASK_S):
+        """The other bot's answer to `mid`: its newest reply once nothing it started for it still runs."""
+        end = time.monotonic() + wait
+        while mid is not None and time.monotonic() < end:
+            got = self.db.one("SELECT text FROM messages WHERE role='monday' AND kind IN ('text', 'completion', 'error') AND "
+                              "json_extract(meta, '$.reply_to') = ? ORDER BY id DESC LIMIT 1", mid)
+            busy = self.db.one("SELECT 1 AS x FROM tasks WHERE json_extract(route, '$.message_id') = ? AND status NOT IN "
+                               "('COMPLETED', 'FAILED', 'CANCELLED', 'INTERRUPTED')", mid)
+            if got and not busy:
+                return got["text"]
+            await asyncio.sleep(1.0)
+        return None
+
     async def mcp_gateway_call(self, holder, name, args):
         """One call an agent made through its gateway ({"agent", "task"}: whose token it was): found among that agent's grants, its
         arguments checked, ruled on as Monday's own steps are (the owner's yes, through the agent's task, when it asks), made, recorded.
@@ -4647,6 +4743,8 @@ class Monday:
         run = self.runs.get(holder.get("task"))
         if run is None:
             return said("This session's task has ended: Monday takes no more calls from it.")
+        if str(name).startswith(f"{TEAM}{mcphub.SEP}"):  # a bot reaching another bot (2026-12-18, Phase 7)
+            return await self.team_call(holder, run, name, args, said)
         try:
             sid, tool = self.mcp.find(name)
         except KeyError:
@@ -6744,7 +6842,7 @@ class Monday:
         ready = ", ".join(f"{k}={v.get('status')}" for k, v in comps.items())
         base = self.context_manager.get_system_prompt(question, running, ready, jev_decision=self.last_route, compact=compact)
         return base + (f"\n\n{bots.persona(_bot.get())} Answer as {_bot.get()['name']}." if _bot.get() else "") + \
-            (f" {bots.room_brief(_chatroom.get(), _bot.get()['name'])}" if _bot.get() and _chatroom.get() else "")
+            (f" {bots.room_brief(_chatroom.get(), _bot.get()['name'], bots.all_(self.db))}" if _bot.get() and _chatroom.get() else "")
 
     async def ask_ai(self, d):
         """One question to a chat AI without switching chat to it: "ask Gemini …", or "use Gemini for this" (the last
@@ -7042,7 +7140,9 @@ class Monday:
             if not models:
                 return self.reply(f"I can't answer right now: {await self.no_model()}.", kind="error")
             room = _chatroom.get()  # a room's turn reads that room's messages, each reply named; the main chat never reads a room's
-            rows = chat_rows(self.db, 0 if room else self.chat_since(), bots.ROOM_CONTEXT if room else CHAT_HISTORY, room, own=_command.get())
+            mine = None if room else (_bot.get() or {}).get("name")  # a bot reads its own conversation, the main chat none of a bot's
+            rows = chat_rows(self.db, 0 if room or mine else self.chat_since(), bots.ROOM_CONTEXT if room else CHAT_HISTORY, room,
+                             own=_command.get(), bot=mine)
             if room:
                 rows = [{**r, "text": f"{r['bot']}: {r['text']}"} if r["role"] == "monday" and r.get("bot") else r for r in rows]
             asked = question or next((r["text"] for r in reversed(rows) if r["role"] == "user"), "")
@@ -7645,7 +7745,7 @@ def fit_local(msgs, budget=LOCAL_PROMPT_CHARS, turn=LOCAL_TURN_CHARS):
     return notes + kept[::-1]
 
 
-def chat_rows(db, since, limit, room=None, own=None):
+def chat_rows(db, since, limit, room=None, own=None, bot=None):
     """The turns a chat answer reads, oldest first: the owner's chat messages and Monday's model replies after message `since` (the
     current chat; a room's own when `room`), no tests' but the one being answered (`own`: the command's own message, a preflight test's
     too: 2026-10-26 its question was left out and the model answered nothing), and never what Monday overheard and stayed quiet on.
@@ -7653,10 +7753,11 @@ def chat_rows(db, since, limit, room=None, own=None):
     rode along as turns with no answers, and the model met "helo" with "could you clarify your request?")"""
     return db.all("SELECT role, text, json_extract(meta, '$.bot') AS bot FROM messages WHERE kind='text' AND id > ? AND (source IS NOT ? OR id = ?) AND "
                   "json_extract(meta, '$.superseded') IS NULL AND "  # (an edited or regenerated version, and its replies: not read, 2026-12-18)
-                  + ("json_extract(meta, '$.chatroom') = ? AND " if room else "json_extract(meta, '$.chatroom') IS NULL AND ") +
+                  + ("json_extract(meta, '$.chatroom') = ? AND " if room else "json_extract(meta, '$.chatroom') IS NULL AND "
+                     "COALESCE(json_extract(meta, '$.to_bot'), json_extract(meta, '$.bot'), '') = ? AND ") +  # (`bot`'s own turns; "": none of a bot's)
                   "((role='user' AND json_extract(meta, '$.intent')='CHAT' AND id NOT IN (SELECT json_extract(meta, '$.reply_to') FROM messages "
                   "WHERE id > ? AND json_extract(meta, '$.quiet') AND kind='system')) OR (role='monday' AND json_extract(meta, '$.model') IS NOT NULL)) "
-                  "ORDER BY id DESC LIMIT ?", *((since, TEST, own, room["id"], since, limit) if room else (since, TEST, own, since, limit)))[::-1]
+                  "ORDER BY id DESC LIMIT ?", *((since, TEST, own, room["id"], since, limit) if room else (since, TEST, own, bot or "", since, limit)))[::-1]
 
 
 def doc_blocks(answer, subject):
@@ -8178,6 +8279,12 @@ if __name__ == "__main__":  # python -m core.monday: the pure rules here (the re
         assert [r["text"] for r in chat_rows(db, hi, CHAT_HISTORY)] == ["Hey! What's up?", "what's 2+2?"], \
             ("the replaced version and its reply aren't read", [r["text"] for r in chat_rows(db, hi, CHAT_HISTORY)])
         assert Monday.supersede(stub, q2) == {"edit_of": q, "replaces": q2}, "a third version still points at the first"
+        # (2026-12-18, Phase 7) a bot's conversation is its own: the main chat doesn't read it, the bot reads only it
+        sq = db.insert("messages", role="user", kind="text", text="Scout, find a laptop", meta={"intent": "CHAT", "to_bot": "Scout"}, created_at=t)
+        db.insert("messages", role="monday", kind="text", text="The X1.", meta={"model": "m", "reply_to": sq, "bot": "Scout"}, created_at=t)
+        assert "The X1." not in [r["text"] for r in chat_rows(db, 0, CHAT_HISTORY)], "the main chat doesn't read a bot's conversation"
+        assert [r["text"] for r in chat_rows(db, 0, CHAT_HISTORY, bot="Scout")] == ["Scout, find a laptop", "The X1."], \
+            [r["text"] for r in chat_rows(db, 0, CHAT_HISTORY, bot="Scout")]
         assert Monday.react(stub, q2, "👍")["meta"]["reactions"] == ["👍"] and Monday.react(stub, q2, "👍")["meta"]["reactions"] == [], \
             "a reaction on, then off again"
         for bad, why in ((lambda: Monday.react(stub, q2, "x"), ValueError), (lambda: Monday.react(stub, 10 ** 9, "👍"), LookupError)):
@@ -8187,6 +8294,61 @@ if __name__ == "__main__":  # python -m core.monday: the pure rules here (the re
             except why:
                 pass
         db.c.close()
+
+    async def team_check():  # (2026-12-18, Phase 7) bots as a team: a bot's own task reaches the others, one step only, after the owner's yes
+        with tempfile.TemporaryDirectory() as d:
+            tdb = DB(Path(d) / "t.db")
+            for n in ("Scout", "Forge"):
+                bots.save(tdb, n, role=f"{n.lower()}ing")
+            tdb.insert("tasks", id="T-S", title="t", prompt="p", agent="chat", status="RUNNING", created_at=1.0, route={"rule": "bot:Scout"}, source="desktop")
+            tdb.insert("tasks", id="T-F", title="t", prompt="p", agent="chat", status="RUNNING", created_at=1.0, route={"rule": "bot:Forge"}, source="bot:Scout")
+            tdb.insert("tasks", id="T-M", title="t", prompt="p", agent="chat", status="RUNNING", created_at=1.0, route={"rule": "chat"}, source="desktop")
+            sent, asked, answer = [], [], [True]
+
+            async def command(text, source=None):
+                mid = tdb.insert("messages", role="user", kind="text", text=text, source=source, created_at=1.0)
+                tdb.insert("messages", role="monday", kind="text", text="42", meta={"reply_to": mid}, created_at=1.0)
+                sent.append((text, source))
+                return {"message": {"id": mid}}
+
+            async def ask(*a):
+                asked.append(a)
+                return answer[0]
+            m = types.SimpleNamespace(db=tdb, command=command)
+            for f in ("team_bot", "team_tools", "team_call", "team_reply"):
+                setattr(m, f, getattr(Monday, f).__get__(m))
+            said = lambda text, error=True, structured=None: {"text": str(text), "isError": error}  # noqa: E731
+            run = types.SimpleNamespace(ask=ask)
+            assert [t["name"] for t in m.team_tools({"task": "T-S"})] == ["team__list_bots", "team__ask_bot", "team__delegate_bot"]
+            assert m.team_tools({"task": "T-F"}) == [] and m.team_tools({"task": "T-M"}) == [], "one step only; only a bot's own task"
+            r = await m.team_call({"task": "T-S"}, run, "team__list_bots", {}, said)
+            assert r == {"text": "Forge: forgeing", "isError": False}, r
+            r = await m.team_call({"task": "T-S"}, run, "team__ask_bot", {"bot": "forge", "question": "what's 6 x 7"}, said)
+            assert r == {"text": "Forge answered: 42", "isError": False} and sent == [("Forge, what's 6 x 7", "bot:Scout")] and \
+                asked[0][:2] == ("BOT", "Scout wants to ask Forge"), (r, sent, asked)
+            for args in ({"bot": "Scout", "question": "x"}, {"bot": "Nobody", "question": "x"}, {"bot": "Forge", "question": " "}):
+                assert (await m.team_call({"task": "T-S"}, run, "team__ask_bot", args, said))["isError"], args
+            assert "one step only" in (await m.team_call({"task": "T-F"}, run, "team__ask_bot", {"bot": "Scout", "question": "x"}, said))["text"]
+            answer[0] = False
+            r = await m.team_call({"task": "T-S"}, run, "team__delegate_bot", {"bot": "Forge", "task": "build it"}, said)
+            assert r["isError"] and "said no" in r["text"] and len(sent) == 1, "the owner's no: nothing sent"
+            answer[0], run.delegated = True, TEAM_DELEGATES
+            assert "that's the most" in (await m.team_call({"task": "T-S"}, run, "team__delegate_bot", {"bot": "Forge", "task": "x"}, said))["text"]
+            # a bot deleted: its waiting approvals denied, its running tasks stopped (the plan's §2.3 #3)
+            pid = tdb.insert("permissions", task_id="T-S", agent="chat", kind="BOT", title="Scout wants to ask Forge", detail="x", risk="MEDIUM",
+                             status="PENDING", created_at=1.0)
+            tdb.insert("permissions", task_id="T-M", agent="chat", kind="OTHER", title="Monday's own", detail="x", risk="LOW", status="PENDING",
+                       created_at=1.0)
+            gone, stops = [], []
+
+            async def stop_task(tid, by):
+                stops.append((tid, by))
+            m.decide_permission, m.stop_task, m.runs = lambda p, ok, by: gone.append((p, ok, by)), stop_task, {"T-S": object(), "T-M": object()}
+            m.bot_stop_all = Monday.bot_stop_all.__get__(m)
+            assert await m.bot_stop_all(bots.find(tdb, "Scout")) == (["T-S"], [pid]) and gone == [(pid, False, "bot deleted")] and \
+                stops == [("T-S", "bot deleted")], (gone, stops)
+            tdb.c.close()
+    asyncio.run(team_check())
     TEST_CALC = ("import unittest\nfrom calc import add\n\n\nclass T(unittest.TestCase):\n    def test_add(self):\n"
                  "        self.assertEqual(add(1, 2), 3)\n")
 

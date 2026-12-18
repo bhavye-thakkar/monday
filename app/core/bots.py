@@ -286,7 +286,7 @@ def room_find(db, rid):
     return next((r for r in rooms(db) if r["id"] == rid), None)
 
 
-def room_save(db, name, members, responder="lead", lead=None, bulletin="", rid=None):
+def room_save(db, name, members, responder="lead", lead=None, bulletin="", rid=None, coordinator=None):
     """Add or change a room: its members must be bots the owner has, its lead one of them (the first, unless named). -> the room."""
     import time
     import uuid
@@ -311,7 +311,9 @@ def room_save(db, name, members, responder="lead", lead=None, bulletin="", rid=N
     if not old and len(rooms(db)) >= ROOM_MAX:
         raise ValueError(f"Monday keeps at most {ROOM_MAX} rooms.")
     r = {"id": rid or uuid.uuid4().hex[:10], "name": re.sub(r"\s+", " ", name or "").strip()[:60] or f"{ms[0]} & co.", "members": ms,
-         "responder": responder, "lead": lead, "bulletin": (bulletin or "").strip()[:4000], "at": (old or {}).get("at") or time.time()}
+         "responder": responder, "lead": lead, "bulletin": (bulletin or "").strip()[:4000], "at": (old or {}).get("at") or time.time(),
+         # the Chief of Staff (D5, 2026-12-18): its lead is told the whole team each turn; Jev still routes every request
+         "coordinator": bool((old or {}).get("coordinator")) if coordinator is None else bool(coordinator)}
     db.set_setting(ROOMS, [x for x in rooms(db) if x["id"] != r["id"]] + [r])
     return r
 
@@ -344,11 +346,16 @@ def room_targets(room, text):
     return {"lead": [room["lead"]], "everyone": list(room["members"]), "mentions": []}[room["responder"]]
 
 
-def room_brief(room, bot):
-    """What a member is told about the room, beside its own persona (Monday._system_prompt)."""
+def room_brief(room, bot, team=None):
+    """What a member is told about the room, beside its own persona (Monday._system_prompt). The lead of a room with a Chief of Staff
+    (`coordinator`) is told the owner's whole team as well, each turn (`team`: the bots, 2026-12-18, D5)."""
     others = [m for m in room["members"] if m != bot]
+    staff = [b for b in team or () if b["name"] != bot] if room.get("coordinator") and bot == room.get("lead") else []
     return (f"You are {bot} in the room “{room['name']}”" + (f" with {', '.join(others)}" if others else "") + ". Each message in it is "
             "labelled with who wrote it. To bring a teammate in, @mention them by name." +
+            (f" You are this room's Chief of Staff: you coordinate the owner's team. The team: "
+             + "; ".join(f"{b['name']} ({b.get('role') or 'no role'})" for b in staff)
+             + ". Give each piece of work to the one who fits it by @mentioning them; don't do their work yourself." if staff else "") +
             (f" The room's instructions, which you follow: {room['bulletin']}" if room.get("bulletin") else ""))
 
 
@@ -529,6 +536,11 @@ if __name__ == "__main__":  # python -m core.bots
         assert address("Scout, find the best laptop under 1000", bs)[1] == "find the best laptop under 1000"
         assert address("ask Forge to fix the login page", bs)[0]["name"] == "Forge" and address("hey scout: what's new", bs)[1] == "what's new"
         assert address("compare these phones with Scout", bs)[1] == "compare these phones" and address("open Notepad", bs) is None
+        _room = {"name": "Launch", "members": ["Scout", "Forge"], "lead": "Scout", "coordinator": True}
+        _team = [{"name": "Scout", "role": "research"}, {"name": "Forge", "role": "build"}, {"name": "Pixel", "role": "design"}]
+        assert "Chief of Staff" in room_brief(_room, "Scout", _team) and "Pixel (design)" in room_brief(_room, "Scout", _team) and \
+            "Chief of Staff" not in room_brief(_room, "Forge", _team) and "Chief of Staff" not in room_brief({**_room, "coordinator": False}, "Scout", _team), \
+            "only a coordinating room's lead is told the whole team (2026-12-18)"
         assert address("@Scout find a quiet laptop", bs)[1] == "find a quiet laptop" and address("@forge, fix it", bs)[0]["name"] == "Forge" \
             and address("email me@scout.dev", bs) is None, "@Name from the chat's @ list (2026-12-18)"
         assert address("Scouting is fun", bs) is None, "a word that starts with a bot's name is not the bot"

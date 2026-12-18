@@ -6810,6 +6810,8 @@ class ChatScreen(Screen):
                 return self.note_line(f"Goal step: {m.get('text') or ''}", K.BLUE)
             if m.get("source") == "webhook":
                 return self.note_line(f"Webhook fired: {m.get('text') or ''}", K.BLUE)
+            if str(m.get("source") or "").startswith("bot:"):  # one bot asking another (2026-12-18, Phase 7): said as such, never as yours
+                return self.note_line(f"{m['source'][4:]} messaged {meta.get('to_bot') or 'a bot'}: {m.get('text') or ''}", K.BLUE)
             w = self._bubble(m.get("text") or "", meta, m.get("id"))
             self._versioned(m, w)
             return w
@@ -9942,7 +9944,37 @@ class BotsScreen(Screen):
         go.clicked.connect(self._ask)
         ask.addWidget(go)
         ed.lay.addLayout(ask)
+        # its own conversation (2026-12-18, Phase 7): what you said to it and what it answered, newest at the bottom
+        self.b_convo = label("", 12.5, 400, TEXT_2, wrap=True, select=True)
+        self.b_convo.setAccessibleName("This bot's conversation")
+        cs = QScrollArea()
+        cs.setWidgetResizable(True)
+        cs.setFrameShape(QFrame.Shape.NoFrame)
+        cs.setMaximumHeight(260)
+        cs.setWidget(self.b_convo)
+        self.b_convo_scroll = cs
+        ed.lay.addWidget(cs)
         return ed
+
+    def _convo(self, name):
+        """The chosen bot's conversation, read from Core (GET /api/bots/{name}/messages)."""
+        def got(d, err):
+            if name != self.pick:
+                return
+            if err:
+                return self.b_convo.setText(f"Its conversation couldn't be read: {err}")
+            self.convo_lines = [self._convo_line(m) for m in (d or {}).get("messages") or []]
+            self._convo_show()
+        self.bridge.get(f"/api/bots/{urllib.parse.quote(name, safe='')}/messages", got)
+
+    def _convo_line(self, m):
+        who = "You" if m.get("role") == "user" else (m.get("meta") or {}).get("bot") or self.pick or "It"
+        return f"{who}: {' '.join(str(m.get('text') or '').split())[:600]}"
+
+    def _convo_show(self):
+        lines = getattr(self, "convo_lines", [])
+        self.b_convo.setText("\n\n".join(lines[-40:]) if lines else "Nothing said to it yet. Ask it something above.")
+        QTimer.singleShot(30, lambda: self.b_convo_scroll.verticalScrollBar().setValue(self.b_convo_scroll.verticalScrollBar().maximum()))
 
     def _room_panel(self):
         c = Card()
@@ -9980,6 +10012,13 @@ class BotsScreen(Screen):
         lr.addWidget(self.r_lead)
         lr.addStretch(1)
         ev.addLayout(lr)
+        self.r_staff = K.Toggle("Its lead coordinates the whole team (Chief of Staff): on or off")  # (D5, 2026-12-18)
+        sr = QHBoxLayout()
+        sr.addWidget(label("Chief of Staff", 12.5, 600, TEXT_2))
+        sr.addWidget(self.r_staff)
+        sr.addWidget(label("its lead is told all your bots and hands each piece of work to the one who fits; Monday still routes",
+                           12, 400, TEXT_3, wrap=True), 1)
+        ev.addLayout(sr)
         self.r_text = QPlainTextEdit()
         self.r_text.setPlaceholderText("Room instructions: every bot in it follows them")
         self.r_text.setAccessibleName("The room's instructions")
@@ -10036,6 +10075,9 @@ class BotsScreen(Screen):
         elif t.startswith(("TASK_", "PERMISSION_")) or (t == "MESSAGE_CREATED" and (m.get("meta") or {}).get("bot")):
             if not self._dirty.isActive():
                 self._dirty.start()
+        if t == "MESSAGE_CREATED" and self.pick and self.pick in ((m.get("meta") or {}).get("bot"), (m.get("meta") or {}).get("to_bot")):
+            self.convo_lines = [*getattr(self, "convo_lines", []), self._convo_line(m)]  # (a line of the chosen bot's conversation)
+            self._convo_show()
 
     def _got_models(self, d, err):
         from .native import bot_model_choices
@@ -10180,6 +10222,7 @@ class BotsScreen(Screen):
         self.b_preview.update()
         self._state_line()
         self.note.say("")
+        self._convo(name)
 
     def _state_line(self):
         from .native import bot_line
@@ -10428,6 +10471,7 @@ class BotsScreen(Screen):
             self.r_lead.addItem(n, n)
         self.r_lead.setCurrentIndex(self.r_lead.findData((r or {}).get("lead")))
         self.r_text.setPlainText((r or {}).get("bulletin") or "")
+        self.r_staff.set_quiet(bool((r or {}).get("coordinator")))
         self.r_editor.show()
         self.r_name.setFocus()
 
@@ -10440,11 +10484,11 @@ class BotsScreen(Screen):
             lead = self.r_lead.currentData()
             return [("POST", "/api/rooms", {"id": (r or {}).get("id"), "name": self.r_name.text().strip(), "members": members,
                                             "responder": (r or {}).get("responder") or "lead", "lead": lead if lead in members else None,
-                                            "bulletin": self.r_text.toPlainText().strip()})]
+                                            "bulletin": self.r_text.toPlainText().strip(), "coordinator": self.r_staff.isChecked()})]
         if not r:
             return "Choose a room first."
         if what == "responder":
-            return [("POST", "/api/rooms", {**{k: r.get(k) for k in ("id", "name", "members", "lead", "bulletin")},
+            return [("POST", "/api/rooms", {**{k: r.get(k) for k in ("id", "name", "members", "lead", "bulletin", "coordinator")},
                                             "responder": self.r_who.currentData() or "lead"})]
         return [("DELETE", f"/api/rooms/{r['id']}", None)]
 
@@ -10476,6 +10520,9 @@ class BotsScreen(Screen):
         names = [b["name"] for b in self.data.get("bots") or [] if self.show_hidden or not b.get("hidden")]
         if not names:
             return self.note.say("No bots in the roster to export.", "amber")
+        names = self._pick_bots(names)  # (which of them: 2026-12-18, Phase 7)
+        if not names:
+            return
         path, _ = QFileDialog.getSaveFileName(self, "Export team", "my-team.mausteam.json", "OpenMaus team (*.mausteam.json);;JSON (*.json)")
         if not path:
             return
@@ -10492,6 +10539,28 @@ class BotsScreen(Screen):
             self.note.say(f"Not exported: {err}" if err else f"Exported {len(names)} bot{'s' if len(names) != 1 else ''} as “{team}” to {path}.",
                           "red" if err else "green")
         self.bridge.get(f"/api/teams/export?name={urllib.parse.quote(team)}&names={urllib.parse.quote(','.join(names))}", done)
+
+    def _pick_bots(self, names):
+        """Which bots go into the team file: each ticked to begin with. -> the names kept, [] when cancelled or none kept."""
+        from PySide6.QtWidgets import QDialog, QDialogButtonBox
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Export team")
+        v = QVBoxLayout(dlg)
+        v.addWidget(label("Which bots go into the team file?", 13, 600))
+        ticks = {}
+        for n in names:
+            row = QHBoxLayout()
+            ticks[n] = K.Tick(f"Export {n}", True)
+            row.addWidget(ticks[n])
+            row.addWidget(label(n, 12.5, 400, TEXT_2))
+            row.addStretch(1)
+            v.addLayout(row)
+        bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        bb.accepted.connect(dlg.accept)
+        bb.rejected.connect(dlg.reject)
+        v.addWidget(bb)
+        self.export_dialog = dlg  # (the self-check answers it)
+        return [n for n, t in ticks.items() if t.isChecked()] if dlg.exec() else []
 
     def _import(self):
         import json
@@ -12533,6 +12602,10 @@ def _check():
     ch._perm({"id": 901, "status": "GRANTED", "title": "Delete build 901", "risk": "HIGH"})
     check("chat: …one answered, the other's count goes", [c.count.text() for c in ch.perm_cards.values()] == [""])
     ch._perm({"id": 902, "status": "DENIED", "title": "Delete build 902", "risk": "HIGH"})
+    say_({"id": 72, "role": "user", "kind": "text", "text": "what's 6 x 7", "source": "bot:Scout", "meta": {"to_bot": "Forge"}})
+    from PySide6.QtWidgets import QLabel as QL2_
+    check("chat: one bot asking another shows as such, never as the owner's words (2026-12-18, Phase 7)", any(
+        w.text() == "Scout messaged Forge: what's 6 x 7" for w in ch.column.findChildren(QL2_)))
     check("chat: an unavailable model says why in the picker", model_why("add ANTHROPIC_API_KEY=<your key> to Monday\\.env on this computer")
           == "needs ANTHROPIC_API_KEY in .env" and model_why(None) == "not available" and model_why("Ollama isn't running") == "Ollama isn't running")
     ch.on_event({"type": "MESSAGE_DELTA", "data": {"stream_id": "s1", "delta": "Work"}})
@@ -14530,6 +14603,18 @@ def _check():
     rows[1].click()
     check("bots: choosing one fills its editor", bo.b_name.text() == "Scout" and bo.b_role.text() == "researcher"
           and bo.b_buttons["pin"].text() == "Unpin" and bo.editor.isVisibleTo(bo))
+    bo.on_event({"type": "MESSAGE_CREATED", "data": {"message": {"id": 91, "role": "monday", "kind": "text", "text": "The X1 Carbon.",
+                                                                  "meta": {"bot": "Scout", "reply_to": 90}}}})
+    check("bots: the chosen bot's own conversation shows its answers as they come (2026-12-18, Phase 7)",
+          "Scout: The X1 Carbon." in bo.b_convo.text(), bo.b_convo.text()[:200])
+    bo._room_edit(new=True)
+    for _t in bo.member_ticks.values():
+        _t.setChecked(True)
+    bo.r_staff.set_quiet(True)
+    _req = bo.room_requests("save")
+    check("bots: a room whose lead is the Chief of Staff says so to Core (D5, 2026-12-18)", isinstance(_req, list)
+          and _req[0][2].get("coordinator") is True, _req)
+    bo.r_editor.hide()
     from PySide6.QtTest import QTest as _QT
     bo.show_hidden, stepped, _mods, _shown = True, [], Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier, win.isVisible()
     win.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)  # (a shortcut needs its window active: shown off the screen)

@@ -1111,7 +1111,8 @@ def _gateway_holder(request: Request):
 @app.get("/api/mcp/gateway/tools")
 async def mcp_gateway_tools(request: Request):
     """The tools an agent's gateway lists: those the owner gave that agent, connected now."""
-    return {"tools": core.mcp.gateway_tools(_gateway_holder(request)["agent"])}
+    holder = _gateway_holder(request)
+    return {"tools": core.mcp.gateway_tools(holder["agent"]) + core.team_tools(holder)}  # (a bot's: its team, 2026-12-18)
 
 
 @app.post("/api/mcp/gateway/call")
@@ -1588,6 +1589,18 @@ class BotIn(BaseModel):
     welcome: bool = False         # a new bot made in the editor: it says hello in the chat, with OpenMausBot's first card
 
 
+@app.get("/api/bots/{name}/messages")
+async def bot_messages(name: str, limit: int = 60):
+    """A bot's own conversation (2026-12-18, Phase 7): what the owner said to it and what it answered, oldest first, rooms aside."""
+    b = bots.find(core.db, name)
+    if not b:
+        raise HTTPException(404, f"No bot called {name}.")
+    rows = core.db.all("SELECT * FROM messages WHERE (json_extract(meta, '$.to_bot') = ? OR json_extract(meta, '$.bot') = ?) AND "
+                       "json_extract(meta, '$.chatroom') IS NULL AND source IS NOT ? ORDER BY id DESC LIMIT ?", b["name"], b["name"], TEST,
+                       max(1, min(limit, 200)))
+    return {"bot": b["name"], "messages": [core.enrich(m) for m in rows[::-1]]}
+
+
 @app.get("/api/bots")
 async def bot_list():
     """The owner's bots (core/bots.py) in the roster's order (pinned first, hidden last), each with what it is doing now (`status`, from
@@ -1663,6 +1676,7 @@ class RoomIn(BaseModel):
     responder: Literal["lead", "everyone", "mentions"] = "lead"
     lead: str | None = None
     bulletin: str = ""
+    coordinator: bool | None = None  # its lead is the team's Chief of Staff (D5, 2026-12-18): told the whole team each turn
 
 
 class SayIn(BaseModel):
@@ -1685,7 +1699,7 @@ async def rooms_list():
 async def room_save(body: RoomIn, request: Request):
     owner_only(request, "change a room")
     try:
-        r = bots.room_save(core.db, body.name, body.members, body.responder, body.lead, body.bulletin, body.id)
+        r = bots.room_save(core.db, body.name, body.members, body.responder, body.lead, body.bulletin, body.id, body.coordinator)
     except KeyError as e:
         raise HTTPException(404, e.args[0])
     except ValueError as e:
@@ -1765,6 +1779,7 @@ async def team_import(request: Request):
 async def bot_remove(name: str, request: Request):
     owner_only(request, "change a bot")
     b = bots.find(core.db, name)
+    stopped, denied = await core.bot_stop_all(b) if b else ([], [])  # its turn stopped, its waiting approvals denied (2026-12-18, §2.3 #3)
     try:
         bots.remove(core.db, name)
     except KeyError as e:
@@ -1772,7 +1787,8 @@ async def bot_remove(name: str, request: Request):
     # (2026-12-05) its routines and webhooks go off with it: left on, each fired at no one and failed at every time
     paused = [r["name"] for r in core.routines.pause_bot(b["name"])]
     hooks_off = [h["name"] for h in bots.hooks_for(core.db, b) if h.get("enabled") and bots.hook_update(core.db, h["id"], enabled=False)]
-    core.receipt(None, "bots.remove", "success", {"name": name, "routines_paused": paused, "webhooks_off": hooks_off})
+    core.receipt(None, "bots.remove", "success", {"name": name, "routines_paused": paused, "webhooks_off": hooks_off, "tasks_stopped": stopped,
+                                                  "approvals_denied": denied})
     core.emit("BOTS_CHANGED", {"bots": bots.all_(core.db)}, persist=False)
     if paused:
         core.emit("ROUTINES_CHANGED", {}, persist=False)
