@@ -380,6 +380,7 @@ def address(text, bots):
     for b in bots:
         n = re.escape(b["name"])
         m = (re.match(rf"^(?:(?:hey|ok|okay)\s+)?{n}\s*[,:]\s*(?P<r>.+)$", t, re.I)
+             or re.match(rf"^@{n}\b[\s,:]*(?P<r>.+)$", t, re.I)  # "@Scout find …" (the chat's @ list, 2026-12-18)
              or re.match(rf"^(?:please\s+)?(?:ask|tell|have|get|let)\s+{n}\s+(?:to\s+)?(?P<r>.+)$", t, re.I)
              or re.match(rf"^(?P<r>.+?)\s+(?:with|using|via)\s+{n}\s*[.!?]?$", t, re.I))
         if m:
@@ -528,6 +529,8 @@ if __name__ == "__main__":  # python -m core.bots
         assert address("Scout, find the best laptop under 1000", bs)[1] == "find the best laptop under 1000"
         assert address("ask Forge to fix the login page", bs)[0]["name"] == "Forge" and address("hey scout: what's new", bs)[1] == "what's new"
         assert address("compare these phones with Scout", bs)[1] == "compare these phones" and address("open Notepad", bs) is None
+        assert address("@Scout find a quiet laptop", bs)[1] == "find a quiet laptop" and address("@forge, fix it", bs)[0]["name"] == "Forge" \
+            and address("email me@scout.dev", bs) is None, "@Name from the chat's @ list (2026-12-18)"
         assert address("Scouting is fun", bs) is None, "a word that starts with a bot's name is not the bot"
         assert persona(f).startswith("You are Forge, the owner's engineer") and "Build things." in persona(f)
         # OpenMausBot's per-bot model and computer access: kept when a save doesn't send them, changed when it does

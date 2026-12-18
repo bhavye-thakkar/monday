@@ -278,9 +278,9 @@ class RemoteApi {
 
   /// A prompt for the PC. `clientId` makes a retried send idempotent: the PC answers the same message id, `duplicate: true`.
   Future<({int messageId, String? taskId, bool duplicate})> command(
-      String text, String clientId) async {
+      String text, String clientId, {int? editOf}) async {
     final j = await _call('POST', '/remote/command',
-        body: {'text': text, 'client_id': clientId});
+        body: {'text': text, 'client_id': clientId, if (editOf != null) 'edit_of': editOf});
     return (
       messageId: (j['message_id'] as num?)?.toInt() ?? 0,
       taskId: j['task_id'] as String?,
@@ -320,6 +320,12 @@ class RemoteApi {
 
   /// One prompt's work stopped by its message id (2026-11-30): the answer being written for it and the tasks it started (Monday.stop_request).
   Future<void> stopPrompt(int id) => _call('POST', '/remote/messages/$id/stop');
+
+  /// A reaction on a message, on or off again (2026-12-18): its reactions as the PC keeps them.
+  Future<List<String>> react(int id, String emoji) async {
+    final j = await _call('POST', '/remote/messages/$id/react', body: {'emoji': emoji});
+    return [for (final e in ((j['message'] as Map?)?['reactions'] as List? ?? const [])) e.toString()];
+  }
 
   Future<List<Approval>> approvals() async {
     final j = await _call('GET', '/remote/approvals');

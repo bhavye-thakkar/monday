@@ -1876,6 +1876,9 @@ class Prompt(QPlainTextEdit):
     escape = Signal()
     clicked = Signal()
     resized = Signal()
+    up = Signal()  # ↑ in an empty box (the chat: edit your last message, 2026-12-18)
+    on_long_paste = None  # the chat's: a long paste becomes a chip instead of filling the box (2026-12-18); None: pasted as ever
+    LONG_PASTE = (900, 12)  # characters, lines
 
     def resizeEvent(self, e):
         super().resizeEvent(e)
@@ -1908,7 +1911,17 @@ class Prompt(QPlainTextEdit):
         if e.key() == Qt.Key.Key_Escape:
             self.escape.emit()
             return
+        if e.key() == Qt.Key.Key_Up and not self.toPlainText():
+            self.up.emit()
+            return
         super().keyPressEvent(e)
+
+    def insertFromMimeData(self, src):
+        text = src.text() if src.hasText() else ""
+        if self.on_long_paste and (len(text) >= self.LONG_PASTE[0] or text.count("\n") + 1 >= self.LONG_PASTE[1]):
+            self.on_long_paste(text)
+            return
+        super().insertFromMimeData(src)
 
 
 class Notch(QWidget):

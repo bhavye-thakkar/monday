@@ -1493,7 +1493,7 @@ class Window(QMainWindow):
         on = bool(self.ear and self.ear.on)
         self.bridge.post("/api/voice", {"state": "listening" if st == "idle" and on else st})
 
-    def command(self, text, attachments=(), timing=None, utterance=None, spoken=False, done=None, answered=None):
+    def command(self, text, attachments=(), timing=None, utterance=None, spoken=False, done=None, answered=None, edit_of=None):
         """Something said or typed to Monday (POST /api/command: Jev, then the work; one pipeline for the window, the notch and the
         ear). What it was is kept, so its answer can be said out loud. done(message, err); answered(Core's whole answer, err)."""
         cid = uuid.uuid4().hex
@@ -1513,7 +1513,7 @@ class Window(QMainWindow):
             if answered:
                 answered(d or {}, err)
         self.bridge.post("/api/command", {"text": text, "client_id": cid, "attachments": list(attachments), "timing": timing,
-                                          "utterance": utterance}, got)
+                                          "utterance": utterance, **({"edit_of": edit_of} if edit_of is not None else {})}, got)
 
     # the ear (native.Ear: Core's microphone, driven from here)
     def toggle_mic(self):
@@ -6151,13 +6151,19 @@ class PermCard(Card):
     """An approval waiting (the old window's, above the composer): the question, its risk, what exactly it will do, and Approve /
     Always allow (only when Core offers it) / Deny. A click is the owner's answer; Core's reply (or why it wasn't recorded) shows."""
 
-    def __init__(self, p, decide, guard):
+    def __init__(self, p, decide, guard, stop=None):
         super().__init__(up=True, pad=16)
         from .native import perm_question
         self.guard, q, detail = guard, perm_question(p), str(p.get("detail") or "")
         self.lay.setSpacing(4)
-        self.lay.addWidget(label(short_words(q), 14, 700, wrap=True))
-        self.lay.addWidget(label(f"{(p.get('risk') or 'N/A').capitalize()} risk. Nothing runs until you answer.", 12.5, 600, K.AMBER))
+        top = QHBoxLayout()
+        top.addWidget(label(short_words(q), 14, 700, wrap=True), 1)
+        self.count = label("", 11.5, 600, TEXT_3)  # "1 of 3" while more wait (ChatScreen._perm; 2026-12-18, Phase 6)
+        top.addWidget(self.count, 0, Qt.AlignmentFlag.AlignTop)
+        self.lay.addLayout(top)
+        high = (p.get("risk") or "").upper() == "HIGH"  # (router.standing: high risk asks in every approval mode, Auto too)
+        self.lay.addWidget(label(f"{(p.get('risk') or 'N/A').capitalize()} risk. Nothing runs until you answer."
+                                 + (" High risk asks in every approval mode, Auto too." if high else ""), 12.5, 600, K.AMBER, wrap=True))
         boxed = len(detail) > 300 or bool(LONG_WORD.search(detail))  # (more than a line or two: all of it in the box, not its first words alone)
         if detail and not boxed:
             self.lay.addWidget(label(detail, 12.5, 400, TEXT_2, wrap=True, select=True))
@@ -6174,6 +6180,10 @@ class PermCard(Card):
             self.buttons.append(b)
             row.addWidget(b)
         row.addStretch(1)
+        if stop and p.get("task_id"):  # (the turn it holds up, stopped from the card)
+            sb = Button("Stop the task", "quiet", height=30, name=f"Stop the task that asks: {perm_question(p)}")
+            sb.clicked.connect(lambda: stop(p["task_id"]))
+            row.addWidget(sb)
         self.lay.addLayout(row)
         self.note = Notice("", "red")
         self.lay.addWidget(self.note)
@@ -6538,6 +6548,25 @@ class PillsScreen(Screen):
         self._draw()
 
 
+FOLD_CHARS, FOLD_LINES = 700, 14  # the owner's longer message shows its start, "Show full message" the rest (2026-12-18)
+THINK_SHOWN = 6000                 # a thinking strip keeps the newest this many characters of the reasoning
+_FENCE = re.compile(r"```[^\n`]*\n(.*?)```", re.S)
+
+
+def code_blocks(text):
+    """The fenced code blocks of a reply, each as it would be pasted (its fence line and language left out)."""
+    return [m.group(1).rstrip("\n") for m in _FENCE.finditer(text or "") if m.group(1).strip()]
+
+
+def model_why(detail):
+    """Why a model can't be picked, in a few words for the picker: "needs ANTHROPIC_API_KEY in .env", else its first words."""
+    m = re.search(r"\badd ([A-Z][A-Z0-9_]+)=", str(detail or ""))
+    if m:
+        return f"needs {m.group(1)} in .env"
+    words = " ".join(str(detail or "").split())
+    return (words[:48].rsplit(" ", 1)[0] + "…") if len(words) > 50 else words or "not available"
+
+
 class ChatScreen(Screen):
     """Chat (Monday's own; the recording's Chat page is only its keys, which live in Integrations here): the conversation with Monday
     as Core keeps it (GET /api/messages; MESSAGE_DELTA / MESSAGE_CREATED live), task cards following their tasks, approvals above the
@@ -6594,6 +6623,15 @@ class ChatScreen(Screen):
         self.scroll.setWidget(inner)
         conv.lay.addWidget(self.scroll)
         self.page.add(conv, 1)
+        self.jump = Button("Jump to latest ↓", "secondary", height=26, name="Jump to the latest message")
+        self.jump.clicked.connect(self._to_end)
+        self.jump.hide()
+        jr = QHBoxLayout()
+        jr.addStretch(1)
+        jr.addWidget(self.jump)
+        self.page.lay.addLayout(jr)
+        sb = self.scroll.verticalScrollBar()
+        sb.valueChanged.connect(lambda v: self.jump.setVisible(sb.maximum() - v > 400))
         self.perms = QVBoxLayout()
         self.perms.setSpacing(8)
         self.page.lay.addLayout(self.perms)
@@ -6610,6 +6648,20 @@ class ChatScreen(Screen):
         self.voice_state: dict = {}
         self.shown: set = set()
         self.said: dict = {}
+        # versions of the owner's last message (an edit, Regenerate: 2026-12-18, Phase 6): each version's bubble and Monday's replies to it,
+        # the versions of each first one, which is shown, its ‹ n/N ›; each message's reactions line; the message being edited
+        self.by_id, self.reply_ws, self.versions, self.vroot, self.vshown, self.switchers, self.react_lbls = {}, {}, {}, {}, {}, {}, {}
+        self.last_user, self.editing = None, None
+        # pass 2 (2026-12-18): long pastes held as chips, the day of the last message drawn, the bots for the @ list
+        self.pasted: list[str] = []
+        self.thinks: dict = {}  # stream id -> its thinking strip (MESSAGE_THINKING)
+        self.last_day, self.bot_names = None, []
+        self.setAcceptDrops(True)  # (files dropped anywhere on the chat are attached, as + does)
+        self._draft_t = QTimer(self, singleShot=True, interval=600)
+        self._draft_t.timeout.connect(lambda: self.win.keep("chat_draft", self.box.toPlainText() or None))
+        draft = (self.win.store.get("chat_draft") if hasattr(self.win.store, "get") else None) or ""
+        if isinstance(draft, str) and draft:  # (what was being written when Monday's window closed)
+            self.box.setPlainText(draft)
         self.perm_cards: dict = {}
         self.perm_guard = K.Guard()  # a card that just came up takes no press for a moment
         self.viewing = None
@@ -6642,7 +6694,10 @@ class ChatScreen(Screen):
         self.box.setPlaceholderText("Ask Monday or tell it what to do. / shows the skills, /rea reverse-engineers")  # (core/engines.py slash)
         self.box.setAccessibleName("Ask Monday or tell it what to do")
         self.box.send.connect(self.send)
-        self.box.escape.connect(lambda: self.box.clear())
+        self.box.escape.connect(self._esc)
+        self.box.up.connect(self._edit_last)
+        self.box.on_long_paste = self._paste_chip
+        self.box.textChanged.connect(self._typed)
         self.box.textChanged.connect(self._busy)
         row.addWidget(self.box, 1)
         self.send_btn = SendButton(self.box)
@@ -6711,6 +6766,9 @@ class ChatScreen(Screen):
         self.streams.clear()
         self.shown.clear()
         self.reading = None
+        for d in (self.by_id, self.reply_ws, self.versions, self.vroot, self.vshown, self.switchers, self.react_lbls, self.thinks):
+            d.clear()
+        self.last_user, self.last_day = None, None
 
     def _add(self, w):
         self.rows.insertWidget(self.rows.count() - 1, w)
@@ -6737,6 +6795,11 @@ class ChatScreen(Screen):
             self.shown.add(m["id"])
         if getattr(self, "greeting", None) is not None:
             self._ungreet()
+        day = time.strftime("%Y-%m-%d", time.localtime(m.get("created_at") or time.time()))
+        if day != self.last_day:
+            if self.last_day is not None or day != time.strftime("%Y-%m-%d"):
+                self._day_line(m.get("created_at") or time.time())
+            self.last_day = day
         if m.get("kind") == "permission" and m.get("permission"):
             return self._perm(m["permission"])
         if m.get("kind") == "task" and m.get("task"):
@@ -6747,27 +6810,228 @@ class ChatScreen(Screen):
                 return self.note_line(f"Goal step: {m.get('text') or ''}", K.BLUE)
             if m.get("source") == "webhook":
                 return self.note_line(f"Webhook fired: {m.get('text') or ''}", K.BLUE)
-            return self._bubble(m.get("text") or "", meta)
+            w = self._bubble(m.get("text") or "", meta, m.get("id"))
+            self._versioned(m, w)
+            return w
         if m.get("kind") == "system" or meta.get("quiet"):
             return self.note_line(m.get("text") or "")
         if m.get("kind") == "options" and meta.get("options"):
             return self._options(m)
-        return self._reply(m)
+        w = self._reply(m)
+        self._belongs(m, w)
+        return w
 
-    def _bubble(self, text, meta):
+    def _bubble(self, text, meta, mid=None):
         files = [a.get("name") for a in meta.get("attachments") or [] if a.get("name")]
+        col = QWidget()
+        cv = QVBoxLayout(col)
+        cv.setContentsMargins(0, 0, 0, 0)
+        cv.setSpacing(2)
         row = QWidget()
+        cv.addWidget(row)
         h = QHBoxLayout(row)
         h.setContentsMargins(0, 0, 0, 0)
         h.addStretch(1)
-        b = label(text + (("\n📎 " + ", ".join(files)) if files else ""), 13.5, 400, TEXT, wrap=True, select=True)
+        long_ = len(text) > FOLD_CHARS or text.count("\n") >= FOLD_LINES  # (folded: "Show full message", 2026-12-18)
+        short = "\n".join(text[:FOLD_CHARS].split("\n")[:FOLD_LINES]).rstrip() + "…" if long_ else text
+        b = label(short + (("\n📎 " + ", ".join(files)) if files else ""), 13.5, 400, TEXT, wrap=True, select=True)
         b.setStyleSheet(f"color: {TEXT}; background: #1d2024; border: 1px solid #2a2e33; border-radius: 14px; padding: 8px 13px;")
         b.setMaximumWidth(560)
         widest = max((b.fontMetrics().horizontalAdvance(ln) for ln in b.text().split("\n")), default=0)
         b.setMinimumWidth(min(560, widest + 30))  # (a wrapped label otherwise shrinks to its narrowest: the owner's words in a sliver)
         b.setAccessibleName(f"You: {text[:200]}")
         h.addWidget(b)
-        return self._add(row)
+        if long_:
+            whole = Button("Show full message", "link", height=20, name="Show all of this message")
+
+            def flip():
+                full = whole.text() == "Show full message"
+                b.setText((text if full else short) + (("\n📎 " + ", ".join(files)) if files else ""))
+                whole.setText("Show less" if full else "Show full message")
+            whole.clicked.connect(flip)
+            wr = QHBoxLayout()
+            wr.addStretch(1)
+            wr.addWidget(whole)
+            cv.addLayout(wr)
+        if mid is not None:
+            b.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+            b.customContextMenuRequested.connect(lambda pos, b=b: self._bubble_menu(mid, text, b.mapToGlobal(pos)))
+            foot = QHBoxLayout()
+            foot.setSpacing(4)
+            foot.addStretch(1)
+            self._reactions_line(foot, mid, meta)
+            prev_, at, next_ = (Button("‹", "quiet", height=20, name="The version before"), label("", 11.5, 400, TEXT_3),
+                                Button("›", "quiet", height=20, name="The next version"))
+            for w in (prev_, at, next_):
+                w.hide()
+                foot.addWidget(w)
+            prev_.clicked.connect(lambda: self._show_version(self.vroot.get(mid), self.vshown.get(self.vroot.get(mid), 0) - 1))
+            next_.clicked.connect(lambda: self._show_version(self.vroot.get(mid), self.vshown.get(self.vroot.get(mid), 0) + 1))
+
+            def switch(k, n):
+                at.setText(f"{k + 1}/{n}")
+                for w in (prev_, at, next_):
+                    w.setVisible(n > 1)
+                prev_.setEnabled(k > 0)
+                next_.setEnabled(k < n - 1)
+            self.switchers[mid] = switch
+            cv.addLayout(foot)
+        return self._add(col)
+
+    def _thinking(self, sid, delta):
+        """A thinking model's thinking (MESSAGE_THINKING), as a strip above its answer that folds open to the reasoning (2026-12-18,
+        Phase 6; the notch's Chat shows it too). It stays once the answer is in."""
+        strip = self.thinks.get(sid)
+        if strip is None:
+            strip = QWidget()
+            v = QVBoxLayout(strip)
+            v.setContentsMargins(0, 0, 0, 0)
+            v.setSpacing(2)
+            head = Button("Thinking… ▸", "link", height=20, name="Show or hide how the model reasoned")
+            body = label("", 12, 400, TEXT_3, wrap=True, select=True)
+            body.hide()
+            head.clicked.connect(lambda: (body.setVisible(body.isHidden()),
+                                          head.setText(head.text().replace("▸", "▾") if body.isVisible() else head.text().replace("▾", "▸"))))
+            v.addWidget(head, 0, Qt.AlignmentFlag.AlignLeft)
+            v.addWidget(body)
+            strip.body, strip.words = body, ""
+            self.thinks[sid] = self._add(strip)
+        strip.words = (strip.words + delta)[-THINK_SHOWN:]
+        strip.body.setText(strip.words)
+
+    def _day_line(self, ts):
+        """A day's line in the conversation (2026-12-18, Phase 6): Today, Yesterday, else its weekday and date."""
+        d, today = time.localtime(ts), time.strftime("%Y-%m-%d")
+        key = time.strftime("%Y-%m-%d", d)
+        words = "Today" if key == today else "Yesterday" if key == time.strftime("%Y-%m-%d", time.localtime(time.time() - 86400)) else \
+            time.strftime("%A, %d %B" + (" %Y" if d.tm_year != time.localtime().tm_year else ""), d)
+        lbl = label(words, 11.5, 600, TEXT_3)
+        lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        lbl.setAccessibleName(f"Day: {words}")
+        self._add(lbl)
+
+    def _typed(self):
+        """The box changed: the draft kept (a moment after the last key), and "@" alone opens the list of bots to address."""
+        if hasattr(self, "_draft_t"):
+            self._draft_t.start()
+        if self.box.toPlainText() == "@":
+            self.bridge.get("/api/bots", self._bots_menu)
+
+    def _bots_menu(self, d, err):
+        from PySide6.QtGui import QTextCursor
+        from PySide6.QtWidgets import QMenu
+        names = [b.get("name") for b in (d or {}).get("bots") or [] if b.get("name") and not b.get("hidden")]
+        if err or not names or self.box.toPlainText() != "@":
+            return
+        menu = QMenu(self)
+        for n in names:
+            menu.addAction(n, lambda n=n: (self.box.setPlainText(f"{n}, "), self.box.moveCursor(QTextCursor.MoveOperation.End)))
+        menu.exec(self.box.mapToGlobal(self.box.rect().topLeft()))
+
+    def _paste_chip(self, text):
+        """A long paste (900+ characters or 12+ lines) is held as a chip and sent after what is typed (2026-12-18, Phase 6)."""
+        self.pasted.append(text)
+        self._attach_chips()
+
+    def dragEnterEvent(self, e):
+        if any(u.isLocalFile() for u in e.mimeData().urls()):
+            e.acceptProposedAction()
+
+    def dragMoveEvent(self, e):
+        if any(u.isLocalFile() for u in e.mimeData().urls()):
+            e.acceptProposedAction()
+
+    def dropEvent(self, e):
+        files = [u.toLocalFile() for u in e.mimeData().urls() if u.isLocalFile()]
+        if files:
+            e.acceptProposedAction()
+            for p in files[:10]:
+                self._attach_path(p)
+
+    def _reactions_line(self, lay, mid, meta):
+        """A message's reactions (Monday.react), kept up by MESSAGE_UPDATED."""
+        lbl = label(" ".join(meta.get("reactions") or []), 13, 400, TEXT_2)
+        lbl.setVisible(bool(meta.get("reactions")))
+        lay.addWidget(lbl)
+        self.react_lbls[mid] = lbl
+
+    def _react_menu(self, menu, mid):
+        from .monday import REACTIONS
+        for e in REACTIONS:
+            menu.addAction(e, lambda e=e: self.bridge.post(f"/api/messages/{mid}/react", {"emoji": e},
+                                                           lambda _d, err: self._say(f"Not kept: {err}") if err else None))
+
+    def _bubble_menu(self, mid, text, at):
+        from PySide6.QtWidgets import QMenu
+        menu = QMenu(self)
+        if mid == self.last_user:
+            menu.addAction("Edit", lambda: self._edit(mid, text))
+        menu.addAction("Copy", lambda: QGuiApplication.clipboard().setText(text))
+        self._react_menu(menu.addMenu("React"), mid)
+        menu.exec(at)
+
+    def _versioned(self, m, w):
+        """The owner's message: the newest of theirs (Edit, ↑), and, a version of an earlier one (meta edit_of: an edit or Regenerate),
+        shown in place of the others with its ‹ n/N ›."""
+        meta, mid = m.get("meta") or {}, m.get("id")
+        if mid is None:
+            return
+        self.by_id[mid] = w
+        if not meta.get("superseded"):
+            self.last_user = mid
+        root = meta.get("edit_of")
+        if root is None:
+            return
+        ids = self.versions.setdefault(root, [root] if root in self.by_id else [])
+        if mid not in ids:
+            ids.append(mid)
+        for v in ids:
+            self.vroot[v] = root
+        self._show_version(root, len(ids) - 1)
+
+    def _belongs(self, m, w):
+        """Monday's reply goes with the version of the owner's message it answers: hidden while another version is shown."""
+        rt = (m.get("meta") or {}).get("reply_to")
+        if rt is None or m.get("id") is None:
+            return
+        self.reply_ws.setdefault(rt, []).append(w)
+        root = self.vroot.get(rt)
+        if root is not None and self.versions[root][self.vshown.get(root, -1)] != rt:
+            w.hide()
+
+    def _show_version(self, root, i):
+        ids = self.versions.get(root) or []
+        if not ids:
+            return
+        i = max(0, min(i, len(ids) - 1))
+        self.vshown[root] = i
+        for k, vid in enumerate(ids):
+            for x in [self.by_id.get(vid), *self.reply_ws.get(vid, [])]:
+                try:
+                    x is not None and x.setVisible(k == i)
+                except RuntimeError:  # (scrolled out of the kept rows: gone already)
+                    pass
+            if vid in self.switchers:
+                try:
+                    self.switchers[vid](k, len(ids))
+                except RuntimeError:
+                    pass
+
+    def _edit(self, mid, text):
+        self.editing = mid
+        self.box.setPlainText(text)
+        self.box.setFocus()
+        self._say("Editing your last message: Enter sends it as a new version, Esc cancels.")
+
+    def _edit_last(self):
+        if self.last_user is not None and self.said.get(self.last_user) is not None and self.viewing is None:
+            self._edit(self.last_user, self.said[self.last_user])
+
+    def _esc(self):
+        if self.editing is not None:
+            self.editing = None
+            self._say("")
+        self.box.clear()
 
     def _reply(self, m):
         from .chat import plain
@@ -6795,7 +7059,33 @@ class ChatScreen(Screen):
         copy = Button("Copy", "quiet", height=22, name="Copy this reply")
         copy.clicked.connect(lambda: QGuiApplication.clipboard().setText(plain(text) or text))
         foot.addWidget(copy)
+        blocks = code_blocks(text)  # each code block's own Copy (2026-12-18, Phase 6)
+        for i, code in enumerate(blocks[:4], 1):
+            cb = Button("Copy code" + (f" {i}" if len(blocks) > 1 else ""), "quiet", height=22, name=f"Copy code block {i}")
+            cb.clicked.connect(lambda _=False, code=code: QGuiApplication.clipboard().setText(code))
+            foot.addWidget(cb)
+        aloud = Button("Read aloud", "quiet", height=22, name="Read this reply aloud")  # (2026-12-18, Phase 6)
+        aloud.clicked.connect(lambda: self.win.speaker.say(plain(text) or text) if self.win.speaker else
+                              self._say("Monday's voice isn't on: Settings → Voice."))
+        foot.addWidget(aloud)
+        if m.get("id") is not None:
+            react = Button("React", "quiet", height=22, name="React to this reply")
+
+            def react_menu():
+                from PySide6.QtWidgets import QMenu
+                menu = QMenu(self)
+                self._react_menu(menu, m["id"])
+                menu.exec(react.mapToGlobal(react.rect().bottomLeft()))
+            react.clicked.connect(react_menu)
+            foot.addWidget(react)
         asked = self.said.get(meta.get("reply_to"))
+        if asked and not err and meta.get("reply_to") == self.last_user:  # a new version of that message, answered again
+            again_ = Button("Regenerate", "quiet", height=22, name=f"Ask again: {asked[:80]}")
+            again_.clicked.connect(lambda: self.win.command(asked, edit_of=meta["reply_to"],
+                                                            done=lambda _m, e: self._say(f"Not asked again: {e}") if e else None))
+            foot.addWidget(again_)
+        if m.get("id") is not None:
+            self._reactions_line(foot, m["id"], meta)
         fix = meta.get("fix") if isinstance(meta.get("fix"), dict) else {}
         if err and fix.get("button") and fix.get("page"):  # (2026-12-08) its setup's failure: where to fix it, not Try again (agents.setup_help)
             go = Button(fix["button"], "link", height=22, name=f"{fix['button'].rstrip('…')} in Settings → Agents")
@@ -6970,6 +7260,8 @@ class ChatScreen(Screen):
             self._reading(None)  # (the answer is being written)
             if not self._flush.isActive():
                 self._flush.start()
+        elif t == "MESSAGE_THINKING" and d.get("stream_id") and not d.get("chatroom") and self.viewing is None:
+            self._thinking(d["stream_id"], d.get("delta") or "")
         elif t == "WEB_READING" and d.get("text") and not d.get("chatroom") and self.viewing is None:
             self._reading(d["text"])
         elif t == "MESSAGE_CREATED" and d.get("message") and not (d["message"].get("meta") or {}).get("chatroom"):
@@ -6985,6 +7277,13 @@ class ChatScreen(Screen):
                 got.deleteLater()
             self.message(m)
             self._to_end()
+        elif t == "MESSAGE_UPDATED" and d.get("message") and d["message"].get("id") in self.react_lbls:  # (its reactions, 2026-12-18)
+            got = (d["message"].get("meta") or {}).get("reactions") or []
+            try:
+                self.react_lbls[d["message"]["id"]].setText(" ".join(got))
+                self.react_lbls[d["message"]["id"]].setVisible(bool(got))
+            except RuntimeError:
+                pass
         elif t in ("TASK_CREATED", "TASK_STARTED", "TASK_PROGRESS", "TASK_TESTS", "TASK_COMPLETED", "TASK_FAILED", "TASK_CANCELLED",
                    "TASK_INTERRUPTED") and d.get("task"):
             self.task(d["task"])
@@ -7054,15 +7353,25 @@ class ChatScreen(Screen):
                 card.deleteLater()
                 del self.perm_cards[pid]
                 self.perm_guard.show(tuple(self.perm_cards))
+                self._perm_count()
                 by = {"always allow": " by your Always allow", "auto mode": " by auto mode"}.get(p.get("decided_by") or "", "")
                 self.note_line(f"{perm_question(p)} {'Granted' if p.get('status') == 'GRANTED' else 'Denied'}{by}.",
                                GREEN_TEXT if p.get("status") == "GRANTED" else TEXT_3)
             return None
         if card is None:
-            card = self.perm_cards[pid] = PermCard(p, self._decide, self.perm_guard)
+            card = self.perm_cards[pid] = PermCard(p, self._decide, self.perm_guard, self._stop)
             self.perms.addWidget(card)
             self.perm_guard.show(tuple(self.perm_cards))  # (one more or one less: the stack moved under the pointer)
+        self._perm_count()
         return card
+
+    def _perm_count(self):
+        n = len(self.perm_cards)
+        for i, c in enumerate(self.perm_cards.values(), 1):
+            try:
+                c.count.setText(f"{i} of {n}" if n > 1 else "")
+            except RuntimeError:
+                pass
 
     def _decide(self, p, decision, card):
         for b in card.buttons:
@@ -7098,7 +7407,12 @@ class ChatScreen(Screen):
             self.send()
 
     def send(self, text=None):
+        typed = text is None or not isinstance(text, str)
         text = (text if isinstance(text, str) else self.box.toPlainText()).strip()
+        if typed and self.pasted:  # (the long pastes held as chips go after what is typed)
+            text = "\n\n".join(x for x in (text, *self.pasted) if x.strip())
+            self.box.clear()
+            self.pasted.clear()
         if not text:
             return
         if self.viewing is not None:
@@ -7108,6 +7422,7 @@ class ChatScreen(Screen):
             self.box.clear()
         self.attachments.clear()
         self._attach_chips()
+        edit_of, self.editing = self.editing, None
 
         def done(_d, err):
             if err:
@@ -7116,7 +7431,7 @@ class ChatScreen(Screen):
                     self.box.setPlainText(text)
             else:
                 self._say("")
-        self.win.command(text, atts, done=done)
+        self.win.command(text, atts, done=done, edit_of=edit_of)
 
     def _say(self, words):
         self.note.setText(words)
@@ -7125,8 +7440,11 @@ class ChatScreen(Screen):
         from PySide6.QtWidgets import QFileDialog
         from .notch import examine
         path, _ = QFileDialog.getOpenFileName(self, "Attach a file for Monday")
-        if not path:
-            return
+        if path:
+            self._attach_path(path)
+
+    def _attach_path(self, path):
+        from .notch import examine
         f = examine(path)
         if not f["ok"]:
             return self._say(f["why"])
@@ -7158,6 +7476,14 @@ class ChatScreen(Screen):
             x = K.IconButton("x", f"Take {name} off", size=22)
             x.clicked.connect(lambda _=False, fid=fid: (setattr(self, "attachments", [a for a in self.attachments if a[0] != fid]),
                                                         self._attach_chips()))
+            self.attach_row.addWidget(x)
+        for i, text in enumerate(self.pasted):
+            n = text.count("\n") + 1
+            c = K.Chip(f"📋 Pasted text · {n} line{'s' if n != 1 else ''}, {len(text):,} characters", "dark")
+            c.setToolTip(text[:400])
+            self.attach_row.addWidget(c)
+            x = K.IconButton("x", "Take the pasted text off", size=22)
+            x.clicked.connect(lambda _=False, i=i: (self.pasted.pop(i), self._attach_chips()))
             self.attach_row.addWidget(x)
         self.attach_row.addStretch(1)
 
@@ -7201,7 +7527,9 @@ class ChatScreen(Screen):
         for mod in (getattr(self, "models", {}) or {}).get("models") or []:
             if mod.get("for_chat") is False:
                 continue
-            a = m.addAction(mod.get("name") or mod.get("id"))
+            why = "" if mod.get("available") else model_why(mod.get("detail"))  # (2026-12-18, Phase 6: why it can't be picked)
+            a = m.addAction((mod.get("name") or mod.get("id")) + (f"  ·  {why}" if why else ""))
+            a.setToolTip(str(mod.get("detail") or ""))
             a.setCheckable(True)
             a.setChecked(bool(mod.get("selected")))
             a.setEnabled(bool(mod.get("available")))
@@ -7209,6 +7537,7 @@ class ChatScreen(Screen):
                 self._say(f"Couldn't switch the model: {e}") if e else None, self.bridge.get("/api/models", self._got_models))))
         if m.isEmpty():
             m.addAction("The models couldn't be read").setEnabled(False)
+        m.setToolTipsVisible(True)
         m.exec(QCursor.pos())
 
     # the voice the replies are spoken in (2026-10-20: "add the TTS and a custom one too": every speaker Core knows, the owner's own voice
@@ -12133,6 +12462,79 @@ def _check():
     check("chat: a failure its agent's setup can fix offers Sign in… (Settings → Agents), not Try again; another failure keeps Try again",
           links.count("Sign in in Settings → Agents") == 1 and agains() == before + 1 and win.current == "agents", f"{links} {before} {win.current}")
     win.show_page("chat")
+    # (2026-12-18, Phase 6) an edit or Regenerate is a new version of the owner's last message: the others hide with their replies, ‹ n/N ›
+    say_ = lambda m: ch.on_event({"type": "MESSAGE_CREATED", "data": {"message": m}})  # noqa: E731
+    say_({"id": 60, "role": "user", "kind": "text", "text": "what's 2+2", "meta": {}})
+    say_({"id": 61, "role": "monday", "kind": "text", "text": "5", "meta": {"reply_to": 60, "model": "m"}})
+    regen = [b for b in ch.column.findChildren(Button) if b.accessibleName() == "Ask again: what's 2+2"]
+    check("chat: Read aloud, React and Regenerate on the reply to the owner's last message", len(regen) == 1 and any(
+        b.accessibleName() == "Read this reply aloud" for b in ch.column.findChildren(Button)) and ch.last_user == 60)
+    say_({"id": 62, "role": "user", "kind": "text", "text": "what's 2+2?", "meta": {"edit_of": 60, "replaces": 60}})
+    say_({"id": 63, "role": "monday", "kind": "text", "text": "4", "meta": {"reply_to": 62, "model": "m"}})
+    vis = lambda *ids: [not (ch.by_id.get(i) or ch.reply_ws[i - 1][0]).isHidden() for i in ids]  # noqa: E731
+    check("chat: the new version and its answer shown, the one it replaced and its answer hidden, 2/2", vis(60, 62) == [False, True]
+          and ch.reply_ws[60][0].isHidden() and not ch.reply_ws[62][0].isHidden() and ch.vshown[60] == 1)
+    ch._show_version(60, 0)
+    check("chat: ‹ shows the first version and its answer again", vis(60, 62) == [True, False] and not ch.reply_ws[60][0].isHidden()
+          and ch.reply_ws[62][0].isHidden())
+    ch._show_version(60, 1)
+    ch.on_event({"type": "MESSAGE_UPDATED", "data": {"message": {"id": 63, "meta": {"reactions": ["👍", "🎉"]}}}})
+    check("chat: a reaction Core kept shows under the reply", ch.react_lbls[63].text() == "👍 🎉" and not ch.react_lbls[63].isHidden())
+    ch.box.clear()
+    ch._edit_last()
+    check("chat: ↑ on an empty box edits the owner's last message", ch.editing == 62 and ch.box.toPlainText() == "what's 2+2?")
+    core.calls.clear()
+    ch.box.setPlainText("what's 2+3?")
+    ch.send()
+    bridge.settle()
+    check("chat: …sent as a new version of it (edit_of)", any(c[1] == "/api/command" and (c[2] or {}).get("edit_of") == 62 for c in core.calls)
+          and ch.editing is None)
+    # (2026-12-18, Phase 6 pass 2) a long paste is a chip sent after the words; a day's line; a long message folded; the draft kept
+    from PySide6.QtCore import QMimeData
+    md = QMimeData()
+    md.setText("line\n" * 20)
+    ch.box.insertFromMimeData(md)
+    check("chat: a 20-line paste becomes a chip, the box stays clear", ch.pasted == ["line\n" * 20] and ch.box.toPlainText() == "")
+    core.calls.clear()
+    ch.box.setPlainText("summarise this")
+    ch.send()
+    bridge.settle()
+    check("chat: …and goes after the typed words when sent", any(c[1] == "/api/command" and (c[2] or {}).get("text", "").startswith(
+        "summarise this\n\nline\nline") for c in core.calls) and not ch.pasted)
+    say_({"id": 70, "role": "user", "kind": "text", "text": "x " * 500, "meta": {}, "created_at": time.time() - 86400 * 3})
+    from PySide6.QtWidgets import QLabel as QL_
+    days = [w.text() for w in ch.column.findChildren(QL_) if w.accessibleName().startswith("Day: ")]
+    check("chat: a message from another day opens with that day's line", any(d not in ("Today", "Yesterday") for d in days), days)
+    folds = [b for b in ch.column.findChildren(Button) if b.accessibleName() == "Show all of this message"]
+    check("chat: a long message of the owner's is folded, Show full message unfolds it", len(folds) == 1)
+    folds[0].click()
+    check("chat: …unfolded", folds[0].text() == "Show less")
+    ch.box.setPlainText("half a thought")
+    ch._draft_t.timeout.emit()
+    check("chat: what is being written is kept as the draft", win.store.get("chat_draft") == "half a thought")
+    ch.box.clear()
+    ch._draft_t.timeout.emit()
+    check("chat: …and goes once the box is empty", "chat_draft" not in win.store)
+    # (2026-12-18, Phase 6 pass 3) Copy code per block, the thinking strip, approvals "1 of N" with Stop the task, the picker's reasons
+    check("chat: a reply's code blocks, each as it is pasted", code_blocks("Run:\n```bash\nnpm test\n```\nthen\n```\nx = 1\n\n```") ==
+          ["npm test", "x = 1"] and code_blocks("no code") == [])
+    say_({"id": 71, "role": "monday", "kind": "text", "text": "Try:\n```py\nprint(1)\n```", "meta": {"model": "m"}})
+    check("chat: …with a Copy code button under it", any(b.accessibleName() == "Copy code block 1" for b in ch.column.findChildren(Button)))
+    ch.on_event({"type": "MESSAGE_THINKING", "data": {"stream_id": "t9", "delta": "Let me count. "}})
+    ch.on_event({"type": "MESSAGE_THINKING", "data": {"stream_id": "t9", "delta": "Three days."}})
+    strip = ch.thinks.get("t9")
+    check("chat: a thinking model's reasoning gathers in a folded strip", strip is not None and strip.body.text() == "Let me count. Three days."
+          and strip.body.isHidden())
+    for pid in (901, 902):
+        ch._perm({"id": pid, "status": "PENDING", "title": f"Delete build {pid}", "risk": "HIGH", "task_id": "T-9", "kind": "DELETE"})
+    counts = [c.count.text() for c in ch.perm_cards.values()]
+    check("chat: two approvals waiting say 1 of 2 and 2 of 2, each with Stop the task", counts == ["1 of 2", "2 of 2"] and sum(
+        1 for c in ch.perm_cards.values() for b in c.findChildren(Button) if b.accessibleName().startswith("Stop the task")) == 2, counts)
+    ch._perm({"id": 901, "status": "GRANTED", "title": "Delete build 901", "risk": "HIGH"})
+    check("chat: …one answered, the other's count goes", [c.count.text() for c in ch.perm_cards.values()] == [""])
+    ch._perm({"id": 902, "status": "DENIED", "title": "Delete build 902", "risk": "HIGH"})
+    check("chat: an unavailable model says why in the picker", model_why("add ANTHROPIC_API_KEY=<your key> to Monday\\.env on this computer")
+          == "needs ANTHROPIC_API_KEY in .env" and model_why(None) == "not available" and model_why("Ollama isn't running") == "Ollama isn't running")
     ch.on_event({"type": "MESSAGE_DELTA", "data": {"stream_id": "s1", "delta": "Work"}})
     ch.on_event({"type": "MESSAGE_DELTA", "data": {"stream_id": "s1", "delta": "ing…"}})
     check("chat: deltas wait for the frame, then draw together", "s1" not in ch.streams and ch._flush.isActive() and ch._delta["s1"] == "Working…")

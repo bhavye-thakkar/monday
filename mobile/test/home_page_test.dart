@@ -22,7 +22,7 @@ class _Pc extends RemoteApi {
   final sent = <String>[];
   final searches = <String, Completer<({List<Message> messages, List<Task> tasks})>>{};
   @override
-  Future<({int messageId, String? taskId, bool duplicate})> command(String text, String clientId) async {
+  Future<({int messageId, String? taskId, bool duplicate})> command(String text, String clientId, {int? editOf}) async {
     sent.add(text);
     return (messageId: 900, taskId: null, duplicate: false);
   }

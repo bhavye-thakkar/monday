@@ -12,6 +12,7 @@ import android.os.Environment
 import android.os.SystemClock
 import android.provider.MediaStore
 import android.provider.Settings
+import android.speech.tts.TextToSpeech
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
@@ -37,7 +38,23 @@ class MainActivity : FlutterActivity() {
 
     override fun onDestroy() {
         if (isFinishing) keep(this, null) // (closed with Back: no screen, no stream to keep)
+        tts?.shutdown()
         super.onDestroy()
+    }
+
+    // Read aloud (2026-12-18): Android's own voice, made on the first use and kept while the app is open
+    private var tts: TextToSpeech? = null
+    private var ttsReady = false
+    private fun speak(text: String) {
+        val t = tts
+        if (t != null && ttsReady) {
+            t.speak(text, TextToSpeech.QUEUE_FLUSH, null, "monday-read")
+            return
+        }
+        tts = TextToSpeech(this) { status ->
+            ttsReady = status == TextToSpeech.SUCCESS
+            if (ttsReady) tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "monday-read")
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -116,6 +133,10 @@ class MainActivity : FlutterActivity() {
                     "takeOpened" -> result.success(takeOpened())
                     "share" -> {
                         share(call.argument<String>("text")!!)
+                        result.success(null)
+                    }
+                    "speak" -> {
+                        speak(call.argument<String>("text")!!)
                         result.success(null)
                     }
                     "notifyTask" -> {

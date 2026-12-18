@@ -73,6 +73,8 @@ class Message {
       replyTo; // the prompt this row answers, as the PC linked them (docs/adr/0023)
   bool streaming;
   String intent; // a prompt the PC took up: what it read it as (CHAT, RESEARCH, TOOL…); '' until the PC says (PROMPT_ROUTED)
+  List<String> reactions; // the owner's reactions on it (2026-12-18)
+  final int? editOf; // a new version (an edit, Regenerate) of the owner's message with this id
   Message({
     required this.id,
     required this.role,
@@ -84,6 +86,8 @@ class Message {
     this.replyTo,
     this.streaming = false,
     this.intent = '',
+    this.reactions = const [],
+    this.editOf,
   });
   factory Message.fromJson(Map<String, dynamic> j) => Message(
         id: _i(j['id']) ?? 0,
@@ -95,6 +99,8 @@ class Message {
         model: j['model'] == null ? null : _s(j['model']),
         replyTo: _i(j['reply_to']),
         intent: j['intent'] == null ? '' : _s(j['intent']),
+        reactions: [for (final e in (j['reactions'] as List? ?? const [])) _s(e)],
+        editOf: _i(j['edit_of']),
       );
 }
 

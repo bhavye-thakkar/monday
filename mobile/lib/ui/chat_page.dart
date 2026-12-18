@@ -98,13 +98,25 @@ class _ChatPageState extends State<ChatPage> {
     });
   }
 
+  int? _editing; // the owner's message being edited: sent as a new version of it (2026-12-18)
+
+  void _edit(Message m) {
+    setState(() => _editing = m.id);
+    _text.text = m.text;
+    _text.selection = TextSelection.collapsed(offset: m.text.length);
+    ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+        content: Text('Editing your last message: Send makes it a new version.')));
+  }
+
   Future<void> _send() async {
     final t = _text.text;
     if (t.trim().isEmpty) return;
     _text.clear();
     HapticFeedback.mediumImpact();
     final s = context.read<Session>();
-    await s.send(t);
+    final editOf = _editing;
+    setState(() => _editing = null);
+    await s.send(t, editOf: editOf);
     final p = s.pending.lastOrNull;
     if (p?.text == t.trim() && p?.error != null) HapticFeedback.heavyImpact();
     if (_scroll.hasClients) {
@@ -117,7 +129,7 @@ class _ChatPageState extends State<ChatPage> {
   @override
   Widget build(BuildContext context) {
     final s = context.watch<Session>();
-    final msgs = s.messages;
+    final msgs = s.shown; // (an edited message: its newest version only, 2026-12-18)
     _arrived(msgs);
     // A task's card once, under the first row that carries its id (its title row); its reply names the task again, without the card.
     final firstCard = <String, int>{};
@@ -182,6 +194,7 @@ class _ChatPageState extends State<ChatPage> {
                           child: _Row(
                               message: m,
                               session: s,
+                              onEdit: _edit,
                               showCard: m.taskId != null &&
                                   firstCard[m.taskId!] == m.id),
                         );
@@ -496,12 +509,64 @@ class _ChatModelPill extends StatelessWidget {
   }
 }
 
+const _reactions = ['👍', '❤️', '😂', '🎉', '🤔', '👎']; // (Monday.REACTIONS)
+
 class _Row extends StatelessWidget {
   const _Row(
-      {required this.message, required this.session, this.showCard = true});
+      {required this.message, required this.session, this.onEdit, this.showCard = true});
   final Message message;
   final Session session;
+  final void Function(Message)? onEdit;
   final bool showCard;
+
+  void _say(BuildContext context, String? words) {
+    if (words != null && context.mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(words)));
+    }
+  }
+
+  Future<void> _react(BuildContext context) async {
+    final e = await showModalBottomSheet<String>(
+        context: context,
+        builder: (c) => SafeArea(
+            child: Padding(
+                padding: const EdgeInsets.all(16),
+                child: Wrap(spacing: 8, alignment: WrapAlignment.center, children: [
+                  for (final r in _reactions)
+                    TextButton(
+                        onPressed: () => Navigator.pop(c, r),
+                        child: Text(r, style: const TextStyle(fontSize: 26))),
+                ]))));
+    if (e == null) return;
+    final words = await session.react(message.id, e);
+    if (context.mounted) _say(context, words);
+  }
+
+  Future<void> _own(BuildContext context) async {
+    final m = message;
+    final pick = await showModalBottomSheet<String>(
+        context: context,
+        builder: (c) => SafeArea(
+                child: Column(mainAxisSize: MainAxisSize.min, children: [
+              if (m.id == session.lastOwnId && onEdit != null)
+                ListTile(
+                    leading: const Icon(Icons.edit_outlined),
+                    title: const Text('Edit'),
+                    onTap: () => Navigator.pop(c, 'edit')),
+              ListTile(
+                  leading: const Icon(Icons.copy_rounded),
+                  title: const Text('Copy'),
+                  onTap: () => Navigator.pop(c, 'copy')),
+              ListTile(
+                  leading: const Icon(Icons.add_reaction_outlined),
+                  title: const Text('React'),
+                  onTap: () => Navigator.pop(c, 'react')),
+            ])));
+    if (!context.mounted) return;
+    if (pick == 'edit') onEdit!(m);
+    if (pick == 'copy') Clipboard.setData(ClipboardData(text: m.text));
+    if (pick == 'react') await _react(context);
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -524,7 +589,9 @@ class _Row extends StatelessWidget {
           if (m.text.isEmpty && m.streaming)
             const WaitingDots()
           else if (mine)
-            OwnWords(child: SelectionArea(child: MarkdownBody(m.text)))
+            GestureDetector(
+                onLongPress: m.id > 0 ? () => _own(context) : null,
+                child: OwnWords(child: MarkdownBody(m.text)))
           else
             SelectionArea(child: Writing(m.text, going: m.streaming)),
           const SizedBox(height: 4),
@@ -541,7 +608,7 @@ class _Row extends StatelessWidget {
               ] else ...[
                 Flexible(
                   child: Text(
-                      '${whenWords(m.ts)}${!mine && m.model != null ? ' · ${m.model}' : ''}${mine && m.source.startsWith('phone') ? ' · from this phone' : ''}',
+                      '${whenWords(m.ts)}${!mine && m.model != null ? ' · ${m.model}' : ''}${mine && m.source.startsWith('phone') ? ' · from this phone' : ''}${mine && m.editOf != null ? ' · edited' : ''}${m.reactions.isNotEmpty ? '  ${m.reactions.join(' ')}' : ''}',
                       style: t.labelSmall
                           ?.copyWith(fontWeight: FontWeight.w400)),
                 ),
@@ -561,6 +628,20 @@ class _Row extends StatelessWidget {
                       ScaffoldMessenger.of(context)
                           .showSnackBar(SnackBar(content: Text(say)));
                     }
+                  }),
+                if (Device.android)
+                  _small(Icons.volume_up_rounded, 'Read aloud',
+                      () async {
+                    final words = await Device.speak(m.text);
+                    if (context.mounted) _say(context, words);
+                  }),
+                if (m.id > 0) _small(Icons.add_reaction_outlined, 'React', () => _react(context)),
+                if (m.replyTo != null && m.replyTo == session.lastOwnId)
+                  _small(Icons.refresh_rounded, 'Regenerate', () {
+                    final asked = session.messages
+                        .where((x) => x.id == m.replyTo)
+                        .firstOrNull;
+                    if (asked != null) session.send(asked.text, editOf: asked.id);
                   }),
               ],
             ],

@@ -1949,6 +1949,22 @@ class CommandIn(BaseModel):
     attachments: list[str] = []
     timing: dict[str, float] | None = None  # the HUD's speech marks (epoch ms) for latency traces
     utterance: str | None = None            # the spoken sentence this is the end of: its first clause may have run early
+    edit_of: int | None = None              # a new version of the owner's last message: an edit, or Regenerate (2026-12-18, Monday.supersede)
+
+
+class ReactIn(BaseModel):
+    emoji: str = Field(max_length=8)
+
+
+@app.post("/api/messages/{mid}/react")
+async def react(mid: int, body: ReactIn):
+    """The owner's reaction on a message, on or off again (Monday.react, Monday.REACTIONS; MESSAGE_UPDATED tells every window)."""
+    try:
+        return {"message": core.react(mid, body.emoji)}
+    except LookupError as e:
+        raise HTTPException(404, str(e))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
 
 
 @app.post("/api/command")
@@ -1962,7 +1978,8 @@ async def command(body: CommandIn, request: Request):
     source = source_of(request)
     dry = source == TEST and request.headers.get("x-monday-dry") == "route"  # (the routing benchmark, tests/bench/route.py: Jev and every rule decide, nothing runs)
     try:
-        return await core.command(body.text, source, body.client_id, body.attachments, body.timing, (body.utterance or "")[:64] or None, dry=dry)
+        return await core.command(body.text, source, body.client_id, body.attachments, body.timing, (body.utterance or "")[:64] or None, dry=dry,
+                                  edit_of=body.edit_of)
     except ValueError as e:
         raise HTTPException(400, str(e))
 

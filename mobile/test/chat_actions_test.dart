@@ -20,7 +20,7 @@ class _Pc extends RemoteApi {
   final sent = <String>[];
   ApiException? refuse;
   @override
-  Future<({int messageId, String? taskId, bool duplicate})> command(String text, String clientId) async {
+  Future<({int messageId, String? taskId, bool duplicate})> command(String text, String clientId, {int? editOf}) async {
     if (refuse != null) throw refuse!;
     sent.add(text);
     return (messageId: 900, taskId: null, duplicate: false);

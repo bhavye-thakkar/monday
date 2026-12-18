@@ -49,9 +49,10 @@ class PendingSend {
   final String clientId;
   final String text;
   final int tempId;
+  final int? editOf; // a new version of the owner's last message (2026-12-18)
   String? error;
   bool refused = false; // the PC said no: shown with its error, never sent again by itself
-  PendingSend(this.clientId, this.text, this.tempId);
+  PendingSend(this.clientId, this.text, this.tempId, {this.editOf});
 }
 
 const _backoff = [1, 2, 4, 8, 15];
@@ -336,6 +337,11 @@ class Session extends ChangeNotifier {
         if (replaces != null) messages.removeWhere((x) => x.id == replaces);
         _upsertMessage(m);
         _settlePending(d['client_id'] as String?, m.id);
+      case 'MESSAGE_UPDATED': // its reactions changed (2026-12-18)
+        final id = (d['id'] as num?)?.toInt();
+        for (final m in messages) {
+          if (m.id == id) m.reactions = Message.fromJson(d).reactions;
+        }
       case 'MESSAGE_DELTA':
         final mid = (d['message_id'] as num?)?.toInt();
         final text = d['text'] as String?;
@@ -500,10 +506,10 @@ class Session extends ChangeNotifier {
   String _clientId() => List.generate(
       16, (_) => _rng.nextInt(256).toRadixString(16).padLeft(2, '0')).join();
 
-  Future<void> send(String text) async {
+  Future<void> send(String text, {int? editOf}) async {
     final t = text.trim();
     if (t.isEmpty || _api == null) return;
-    final p = PendingSend(_clientId(), t, _tempId--);
+    final p = PendingSend(_clientId(), t, _tempId--, editOf: editOf);
     pending.add(p);
     messages.add(Message(
         id: p.tempId,
@@ -517,7 +523,7 @@ class Session extends ChangeNotifier {
 
   Future<void> _deliver(PendingSend p) async {
     try {
-      final r = await _api!.command(p.text, p.clientId);
+      final r = await _api!.command(p.text, p.clientId, editOf: p.editOf);
       _settlePending(p.clientId, r.messageId);
       // The PC just answered, so it is reachable: a stream in backoff, or silent past a ping, would leave this prompt's task and its
       // Allow / Deny unseen for up to 45 s (11-30 "Hybernate the pc": 26 s, then sent again). Reopen it now; quiet when connected.
@@ -604,6 +610,40 @@ class Session extends ChangeNotifier {
   }
 
   Future<String?> stopPrompt(int messageId) => _guard(() => _api!.stopPrompt(messageId));
+
+  /// A reaction on a message, on or off again (2026-12-18): shown as the PC kept it.
+  Future<String?> react(int messageId, String emoji) => _guard(() async {
+        final got = await _api!.react(messageId, emoji);
+        for (final m in messages) {
+          if (m.id == messageId) m.reactions = got;
+        }
+        notifyListeners();
+      });
+
+  /// The thread as shown (2026-12-18): of a message the owner edited or asked again only its newest version, and only Monday's replies
+  /// to that one (the PC keeps every version; its chat model reads the newest).
+  List<Message> get shown {
+    final newest = <int, int>{};
+    for (final m in messages) {
+      if (m.role == 'user' && m.editOf != null && (newest[m.editOf!] ?? -1) < m.id) newest[m.editOf!] = m.id;
+    }
+    if (newest.isEmpty) return messages;
+    final hidden = <int>{};
+    for (final m in messages) {
+      if (m.role != 'user') continue;
+      final root = m.editOf ?? (newest.containsKey(m.id) ? m.id : null);
+      if (root != null && newest[root] != m.id) hidden.add(m.id);
+    }
+    return [for (final m in messages) if (!hidden.contains(m.id) && !hidden.contains(m.replyTo)) m];
+  }
+
+  /// The owner's newest message as shown: the one Edit and Regenerate make a new version of.
+  int? get lastOwnId {
+    for (final m in shown.reversed) {
+      if (m.role == 'user' && m.id > 0) return m.id;
+    }
+    return null;
+  }
 
   /// A fresh start, as the window's New chat: the line comes over the stream, nothing is cleared here.
   Future<String?> newChat() => _guard(() async {

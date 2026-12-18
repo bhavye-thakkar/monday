@@ -421,6 +421,7 @@ SETUP_TIMEOUT_S = 15 * 60        # Connections' one-click Install: a tool's inst
 RESTART_EXIT = 75                # Monday's exit code when it restarts itself: "Start Monday.cmd" starts it again at once
 RESTART_GRACE_S = 2.0            # between saying "restarting" and stopping, so the words reach every open page
 NAMES = router.AGENT_NAMES
+REACTIONS = ("👍", "❤️", "😂", "🎉", "🤔", "👎")  # a message's reactions (Monday.react; 2026-12-18, Phase 6)
 MODE_WORDS = {"pure_agent": "pure agent", "debug": "debug", "assistant": "assistant"}  # voices.MODES, as said and remembered
 DEFAULTS = {  # the owner's defaults (settings table); spec names -> stored keys
     "can_act": ("can_act", True), "can_look": ("can_look", True),  # the master switches (Settings → Approvals, executor.switched_off; 2026-12-12)
@@ -2489,6 +2490,35 @@ class Monday:
         midnight = time.mktime(time.localtime(now)[:3] + (0, 0, 0, 0, 0, -1))
         return self.new_chat() if first and first["created_at"] < midnight else None
 
+    def supersede(self, mid):
+        """An edit or a Regenerate of the owner's last message in this chat (2026-12-18, Phase 6; OpenMausBot's branches): the version it
+        replaces and Monday's replies to it stay, marked `superseded`, so the chat model reads only the newest version (chat_rows) and the
+        window switches between them with ‹ n/N ›. -> the new version's meta: {"edit_of": the first version's id, "replaces": mid}.
+        ValueError for anything but the owner's last message here."""
+        # ponytail: the model follows the newest version even while the window shows an older one; per-version context if that matters
+        m = self.db.one("SELECT * FROM messages WHERE id=?", mid)
+        last = self.db.one("SELECT id FROM messages WHERE role='user' AND id > ? AND source IS NOT ? AND json_extract(meta, '$.chatroom') IS NULL "
+                           "AND json_extract(meta, '$.superseded') IS NULL ORDER BY id DESC LIMIT 1", self.chat_since(), TEST)
+        if not m or m["role"] != "user" or not last or last["id"] != mid:
+            raise ValueError("Only your last message in this chat can be edited or asked again.")
+        self.db.c.execute("UPDATE messages SET meta = json_set(COALESCE(meta, '{}'), '$.superseded', 1) WHERE id = ? OR "
+                          "(role = 'monday' AND json_extract(meta, '$.reply_to') = ?)", (mid, mid))
+        return {"edit_of": (m.get("meta") or {}).get("edit_of") or mid, "replaces": mid}
+
+    def react(self, mid, emoji):
+        """The owner's reaction on a message (2026-12-18, Phase 6; OpenMausBot's): one of REACTIONS, on or off again. -> the message."""
+        m = self.db.one("SELECT * FROM messages WHERE id=?", mid)
+        if not m:
+            raise LookupError("No such message.")
+        if emoji not in REACTIONS:
+            raise ValueError(f"A reaction is one of {' '.join(REACTIONS)}.")
+        meta = m.get("meta") or {}
+        have = [e for e in meta.get("reactions") or [] if e in REACTIONS]
+        self.db.update("messages", "id", mid, meta={**meta, "reactions": [e for e in have if e != emoji] if emoji in have else have + [emoji]})
+        m = self.enrich(self.db.one("SELECT * FROM messages WHERE id=?", mid))
+        self.emit("MESSAGE_UPDATED", {"message": m}, m.get("task_id"), persist=False)
+        return m
+
     def new_chat(self):
         """A new chat: a line in the thread from which the chat model starts afresh (what came before stays, under its own title)."""
         if self.db.one("SELECT 1 FROM messages WHERE id > ? AND role='user'", self.chat_since()) is None and self.chat_since():
@@ -2803,7 +2833,7 @@ class Monday:
         finally:
             self._early_busy.discard(utterance)
 
-    async def command(self, text, source="desktop", client_id=None, attachments=None, timing=None, utterance=None, dry=False):
+    async def command(self, text, source="desktop", client_id=None, attachments=None, timing=None, utterance=None, dry=False, edit_of=None):
         """dry: the routing benchmark's (preflight only, app.py): the route is decided whole, Jev and every rule, and returned; nothing is dispatched."""
         received = round(time.time() * 1000)
         text = (text or "").strip()
@@ -2864,6 +2894,8 @@ class Monday:
         meta = {**({"attachments": files} if files else {}), **({"utterance": utterance} if utterance else {})}  # the utterance: its early clauses' traces join this one's
         if by_gesture:  # (2026-11-19, the owner: "it randomly starts speaking on its own": all 11 in three days came in
             meta["by_gesture"] = by_gesture                   # by a false clap; what a clap or a snap let in is answered on screen, never out loud)
+        if edit_of is not None:  # an edit, or Regenerate, of the owner's last message: a new version of it (2026-12-18, Phase 6)
+            meta.update(self.supersede(int(edit_of)))
         if source != TEST:
             self.day_chat()
         msg = self.message("user", "text", text, source=source, client_id=client_id, meta=meta or None)
@@ -7620,6 +7652,7 @@ def chat_rows(db, since, limit, room=None, own=None):
     Only real chat turns: commands that went to workers would read as instructions to the model. (2026-10-17: 251 overheard fragments
     rode along as turns with no answers, and the model met "helo" with "could you clarify your request?")"""
     return db.all("SELECT role, text, json_extract(meta, '$.bot') AS bot FROM messages WHERE kind='text' AND id > ? AND (source IS NOT ? OR id = ?) AND "
+                  "json_extract(meta, '$.superseded') IS NULL AND "  # (an edited or regenerated version, and its replies: not read, 2026-12-18)
                   + ("json_extract(meta, '$.chatroom') = ? AND " if room else "json_extract(meta, '$.chatroom') IS NULL AND ") +
                   "((role='user' AND json_extract(meta, '$.intent')='CHAT' AND id NOT IN (SELECT json_extract(meta, '$.reply_to') FROM messages "
                   "WHERE id > ? AND json_extract(meta, '$.quiet') AND kind='system')) OR (role='monday' AND json_extract(meta, '$.model') IS NOT NULL)) "
@@ -8130,6 +8163,29 @@ if __name__ == "__main__":  # python -m core.monday: the pure rules here (the re
         assert [r["text"] for r in chat_rows(db, 0, CHAT_HISTORY)] == ["helo", "Hey! What's up?"], "a test's message is never the owner's history"
         assert [r["text"] for r in chat_rows(db, 0, CHAT_HISTORY, own=own)] == ["helo", "Hey! What's up?", "[preflight] Reply with exactly: ok"], \
             "…but the test being answered reads its own question (preflight 2026-10-26: left out, the model got none and said nothing)"
+        # an edit or Regenerate of the owner's last message (2026-12-18, Phase 6): the old version and its replies leave the model's history
+        q = db.insert("messages", role="user", kind="text", text="what's 2+2", meta={"intent": "CHAT"}, created_at=t)
+        db.insert("messages", role="monday", kind="text", text="5", meta={"model": "m", "reply_to": q}, created_at=t)
+        stub = types.SimpleNamespace(db=db, chat_since=lambda: 0, enrich=lambda m: m, emit=lambda *a, **k: None)
+        try:
+            Monday.supersede(stub, hi)
+            raise AssertionError("only the owner's last message can be edited")
+        except ValueError:
+            pass
+        v2 = Monday.supersede(stub, q)
+        assert v2 == {"edit_of": q, "replaces": q}, v2
+        q2 = db.insert("messages", role="user", kind="text", text="what's 2+2?", meta={"intent": "CHAT", **v2}, created_at=t)
+        assert [r["text"] for r in chat_rows(db, hi, CHAT_HISTORY)] == ["Hey! What's up?", "what's 2+2?"], \
+            ("the replaced version and its reply aren't read", [r["text"] for r in chat_rows(db, hi, CHAT_HISTORY)])
+        assert Monday.supersede(stub, q2) == {"edit_of": q, "replaces": q2}, "a third version still points at the first"
+        assert Monday.react(stub, q2, "👍")["meta"]["reactions"] == ["👍"] and Monday.react(stub, q2, "👍")["meta"]["reactions"] == [], \
+            "a reaction on, then off again"
+        for bad, why in ((lambda: Monday.react(stub, q2, "x"), ValueError), (lambda: Monday.react(stub, 10 ** 9, "👍"), LookupError)):
+            try:
+                bad()
+                raise AssertionError(why)
+            except why:
+                pass
         db.c.close()
     TEST_CALC = ("import unittest\nfrom calc import add\n\n\nclass T(unittest.TestCase):\n    def test_add(self):\n"
                  "        self.assertEqual(add(1, 2), 3)\n")

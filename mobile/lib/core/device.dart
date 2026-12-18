@@ -31,6 +31,18 @@ class Device {
         });
 
   /// A reply's text to another app, through Android's own sheet -> what to say, if anything.
+  /// Read aloud on this phone, in Android's own voice (2026-12-18): null when it spoke, else why not.
+  static Future<String?> speak(String text) async {
+    try {
+      await _ch.invokeMethod('speak', {'text': text.length > 3900 ? text.substring(0, 3900) : text});
+      return null;
+    } on PlatformException catch (e) {
+      return e.message ?? 'This phone has no voice to read it.';
+    } on MissingPluginException {
+      return 'This phone has no voice to read it.';
+    }
+  }
+
   static Future<String?> share(String text) async {
     final cut = text.length > kShareMost;
     try {

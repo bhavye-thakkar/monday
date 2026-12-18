@@ -125,10 +125,18 @@ def save_state(st, path=None):
         pass
 
 
-def rotate(log, limit=LOG_MAX):
-    """Keep one older log: core.log.1."""
-    if log.exists() and log.stat().st_size > limit:
-        log.replace(log.with_name(log.name + ".1"))
+def rotate(log, limit=LOG_MAX, tries=10, wait=0.5):
+    """Keep one older log: core.log.1. A log another process still holds (the Core this window took over from, still exiting: 2026-12-18
+    the rename failed and the new window's Core never started, Monday down) is tried again for a few seconds, then kept as it is: the
+    new Core writes after it, and the next start rotates it."""
+    for _ in range(tries):
+        try:
+            if log.exists() and log.stat().st_size > limit:
+                log.replace(log.with_name(log.name + ".1"))
+            return True
+        except PermissionError:
+            time.sleep(wait)
+    return False
 
 
 def too_many(crashes, now):

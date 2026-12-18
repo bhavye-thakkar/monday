@@ -55,7 +55,7 @@ from typing import Literal
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, Response, StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from . import feedback
 
@@ -363,6 +363,11 @@ class PairIn(BaseModel):
 class CommandIn(BaseModel):
     text: str = ""
     client_id: str | None = None
+    edit_of: int | None = None  # a new version of the owner's last message: an edit, or Regenerate (2026-12-18, Monday.supersede)
+
+
+class ReactIn(BaseModel):
+    emoji: str = Field(max_length=8)
 
 
 class ScreenInputIn(BaseModel):
@@ -840,7 +845,10 @@ class Remote:
         return {"id": m["id"], "role": role, "text": text, "ts": m.get("created_at"), "task_id": m.get("task_id"),
                 "source": m.get("source") or "", "model": meta.get("model"),
                 "reply_to": meta.get("reply_to"),  # the prompt this row answers: the phone's Prompts (docs/adr/0023)
-                "intent": meta.get("intent") if role == "user" else None}  # set once the PC took the prompt up (ROUTED)
+                "intent": meta.get("intent") if role == "user" else None,  # set once the PC took the prompt up (ROUTED)
+                # (2026-12-18, Phase 6) its reactions; a new version of an earlier message (edit_of: the first one's id), or one replaced
+                "reactions": [e for e in meta.get("reactions") or [] if isinstance(e, str)], "edit_of": meta.get("edit_of"),
+                "superseded": bool(meta.get("superseded"))}
 
     @staticmethod
     def _progress(steps):
@@ -1043,6 +1051,11 @@ class Remote:
             meta = m.get("meta") if isinstance(m.get("meta"), dict) else {}
             out = {**self._message(m), "client_id": m.get("client_id"),
                    "replaces": placeholder_id(meta["stream_id"]) if meta.get("stream_id") else None}
+        elif typ == "MESSAGE_UPDATED":  # its reactions changed (2026-12-18)
+            m = d.get("message") or {}
+            if not m or self._skip(m):
+                return []
+            out = self._message(m)
         elif typ == "MESSAGE_DELTA":
             if d.get("chatroom") or not d.get("stream_id"):
                 return []
@@ -1266,7 +1279,8 @@ class Remote:
                                          "sent: split it into parts, or put the long part in a file on the PC and name it.")
             client_id = (body.client_id or "").strip()[:64] or None
             try:
-                r = await core.command(text, source=f"phone:{d['name']}", client_id=client_id)
+                r = await core.command(text, source=f"phone:{d['name']}", client_id=client_id,
+                                       **({"edit_of": body.edit_of} if body.edit_of is not None else {}))
             except ValueError as e:
                 raise HTTPException(400, str(e))
             m = r.get("message")
@@ -1364,6 +1378,20 @@ class Remote:
             fid = feedback.verdict(db, t, body.verdict, body.note, by=f"phone:{d['name']}")
             self._receipt(tid, "remote.verdict", "success", d, "POST /remote/tasks/{id}/verdict", verdict=body.verdict)
             return {"ok": True, "id": fid}
+
+        @app.post("/remote/messages/{mid}/react")
+        async def react(mid: int, body: ReactIn, request: Request):
+            """A reaction on a message from the phone, on or off again (Monday.react; 2026-12-18, Phase 6)."""
+            d = await dev(request)
+            if not d["capabilities"]["control"]:
+                self._refuse(request, "control", 403, "this phone may not react to messages")
+            try:
+                m = core.react(mid, body.emoji)
+            except LookupError as e:
+                raise HTTPException(404, str(e))
+            except ValueError as e:
+                raise HTTPException(400, str(e))
+            return {"message": self._message(m)}
 
         @app.post("/remote/messages/{mid}/stop")
         async def stop_prompt(mid: int, request: Request):
@@ -1649,7 +1677,17 @@ def _selfcheck():
         def receipt(self, task_id, tool, status, detail, started_at=None):
             db.insert("receipts", task_id=task_id, tool=tool, status=status, detail=detail, started_at=time.time(), completed_at=time.time())
 
-        async def command(self, text, source="desktop", client_id=None, attachments=None, timing=None, utterance=None):
+        def react(self, mid, emoji):
+            m = db.one("SELECT * FROM messages WHERE id=?", mid)
+            if not m:
+                raise LookupError("No such message.")
+            if emoji != "👍":
+                raise ValueError("A reaction is one of 👍.")
+            db.update("messages", "id", mid, meta={**(m.get("meta") or {}), "reactions": ["👍"]})
+            return db.one("SELECT * FROM messages WHERE id=?", mid)
+
+        async def command(self, text, source="desktop", client_id=None, attachments=None, timing=None, utterance=None, edit_of=None):
+            self.edit_of = edit_of
             dup = db.one("SELECT * FROM messages WHERE client_id=?", client_id) if client_id else None
             if dup:
                 return {"message": dup, "duplicate": True}
@@ -1817,6 +1855,13 @@ def _selfcheck():
     b = c.post("/remote/command", json={"text": "open notepad", "client_id": "abc"}, headers=bearer1).json()
     assert a["accepted"] and a["duplicate"] is False and b["duplicate"] is True and a["message_id"] == b["message_id"] and a["task_id"] is None
     assert db.one("SELECT source FROM messages WHERE id=?", a["message_id"])["source"] == "phone:Bhavy's Pixel"
+    e = c.post("/remote/command", json={"text": "open notepad", "client_id": "abc", "edit_of": a["message_id"]}, headers=bearer1)  # (its
+    assert e.status_code == 200 and core.edit_of == a["message_id"], "an edit from the phone is a new version of that message (2026-12-18)"  # id
+    # again: the stand-in answers "duplicate", so no new row or event changes what is counted below)
+    rr = c.post(f"/remote/messages/{a['message_id']}/react", json={"emoji": "👍"}, headers=bearer1)
+    assert rr.status_code == 200 and rr.json()["message"]["reactions"] == ["👍"], rr.text
+    assert c.post(f"/remote/messages/{a['message_id']}/react", json={"emoji": "x"}, headers=bearer1).status_code == 400
+    assert c.post("/remote/messages/999999/react", json={"emoji": "👍"}, headers=bearer1).status_code == 404
     assert c.post("/remote/command", json={"text": "   "}, headers=bearer1).status_code == 400
     assert c.post("/remote/command", json={"text": "x" * (TEXT_MAX + 1)}, headers=bearer1).status_code == 413
     assert TEXT_MAX == 200_000 and SCREEN_TEXT_MAX == 4000, ("a command takes the owner's 43,741-character brief (2026-11-12); the screen's "
@@ -2374,7 +2419,7 @@ def _selfcheck():
     assert stop_r["detail"]["device"] == "Bhavy's Pixel" and stop_r["detail"]["route"].startswith("POST /remote/tasks")
     refused = [x for x in rows if x["tool"] == "remote.refused"]
     assert refused and refused[0]["detail"]["counts"] and refused[0]["detail"]["address"] == "testclient"
-    assert sum(x["status"] == "duplicate" for x in rows if x["tool"] == "remote.command") == 1
+    assert sum(x["status"] == "duplicate" for x in rows if x["tool"] == "remote.command") == 2  # (the second: the edit's check, 2026-12-18)
 
     # Windows Firewall (2026-10-31): the owner's Core had two Block rules on Private and none on Public, on a Public Wi-Fi
     tcp_block, udp_block = {"action": 0, "profiles": 2, "protocol": 6, "ports": "*"}, {"action": 0, "profiles": 2, "protocol": 17, "ports": "*"}
