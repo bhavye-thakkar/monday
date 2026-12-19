@@ -4537,7 +4537,7 @@ class Notch(QWidget):
         elif k in ("TASK_COMPLETED", "TASK_FAILED") and d.get("task"):
             t = d["task"]
             took = (t.get("finished_at") or now) - (t.get("started_at") or t.get("created_at") or now)
-            if took >= LONG_TASK_S:
+            if took >= LONG_TASK_S and self.tell_once(t.get("id")):
                 self._toast(f"{'Done' if k == 'TASK_COMPLETED' else 'Failed'} · {t.get('title') or 'a task'}",
                             _line(t.get("result") or t.get("error") or "", 200) or f"It took {round(took / 60)} min.")
 
@@ -4564,6 +4564,16 @@ class Notch(QWidget):
             self._watch_seen[key] = {"state": s.get("state"), "ctx": ctx}
         for k in list(self._watch_seen)[:-50]:
             del self._watch_seen[k]
+
+    def tell_once(self, task_id):
+        """True the first time a task's end is told in a notification: its bot's own words (Window._bot_note) or "Done · …" here, whichever
+        comes first, never both (2026-12-19)."""
+        told = self.__dict__.setdefault("_told_tasks", [])
+        if task_id is None or task_id in told:
+            return task_id is None
+        told.append(task_id)
+        del told[:-200]
+        return True
 
     def _toast(self, title, words):
         if self.toast and self.p.get("notify", True):

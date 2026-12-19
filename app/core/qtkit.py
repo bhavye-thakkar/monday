@@ -491,6 +491,8 @@ class PetArt:
     choices are notch.py's (PETS, prefs), so both notches and the window show the same pet."""
 
     sprout = False  # a banner's pal in a colour has one (pal)
+    rest = None     # the face it rests with in place of its usual one (a bot's expression, bots.EXPRESSIONS): the face alone, never the sparkles,
+    #                 z's or sound waves of the state it is drawn for (2026-12-19)
 
     def __init__(self, p=None):
         self.hover = False  # the pointer on it (the desk pet, a gallery card): a pixel pet shows its hover frames
@@ -575,7 +577,7 @@ class PetArt:
         (self._pal if self._parts() else getattr(self, "_" + self.p["kind"], self._blob))(p, body)
         if pumpkin:
             self._ridges(p)
-        self._face(p, now, mood)
+        self._face(p, now, self.rest if self.rest and mood == "idle" else mood)
         self._wear(p)
         if self.p["kind"] == "blob" and self.sprout:
             p.save()
@@ -1041,7 +1043,7 @@ class PetArt:
             dots(r=4.8, dx=2.0, dy=-2.0)
         elif mood in ("listening", "waiting"):
             dots(r=5.6)
-        elif mood == "idle" and temper == "calm":
+        elif mood == "calm" or mood == "idle" and temper == "calm":
             p.setBrush(ink)
             for s in (-1, 1):
                 p.drawPie(QRectF(s * ex - 4.6, ey - 4.6, 9.2, 9.2), 0, -180 * 16)   # half-lidded

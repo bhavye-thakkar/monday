@@ -1085,6 +1085,7 @@ class Window(QMainWindow):
         from .native import Speaker
         self.speaker = Speaker(bridge.core, lambda why: bridge.later(lambda: self._mic_say(f"Not spoken: {why}")),
                                lambda st: bridge.later(lambda: self._voice_state(st))) if ear else None
+        self.bots_now: dict = {}          # name (lower case) -> the bot as Core has it: its voice, read aloud and notifications (2026-12-19)
         self.asked: dict = {}             # message id -> {"spoken", "said", "held"}: what was asked from here, so its answer may be said
         self.mom_on, self.ear_before_mom = False, False  # a MOM is recording: the ear stands down and nothing is said (docs/adr/0032); the ear was on before it
         self.said_tasks: set = set()      # tasks whose look at the screen was said as it was marked (_explain): their reply isn't said again
@@ -1298,6 +1299,7 @@ class Window(QMainWindow):
                                   else "Monday Core is offline")))
         else:
             self.poll()
+            self.bridge.get("/api/bots", lambda d, e: self._got_bots((d or {}).get("bots")) if not e else None)
             self._read_reader()  # who reads the owner's words (Wispr Flow when they chose it: core/flow.py)
             self.start_screen.done()  # Core answers: the start screen leaves (a fade), the pages show
             if getattr(self, "_down", False) and self.current is not None:  # back after an outage: the page on show is loaded again (it loaded
@@ -1319,11 +1321,14 @@ class Window(QMainWindow):
             if m.get("role") == "user" and m.get("client_id") in self.mine and m.get("id") is not None:
                 spoken_, held_ = self.mine[m["client_id"]] if isinstance(self.mine[m["client_id"]], tuple) else (self.mine[m["client_id"]], False)
                 spoken_ = spoken_ and not (m.get("meta") or {}).get("by_gesture")  # (let in by a clap or a snap: answered on screen, never out loud)
-                self.asked.setdefault(m["id"], {"spoken": spoken_, "said": None, "held": held_})
+                self.asked.setdefault(m["id"], {"spoken": spoken_, "said": None, "held": held_, "at": m.get("created_at") or time.time()})
                 if self.notch is not None:  # (the notch's closed bar shows its answer too; 2026-10-27: a spoken question's never did)
                     self.notch.state.asked.add(m["id"])
             else:
                 self._maybe_say(m)
+                self._bot_note(m)
+        elif t == "BOTS_CHANGED":
+            self._got_bots(d.get("bots"))
         elif t == "VOICE_CHANGED" and isinstance(d.get("voice"), dict):
             self._got_voice({"settings": d["voice"]}, None)
         elif t == "MINUTES" and isinstance(d.get("state"), dict):
@@ -1443,9 +1448,29 @@ class Window(QMainWindow):
         from .native import to_say
         if not self.speaker or time.monotonic() - self.last_partial < 2.0 or m.get("task_id") in self.said_tasks:
             return  # (a look at the screen: its explanation was said as its marks were drawn, _explain)
-        text = to_say(m, self.asked, self.voice.get("interaction_mode") or "pure_agent", meeting=self.mom_on)
+        b = self.bots_now.get(str((m.get("meta") or {}).get("bot") or "").lower()) or {}  # a bot's reply: its own voice and rule (2026-12-19)
+        text = to_say(m, self.asked, self.voice.get("interaction_mode") or "pure_agent", meeting=self.mom_on, speak=b.get("speak") or "")
         if text and self.speaker.enabled():
-            self.speaker.say(text, reply_to=(m.get("meta") or {}).get("reply_to"))
+            self.speaker.say(text, reply_to=(m.get("meta") or {}).get("reply_to"), voice=b.get("voice") or None)
+
+    def _got_bots(self, rows):
+        if isinstance(rows, list):
+            self.bots_now = {str(b.get("name") or "").lower(): b for b in rows if isinstance(b, dict)}
+
+    def _bot_note(self, m, now=None):
+        """A notification for a bot's message, when its Notifications are on and it is worth one (bots.worth_notifying); never for one from
+        before (the stream read again after an outage)."""
+        from .bots import worth_notifying
+        meta, now = m.get("meta") or {}, now or time.time()
+        b = self.bots_now.get(str(meta.get("bot") or "").lower())
+        if not b or not b.get("notify") or self.notch is None or m.get("role") != "monday" or now - (m.get("created_at") or now) > 60 or \
+                m.get("kind") not in ("text", "completion", "error", "options"):
+            return
+        mine = self.asked.get(meta.get("reply_to"))
+        looking = self.isActiveWindow() or bool(self.notch.opened)
+        if worth_notifying(m["kind"], mine is not None, looking, now - mine["at"] if mine and mine.get("at") else None) and \
+                self.notch.tell_once(m.get("task_id")):
+            self.notch._toast(b["name"], " ".join(str(m.get("text") or "").split())[:200])
 
     def _clear_for_look(self):
         """A look at the screen begins: Monday's chat goes so the screen is clear to see and mark (the owner, 2026-10-29: "when it marks it
@@ -1505,7 +1530,8 @@ class Window(QMainWindow):
         def got(d, err):
             m = (d or {}).get("message") or {}
             if not err and m.get("id") is not None:
-                self.asked.setdefault(m["id"], {"spoken": spoken and not (m.get("meta") or {}).get("by_gesture"), "said": None, "held": held})
+                self.asked.setdefault(m["id"], {"spoken": spoken and not (m.get("meta") or {}).get("by_gesture"), "said": None, "held": held,
+                                                "at": m.get("created_at") or time.time()})
                 if self.notch is not None:  # (the notch's closed bar shows its answer too; 2026-10-27: a spoken question's never did)
                     self.notch.state.asked.add(m["id"])
             if done:
@@ -9794,12 +9820,49 @@ class CameraScreen(Screen):
 
 
 # -- Bots and rooms (core/bots.py; OpenMausBot's roster, rooms and team files) ------------------------------------------------------
+def bot_art(look):
+    """The art of a bot's face: its pet, its colours, the expression it rests with (bots.EXPRESSIONS)."""
+    from .bots import EXPRESSIONS
+    art = PetArt({"kind": look.get("kind") or "maus", "body": look.get("body") or "#377FE6", "accent": look.get("accent") or "#FFFFFF",
+                  "intensity": 0.6})
+    art.rest = EXPRESSIONS.get(look.get("expression") or "cheerful", ("", None))[1]
+    return art
+
+
 def bot_face(look, size, mood="idle", name="A bot's face"):
     """A bot's face: one of Monday's pets in the bot's colours (OpenMausBot's Maus by default), moving while it works or waits."""
     look = look or {}
-    art = PetArt({"kind": look.get("kind") or "maus", "body": look.get("body") or "#377FE6", "accent": look.get("accent") or "#FFFFFF",
-                  "intensity": 0.6})
+    art = bot_art(look)
     return Pet(size, art, mood, live=mood in ("working", "waiting"), name=name)
+
+
+class FacePick(QAbstractButton):
+    """One expression to pick: the bot's face resting with it, ringed when it is the bot's."""
+
+    def __init__(self, words_, key):
+        super().__init__()
+        self.key, self.art, self.mine = key, bot_art({"expression": key}), False
+        self.setFixedSize(38, 38)
+        self.setToolTip(words_)
+        self.setAccessibleName(f"At rest: {words_}")
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+
+    def show_art(self, art, mine):
+        self.art, self.mine = art, mine
+        art.motion = False  # (eight faces side by side: still)
+        self.setAccessibleName(f"At rest: {self.toolTip()}" + (", chosen" if mine else ""))
+        self.update()
+
+    def paintEvent(self, _e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        if self.mine or self.hasFocus() or self.underMouse():
+            p.setPen(QPen(QColor(K.BLUE if self.mine or self.hasFocus() else "#3A3F45"), 1.6))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawRoundedRect(QRectF(1.5, 1.5, self.width() - 3, self.height() - 3), 9, 9)
+        self.art.draw(p, QRectF(5, 5, self.width() - 10, self.height() - 10), 0.0, "idle")
+        p.end()
 
 
 class BotRow(PickRow):
@@ -9922,6 +9985,27 @@ class BotsScreen(Screen):
         fh.addWidget(self.b_preview)
         fh.addStretch(1)
         ed.field("Face", face, width=150)
+        from .bots import EXPRESSIONS, SPEAKS
+        faces = QWidget()  # the face it rests with, each drawn as it will look (2026-12-19, Phase 7)
+        xh = QHBoxLayout(faces)
+        xh.setContentsMargins(0, 0, 0, 0)
+        xh.setSpacing(4)
+        self.b_faces, self.b_expr = {}, "cheerful"
+        for key, (words_, _m) in EXPRESSIONS.items():
+            pick = FacePick(words_, key)
+            pick.clicked.connect(lambda _=False, k=key: self._express(k))
+            self.b_faces[key] = pick
+            xh.addWidget(pick)
+        xh.addStretch(1)
+        ed.field("At rest", faces, width=150)
+        self.b_voice = dropdown([("", "Monday's voice")], "", "The voice the bot's replies are read in", 260)
+        ed.field("Its voice", self.b_voice, width=150)
+        self.b_speak = dropdown(list(SPEAKS.items()), "", "When the bot's replies are read aloud", 260)
+        ed.field("Read aloud", self.b_speak, width=150)
+        self.b_notify = K.Toggle("Notifications for this bot's replies")
+        ed.field("Notifications", self.b_notify, "for what it sends on its own, slow answers and errors, while Monday isn't in front of you", width=150)
+        self.b_auto = K.Toggle("Goes ahead without asking, except for high risk")
+        ed.field("Auto mode", self.b_auto, "goes ahead without asking; high risk and reaching another bot still ask", width=150)
         self.b_project = field("optional", "The bot's project", width=260)
         ed.field("Project", self.b_project, width=150)
         acts = QHBoxLayout()
@@ -10061,6 +10145,9 @@ class BotsScreen(Screen):
     def load(self):
         super().load()
         self.bridge.get("/api/models", self._got_models)
+        if not getattr(self, "voices_read", False):  # (the voices a bot can have: read once, they change only in Settings → Voice)
+            self.voices_read = True
+            self._read_voices()
         self.bridge.get("/api/bots", lambda d, err: self.note.say(f"Couldn't read the bots: {err}") if err else
                         self.bridge.get("/api/rooms", lambda r, _e: self.show({**(d or {}), "rooms": (r or {}).get("rooms") or []})))
 
@@ -10217,9 +10304,8 @@ class BotsScreen(Screen):
         look = b.get("look") or {}
         self.b_kind.setCurrentIndex(bot_pets().index(look["kind"]) if look.get("kind") in bot_pets() else -1)
         self.b_colour.setCurrentIndex(colour_index(look))
-        self.b_preview.art = PetArt({"kind": look.get("kind") or "maus", "body": look.get("body") or BOT_COLOURS[1][0],
-                                     "accent": look.get("accent") or "#FFFFFF", "intensity": 0.6})
-        self.b_preview.update()
+        self._settings(b)
+        self._drawn({**look, "kind": look.get("kind") or "maus", "body": look.get("body") or BOT_COLOURS[1][0]})
         self._state_line()
         self.note.say("")
         self._convo(name)
@@ -10244,6 +10330,7 @@ class BotsScreen(Screen):
         self.b_name.setText(self.data.get("suggested") or "")  # OpenMausBot's: a friendly name no bot has yet
         for w in (self.b_role, self.b_project):
             w.clear()
+        self._settings({})
         self.b_text.clear()
         self.b_agent.setCurrentIndex(max(0, self.b_agent.findData("auto")))
         self.b_model.setCurrentIndex(0)
@@ -10262,8 +10349,51 @@ class BotsScreen(Screen):
         return {"kind": kind if kind in bot_pets() else "maus", "body": c[0], "accent": c[1]}
 
     def _preview(self):
-        self.b_preview.art = PetArt({**self._face(), "intensity": 0.6})
+        self._drawn({**self._face(), "expression": self.b_expr})
+
+    def _drawn(self, look):
+        """The editor's faces as this look has them: the preview, and each expression to pick."""
+        self.b_preview.art = bot_art(look)
         self.b_preview.update()
+        for k, w in self.b_faces.items():
+            w.show_art(bot_art({**look, "expression": k}), k == self.b_expr)
+
+    def _express(self, key):
+        self.b_expr = key
+        look = (self.bot(self.pick) or {}).get("look") or {}  # (the chosen bot's own face, unless another is picked above)
+        self._drawn({**(self._face() if self.b_kind.currentIndex() >= 0 or self.b_colour.currentIndex() >= 0 or not look else look), "expression": key})
+
+    def _settings(self, b):
+        """A bot's own settings in the editor (2026-12-19): its voice, read aloud, notifications, auto mode, the face it rests with."""
+        self.b_want_voice = b.get("voice") or ""
+        self._voice_shown()
+        self.b_speak.setCurrentIndex(max(0, self.b_speak.findData(b.get("speak") or "")))
+        self.b_notify.set_quiet(bool(b.get("notify")))
+        self.b_auto.set_quiet(bool(b.get("auto")))
+        self.b_expr = (b.get("look") or {}).get("expression") or "cheerful"
+
+    def _voice_shown(self):
+        want = getattr(self, "b_want_voice", "")
+        if want and self.b_voice.findData(want) < 0:  # (a voice whose list isn't in yet, or whose provider is off now: kept, never swapped)
+            self.b_voice.addItem(f"{want.split(':', 1)[1]} (not available now)", want)
+        self.b_voice.setCurrentIndex(max(0, self.b_voice.findData(want)))
+
+    def _read_voices(self):
+        """The voices a bot can have: every one of the providers Core says are available."""
+        def got(d, err):
+            for p in ((d or {}).get("providers") or []) if not err else ():
+                if p.get("status") == "available" and p.get("voices"):
+                    self.bridge.get(f"/api/voices?provider={p['id']}", lambda v, e, p=p: add(p, v) if not e else None)
+
+        def add(p, v):
+            short = (p.get("label") or p["id"]).split(" (")[0]
+            for x in (v or {}).get("voices") or []:
+                key = f"{p['id']}:{x.get('id')}"
+                i = self.b_voice.findData(key)
+                words_ = f"{x.get('name') or x.get('id')}  ·  {short}"
+                self.b_voice.addItem(words_, key) if i < 0 else self.b_voice.setItemText(i, words_)
+            self._voice_shown()
+        self.bridge.get("/api/voice", got)
 
     def requests(self, what):
         """What a bot's button sends Core: [(method, path, body)], or the sentence saying what is missing. Pin and Hide send the bot as
@@ -10276,13 +10406,16 @@ class BotsScreen(Screen):
                 return "Give the bot a name first."
             body = {"name": name, "role": self.b_role.text().strip(), "instructions": self.b_text.toPlainText().strip(),
                     "agent": self.b_agent.currentData() or "auto", "project": self.b_project.text().strip() or None,
-                    "computer": self.b_computer.isChecked()}
+                    "computer": self.b_computer.isChecked(), "voice": self.b_voice.currentData() or "", "speak": self.b_speak.currentData() or "",
+                    "notify": self.b_notify.isChecked(), "auto": self.b_auto.isChecked()}
             if name.lower() not in saved:
                 body["welcome"] = True  # a new bot made here says hello in the chat (OpenMausBot's first card)
             if self.b_model.currentData() is not None:
                 body["model"] = self.b_model.currentData()
-            if self.b_kind.currentIndex() >= 0 or self.b_colour.currentIndex() >= 0:
-                body["face"] = self._face()
+            look = (saved.get(name.lower()) or {}).get("look") or {}
+            if self.b_kind.currentIndex() >= 0 or self.b_colour.currentIndex() >= 0 or self.b_expr != (look.get("expression") or "cheerful"):
+                own = self._face() if self.b_kind.currentIndex() >= 0 or self.b_colour.currentIndex() >= 0 else look
+                body["face"] = {**{k: v for k, v in own.items() if k != "expression"}, **({"expression": self.b_expr} if self.b_expr != "cheerful" else {})}
             return [("POST", "/api/bots", body)]
         if what == "templates":
             return [("POST", "/api/bots", {k: t.get(k) for k in ("name", "role", "instructions", "agent")})
@@ -14607,6 +14740,46 @@ def _check():
                                                                   "meta": {"bot": "Scout", "reply_to": 90}}}})
     check("bots: the chosen bot's own conversation shows its answers as they come (2026-12-18, Phase 7)",
           "Scout: The X1 Carbon." in bo.b_convo.text(), bo.b_convo.text()[:200])
+    # (2026-12-19) its own settings: shown as Core has them, sent with Save; the chosen face drawn at rest only
+    bo._settings({"voice": "natural:af_bella", "speak": "always", "auto": True, "look": {"expression": "calm"}})
+    _save = bo.requests("save")[0][2]
+    check("bots: a bot's voice, read aloud, auto mode and face go to Core with Save (2026-12-19)", (_save["voice"], _save["speak"], _save["auto"],
+          _save["face"].get("expression")) == ("natural:af_bella", "always", True, "calm"), _save)
+    bo._express("cheerful")
+    _save = bo.requests("save")[0][2]
+    check("bots: the usual face again: none is stored", "expression" not in (_save.get("face") or {}) and bo.b_faces["cheerful"].mine, _save)
+    _a = bot_art({"kind": "cat", "expression": "curious"})
+    _a.motion, _seen = False, []
+    _a._face, _a._extras = lambda p, now, mood: _seen.append(mood), lambda p, now, mood, dy: _seen.append(("extras", mood))
+    for _mood in ("idle", "working"):
+        _img = QImage(40, 40, QImage.Format.Format_ARGB32)
+        _qp = QPainter(_img)
+        _a.draw(_qp, QRectF(0, 0, 40, 40), 1.0, _mood)
+        _qp.end()  # (before its image goes)
+    check("bots: the chosen expression is the resting face alone: no state's signs round it, and work keeps its own face",
+          _seen == ["hearing", ("extras", "idle"), "working", ("extras", "working")], _seen)
+    from .qtnotch import Notch as _Notch
+    _told = []
+    import types as _types
+    _notch, win.notch = win.notch, _types.SimpleNamespace(opened=False, _toast=lambda title, words: _told.append((title, words)))
+    win.notch.tell_once = _types.MethodType(_Notch.tell_once, win.notch)
+    win.bots_now = {"scout": {"name": "Scout", "notify": True}, "forge": {"name": "Forge"}}
+    _say = {"id": 95, "role": "monday", "kind": "text", "text": "Found  it.", "created_at": time.time(), "meta": {"bot": "Scout", "reply_to": 9000}}
+    for _m in (_say, {**_say, "meta": {"bot": "Forge"}}, {**_say, "created_at": time.time() - 3600}, {**_say, "role": "user"}):
+        win._bot_note(_m)
+    check("bots: a bot's reply notifies only with its Notifications on, once, never an old one", _told == [("Scout", "Found it.")], _told)
+    _told.clear()
+    win.asked.update({9001: {"spoken": False, "said": None, "at": time.time() - 3}, 9002: {"spoken": False, "said": None, "at": time.time() - 40}})
+    for _m in ({**_say, "text": "quick", "meta": {"bot": "Scout", "reply_to": 9001}}, {**_say, "text": "slow", "meta": {"bot": "Scout", "reply_to": 9002}}):
+        win._bot_note(_m)
+    check("bots: …an answer asked for here only when it was slow in coming", _told == [("Scout", "slow")], _told)
+    _told.clear()
+    win._bot_note({**_say, "task_id": "T-NEWS"})
+    _first = win.notch.tell_once("T-NEWS")
+    check("bots: …a task's end told once: the bot's words or the notch's Done, never both", len(_told) == 1 and _first is False
+          and win.notch.tell_once("T-OTHER") is True and win.notch.tell_once(None) is True, (_told, _first))
+    win.asked.pop(9001), win.asked.pop(9002)
+    win.notch = _notch
     bo._room_edit(new=True)
     for _t in bo.member_ticks.values():
         _t.setChecked(True)

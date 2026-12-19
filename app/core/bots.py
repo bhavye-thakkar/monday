@@ -69,13 +69,25 @@ def pick_name(taken, rng=None):
     return next(f"{base} {i}" for i in range(2, 10000) if f"{base} {i}".lower() not in used)
 
 
+# The face a bot rests with (2026-12-19, Phase 7; OpenMausBot's expression picker): name -> (its words, the face qtkit.PetArt draws). Only
+# at rest: working, waiting and a failed last task keep their own faces, so a chosen one never says a state the bot isn't in (no worried
+# face here: that is a failed task's)
+EXPRESSIONS = {"cheerful": ("Cheerful", None), "calm": ("Calm", "calm"), "dozing": ("Dozing", "sleepy"), "deadpan": ("Deadpan", "flat"),
+               "delighted": ("Delighted", "happy"), "curious": ("Curious", "hearing"), "wide-eyed": ("Wide-eyed", "listening"),
+               "dazed": ("Dazed", "dizzy")}
+SPEAKS = {"": "As Monday does", "always": "Always, typed questions too", "never": "Never"}  # whether a bot's replies are read aloud (native.to_say)
+_VOICE = re.compile(r"^[a-z][a-z_]{1,19}:\S.{0,199}$")  # a bot's own voice: "<provider>:<voice id>"
+
+
 def look(name, d=None):
-    """A bot's face: {"kind", "body", "accent"}, each part checked; what isn't given comes from its name (the same name, the same face)."""
+    """A bot's face: {"kind", "body", "accent"}, each part checked; what isn't given comes from its name (the same name, the same face).
+    "expression" (EXPRESSIONS) only when one was chosen."""
     k = LOOKS[sum(ord(c) for c in (name or "").lower()) % len(LOOKS)]
     d = d if isinstance(d, dict) else {}
     return {"kind": d["kind"] if d.get("kind") in PET_KINDS else k[0],
             **{part: d[part].upper() if isinstance(d.get(part), str) and _HEX.match(d[part]) else dflt
-               for part, dflt in (("body", k[1]), ("accent", k[2]))}}
+               for part, dflt in (("body", k[1]), ("accent", k[2]))},
+            **({"expression": d["expression"]} if d.get("expression") in EXPRESSIONS and d["expression"] != "cheerful" else {})}
 
 
 def roster(bots):
@@ -84,9 +96,11 @@ def roster(bots):
 
 
 def save(db, name, role="", instructions="", agent="auto", project=None, assistant="Monday", model=None, computer=None,
-         face=None, pinned=None, hidden=None):
-    """Add or update a bot; its sidebar group is made (or reused) under its name. -> the bot. model / computer / face / pinned / hidden
-    None keep what the bot has (a window that doesn't send them changes neither); model "" is Monday's own choice again."""
+         face=None, pinned=None, hidden=None, voice=None, speak=None, notify=None, auto=None):
+    """Add or update a bot; its sidebar group is made (or reused) under its name. -> the bot. model / computer / face / pinned / hidden /
+    voice / speak / notify / auto None keep what the bot has (a window that doesn't send them changes neither); model "" is Monday's own
+    choice again, voice "" Monday's own voice. auto: its requests that a standing yes may cover go ahead without asking
+    (Monday.request_permission); off until the owner turns it on."""
     name = re.sub(r"\s+", " ", (name or "").strip())[:NAME_MAX]
     if not re.fullmatch(r"[A-Za-z][\w' -]*", name or ""):
         raise ValueError("A bot needs a name that starts with a letter.")
@@ -95,6 +109,10 @@ def save(db, name, role="", instructions="", agent="auto", project=None, assista
         raise ValueError(f"{name} is already the name of {assistant} or an agent. Pick another.")
     if agent != "auto" and agent not in router.AGENT_NAMES or agent == "chat":
         raise ValueError(f"{agent} isn't an agent Monday has.")
+    if voice and not _VOICE.match(voice):
+        raise ValueError("A bot's voice is a voice's provider and id, or empty for Monday's own.")
+    if speak and speak not in SPEAKS:
+        raise ValueError(f"Reading a bot's replies aloud is one of: {', '.join(k or 'as Monday does' for k in SPEAKS)}.")
     g = db.one("SELECT id FROM groups WHERE lower(name)=lower(?)", name)
     gid = g["id"] if g else side.group_create(db, name)
     old = find(db, name) or {}
@@ -105,13 +123,17 @@ def save(db, name, role="", instructions="", agent="auto", project=None, assista
            "look": look(name, old.get("look") if face is None else face),
            "pinned": bool(old.get("pinned")) if pinned is None else bool(pinned),
            "hidden": bool(old.get("hidden")) if hidden is None else bool(hidden),
+           "voice": old.get("voice") or "" if voice is None else voice, "speak": old.get("speak") or "" if speak is None else speak,
+           "notify": bool(old.get("notify")) if notify is None else bool(notify),
+           "auto": bool(old.get("auto")) if auto is None else bool(auto),
            "seen_at": old.get("seen_at")}
     db.set_setting(KEY, [b for b in all_(db) if b["name"].lower() != name.lower()] + [bot])
     return bot
 
 
 def duplicate(db, name, assistant="Monday"):
-    """OpenMausBot's Duplicate: the same bot under the next free name ("Scout 2"), with a group of its own, not pinned."""
+    """OpenMausBot's Duplicate: the same bot under the next free name ("Scout 2"), with a group of its own, not pinned. Its auto mode isn't
+    copied: going ahead without asking is given to one bot at a time."""
     b = find(db, name)
     if not b:
         raise KeyError(f"No bot called {name}.")
@@ -119,7 +141,8 @@ def duplicate(db, name, assistant="Monday"):
     base = re.sub(r"\s+\d+$", "", b["name"])[:NAME_MAX - 3]
     new = next(f"{base} {n}" for n in range(2, 1000) if f"{base} {n}".lower() not in names)
     return save(db, new, b.get("role", ""), b.get("instructions", ""), b.get("agent", "auto"), b.get("project"), assistant,
-                b.get("model") or "", b.get("computer", True), b.get("look"), False, False)
+                b.get("model") or "", b.get("computer", True), b.get("look"), False, False, b.get("voice") or "", b.get("speak") or "",
+                bool(b.get("notify")), False)
 
 
 def seen(db, name, now):
@@ -367,6 +390,24 @@ def room_line(room, last=None):
     return f"{who}: {' '.join(str(last.get('text') or '').split())[:120]}"
 
 
+NOTIFY_AFTER_S = 10.0  # an answer that took this long finds the owner doing something else
+
+
+def worth_notifying(kind, asked, looking, waited):
+    """Whether a bot's message deserves a notification, for a bot whose notifications are on (Monday's window asks, once a message).
+    kind: "text" (an answer), "completion" (a finished task), "error" or "options" (it asks the owner to pick).
+    asked: the owner asked for it here; False: a routine, a webhook, the phone or another bot did.
+    looking: Monday's window or its open notch is in front of the owner now.
+    waited: seconds since the owner asked, None when they didn't.
+    Never while the owner is looking. What needs them (an error, a choice to make) always; what they didn't ask for here (a routine's
+    news) too; an answer they did ask for only when it took NOTIFY_AFTER_S: a quick one finds them still there."""
+    if looking:
+        return False
+    if kind in ("error", "options") or not asked:
+        return True
+    return (waited or 0) >= NOTIFY_AFTER_S
+
+
 def remove(db, name):
     """The bot goes; its sidebar group and what it did stay (the owner deletes those themselves). It leaves its rooms; a room left with
     no one goes too."""
@@ -536,6 +577,27 @@ if __name__ == "__main__":  # python -m core.bots
         assert address("Scout, find the best laptop under 1000", bs)[1] == "find the best laptop under 1000"
         assert address("ask Forge to fix the login page", bs)[0]["name"] == "Forge" and address("hey scout: what's new", bs)[1] == "what's new"
         assert address("compare these phones with Scout", bs)[1] == "compare these phones" and address("open Notepad", bs) is None
+        # (2026-12-19) which of a bot's messages notify: never while looking; what needs the owner or came unasked; a slow answer, not a quick one
+        for args, want in ((("error", True, True, 99.0), False), (("error", True, False, 2.0), True), (("options", True, False, 2.0), True),
+                           (("text", False, False, None), True), (("text", False, True, None), False), (("text", True, False, 2.0), False),
+                           (("text", True, False, 45.0), True), (("completion", True, False, 45.0), True), (("text", True, False, None), False)):
+            assert worth_notifying(*args) is want, (args, want)
+        # (2026-12-19) a bot's own voice, read aloud, notifications, auto mode and face: kept when not sent, checked when sent
+        _b = save(db, "Vox", "reader", voice="natural:af_bella", speak="always", notify=True, auto=True, face={"kind": "cat", "expression": "calm"})
+        assert (_b["voice"], _b["speak"], _b["notify"], _b["auto"], _b["look"]["expression"]) == ("natural:af_bella", "always", True, True, "calm"), _b
+        _b = save(db, "Vox", "reader")
+        assert (_b["voice"], _b["speak"], _b["notify"], _b["auto"], _b["look"]["expression"]) == ("natural:af_bella", "always", True, True, "calm"), \
+            "a save that doesn't send them keeps them"
+        _c = duplicate(db, "Vox")
+        assert _c["voice"] == "natural:af_bella" and _c["auto"] is False, "a copy has its voice, never its auto mode"
+        assert save(db, "Vox", voice="", auto=False)["voice"] == "" and "expression" not in look("Vox", {"expression": "worried"})
+        for bad in ({"voice": "af_bella"}, {"speak": "sometimes"}):
+            try:
+                save(db, "Vox", **bad)
+                raise AssertionError(bad)
+            except ValueError:
+                pass
+        remove(db, "Vox"), remove(db, _c["name"])
         _room = {"name": "Launch", "members": ["Scout", "Forge"], "lead": "Scout", "coordinator": True}
         _team = [{"name": "Scout", "role": "research"}, {"name": "Forge", "role": "build"}, {"name": "Pixel", "role": "design"}]
         assert "Chief of Staff" in room_brief(_room, "Scout", _team) and "Pixel (design)" in room_brief(_room, "Scout", _team) and \

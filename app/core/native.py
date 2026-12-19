@@ -158,15 +158,18 @@ def speech_pieces(text, first=PIECE_FIRST, most=PIECE_MAX):
     return out
 
 
-def to_say(m, asked, mode, meeting=False):
+def to_say(m, asked, mode, meeting=False, speak=""):
     """A reply Monday should say out loud, or None. Only replies to what was sent from this window (asked: user message id -> {"spoken", "said", "held"}), once each. Voice in, voice out
     (2026-11-07, the owner: "it talks too much"; 14 days of their log: 469 of 724 spoken sentences answered "Which one do you mean?" out loud, room talk let in): something typed is
     answered on screen in every mode. Assistant mode: a reply to something said, briefly. The silent modes (pure agent, debug): only the answer to a question asked out loud
     (meta.answer). Never: an action seen to work (meta.quiet); a clarifying question to the open microphone (it stays on screen: that sentence was as likely the room's). While a MOM records
-    (`meeting`) only what was asked by push-to-talk (`held`): the owner asked for it, and nothing else may speak over a meeting."""
+    (`meeting`) only what was asked by push-to-talk (`held`): the owner asked for it, and nothing else may speak over a meeting.
+    speak (2026-12-19, bots.SPEAKS): the bot's own setting whose reply it is. "always": its answers to what was typed here too, in every
+    mode; "never": none of them. The rest stands: a quiet one, a clarifying question, a meeting."""
     meta = m.get("meta") or {}
     cmd = asked.get(meta.get("reply_to"))
-    if m.get("role") != "monday" or not cmd or cmd.get("said") == m.get("id") or not cmd.get("spoken"):
+    always = speak == "always" and m.get("kind") != "permission"
+    if m.get("role") != "monday" or not cmd or cmd.get("said") == m.get("id") or speak == "never" or not (cmd.get("spoken") or always):
         return None
     if meeting and not cmd.get("held"):
         return None
@@ -179,7 +182,7 @@ def to_say(m, asked, mode, meeting=False):
         text = None
     elif meta.get("answer"):
         text = meta.get("speak") or speakable(m.get("text"), ANSWER_MAX)
-    elif assistant:
+    elif assistant or always:
         text = meta.get("speak") or speakable(m.get("text"))
     else:
         text = None
@@ -1148,10 +1151,13 @@ class Speaker:
     def enabled(self):
         return self.settings.get("enabled") is not False and bool(self.settings.get("tts_provider"))
 
-    def say(self, text, reply_to=None, preview=None, cue=None):
+    def say(self, text, reply_to=None, preview=None, cue=None, voice=None):
         """preview: {"provider", "voice_id"}, a voice tried in Settings before it is chosen (no other voice stands in for it). cue(seconds): called as it starts to play, with its
-        length: a look's marks, drawn as their part is said (so a cued text goes as one piece)."""
+        length: a look's marks, drawn as their part is said (so a cued text goes as one piece). voice: a bot's own, "<provider>:<voice id>";
+        a piece it can't say is said in Monday's voice (_make)."""
         pieces = [text] if cue or preview else speech_pieces(text)
+        if voice and ":" in voice:
+            preview = {**dict(zip(("provider", "voice_id"), voice.split(":", 1))), "or_mine": True}
         gen = self.gen
         self.text = f"{self.text} {text}".strip()[-2000:] if self.active or self.making else text
         for i, p in enumerate(pieces):
@@ -1188,6 +1194,9 @@ class Speaker:
             t0 = time.time() * 1000
             try:
                 pcm, fmt, err = self._audio_pcm(text, preview)
+                if err and (preview or {}).get("or_mine") and gen == self.gen:  # (a bot's voice that can't speak now: Monday's, not silence)
+                    print(f"a bot's voice ({preview['provider']}) couldn't speak, Monday's did: {err}", flush=True)
+                    pcm, fmt, err = self._audio_pcm(text, None)
             except Exception as e:  # the speaker outlives any one piece
                 pcm, fmt, err = None, None, str(e)
             self.making = False
@@ -1386,6 +1395,14 @@ if __name__ == "__main__":
         typed = {"id": 10, "role": "monday", "kind": "text", "text": "It's 3 pm.", "meta": {"reply_to": 6, "answer": True}}
         assert to_say(typed, asked, "pure_agent") is None and to_say(typed, asked, "assistant") is None, "typed is answered on screen, in every mode: voice in, voice out"
         clar = {"id": 20, "role": "monday", "kind": "text", "text": "Which one?", "meta": {"reply_to": 5, "question": "clarify", "speak": "Which one do you mean?"}}
+        # (2026-12-19) a bot's own rule: always reads out what was typed too, never reads nothing; a meeting stays quiet
+        typed_, spoken_ = {9: {"spoken": False, "said": None}}, {9: {"spoken": True, "said": None}}
+        bot_says = {"id": 90, "role": "monday", "kind": "text", "text": "The X1 Carbon.", "meta": {"reply_to": 9, "bot": "Scout"}}
+        assert to_say(bot_says, dict(typed_), "pure_agent", meeting=True, speak="always") is None
+        assert to_say(bot_says, spoken_, "assistant", speak="never") is None
+        assert to_say({**bot_says, "kind": "permission"}, typed_, "assistant", speak="always") is None, "an approval isn't an answer read out"
+        assert to_say(bot_says, typed_, "pure_agent", speak="always") == "The X1 Carbon." and to_say(bot_says, {}, "assistant", speak="always") is None, \
+            "only what was asked here: a routine at night is never read out"
         assert to_say(clar, asked, "assistant") is None, "the open microphone's clarifying question stays on screen: that sentence was as likely the room's"
         assert to_say({**clar, "meta": {**clar["meta"], "reply_to": 7}}, asked, "assistant") == "Which one do you mean?", "push-to-talk was said to Monday: it may ask out loud"
         spoken_reply = {"id": 21, "role": "monday", "kind": "text", "text": "It's done.", "meta": {"reply_to": 5}}

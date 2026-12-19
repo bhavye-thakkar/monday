@@ -1586,6 +1586,10 @@ class BotIn(BaseModel):
     face: dict | None = None      # its face (bots.look): {"kind": a pet, "body": "#RRGGBB", "accent": "#RRGGBB"}; None: keep
     pinned: bool | None = None    # OpenMausBot's roster: at the top
     hidden: bool | None = None    # folded away at the bottom of the roster
+    voice: str | None = Field(None, max_length=220)  # its own voice, "<provider>:<voice id>"; "": Monday's; None: keep (2026-12-19)
+    speak: Literal["", "always", "never"] | None = None  # its replies read aloud: as Monday does, always, never (bots.SPEAKS)
+    notify: bool | None = None    # a notification for its replies (bots.worth_notifying)
+    auto: bool | None = None      # what a standing yes may cover goes ahead without asking; high risk still asks (Monday.request_permission)
     welcome: bool = False         # a new bot made in the editor: it says hello in the chat, with OpenMausBot's first card
 
 
@@ -1618,10 +1622,10 @@ async def bot_save(body: BotIn, request: Request):
     new = bots.find(core.db, body.name) is None
     try:
         b = bots.save(core.db, body.name, body.role, body.instructions, body.agent, body.project, core.name, body.model, body.computer,
-                      body.face, body.pinned, body.hidden)
+                      body.face, body.pinned, body.hidden, body.voice, body.speak, body.notify, body.auto)
     except ValueError as e:
         raise HTTPException(400, str(e))
-    core.receipt(None, "bots.save", "success", {k: b[k] for k in ("name", "role", "agent")})
+    core.receipt(None, "bots.save", "success", {k: b[k] for k in ("name", "role", "agent", "auto")})
     core.emit("BOTS_CHANGED", {"bots": bots.all_(core.db)}, persist=False)
     core.emit("SIDE_CHANGED", side.state(core.db), persist=False)
     if new and body.welcome:  # OpenMausBot's hello: the bot's first words and its card, in the chat (a click on a choice answers it)

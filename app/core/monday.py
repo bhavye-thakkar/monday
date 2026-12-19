@@ -2975,6 +2975,12 @@ class Monday:
                            "json_extract(meta, '$.bot')=? AND id > ? ORDER BY id DESC LIMIT 1", room["id"], bot, msg["id"])
         return (last or {}).get("text")
 
+    def _tag(self, msg, **more):
+        """More of a message's meta while it is routed: in the copy being routed and in its row, so the next write keeps it (2026-12-19: a
+        bot's `to_bot` went with the intent's write, which was made from the copy as it was before)."""
+        msg["meta"] = {**(msg.get("meta") or {}), **more}
+        self.db.update("messages", "id", msg["id"], meta=msg["meta"])
+
     async def _route(self, msg, files, source, spoken=False, earlier=None, dry=False):
         """Jev first: the rules parse the words (exact arguments, ~1 ms), Jev decides what the request is (one request,
         every question), then the policy in router.py decides in code. Only reflexes (stop, stop/pause/resume speech)
@@ -2988,7 +2994,7 @@ class Monday:
             _bot.set(bot[0])
             text = bot[1]
             if not _room_id():  # its own conversation (2026-12-18, Phase 7): what the owner says to it and what it answers, read apart
-                self.db.update("messages", "id", msg["id"], meta={**(msg.get("meta") or {}), "to_bot": bot[0]["name"]})
+                self._tag(msg, to_bot=bot[0]["name"])
         _asked.set(router.is_question(router.normal(text), self.name))  # (the owner's short forms read as words: "wht time is it")
         ms = lambda: round(time.time() * 1000)  # noqa: E731
         try:
@@ -3163,8 +3169,7 @@ class Monday:
             d["at"] = time.time()
             d["message_id"] = msg["id"]
             self.db.mark(msg["id"], route_end=ms())
-            self.db.update("messages", "id", msg["id"], meta={**(msg.get("meta") or {}), "intent": d["intent"],
-                                                              "route": router.route_summary(d)})
+            self._tag(msg, intent=d["intent"], route=router.route_summary(d))
             if not dry:
                 self.last_route = d
                 self.emit("ROUTED", {"route": d})
@@ -4597,7 +4602,10 @@ class Monday:
         t = self.db.task(run.task_id)
         who = (run.route or {}).get("bot") or router.AGENT_NAMES.get(run.agent, run.agent)  # a bot's name: its grants are its own
         a = self.approvals()
-        yes = router.standing(a["mode"], a["grants"], who, kind, risk, detail, t.get("project"))
+        # a bot in auto mode (2026-12-19, Phase 7): router.standing's own auto mode for this bot alone, so what may never be given a standing yes
+        # (high risk) still asks; nor does it cover reaching another bot (BOT): that is asked each time, or allowed always on its card
+        its = bots.find(self.db, who) if (run.route or {}).get("bot") and kind != "BOT" else None
+        yes = router.standing("auto" if (its or {}).get("auto") else a["mode"], a["grants"], who, kind, risk, detail, t.get("project"))
         pid = self.db.insert("permissions", task_id=run.task_id, agent=run.agent, kind=kind, title=title,
                              detail=detail, project=t.get("project"), risk=risk, status="PENDING", created_at=time.time(),
                              who=who, always=int(a["mode"] != "ask" and router.grantable(kind, risk, detail)))
@@ -4659,7 +4667,7 @@ class Monday:
         """A bot being deleted (2026-12-18, Phase 7; the plan's §2.3 #3): its waiting approvals (its contacts with other bots among them)
         denied and its running tasks stopped, before it goes. -> (task ids stopped, approval ids denied)."""
         tids = {r["ref"] for r in self.db.all("SELECT ref FROM side WHERE kind='task' AND group_id=?", b.get("group_id"))}
-        tids |= {t["id"] for t in self.db.all("SELECT id FROM tasks WHERE json_extract(route, '$.rule') = ?", f"bot:{b['name']}")}
+        tids |= {t["id"] for t in self.db.all("SELECT id FROM tasks WHERE json_extract(route, '$.bot') = ?", b["name"])}
         denied = [p["id"] for p in self.db.all("SELECT id, task_id FROM permissions WHERE status='PENDING'") if p["task_id"] in tids]
         for pid in denied:
             self.decide_permission(pid, False, "bot deleted")
@@ -4670,10 +4678,11 @@ class Monday:
 
     def team_bot(self, holder):
         """The bot a gateway session works for, and why it may not reach the other bots (None: it may). Sender checks: only a bot's own
-        task (route "bot:<name>"), never one another bot asked (its task's source "bot:<name>": one step only)."""
+        task (its route's `bot`, whoever does the work: until 2026-12-19 this read the "bot:<name>" rule, which only a bot with an agent of
+        its own has), never one another bot asked (its task's source "bot:<name>": one step only)."""
         t = self.db.task(holder.get("task")) if holder and holder.get("task") else None
-        rule = str(((t or {}).get("route") or {}).get("rule") or "")
-        b = bots.find(self.db, rule[4:]) if rule.startswith("bot:") else None
+        name = ((t or {}).get("route") or {}).get("bot")
+        b = bots.find(self.db, name) if name else None
         if not b:
             return None, "Only one of the owner's bots can reach the other bots."
         if str(t.get("source") or "").startswith("bot:"):
@@ -8279,6 +8288,13 @@ if __name__ == "__main__":  # python -m core.monday: the pure rules here (the re
         assert [r["text"] for r in chat_rows(db, hi, CHAT_HISTORY)] == ["Hey! What's up?", "what's 2+2?"], \
             ("the replaced version and its reply aren't read", [r["text"] for r in chat_rows(db, hi, CHAT_HISTORY)])
         assert Monday.supersede(stub, q2) == {"edit_of": q, "replaces": q2}, "a third version still points at the first"
+        # (2026-12-19) what a message is tagged with while it is routed stays, whoever tags it next
+        tg = db.one("SELECT * FROM messages WHERE id=?", db.insert("messages", role="user", kind="text", text="Scout, hi", meta={"utterance": "u"}, created_at=t))
+        for more in ({"to_bot": "Scout"}, {"intent": "CHAT", "route": {"rule": "x"}}):
+            Monday._tag(stub, tg, **more)
+        assert db.one("SELECT meta FROM messages WHERE id=?", tg["id"])["meta"] == \
+            {"utterance": "u", "to_bot": "Scout", "intent": "CHAT", "route": {"rule": "x"}}, "the bot's tag survives the intent's write"
+        db.c.execute("DELETE FROM messages WHERE id=?", (tg["id"],))
         # (2026-12-18, Phase 7) a bot's conversation is its own: the main chat doesn't read it, the bot reads only it
         sq = db.insert("messages", role="user", kind="text", text="Scout, find a laptop", meta={"intent": "CHAT", "to_bot": "Scout"}, created_at=t)
         db.insert("messages", role="monday", kind="text", text="The X1.", meta={"model": "m", "reply_to": sq, "bot": "Scout"}, created_at=t)
@@ -8300,8 +8316,8 @@ if __name__ == "__main__":  # python -m core.monday: the pure rules here (the re
             tdb = DB(Path(d) / "t.db")
             for n in ("Scout", "Forge"):
                 bots.save(tdb, n, role=f"{n.lower()}ing")
-            tdb.insert("tasks", id="T-S", title="t", prompt="p", agent="chat", status="RUNNING", created_at=1.0, route={"rule": "bot:Scout"}, source="desktop")
-            tdb.insert("tasks", id="T-F", title="t", prompt="p", agent="chat", status="RUNNING", created_at=1.0, route={"rule": "bot:Forge"}, source="bot:Scout")
+            tdb.insert("tasks", id="T-S", title="t", prompt="p", agent="chat", status="RUNNING", created_at=1.0, route={"rule": "jev:task", "bot": "Scout"}, source="desktop")
+            tdb.insert("tasks", id="T-F", title="t", prompt="p", agent="chat", status="RUNNING", created_at=1.0, route={"rule": "bot:Forge", "bot": "Forge"}, source="bot:Scout")
             tdb.insert("tasks", id="T-M", title="t", prompt="p", agent="chat", status="RUNNING", created_at=1.0, route={"rule": "chat"}, source="desktop")
             sent, asked, answer = [], [], [True]
 
@@ -8466,6 +8482,18 @@ if __name__ == "__main__":  # python -m core.monday: the pure rules here (the re
                 run.route = {"bot": "Scout"}
                 assert await ask("RUN_COMMAND", "npm test") is False and last()["who"] == "Scout", "a grant is one bot's or agent's own"
                 assert m.grant("Scout", "DELETE", "HIGH", "notes.txt", "Calc", "the owner") is None, "nothing may always delete"
+                # a bot's own auto mode (2026-12-19): that bot alone goes ahead, high risk and reaching another bot still ask
+                m.db.set_setting("approval_mode", "ask")
+                bots.save(m.db, "Scout", "r", auto=True), bots.save(m.db, "Forge", "r")
+                assert await ask("BROWSER", "Click Search") is True and last()["decided_by"] == "auto mode", "its auto mode, with Monday's on Ask"
+                assert await ask("RUN_COMMAND", "git push origin main") is False and await ask("BOT", "what's 6 x 7") is False
+                run.route = {"bot": "Forge"}
+                assert await ask("BROWSER", "Click Search") is False, "never another bot's"
+                run.route = {}
+                assert await ask("BROWSER", "Click Search") is False, "nor Monday's own"
+                run.route = {"bot": "Scout"}
+                bots.save(m.db, "Scout", "r", auto=False)
+                m.db.set_setting("approval_mode", "always")
                 m.db.set_setting("approval_mode", "auto")
                 assert await ask("BROWSER", "Click Search") is True and last()["decided_by"] == "auto mode"
                 assert await ask("RUN_COMMAND", "git push origin main") is False and last()["always"] == 0, "publishing asks in every mode"
