@@ -1488,13 +1488,14 @@ class Hub:
                                                            for m in r.messages]}
 
     # the gateway: an agent's session reaches its granted tools through Monday (core/mcpgate.py)
-    def gateway_servers(self, agent):
+    def gateway_servers(self, agent, team=False, lean=False):
         """ACP `mcpServers` entries for `agent`'s session: Monday's gateway when it was given any server, else []. The token is new each
-        time and names only the agent; bind() ties it to the task that takes the session."""
-        if not any(self.allowed(sid, agent) and cfg.get("enabled") for sid, cfg in self.servers_cfg.items()):
+        time and names only the agent; bind() ties it to the task that takes the session. team (2026-12-20): a bot's task with other bots to
+        reach gets it whatever servers its agent has; lean: for that alone, the agent's own servers not listed (Monday.team_tools)."""
+        if not team and not any(self.allowed(sid, agent) and cfg.get("enabled") for sid, cfg in self.servers_cfg.items()):
             return []
         token = secrets.token_urlsafe(24)
-        self.tokens[token] = {"agent": agent, "task": None, "at": time.time()}
+        self.tokens[token] = {"agent": agent, "task": None, "at": time.time(), **({"lean": True} if lean else {})}
         env = {"MONDAY_MCP_TOKEN": token, "MONDAY_MCP_CORE": f"http://127.0.0.1:{os.environ.get('MONDAY_PORT', '8765')}"}
         return [{"name": GATEWAY, "command": sys.executable, "args": [str(ROOT / "core" / "mcpgate.py")],
                  "env": [{"name": k, "value": v} for k, v in env.items()]}]
@@ -2725,6 +2726,10 @@ async def _check():
 
         # the gateway's side: only granted agents get it, only their tools, a token per session
         assert hub.gateway_servers("codex") == [], "no grant, no gateway"
+        _team = hub.gateway_servers("codex", team=True, lean=True)  # (2026-12-20) ...but a bot's task reaches its teammates through one
+        _held = hub.who_holds(next(e["value"] for e in _team[0]["env"] if e["name"] == "MONDAY_MCP_TOKEN"))
+        assert _held["lean"] and _held["task"] is None and "lean" not in hub.who_holds(next(
+            e["value"] for e in hub.gateway_servers("hermes")[0]["env"] if e["name"] == "MONDAY_MCP_TOKEN"))
         entry = hub.gateway_servers("hermes")
         tok = next(e["value"] for e in entry[0]["env"] if e["name"] == "MONDAY_MCP_TOKEN")
         hub.bind(entry, "TASK-1")

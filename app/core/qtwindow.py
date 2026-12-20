@@ -10365,6 +10365,8 @@ class CallWindow(QDialog):
             (d.get("message") or {}).get("id"), err or (str(d["ignored"]) if d.get("ignored") else None)))
 
     def stop(self, tasks):
+        if self.call.room:  # (its round, and the work its members started)
+            return self.win.bridge.post(f"/api/rooms/{self.call.room['id']}/stop", None, lambda _d, err: self.note.say(f"Not stopped: {err}") if err else None)
         for tid in tasks:
             self.win.bridge.post(f"/api/tasks/{tid}/stop", None, lambda _d, err: self.note.say(f"Not stopped: {err}") if err else None)
 
@@ -10416,7 +10418,7 @@ class CallWindow(QDialog):
         elif t in ("TASK_COMPLETED", "TASK_FAILED", "TASK_CANCELLED", "TASK_INTERRUPTED"):
             c.task(t, tid or (d.get("task") or {}).get("id"))
         elif t == "ROOM_TURNS_DONE":
-            c.room_done(d.get("message"))
+            c.room_done(d.get("reply_to"))
         elif t == "PERMISSION_REQUIRED" and d.get("permission"):
             p = d["permission"]
             c.permission(p.get("id"), p.get("task_id"), p.get("title") or "something")
@@ -10488,6 +10490,7 @@ class BotsScreen(Screen):
 
     def build(self):
         self.data, self.models, self.pick, self.room, self.show_hidden, self.room_seen = {}, [], None, None, False, set()
+        self.open_thread = ""  # the chosen bot's conversation that is open (not `thread`: every Qt object has a method of that name)
         self.page.add(Hero("Bots", "Monday with a role. Say “Scout, find …”, “Pixel, …” or “Forge, …”, or put several in a room.", "indigo",
                            ("blue", "pink", "yellow")))
         cols = QHBoxLayout()
@@ -10626,7 +10629,26 @@ class BotsScreen(Screen):
         ring.clicked.connect(lambda: self._ring(self.bot(self.b_name.text().strip())))
         ask.addWidget(ring)
         ed.lay.addLayout(ask)
-        # its own conversation (2026-12-18, Phase 7): what you said to it and what it answered, newest at the bottom
+        # its conversations (2026-12-20, after OpenMausBot's TaskPicker): the one open is what it reads and what a follow-up means
+        talks = QHBoxLayout()
+        talks.setSpacing(8)
+        talks.addWidget(label("Conversation", 12.5, 600, TEXT_2))
+        self.b_threads = dropdown([("", "")], "", "Which of its conversations is open", 300)
+        self.b_threads.activated.connect(lambda _i: self._thread_post({"id": self.b_threads.currentData()}))
+        talks.addWidget(self.b_threads)
+        fresh = Button("New", "secondary", icon_name="plus", height=30, name="A new conversation with this bot: it starts with nothing said")
+        fresh.clicked.connect(lambda: self._thread_post({}))
+        talks.addWidget(fresh)
+        self.b_more = K.IconButton("more", "What to do with this conversation", 30, square=True)
+        self.b_more.clicked.connect(lambda: self._thread_menu().popup(self.b_more.mapToGlobal(self.b_more.rect().bottomLeft())))
+        talks.addWidget(self.b_more)
+        self.b_stop = Button("Stop", "danger", height=30, name="Stop what this bot is doing")
+        self.b_stop.clicked.connect(self._stop_bot)
+        self.b_stop.hide()
+        talks.addWidget(self.b_stop)
+        talks.addStretch(1)
+        ed.lay.addLayout(talks)
+        # the open one (2026-12-18, Phase 7): what you said to it and what it answered, newest at the bottom
         self.b_convo = label("", 12.5, 400, TEXT_2, wrap=True, select=True)
         self.b_convo.setAccessibleName("This bot's conversation")
         cs = QScrollArea()
@@ -10645,9 +10667,50 @@ class BotsScreen(Screen):
                 return
             if err:
                 return self.b_convo.setText(f"Its conversation couldn't be read: {err}")
+            self._threads_show(d)
             self.convo_lines = [self._convo_line(m) for m in (d or {}).get("messages") or []]
             self._convo_show()
         self.bridge.get(f"/api/bots/{urllib.parse.quote(name, safe='')}/messages", got)
+
+    def _threads_show(self, d):
+        """The bot's conversations in the list, the open one chosen: its name, and when it was last used."""
+        self.open_thread = (d or {}).get("thread") or ""
+        self.b_threads.clear()
+        for t in (d or {}).get("threads") or []:
+            at = t.get("last_at") or t.get("at")
+            self.b_threads.addItem(t["title"] + (f" · {ago(at)}" if at else ""), t["id"])
+        self.b_threads.setCurrentIndex(max(0, self.b_threads.findData(self.open_thread)))
+        self.b_threads.setEnabled(self.b_threads.count() > 1)
+
+    def _thread_post(self, body, name=None):
+        name = name or self.pick
+        if name:
+            self.bridge.post(f"/api/bots/{urllib.parse.quote(name, safe='')}/threads", body, lambda _d, err: self.note.say(f"Not changed: {err}") if err else self._convo(name))
+
+    def _thread_menu(self):
+        menu = QMenu(self)
+        menu.addAction("Rename…", self._thread_rename)
+        menu.addAction("Remove…", self._thread_remove).setEnabled(self.b_threads.count() > 1)  # (a bot keeps at least one)
+        return menu
+
+    def _thread_rename(self):
+        title = self.b_threads.currentText().rsplit(" · ", 1)[0]
+        new, ok = QInputDialog.getText(self, "Rename the conversation", "Its new name:", text=title)
+        if ok and new.strip():
+            self._thread_post({"id": self.open_thread, "title": new.strip()})
+
+    def _thread_remove(self):
+        name, title = self.pick, self.b_threads.currentText().rsplit(" · ", 1)[0]
+        if name and K.confirm(self, "Remove this conversation?", f"{name} won't read “{title}” any more. What was said stays in your chat history.", "Remove"):
+            self.bridge.call("DELETE", f"/api/bots/{urllib.parse.quote(name, safe='')}/threads?id={urllib.parse.quote(self.open_thread, safe='')}", None,
+                             lambda _d, err: self.note.say(f"Not removed: {err}") if err else self._convo(name))
+
+    def _stop_bot(self):
+        name = self.pick
+        if name:
+            self.bridge.post(f"/api/bots/{urllib.parse.quote(name, safe='')}/stop", None, lambda d, err: self.note.say(
+                f"Not stopped: {err}" if err else f"Stopped {len((d or {}).get('stopped') or [])} of its tasks." if (d or {}).get("stopped") else f"{name} has nothing to stop.",
+                "red" if err else "green"))
 
     def _convo_line(self, m):
         who = "You" if m.get("role") == "user" else (m.get("meta") or {}).get("bot") or self.pick or "It"
@@ -10731,6 +10794,20 @@ class BotsScreen(Screen):
         self.r_scroll.setFixedHeight(380)
         self.r_scroll.setAccessibleName("The room's conversation")
         c.lay.addWidget(self.r_scroll)
+        self.r_cards, self.r_live, self.r_guard = {}, {}, K.Guard()
+        self.r_perms = QVBoxLayout()
+        self.r_perms.setSpacing(8)
+        c.lay.addLayout(self.r_perms)
+        self.r_busy = QWidget()
+        bh = QHBoxLayout(self.r_busy)
+        bh.setContentsMargins(0, 0, 0, 0)
+        self.r_state = label("", 12.5, 600, K.BLUE)
+        bh.addWidget(self.r_state, 1)
+        halt = Button("Stop", "danger", height=28, name="Stop the room: nobody else answers, and its work stops")
+        halt.clicked.connect(lambda: self._room_stop(self.room["id"]) if self.room else None)
+        bh.addWidget(halt)
+        self.r_busy.hide()
+        c.lay.addWidget(self.r_busy)
         say = QHBoxLayout()
         say.setSpacing(8)
         self.r_box = field("Message the room", "What to say in the room")
@@ -10763,7 +10840,13 @@ class BotsScreen(Screen):
         elif t.startswith(("TASK_", "PERMISSION_")) or (t == "MESSAGE_CREATED" and (m.get("meta") or {}).get("bot")):
             if not self._dirty.isActive():
                 self._dirty.start()
-        if t == "MESSAGE_CREATED" and self.pick and self.pick in ((m.get("meta") or {}).get("bot"), (m.get("meta") or {}).get("to_bot")):
+        if t in ("MESSAGE_DELTA", "ROOM_TURN", "ROOM_TURNS_DONE", "PERMISSION_GRANTED", "PERMISSION_DENIED") and self.room:
+            self._room_live(t, d)
+        meta = m.get("meta") or {}
+        if t == "MESSAGE_CREATED" and self.pick and self.pick in (meta.get("bot"), meta.get("to_bot")) and not meta.get("chatroom") and \
+                (meta.get("thread") or "") == self.open_thread:
+            if m.get("role") == "user":  # (its first words name a conversation: the list is read again)
+                return self._convo(self.pick)
             self.convo_lines = [*getattr(self, "convo_lines", []), self._convo_line(m)]  # (a line of the chosen bot's conversation)
             self._convo_show()
 
@@ -10788,16 +10871,20 @@ class BotsScreen(Screen):
         for r in self.data.get("rooms") or []:  # OpenMausBot's order: rooms first, then the bots
             if not roster_match({"name": r["name"], "role": " ".join(r.get("members") or [])}, q):
                 continue
-            row = BotRow(f"Room {r['name']}, with {', '.join(r.get('members') or [])}: {r.get('line') or 'no messages yet'}")
+            at_it, new = r.get("busy"), r.get("unread") or 0
+            row = BotRow(f"Room {r['name']}, with {', '.join(r.get('members') or [])}: {f'{at_it} is answering' if at_it else r.get('line') or 'no messages yet'}"
+                         + (f", {new} unread" if new else ""), menu=lambda pos, r=r: self._room_menu(r).popup(pos))
             faces = QWidget()
             faces.setFixedSize(52, 40)
             looks = {b["name"]: b.get("look") or {} for b in self.data.get("bots") or []}
             for i, member in enumerate((r.get("members") or [])[:3]):
-                f = bot_face(looks.get(member), 26, name=f"{member}'s face")
+                f = bot_face(looks.get(member), 26, "working" if member == at_it else "idle", f"{member}'s face")
                 f.setParent(faces)
                 f.move(i * 12, (i % 2) * 12)
             row.add(faces)
-            row.add(self._two_lines(r["name"], r.get("line") or "No messages yet", TEXT_3), 1)
+            row.add(self._two_lines(r["name"], f"{at_it} is answering…" if at_it else r.get("line") or "No messages yet", K.BLUE if at_it else TEXT_3), 1)
+            if new:
+                row.add(K.Chip(str(new) if new < 100 else "99+", "lit"))
             rows.append((f"room:{r['id']}", row))
         bots_ = [b for b in roster_rows(self.data, True) if roster_match(b, q)]
         hidden = [b for b in bots_ if b.get("hidden")]
@@ -10847,6 +10934,7 @@ class BotsScreen(Screen):
                 self._room_mode(False)
         if self.pick:
             self._state_line()
+            self.b_stop.setVisible(((self.bot(self.pick) or {}).get("status") or {}).get("state") in ("working", "waiting"))
 
     @staticmethod
     def _two_lines(top, below, color, dim=False):
@@ -11106,6 +11194,81 @@ class BotsScreen(Screen):
             self.note.say(f"No call now: {why}.", "amber")
 
     # rooms
+    def _room_menu(self, r):
+        """A right-click on a room (OpenMausBot's): open it, call it, stop it, its id, delete it."""
+        menu = QMenu(self)
+        menu.addAction("Open", lambda: self._room_open(r["id"]))
+        menu.addAction("Call", lambda: self._ring(r))
+        menu.addAction("Stop", lambda: self._room_stop(r["id"])).setEnabled(bool(r.get("busy")))
+        menu.addSeparator()
+        menu.addAction("Copy its id", lambda: QGuiApplication.clipboard().setText(r["id"]))
+        menu.addAction("Delete…", lambda: self._room_delete(r))
+        return menu
+
+    def _room_stop(self, rid):
+        self.bridge.post(f"/api/rooms/{rid}/stop", None, lambda _d, err: self.note.say(f"Not stopped: {err}") if err else self._dirty.start())
+
+    def _room_delete(self, r):
+        if K.confirm(self, "Delete this room?", f"“{r['name']}” and its conversation leave this page. Its bots stay.", "Delete", danger=True):
+            self.bridge.call("DELETE", f"/api/rooms/{r['id']}", None, lambda _d, err: self.note.say(f"Not deleted: {err}") if err else self.load())
+
+    def _room_busy(self, who):
+        """Who answers in the open room now, with Stop beside it; nobody: both go."""
+        self.r_now = who
+        self.r_state.setText(f"{who} is answering…" if who else "")
+        self.r_busy.setVisible(bool(who))
+
+    def _room_live(self, t, d):
+        """The open room as it happens: who answers, their words as they are written, an approval answered elsewhere."""
+        if t in ("PERMISSION_GRANTED", "PERMISSION_DENIED"):
+            return self._room_perm(d.get("permission") or {})
+        if (d.get("chatroom") or d.get("room")) != self.room["id"]:
+            return
+        if t != "MESSAGE_DELTA":
+            if t == "ROOM_TURNS_DONE":  # (stopped in mid-sentence: no whole message comes to take its place, and Core keeps none of it)
+                for live in self.r_live.values():
+                    live[0].deleteLater()
+                self.r_live = {}
+            return self._room_busy(d.get("bot") if t == "ROOM_TURN" else None)
+        sid, who = d.get("stream_id"), getattr(self, "r_now", None) or "…"
+        if sid not in self.r_live:
+            lb = label("", 13, 400, TEXT_2, wrap=True)
+            self.r_live[sid] = [lb, "", d.get("model")]
+            self.r_log.insertWidget(self.r_log.count() - 1, lb)
+        live = self.r_live[sid]
+        if d.get("model") != live[2]:  # (another model took the answer over: its words start again, as in the chat)
+            live[1], live[2] = "", d.get("model")
+        live[1] += d.get("delta") or ""
+        from .chat import plain
+        live[0].setText(f"{who}: {plain(live[1])}")
+        QTimer.singleShot(0, lambda: self.r_scroll.verticalScrollBar().setValue(self.r_scroll.verticalScrollBar().maximum()))
+
+    def _room_perm(self, p):
+        """An approval one of the room's members waits for, answered here as in the chat; gone once it is answered anywhere."""
+        card = self.r_cards.get(p.get("id"))
+        if p.get("status") != "PENDING":
+            if card is not None:
+                self.r_cards.pop(p["id"]).deleteLater()
+                self.r_guard.show(tuple(self.r_cards))
+            return
+        if card is None:
+            self.r_cards[p["id"]] = card = PermCard(p, self._room_decide, self.r_guard)
+            self.r_perms.addWidget(card)
+            self.r_guard.show(tuple(self.r_cards))
+
+    def _room_decide(self, p, decision, card):
+        for b in card.buttons:
+            b.setEnabled(False)
+
+        def done(r, err):
+            if err:
+                card.note.say(f"Your answer wasn't recorded: {err}")
+                for b in card.buttons:
+                    b.setEnabled(True)
+            elif r:
+                self._room_perm(r)
+        self.bridge.post(f"/api/permissions/{p['id']}/{decision}", None, done)
+
     def _room_mode(self, on):
         self.editor.setVisible(not on)
         self.room_card.setVisible(on)
@@ -11137,7 +11300,12 @@ class BotsScreen(Screen):
             w = self.r_log.takeAt(0).widget()
             if w:
                 w.deleteLater()
-        self.room_seen = set()
+        self.room_seen, self.r_live = set(), {}
+        for card in list(self.r_cards.values()):
+            card.deleteLater()
+        self.r_cards.clear()
+        self._room_busy(r.get("busy"))
+        self.bridge.post(f"/api/rooms/{rid}/seen", None, lambda _d, _e: self._dirty.start() if r.get("unread") else None)
         self.bridge.get(f"/api/rooms/{rid}/messages", lambda d, err: self.note.say(f"Couldn't read the room: {err}") if err else
                         [self._room_line(m) for m in (d or {}).get("messages") or []])
 
@@ -11148,6 +11316,14 @@ class BotsScreen(Screen):
         if not self.room or (m.get("meta") or {}).get("chatroom") != self.room["id"] or m.get("id") in self.room_seen:
             return
         self.room_seen.add(m.get("id"))
+        live = self.r_live.pop((m.get("meta") or {}).get("stream_id"), None)
+        if live:  # (its words as they were written: the whole message takes their place)
+            live[0].deleteLater()
+        if m.get("role") == "monday" and time.time() - (m.get("created_at") or 0) < 60 and self.win.current == self.key:
+            self.bridge.post(f"/api/rooms/{self.room['id']}/seen", None)  # (it came while the owner has the room open)
+        if m.get("kind") == "permission" and m.get("permission"):
+            if m["permission"].get("status") == "PENDING":
+                return self._room_perm(m["permission"])
         who = speaker(m)
         line = QWidget()
         h = QHBoxLayout(line)
@@ -15513,6 +15689,83 @@ def _check():
           and win.notch.tell_once("T-OTHER") is True and win.notch.tell_once(None) is True, (_told, _first))
     win.asked.pop(9001), win.asked.pop(9002)
     win.notch = _notch
+    # a bot's conversations, and a room as it happens (2026-12-20)
+    _was9 = core.answers
+    core.answers = {"/api/bots/Scout/threads": {"thread": "t2", "threads": []}, "/api/bots/Scout/stop": {"stopped": ["T1"]}, "/api/bots/Scout/messages": {
+        "thread": "", "threads": [{"id": "t2", "title": "plan the trip", "last_at": time.time() - 60, "messages": 2, "open": False},
+                                  {"id": "", "title": "find a laptop", "last_at": time.time() - 7200, "messages": 4, "open": True}],
+        "messages": [{"role": "user", "text": "find a laptop", "meta": {"to_bot": "Scout"}}]}, **_was9}
+    bo._room_mode(False)
+    bo.choose("Scout")
+    bridge.settle()
+    check("bots: its conversations in a list, the latest first, the open one chosen", [bo.b_threads.itemData(i) for i in range(bo.b_threads.count())] == ["t2", ""]
+          and bo.b_threads.currentData() == "" and bo.b_threads.currentText().startswith("find a laptop · "), bo.b_threads.currentText())
+    _lines = len(bo.convo_lines)
+    for _th in ("t2", ""):
+        bo.on_event({"type": "MESSAGE_CREATED", "data": {"message": {"id": 900, "role": "monday", "kind": "text", "text": f"in {_th or 'the first'}",
+                                                                    "meta": {"bot": "Scout", **({"thread": _th} if _th else {})}}}})
+    bo.on_event({"type": "MESSAGE_CREATED", "data": {"message": {"id": 901, "role": "monday", "kind": "text", "text": "in a room", "meta": {"bot": "Scout", "chatroom": "r9"}}}})
+    check("bots: an answer shows in the conversation it belongs to, not in another that is open, nor one given in a room", bo.convo_lines[_lines:] == ["Scout: in the first"],
+          bo.convo_lines[_lines:])
+    bo.b_threads.setCurrentIndex(0)
+    bo.b_threads.activated.emit(0)
+    bridge.settle()
+    check("bots: picking one opens it in Core", ("POST", "/api/bots/Scout/threads", {"id": "t2"}) in core.calls)
+    bo._thread_post({})
+    bridge.settle()
+    _menu = bo._thread_menu()
+    check("bots: New asks for a fresh one; its menu renames and removes", ("POST", "/api/bots/Scout/threads", {}) in core.calls
+          and [x.text() for x in _menu.actions()] == ["Rename…", "Remove…"] and all(x.isEnabled() for x in _menu.actions()))
+    _real_confirm, K.confirm = K.confirm, lambda *a, **k: True
+    bo._thread_remove()
+    bridge.settle()
+    K.confirm = _real_confirm
+    check("bots: Remove takes the open one from the bot", any(c[0] == "DELETE" and c[1] == "/api/bots/Scout/threads?id=" for c in core.calls), core.calls[-3:])
+    bo._stop_bot()
+    bridge.settle()
+    check("bots: Stop says what it stopped", "Stopped 1" in bo.note.text_label.text(), bo.note.text_label.text())
+    _rooms9 = {"rooms": [{"id": "r1", "name": "Launch", "members": ["Scout", "Pixel"], "responder": "lead", "lead": "Scout", "line": "Scout: ship it", "unread": 3, "busy": "Pixel"}]}
+    core.answers = {"/api/rooms/r1/messages": {"messages": []}, "/api/rooms/r1/": {"ok": True}, "/api/rooms": _rooms9, **{k: v for k, v in core.answers.items() if not k.startswith("/api/rooms")}}
+    bo.load()
+    bridge.settle()
+    _row = bo.roster.itemAt(0).widget()
+    check("rooms: the roster says who is answering and how much is unread", "Pixel is answering" in _row.accessibleName() and "3 unread" in _row.accessibleName(), _row.accessibleName())
+    _menu = bo._room_menu(_rooms9["rooms"][0])
+    check("rooms: …and a right-click has its menu", [x.text() for x in _menu.actions() if x.text()] == ["Open", "Call", "Stop", "Copy its id", "Delete…"])
+    bo._room_open("r1")
+    bridge.settle()
+    check("rooms: opened, it is read, and shows who is answering with Stop", ("POST", "/api/rooms/r1/seen", {}) in core.calls and bo.r_state.text() == "Pixel is answering…"
+          and not bo.r_busy.isHidden(), bo.r_state.text())
+    _n9 = bo.r_log.count()
+    for _d in ("Ship ", "the icon"):
+        bo.on_event({"type": "MESSAGE_DELTA", "data": {"stream_id": "s9", "delta": _d, "model": "m", "chatroom": "r1"}})
+    bo.on_event({"type": "MESSAGE_DELTA", "data": {"stream_id": "s8", "delta": "elsewhere", "model": "m", "chatroom": "r2"}})
+    _live9 = bo.r_live["s9"][0].text()
+    bo.on_event({"type": "MESSAGE_CREATED", "data": {"message": {"id": 950, "role": "monday", "kind": "text", "text": "Ship the icon first.", "created_at": time.time(),
+                                                                "meta": {"chatroom": "r1", "bot": "Pixel", "stream_id": "s9"}}}})
+    app.sendPostedEvents(None, QEvent.Type.DeferredDelete.value)
+    check("rooms: a reply is seen as it is written, then the whole message takes its place", _live9 == "Pixel: Ship the icon" and not bo.r_live and bo.r_log.count() == _n9 + 1,
+          (_live9, bo.r_log.count(), _n9))
+    _perm9 = {"id": 77, "status": "PENDING", "title": "Pixel wants to run a command", "detail": "dir", "risk": "MEDIUM"}
+    bo.on_event({"type": "MESSAGE_CREATED", "data": {"message": {"id": 951, "role": "monday", "kind": "permission", "text": "Pixel wants to run a command", "permission": _perm9,
+                                                                "created_at": time.time(), "meta": {"chatroom": "r1", "bot": "Pixel"}}}})
+    _had9 = list(bo.r_cards)
+    bo.on_event({"type": "PERMISSION_DENIED", "data": {"permission": {**_perm9, "status": "DENIED"}}})
+    check("rooms: an approval is asked inside the room, and leaves it once answered anywhere", _had9 == [77] and not bo.r_cards, _had9)
+    bo._room_stop("r1")
+    bo.on_event({"type": "MESSAGE_DELTA", "data": {"stream_id": "s7", "delta": "Cut off in", "model": "m", "chatroom": "r1"}})
+    _cut9 = bo.r_log.count()
+    bo.on_event({"type": "ROOM_TURNS_DONE", "data": {"room": "r1", "reply_to": 1}})
+    bridge.settle()
+    app.sendPostedEvents(None, QEvent.Type.DeferredDelete.value)
+    check("rooms: …a reply cut off in mid-sentence doesn't stay", not bo.r_live and bo.r_log.count() == _cut9 - 1, (bo.r_log.count(), _cut9))
+    check("rooms: Stop goes to Core; the round over, the busy line goes", ("POST", "/api/rooms/r1/stop", {}) in core.calls and bo.r_busy.isHidden())
+    bo._room_mode(False)
+    core.answers = _was9
+    bo.load()
+    bridge.settle()
+    bo.choose("Scout")  # (a room open had nobody chosen)
+    bridge.settle()
     # a spoken call (2026-12-20, Phase 9): its window, with a stand-in microphone and voice; its turns are core/call.py's own check
     class _Mic:
         on, lost, words, calling, on_turn = True, False, "", None, None

@@ -228,6 +228,13 @@ MIGRATIONS = [
         run TEXT, why TEXT, preview TEXT);
     CREATE INDEX hook_deliveries_of ON hook_deliveries(hook, id);
     """,
+    # 2026-12-20: the conversation a spec was made in (bots.CONV_SQL: "" the main chat's, "Scout" / "Scout/1f2e" a bot's, "room:<id>" a room's), so a
+    # bot's follow-up never reaches for what another conversation made
+    """
+    ALTER TABLE specs ADD COLUMN conv TEXT NOT NULL DEFAULT '';
+    UPDATE specs SET conv = COALESCE((SELECT COALESCE('room:' || json_extract(m.meta, '$.chatroom'), json_extract(m.meta, '$.to_bot'), '')
+        FROM messages m WHERE m.id = specs.source), '');
+    """,
 ]
 
 JSON_COLS = {"meta", "data", "files_changed", "usage", "graphify", "route", "detail", "answers", "steps", "commands", "marks", "jev",

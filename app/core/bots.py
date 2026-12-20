@@ -126,7 +126,7 @@ def save(db, name, role="", instructions="", agent="auto", project=None, assista
            "voice": old.get("voice") or "" if voice is None else voice, "speak": old.get("speak") or "" if speak is None else speak,
            "notify": bool(old.get("notify")) if notify is None else bool(notify),
            "auto": bool(old.get("auto")) if auto is None else bool(auto),
-           "seen_at": old.get("seen_at")}
+           "seen_at": old.get("seen_at"), "threads": old.get("threads") or [], "thread": old.get("thread") or ""}  # (its conversations stay)
     db.set_setting(KEY, [b for b in all_(db) if b["name"].lower() != name.lower()] + [bot])
     return bot
 
@@ -143,6 +143,108 @@ def duplicate(db, name, assistant="Monday"):
     return save(db, new, b.get("role", ""), b.get("instructions", ""), b.get("agent", "auto"), b.get("project"), assistant,
                 b.get("model") or "", b.get("computer", True), b.get("look"), False, False, b.get("voice") or "", b.get("speak") or "",
                 bool(b.get("notify")), False)
+
+
+# -- a bot's conversations (2026-12-20; after OpenMausBot's tasks inside a bot: server/store.ts TaskRecord, TaskPicker.tsx, MIT) --------------
+# One endless conversation let every job leak into the next. Each is a context of its own: what the bot reads, what a follow-up may mean, and
+# the agent session that goes on. A bot starts with one, whose id is "" (so everything said before 2026-12-20 is in it).
+THREADS_MAX, NEW_THREAD = 60, "New conversation"
+# The conversation a message belongs to, in SQL over its meta: "" the main chat's, "Scout" a bot's first, "Scout/1f2e" another of its, "room:<id>" a room's
+CONV_SQL = ("COALESCE('room:' || json_extract(meta, '$.chatroom'), COALESCE(json_extract(meta, '$.to_bot'), json_extract(meta, '$.bot'), '') || "
+            "COALESCE('/' || NULLIF(json_extract(meta, '$.thread'), ''), ''))")
+
+
+def conv(name, thread=""):
+    """A bot's conversation as CONV_SQL names it."""
+    return f"{name}/{thread}" if thread else name or ""
+
+
+def _kept(b):
+    return b.get("threads") or [{"id": "", "title": "", "at": 0}]
+
+
+def _put(db, name, **to):
+    db.set_setting(KEY, [{**b, **to} if b["name"].lower() == name.lower() else b for b in all_(db)])
+    return find(db, name)
+
+
+def threads(db, b):
+    """A bot's conversations, the latest used first: [{"id", "title", "at", "last_at", "messages", "open"}]. One without a name of its own is
+    called by the first thing the owner said in it."""
+    rows = {r["c"]: r for r in db.all(f"SELECT {CONV_SQL} AS c, MAX(created_at) AS last_at, COUNT(*) AS n, MIN(CASE WHEN role='user' THEN id END) AS first "
+                                      "FROM messages WHERE COALESCE(json_extract(meta, '$.to_bot'), json_extract(meta, '$.bot')) = ? GROUP BY c", b["name"])}
+    out = []
+    for t in _kept(b):
+        r = rows.get(conv(b["name"], t["id"])) or {}
+        title = t.get("title")
+        if not title and r.get("first"):
+            said = " ".join(((db.one("SELECT text FROM messages WHERE id=?", r["first"]) or {}).get("text") or "").split())
+            said = (address(said, [b]) or (b, said))[1]
+            title = said[:47] + "…" if len(said) > 48 else said
+        out.append({**t, "title": title or NEW_THREAD, "last_at": r.get("last_at"), "messages": r.get("n") or 0, "open": t["id"] == (b.get("thread") or "")})
+    return sorted(out, key=lambda t: -(t["last_at"] or t["at"] or 0))
+
+
+def thread_new(db, name, title="", tid=None, to_open=True):
+    """A conversation of its own for this bot, opened (the one open now when nothing was said in it yet: empty ones don't pile up) -> its id."""
+    import time
+    import uuid
+    b = find(db, name)
+    if not b:
+        raise KeyError(f"No bot called {name}.")
+    here = next((t for t in threads(db, b) if t["open"]), None)
+    if tid is None and here and not here["messages"] and not title:
+        return here["id"]
+    kept = _kept(b)
+    if len(kept) >= THREADS_MAX:
+        raise ValueError(f"{b['name']} keeps at most {THREADS_MAX} conversations. Remove one first.")
+    t = {"id": tid or uuid.uuid4().hex[:8], "title": " ".join(str(title or "").split())[:80], "at": time.time()}
+    _put(db, name, threads=[*kept, t], **({"thread": t["id"]} if to_open else {}))
+    return t["id"]
+
+
+def _thread(db, name, tid):
+    b = find(db, name)
+    if not b or all(t["id"] != tid for t in _kept(b)):
+        raise KeyError("No such conversation.")
+    return b
+
+
+def thread_open(db, name, tid):
+    _thread(db, name, tid)
+    return _put(db, name, thread=tid)
+
+
+def thread_rename(db, name, tid, title):
+    b = _thread(db, name, tid)
+    return _put(db, name, threads=[{**t, "title": " ".join(str(title or "").split())[:80]} if t["id"] == tid else t for t in _kept(b)])
+
+
+def thread_remove(db, name, tid):
+    """Taken from the bot: it reads it no more. What was said stays in the owner's chat history. A bot keeps at least one."""
+    b = _thread(db, name, tid)
+    left = [t for t in _kept(b) if t["id"] != tid]
+    if not left:
+        raise ValueError(f"{b['name']} keeps at least one conversation.")
+    b = _put(db, name, threads=left)
+    if (b.get("thread") or "") == tid:
+        b = _put(db, name, thread=min(threads(db, b), key=lambda t: t["id"].startswith("with-"))["id"])  # (the latest of the owner's own; another
+    return b                                                                                                # bot's only when nothing else is left)
+
+
+def thread_for(db, b, source=""):
+    """Where a request to this bot goes: another bot's (source "bot:Scout") into a conversation of theirs, so its work never mixes with the
+    owner's; anything else into the one open now."""
+    if not str(source or "").startswith("bot:"):
+        return b.get("thread") or ""
+    who = str(source)[4:]
+    tid = "with-" + re.sub(r"[^a-z0-9]+", "-", who.lower()).strip("-")
+    if all(t["id"] != tid for t in _kept(b)):
+        try:
+            thread_new(db, b["name"], f"With {who}", tid, to_open=False)
+        except ValueError:  # (as many as it keeps: the open one, then)
+            return b.get("thread") or ""
+    return tid
 
 
 def seen(db, name, now):
@@ -336,9 +438,20 @@ def room_save(db, name, members, responder="lead", lead=None, bulletin="", rid=N
     r = {"id": rid or uuid.uuid4().hex[:10], "name": re.sub(r"\s+", " ", name or "").strip()[:60] or f"{ms[0]} & co.", "members": ms,
          "responder": responder, "lead": lead, "bulletin": (bulletin or "").strip()[:4000], "at": (old or {}).get("at") or time.time(),
          # the Chief of Staff (D5, 2026-12-18): its lead is told the whole team each turn; Jev still routes every request
-         "coordinator": bool((old or {}).get("coordinator")) if coordinator is None else bool(coordinator)}
+         "coordinator": bool((old or {}).get("coordinator")) if coordinator is None else bool(coordinator), "seen_at": (old or {}).get("seen_at")}
     db.set_setting(ROOMS, [x for x in rooms(db) if x["id"] != r["id"]] + [r])
     return r
+
+
+def room_seen(db, rid, now):
+    """The owner opened this room: what was said in it up to now is read."""
+    db.set_setting(ROOMS, [{**r, "seen_at": now} if r["id"] == rid else r for r in rooms(db)])
+
+
+def room_unread(db, r):
+    """The members' replies since the owner last had the room open."""
+    return (db.one("SELECT COUNT(*) AS n FROM messages WHERE role='monday' AND kind IN ('text', 'completion', 'error') AND "
+                   "json_extract(meta, '$.chatroom')=? AND created_at>?", r["id"], r.get("seen_at") or r.get("at") or 0) or {}).get("n") or 0
 
 
 def room_remove(db, rid):
@@ -436,6 +549,16 @@ def address(text, bots):
     return None
 
 
+def asks_other(text, others):
+    """The owner sending a bot to another: "ask Forge what's 6 x 7", "tell Pixel to redraw it" -> (that bot, its part), else None. Only ask and tell:
+    "get news about cricket" names no bot called news."""
+    for b in others:
+        m = re.match(rf"^(?:please\s+)?(?:ask|tell)\s+@?{re.escape(b['name'])}\s*[,:]?\s+(?:to\s+|that\s+)?(?P<r>.+)$", (text or "").strip(), re.I)
+        if m:
+            return b, m["r"].strip()
+    return None
+
+
 def status(db, b):
     """What a bot is doing now, from its own tasks (its sidebar group): {"state": waiting (an approval of one of its tasks waits for the
     owner) | working | idle, "tasks", "last": its newest task}. Read from the tasks each time; nothing kept."""
@@ -453,6 +576,52 @@ def persona(b):
     """What the bot's agent (or the chat model) is told before the request."""
     who = f"You are {b['name']}" + (f", the owner's {b['role'].lower()}" if b.get("role") else "") + ", one of the owner's bots in Monday."
     return f"{who} {b.get('instructions') or ''}".strip()
+
+
+def _threads_check(db):
+    """A bot's conversations: kept apart, named by their first words, never lost to an edit of the bot."""
+    import time
+    say = lambda who, text, at, **meta: db.insert("messages", role=who, kind="text", text=text, created_at=at, meta=meta)  # noqa: E731
+    b = save(db, "Threader", "t")
+    assert [(t["id"], t["title"], t["open"]) for t in threads(db, b)] == [("", NEW_THREAD, True)] and thread_for(db, b) == ""
+    assert thread_new(db, "Threader") == "", "an empty conversation is used, not another made"
+    say("user", "Threader, find a laptop for college under sixty thousand rupees, please", 10.0, to_bot="Threader")
+    say("monday", "The X1.", 11.0, bot="Threader")
+    two = thread_new(db, "Threader")
+    b = find(db, "Threader")
+    assert two and b["thread"] == two == thread_for(db, b) and thread_new(db, "Threader") == two
+    say("user", "Threader, plan the trip", 12.0, to_bot="Threader", thread=two)
+    got = threads(db, b)
+    assert [(t["id"], t["messages"], t["open"]) for t in got] == [(two, 1, True), ("", 2, False)] and got[0]["title"] == "plan the trip"
+    assert got[1]["title"] == "find a laptop for college under sixty thousand …", got[1]["title"]
+    b = save(db, "Threader", "another role")
+    assert b["thread"] == two and len(b["threads"]) == 2, "an edit of the bot keeps its conversations"
+    assert len(threads(db, duplicate(db, "Threader"))) == 1, "a copy starts with none of them"
+    thread_rename(db, "Threader", "", "  The   laptop ")
+    thread_open(db, "Threader", "")
+    assert [t["title"] for t in threads(db, find(db, "Threader")) if t["open"]] == ["The laptop"]
+    asked = thread_for(db, find(db, "Threader"), "bot:Scout 2")
+    b = find(db, "Threader")
+    assert asked == "with-scout-2" and b["thread"] == "" and thread_for(db, b, "bot:Scout 2") == asked and len(b["threads"]) == 3, "another bot's requests: their own, made once"
+    thread_remove(db, "Threader", "")
+    b = find(db, "Threader")
+    assert b["thread"] == two and db.one("SELECT COUNT(*) AS n FROM messages WHERE json_extract(meta, '$.bot')='Threader'")["n"] == 1, "removed from the bot, still in the history"
+    thread_remove(db, "Threader", asked)
+    for bad in (two, "nope"):
+        try:
+            thread_remove(db, "Threader", bad)
+            raise AssertionError(bad)
+        except (KeyError, ValueError):
+            pass
+    news = {"name": "news"}
+    assert asks_other("ask Threader what's 6 x 7", [b, news]) == (b, "what's 6 x 7") and asks_other("Please tell @threader, to rest", [b])[1] == "rest"
+    assert asks_other("get news about cricket", [news]) is None and asks_other("ask around", [b, news]) is None and asks_other("ask Threader", [b]) is None
+    r = room_save(db, "Desk", ["Threader"])
+    say("monday", "Hello", time.time() + 5, bot="Threader", chatroom=r["id"], thread=two)
+    assert room_unread(db, r) == 1 and db.one(f"SELECT {CONV_SQL} AS c FROM messages ORDER BY id DESC LIMIT 1")["c"] == f"room:{r['id']}"
+    room_seen(db, r["id"], time.time() + 9)
+    assert room_unread(db, room_find(db, r["id"])) == 0 and room_save(db, "Desk 2", ["Threader"], rid=r["id"])["seen_at"], "read; an edit of the room keeps that"
+    room_remove(db, r["id"]), remove(db, "Threader 2"), remove(db, "Threader")
 
 
 if __name__ == "__main__":  # python -m core.bots
@@ -606,5 +775,6 @@ if __name__ == "__main__":  # python -m core.bots
         remove(db, "Forge")
         assert find(db, "Forge") is None and db.one("SELECT id FROM groups WHERE name='Forge'"), "the group stays"
         assert room_find(db, r["id"]) is None and room_find(db, room["id"]), "a room left with no one goes; the others stay"
+        _threads_check(db)
         db.c.close()  # Windows won't remove an open database file
     print("bots self-check: OK", f"(templates: {', '.join(t['name'] for t in TEMPLATES.values())})")

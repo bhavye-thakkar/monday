@@ -253,14 +253,14 @@ class Call:
         """Interrupt (Space): the voice stops, the work this call started stops too, and the microphone opens. While it listens: nothing."""
         if self.phase in ("listening", "over"):
             return
-        tasks = sorted(self.tasks)
+        tasks, work = sorted(self.tasks), bool(self.tasks or self.room and self.due)  # (a room's round still going is work too)
         self.queue, self.saying, self.early, self.due = [], None, [], False
         self.mine.clear(), self.tasks.clear()
         self.act.quiet()
-        if tasks:
+        if work:
             self.act.stop(tasks)
         self.ask = None
-        self.listen("Stopped." if tasks else "")
+        self.listen("Stopped." if work else "")
 
     def hang_up(self):
         if self.phase == "over":
@@ -398,7 +398,9 @@ def _check():
     assert g.phase == "listening" and act.take() == [("listen",)]
     g.said("Atlas, and then?")
     g.sent(50)
+    act.take()
     g.interrupt()
+    assert act.take() == [("quiet",), ("stop", []), ("listen",)], "a room's round is stopped, though nobody in it started a task"
     g.said("Nova, you say")
     g.sent(51)
     act.take()

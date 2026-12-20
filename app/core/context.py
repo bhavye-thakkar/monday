@@ -24,7 +24,7 @@ import asyncio
 import json
 import time
 
-from . import evidence, memory, notes, router
+from . import bots, evidence, memory, notes, router
 
 ARTIFACT_MIN_CHARS = 400       # a model reply at least this long is a deliverable the owner may come back to ("the prompt", "that")
 ARTIFACT_WINDOW_S = 48 * 3600  # how far back deliverables are offered as candidates
@@ -171,6 +171,16 @@ class ContextManager:
     def db(self):
         return self.monday.db
 
+    def _conv(self):
+        """The conversation being answered (Monday.conv): a bot's or a room's has a context of its own; "" is the main chat, where the owner sees
+        everything and may mean any of it."""
+        return getattr(self.monday, "conv", lambda: "")()
+
+    def _in_conv(self):
+        """(the SQL that keeps a query over messages to that conversation, its value): the main chat's is everything said outside the rooms."""
+        c = self._conv()
+        return (f"{bots.CONV_SQL} = ?", (c,)) if c else ("json_extract(meta, '$.chatroom') IS NULL", ())
+
     def _project_id(self, name):
         if not name:
             return None
@@ -183,7 +193,9 @@ class ContextManager:
     def active(self, project_id=None):
         """The spec the conversation is in the middle of: the latest active one touched within SPEC_IDLE_S, of this project when one is
         known (a spec of another project is never "this")."""
-        rows = self.db.all("SELECT * FROM specs WHERE status='active' AND updated_at > ? ORDER BY updated_at DESC LIMIT 5", time.time() - SPEC_IDLE_S)
+        c = self._conv()
+        rows = self.db.all("SELECT * FROM specs WHERE status='active' AND updated_at > ? AND (? = '' OR conv = ?) ORDER BY updated_at DESC LIMIT 5",
+                           time.time() - SPEC_IDLE_S, c, c)
         mine = next((r for r in rows if project_id is None or r.get("project_id") in (None, project_id)), None)
         # Jev's project reading is a guess from the words ("calc" → the CalcLive project, 2026-11-03, while the conversation was in
         # harness-proj): with nothing of that project under way, the latest spec is still "this"; the resolver sees its title
@@ -217,9 +229,10 @@ class ContextManager:
 
     def artifacts(self, limit=CANDIDATES):
         """The deliverables Monday wrote lately: long model replies in the owner's thread (never a room's, never the preflight's), newest first."""
-        rows = self.db.all("SELECT id FROM messages WHERE role='monday' AND kind='text' AND json_extract(meta, '$.model') IS NOT NULL AND "
-                           "json_extract(meta, '$.chatroom') IS NULL AND source IS NOT 'preflight' AND LENGTH(text) >= ? AND created_at > ? "
-                           "ORDER BY id DESC LIMIT ?", ARTIFACT_MIN_CHARS, time.time() - ARTIFACT_WINDOW_S, limit)
+        here, c = self._in_conv()
+        rows = self.db.all(f"SELECT id FROM messages WHERE {here} AND role='monday' AND kind='text' AND json_extract(meta, '$.model') IS NOT NULL AND "
+                           "source IS NOT 'preflight' AND LENGTH(text) >= ? AND created_at > ? "
+                           "ORDER BY id DESC LIMIT ?", *c, ARTIFACT_MIN_CHARS, time.time() - ARTIFACT_WINDOW_S, limit)
         return [a for a in (self.artifact(r["id"]) for r in rows) if a]
 
     def spec_view(self, s):
@@ -232,7 +245,9 @@ class ContextManager:
         """What the resolver may point at: recent specs (this project's, or none's) with their latest deliverable, then deliverables that
         belong to no spec yet. Each carries the message id the resolver answers with."""
         out, seen = [], set()
-        specs = self.db.all("SELECT * FROM specs WHERE updated_at > ? ORDER BY updated_at DESC LIMIT ?", time.time() - ARTIFACT_WINDOW_S, CANDIDATES * 2)
+        c = self._conv()
+        specs = self.db.all("SELECT * FROM specs WHERE updated_at > ? AND (? = '' OR conv = ?) ORDER BY updated_at DESC LIMIT ?",
+                            time.time() - ARTIFACT_WINDOW_S, c, c, CANDIDATES * 2)
         if project_id is not None:  # this project's first; the others still candidates (Jev's project reading is a guess, 2026-11-03)
             specs = [s for s in specs if s.get("project_id") in (None, project_id)] + [s for s in specs if s.get("project_id") not in (None, project_id)]
         for s in specs:
@@ -274,9 +289,10 @@ class ContextManager:
 
     def turns(self, limit=TURNS_SHOWN):
         """The current chat's latest turns, oldest first, each cut short: what the resolver reads for "the previous one", "same as before"."""
-        rows = self.db.all("SELECT id, role, text FROM messages WHERE id > ? AND kind='text' AND json_extract(meta, '$.chatroom') IS NULL AND "
+        here, c = self._in_conv()
+        rows = self.db.all(f"SELECT id, role, text FROM messages WHERE {here} AND id > ? AND kind='text' AND "
                            "source IS NOT 'preflight' AND (role='user' OR (role='monday' AND json_extract(meta, '$.model') IS NOT NULL)) "
-                           "ORDER BY id DESC LIMIT ?", self.monday.chat_since(), limit)
+                           "ORDER BY id DESC LIMIT ?", *c, 0 if c else self.monday.chat_since(), limit)
         return [{"id": r["id"], "role": "owner" if r["role"] == "user" else "monday", "text": (r["text"] or "")[:TURN_CHARS]} for r in rows[::-1]]
 
     # -- reference resolution ------------------------------------------------------------------------------------------------------
@@ -304,7 +320,9 @@ class ContextManager:
             return None
         res = jev_read(jev)  # Jev's reading, asked with the routing (v15, 2026-11-29): no model waited for; the model below only when Jev wasn't asked
         if res is None:
-            last_task = self.db.one("SELECT id, title, status, error FROM tasks WHERE source IS NOT 'preflight' ORDER BY created_at DESC LIMIT 1")
+            c = self._conv()
+            last_task = self.db.one("SELECT id, title, status, error FROM tasks WHERE source IS NOT 'preflight' AND (? = '' OR json_extract(route, '$.conv') = ?) "
+                                    "ORDER BY created_at DESC LIMIT 1", c, c)
             user = json.dumps({"request": text[:2000], "recent_turns": self.turns(), "deliverables": cands, "active_specification": self.spec_view(spec),
                                "last_task": last_task, "jev": {k: jev.get(k) for k in ("intent", "follow_up", "ambiguous", "redo") if jev.get(k) is not None} if jev else None},
                               ensure_ascii=False, default=str)
@@ -472,7 +490,7 @@ class ContextManager:
             if spec and ctx.get("relation") == "retarget":  # the same shape, a new subject: the general constraints come along, the subject doesn't
                 constraints = list(spec.get("constraints") or [])
                 decisions = [self._req(f"Same kind of deliverable as spec {spec['id']} ({spec['title']}), about {ctx.get('new_subject') or 'a new subject'}", msg["id"])]
-            sid = self.db.insert("specs", created_at=now, updated_at=now, status="active", kind="text", chat_since=self.monday.chat_since(),
+            sid = self.db.insert("specs", created_at=now, updated_at=now, status="active", kind="text", chat_since=self.monday.chat_since(), conv=self._conv(),
                                  project_id=self._project_id(d.get("project")), title=title, objective=evidence.redact(request)[:600],
                                  requirements=[self._req(request, msg["id"])], constraints=constraints, decisions=decisions,
                                  artifact_id=reply["id"], versions=[reply["id"]], task_ids=[], summary=None, source=msg["id"])
@@ -491,7 +509,7 @@ class ContextManager:
             reqs = list(spec.get("requirements") or []) + ([self._req(x, msg["id"]) for x in ctx.get("requirements_added") or []] if ctx.get("relation") == "revise" else [])
             self.db.update("specs", "id", spec["id"], updated_at=now, task_ids=list(spec.get("task_ids") or []) + [task["id"]], requirements=reqs)
             return spec["id"]
-        return self.db.insert("specs", created_at=now, updated_at=now, status="active", kind="task", chat_since=self.monday.chat_since(),
+        return self.db.insert("specs", created_at=now, updated_at=now, status="active", kind="task", chat_since=self.monday.chat_since(), conv=self._conv(),
                               project_id=task.get("project_id") or self._project_id(d.get("project")), title=task.get("title") or router.title_for(request, 80),
                               objective=evidence.redact(request)[:600], requirements=[self._req(request, msg["id"])], constraints=[], decisions=[],
                               artifact_id=None, versions=[], task_ids=[task["id"]], summary=None, source=msg["id"])
@@ -510,12 +528,12 @@ class ContextManager:
     def summary_block(self):
         """For a chat longer than the turns the model is shown: what this conversation has built, from its specs (the exact texts are
         stored and quoted by message id, never summarized into existence). "" when the chat is short or built nothing."""
-        since = self.monday.chat_since()
-        n = (self.db.one("SELECT COUNT(*) AS n FROM messages WHERE id > ? AND role='user' AND kind='text' AND json_extract(meta, '$.chatroom') IS NULL "
-                         "AND source IS NOT 'preflight'", since) or {}).get("n") or 0
+        since, c, (here, val) = self.monday.chat_since(), self._conv(), self._in_conv()
+        n = (self.db.one(f"SELECT COUNT(*) AS n FROM messages WHERE {here} AND id > ? AND role='user' AND kind='text' AND source IS NOT 'preflight'",
+                         *val, 0 if c else since) or {}).get("n") or 0
         if n <= LONG_CHAT_TURNS:
             return ""
-        specs = self.db.all("SELECT * FROM specs WHERE chat_since=? ORDER BY updated_at DESC LIMIT 6", since)
+        specs = self.db.all(f"SELECT * FROM specs WHERE {'conv' if c else 'chat_since'}=? ORDER BY updated_at DESC LIMIT 6", c or since)
         if not specs:
             return ""
         lines = []
@@ -773,6 +791,25 @@ if __name__ == "__main__":  # python -m core.context: the engine on a temporary 
     assert d and d["rule"] == "context:revise" and d["context"]["target"] == ids[0] and len(calls) == before, ("Jev's pick, no model asked", d)
     assert asyncio.run(eng.resolve("what's the weather", {**chat, "request": "what's the weather"}, jr("none", 0.97), fu2)) is None and len(calls) == before
     assert asyncio.run(eng.resolve("Make it shorter.", chat, jr("d0", 0.45), fu2)) is None and len(calls) == before, "Jev unsure: the route stands"
+    # (2026-12-20) a bot's conversation is a context of its own: nothing the main chat or another conversation made is a candidate there, its own
+    # is; the main chat, where the owner sees everything, may mean any of it
+    everything = [c["id"] for c in eng.candidates()]
+    here = [""]
+    core.conv = lambda: here[0]
+    assert everything and [c["id"] for c in eng.candidates()] == everything, "the main chat as before"
+    here[0] = "Scout/t2"
+    assert eng.candidates() == [] and eng.active() is None and eng.turns() == [] and eng.for_jev() == [] and eng.summary_block() == "", "nothing of the owner's chat"
+    before = len(calls)
+    assert asyncio.run(eng.resolve("Make it shorter.", {**chat}, jr("d0", 0.95), fu2)) is None and len(calls) == before, "so nothing to go on from, and no model asked"
+    ask3 = say("user", "Scout, write the trip plan", to_bot="Scout", thread="t2", intent="CHAT")
+    rep3 = say("monday", "# The trip plan\n" + "Day by day.\n" * 60, model="m", reply_to=ask3["id"], bot="Scout", thread="t2")
+    sid3 = eng.record_reply(ask3, rep3, {"intent": "CHAT", "request": ask3["text"]})
+    assert eng.spec(sid3)["conv"] == "Scout/t2" and [c["id"] for c in eng.candidates()] == [rep3["id"]] and eng.active()["id"] == sid3
+    assert [t["id"] for t in eng.turns()] == [ask3["id"], rep3["id"]], eng.turns()
+    here[0] = "Scout"
+    assert eng.candidates() == [], "nor does the same bot's other conversation"
+    here[0] = ""
+    assert rep3["id"] in [c["id"] for c in eng.candidates()]
     print("context self-check: OK (specs: a deliverable, its revision, a retarget, use by an agent, a task joining, its result; the resolver's "
           "reading applied in code, its question asked when unsure, the route kept for a new request or no model; the long chat's summary; "
           "Jev's own reading first, no model waited for)")

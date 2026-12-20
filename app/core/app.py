@@ -1137,13 +1137,13 @@ def _gateway_holder(request: Request):
 async def mcp_gateway_tools(request: Request):
     """The tools an agent's gateway lists: those the owner gave that agent, connected now."""
     holder = _gateway_holder(request)
-    return {"tools": core.mcp.gateway_tools(holder["agent"]) + core.team_tools(holder)}  # (a bot's: its team, 2026-12-18)
+    return {"tools": ([] if holder.get("lean") else core.mcp.gateway_tools(holder["agent"])) + core.team_tools(holder)}  # (a bot's: its team, 2026-12-18)
 
 
 @app.post("/api/mcp/gateway/call")
 async def mcp_gateway_call(body: McpGatewayCallIn, request: Request):
     """One call from an agent's gateway: checked, ruled on (the owner's yes through its task when it asks), made, recorded."""
-    return await core.mcp_gateway_call(_gateway_holder(request), body.name, body.arguments)
+    return await core.mcp_gateway_held(_gateway_holder(request), body.name, body.arguments)
 
 
 @app.get("/api/mcp/gateway/resources")
@@ -1620,14 +1620,62 @@ class BotIn(BaseModel):
 
 @app.get("/api/bots/{name}/messages")
 async def bot_messages(name: str, limit: int = 60):
-    """A bot's own conversation (2026-12-18, Phase 7): what the owner said to it and what it answered, oldest first, rooms aside."""
+    """The bot's conversation that is open (2026-12-18, Phase 7; one of several since 2026-12-20): what was said to it and what it answered,
+    oldest first, rooms aside; and the list of its conversations."""
     b = bots.find(core.db, name)
     if not b:
         raise HTTPException(404, f"No bot called {name}.")
-    rows = core.db.all("SELECT * FROM messages WHERE (json_extract(meta, '$.to_bot') = ? OR json_extract(meta, '$.bot') = ?) AND "
-                       "json_extract(meta, '$.chatroom') IS NULL AND source IS NOT ? ORDER BY id DESC LIMIT ?", b["name"], b["name"], TEST,
-                       max(1, min(limit, 200)))
-    return {"bot": b["name"], "messages": [core.enrich(m) for m in rows[::-1]]}
+    rows = core.db.all(f"SELECT * FROM messages WHERE {bots.CONV_SQL} = ? AND source IS NOT ? ORDER BY id DESC LIMIT ?",
+                       bots.conv(b["name"], b.get("thread")), TEST, max(1, min(limit, 200)))
+    return {"bot": b["name"], "messages": [core.enrich(m) for m in rows[::-1]], "thread": b.get("thread") or "", "threads": bots.threads(core.db, b)}
+
+
+class ThreadIn(BaseModel):
+    id: str | None = None     # None: a new conversation; "" is the bot's first
+    title: str | None = None  # a name for it; with an id and no title: opened
+
+
+def _thread_call(request, what, name):
+    """One change to a bot's conversations, its refusals as answers, the window told."""
+    owner_only(request, "change a bot's conversations")
+    try:
+        what()
+    except KeyError as e:
+        raise HTTPException(404, e.args[0])
+    except ValueError as e:
+        raise HTTPException(409, str(e))
+    core.emit("BOTS_CHANGED", {"bots": bots.all_(core.db)}, persist=False)
+    b = bots.find(core.db, name)
+    return {"thread": b.get("thread") or "", "threads": bots.threads(core.db, b)}
+
+
+@app.post("/api/bots/{name}/threads")
+async def bot_thread(name: str, body: ThreadIn, request: Request):
+    """A bot's conversations: a new one (opened), another opened, or one renamed."""
+    return _thread_call(request, lambda: bots.thread_new(core.db, name, body.title or "") if body.id is None else
+                        bots.thread_rename(core.db, name, body.id, body.title) if body.title is not None else bots.thread_open(core.db, name, body.id), name)
+
+
+@app.delete("/api/bots/{name}/threads")
+async def bot_thread_remove(name: str, request: Request, id: str = ""):
+    """One of its conversations taken from the bot (what was said stays in the chat history); not while work it asked for still runs."""
+    def gone():
+        c = bots.conv((bots.find(core.db, name) or {}).get("name") or name, id)
+        if any(((core.db.task(tid) or {}).get("route") or {}).get("conv") == c for tid in core.runs):
+            raise ValueError("Work from this conversation is still running. Stop it first.")
+        bots.thread_remove(core.db, name, id)
+    return _thread_call(request, gone, name)
+
+
+@app.post("/api/bots/{name}/stop")
+async def bot_stop(name: str, request: Request):
+    """Stop what this bot is doing: its tasks stopped, what it waits for denied."""
+    owner_only(request, "stop a bot")
+    b = bots.find(core.db, name)
+    if not b:
+        raise HTTPException(404, f"No bot called {name}.")
+    stopped, denied = await core.bot_stop_all(b, by="you")
+    return {"stopped": stopped, "denied": denied}
 
 
 @app.get("/api/bots")
@@ -1715,7 +1763,26 @@ class SayIn(BaseModel):
 def _room_view(r):
     last = core.db.one("SELECT role, text, meta FROM messages WHERE json_extract(meta, '$.chatroom')=? AND kind IN ('text', 'error') "
                        "ORDER BY id DESC LIMIT 1", r["id"])
-    return {**r, "line": bots.room_line(r, last)}
+    return {**r, "line": bots.room_line(r, last), "unread": bots.room_unread(core.db, r), "busy": core.room_busy(r["id"])}
+
+
+@app.post("/api/rooms/{rid}/seen")
+async def room_seen(rid: str):
+    """The owner has this room open: what was said in it is read."""
+    if not bots.room_find(core.db, rid):
+        raise HTTPException(404, "No such room.")
+    bots.room_seen(core.db, rid, time.time())
+    return {"ok": True}
+
+
+@app.post("/api/rooms/{rid}/stop")
+async def room_stop(rid: str, request: Request):
+    """Stop the room: nobody else answers, and the work its members started stops."""
+    owner_only(request, "stop a room")
+    if not bots.room_find(core.db, rid):
+        raise HTTPException(404, "No such room.")
+    rounds, tasks = await core.room_stop(rid)
+    return {"rounds": rounds, "stopped": tasks}
 
 
 @app.get("/api/rooms")
@@ -1741,6 +1808,7 @@ async def room_save(body: RoomIn, request: Request):
 @app.delete("/api/rooms/{rid}")
 async def room_remove(rid: str, request: Request):
     owner_only(request, "change a room")
+    await core.room_stop(rid)  # (nobody goes on answering in a room that is gone)
     if not bots.room_remove(core.db, rid):
         raise HTTPException(404, "No such room.")
     core.receipt(None, "rooms.remove", "success", {"id": rid})
@@ -1766,9 +1834,9 @@ async def room_messages(rid: str, after: int = 0, limit: int = 200):
     """A room's conversation, oldest first: who said what (`meta.bot` on a member's reply)."""
     if not bots.room_find(core.db, rid):
         raise HTTPException(404, "No such room.")
-    return {"messages": core.db.all("SELECT * FROM messages WHERE json_extract(meta, '$.chatroom')=? AND id > ? AND kind IN "
-                                    "('text', 'error', 'system', 'task', 'completion', 'permission') ORDER BY id LIMIT ?",
-                                    rid, after, min(max(limit, 1), 500))}
+    return {"messages": [core.enrich(m) for m in core.db.all(
+        "SELECT * FROM messages WHERE json_extract(meta, '$.chatroom')=? AND id > ? AND kind IN ('text', 'error', 'system', 'task', 'completion', "
+        "'permission') ORDER BY id LIMIT ?", rid, after, min(max(limit, 1), 500))]}
 
 
 @app.get("/api/teams/export")
