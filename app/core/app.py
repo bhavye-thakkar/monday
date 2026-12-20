@@ -235,6 +235,7 @@ class SettingsIn(BaseModel):
     jev_images: bool | None = None  # Jev may look at pictures of the screen (its image pack): checking work, finding icons
     can_act: bool | None = None   # "Monday can do things on my computer" (executor.switched_off; 2026-12-12): the owner's window only
     can_look: bool | None = None  # "Monday can look at my screen"
+    confirm_launch: Literal["spoken", "always", "never"] | None = None  # the plan read back before coding work starts; the window only
     restore_points: bool | None = None  # Dotpals' restore points (core/restore.py): a request's files at its start and end, to rewind
     approval_mode: Literal["ask", "always", "auto"] | None = None  # router.standing; only from Monday's own window
     vision_cloud: bool | None = None  # a camera picture OpenCV can't name goes to a model that can see (Ollama's cloud): off by default
@@ -287,6 +288,9 @@ async def select_model(body: ModelIn, request: Request):
 async def settings(body: SettingsIn, request: Request):
     if body.approval_mode is not None:  # what may be approved without asking: the owner's window only, never an agent's call
         owner_only(request, "change how approvals work")
+    if body.confirm_launch is not None:
+        owner_only(request, "change when Monday reads the plan back first")
+        body.confirm_launch = {"always": True, "never": False}.get(body.confirm_launch, "spoken")
     if body.remote_access is not None:  # a way in: the owner's window only, like approvals
         owner_only(request, "turn phone access on or off")
     if body.can_act is not None or body.can_look is not None:  # what Monday may do here: the owner's window only, like approvals
@@ -349,11 +353,13 @@ async def settings(body: SettingsIn, request: Request):
         from . import watch
         if body.agents_off is not None and not set(body.agents_off) <= set(watch.AGENTS):
             raise HTTPException(400, f"Monday watches only these agents: {', '.join(watch.AGENTS)}.")
-    for key in ("can_act", "can_look", "jev_images", "approval_mode", "restore_points", "vision_cloud", "test_repairs", "tests_double_check", "fix_loop", "guard_mode",
+    for key in ("confirm_launch", "can_act", "can_look", "jev_images", "approval_mode", "restore_points", "vision_cloud", "test_repairs", "tests_double_check", "fix_loop", "guard_mode",
                 "guard_minutes", "share_agents", "agents_off"):
         if getattr(body, key) is not None:
             core.db.set_setting(key, getattr(body, key))
             changed[key] = getattr(body, key)
+    if body.can_look is False:  # (a screen it was watching: not a frame more)
+        core.share.stop("you turned off Monday looking at your screen")
     if body.remote_access is not None:
         core.db.set_setting("remote_access", bool(body.remote_access))
         changed["remote_access"] = bool(body.remote_access)
@@ -624,6 +630,8 @@ async def agents_hooks():
     the commit gate, the MCP check), read only, for the notch's Home card and Settings."""
     from . import agent_hooks, watch
     return {**await asyncio.to_thread(agent_hooks.installed), "agents": list(watch.AGENTS), "off": sorted(watch.OFF),
+            "places": [{"key": k, "name": agent_hooks.PLACES[k][0], "on": v} for k, v in (await asyncio.to_thread(agent_hooks.places)).items()],
+            "ingest": f"http://127.0.0.1:{PORT}/api/agents/ingest",  # (where an agent Monday has no reader for reports its own activity)
             "server": {"command": agent_hooks.PYTHONW, "args": [agent_hooks.SCRIPT, "mcp"]}}  # (Settings → Agents' snippets for any agent)
 
 
@@ -632,6 +640,29 @@ async def agents_hooks_test(request: Request):
     """Settings → Agents' Send a test event: Monday's Stop hook run as the owner's Claude Code runs it, for a made-up session (Monday.hook_test)."""
     owner_only(request, "send a test event through your Claude Code's hook")
     return await core.hook_test()
+
+
+class PlaceIn(BaseModel):
+    which: str
+    on: bool = True
+
+
+@app.post("/api/agents/places")
+async def agents_places_set(body: PlaceIn, request: Request):
+    """Monday's MCP server put into Codex's, Gemini's, Cursor's or Kiro's own config, or taken out (agent_hooks.place_set, 2026-12-20): the owner's click
+    each time, a dated copy first, only Monday's entry goes. This computer and Monday's window only."""
+    if not is_local(request):
+        raise HTTPException(403, "An agent's config is changed on this computer only.")
+    owner_only(request, "change an agent's config")
+    from . import agent_hooks
+    if body.which not in agent_hooks.PLACES:
+        raise HTTPException(400, "Name an agent Monday knows.")
+    try:
+        changed = await asyncio.to_thread(agent_hooks.place_set, body.which, body.on)
+    except (ValueError, OSError) as e:
+        raise HTTPException(409, f"Nothing was changed: {e}")
+    core.receipt(None, "agent.places", "success", {"on": body.on, "which": body.which, "changed": changed})
+    return await agents_hooks()
 
 
 class HooksIn(BaseModel):
@@ -782,6 +813,8 @@ async def routine_cancel(run_id: str, request: Request):
     if not run:
         raise HTTPException(404, "That run isn't queued or going.")
     stopped = bool(tid) and await core.stop_task(tid, source_of(request))
+    if not tid and was.get("message_id"):  # (a run answered in words has no task: its reply is stopped; until 2026-12-20 it went on being written)
+        stopped = core.stop_reply(was["message_id"])
     core.emit("ROUTINE_RUN", {"run": run}, persist=False)
     return {**run, "task_stopped": stopped}
 
@@ -946,11 +979,12 @@ async def agents_history_session(key: str):
         raise HTTPException(404, "Open it from the history's list first.")
     from . import watch
     entries, s = await asyncio.to_thread(watch.requests_of, key, agent)
-    turns = (await asyncio.to_thread(watch.chat_view, key, agent, watch.LOG_TURNS))["turns"] if s and not key.startswith("ingest:") else []
+    chat = await asyncio.to_thread(watch.chat_view, key, agent, watch.LOG_TURNS) if s and not key.startswith("ingest:") else {"turns": []}
+    turns, events = chat["turns"], chat.get("events") or []
     places, project = watch.chapters(entries, turns), (s or {}).get("project")
     return {"agent": agent, "project": project, "cwd": (s or {}).get("cwd"), "readable": s is not None,
             "requests": [{**watch.entry_view(e, agent, project), "turn": t} for e, t in zip(entries, places)],
-            "files": watch.files_view(entries, s), "turns": turns, "marks": [t for t in places if t is not None],
+            "files": watch.files_view(entries, s), "turns": turns, "marks": sorted({t for t in places if t is not None} | {x["turn"] for x in events}), "events": events,
             "markdown": watch.session_markdown(agent, project, entries)}
 
 
@@ -1682,7 +1716,10 @@ async def bot_stop(name: str, request: Request):
 async def bot_list():
     """The owner's bots (core/bots.py) in the roster's order (pinned first, hidden last), each with what it is doing now (`status`, from
     its own tasks) and its unread replies, the templates (Scout, Pixel, Forge) and the agents a bot may use."""
-    return {"bots": [{**b, "status": bots.status(core.db, b), "unread": bots.unread(core.db, b)} for b in bots.roster(bots.all_(core.db))],
+    def now(b):
+        st = bots.status(core.db, b)
+        return {**st, "state": "working"} if st["state"] == "idle" and core.bot_replying(b["name"]) else st  # (answering in words is work too)
+    return {"bots": [{**b, "status": now(b), "unread": bots.unread(core.db, b)} for b in bots.roster(bots.all_(core.db))],
             "templates": bots.TEMPLATES, "kinds": list(bots.PET_KINDS), "suggested": bots.pick_name([b["name"] for b in bots.all_(core.db)]),
             "agents": {"auto": f"{core.name} decides", **{k: v for k, v in router.AGENT_NAMES.items() if k != "chat"}}}
 
@@ -1921,7 +1958,8 @@ class VoiceSettingsIn(BaseModel):
     pitch: float | None = None
     enabled: bool | None = None
     patience: str | None = None
-    follow_up: bool | None = None
+    after_answer: bool | None = None  # it keeps listening after an answer, without its name (Monday.answer_said; off until the owner turns it on)
+    polish: bool | None = None  # dictated words written with capitals, commas and stops, no word changed (Monday.punctuate, 2026-12-20)
     filming: bool | None = None
     interaction_mode: str | None = None  # pure_agent (silent, one strip) / debug (the whole HUD, silent) / assistant (spoken replies)
     wake: bool | None = None  # the open microphone acts only on what starts with Monday's name ("Monday, …", "okay Monday"; on by default)
@@ -1948,6 +1986,13 @@ async def voice_list(provider: str | None = None):
         raise HTTPException(404, f"No speech provider called {provider}.")
     female, others, err = await core.voice_list(provider)
     return {"provider": provider or core.voice_settings()["tts_provider"], "voices": female, "others": others, "error": err}
+
+
+@app.post("/api/voice/answered")
+async def voice_answered(request: Request):
+    """Monday's window finished saying the answer to something the owner said: the ear may open for one more sentence (Monday.answer_said)."""
+    owner_only(request, "open the ear")
+    return {"seconds": await core.answer_said()}
 
 
 class SpeakIn(BaseModel):

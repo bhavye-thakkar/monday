@@ -6,7 +6,7 @@ offers voices known to be female: Windows says so, the name says so ("Google UK 
 known female voice. A voice whose gender can't be told is left out, not guessed. The selection lives in SQLite
 (settings.voice): voice_provider, voice_id, voice_name, language, speed, pitch, enabled, and how Monday listens:
 patience (how long a pause could last before the old pages decided the owner had finished; Windows decides in Monday's window),
-follow_up (the mic stays open briefly after a spoken reply) and filming (the mic stays open, and Monday answers only
+after_answer (it listens for one more sentence after a spoken answer, without its name) and filming (the mic stays open, and Monday answers only
 what is clearly said to it: core/jev.py's prepass decides, see Monday.prepass).
 Self-check: python -m core.voice
 """
@@ -17,10 +17,12 @@ import sys
 # the one voice Monday speaks with; the browser's voices and Google's stay reachable only by an explicit choice (the API, "use the browser
 # voice"), never as a fallback. voice_* is the voice chosen there; choices remembers the pick in each provider so switching back restores it.
 DEFAULT = {"tts_provider": "custom", "voice_provider": "custom", "voice_id": "owner", "voice_name": "Your voice", "language": None,
-           "speed": 1.0, "pitch": 1.0, "enabled": True, "patience": "normal", "follow_up": True, "filming": False, "choices": {},
+           "speed": 1.0, "pitch": 1.0, "enabled": True, "patience": "normal", "after_answer": False, "polish": False, "filming": False, "choices": {},
            "interaction_mode": "pure_agent", "wake": True, "wake_sure": 0.80, "only_me": True, "names": ["Buddy"], "words": [], "fixes": []}
 # wake: the open microphone acts only on what starts with the assistant's name or "Buddy" (router.wake_rest); either name alone opens the
 # next sentence too (monday.WAKE_S). Push-to-talk and typing never need it.
+# after_answer (2026-12-20; "follow_up" until then, on by default, said to work and read by nothing): after an answer said out loud the next sentence needs no
+# name, when Jev says it was said to Monday (monday.answer_said). Off until the owner says "keep listening after your replies" or turns it on.
 # wake_sure (2026-10-27): the bare name's sensitivity, 0-1. "Monday, …" alone (not "okay Monday") opens the ear with the sentence marked
 # (hear.py `named`), and Jev is asked whether that sentence is said to Monday (Monday._gesture_doubt): it goes through when Jev is at least
 # this sure. Lower lets more of the room in; higher asks for a clearer "to me". POST /api/voice/settings sets it (Monday.set_voice).
@@ -289,7 +291,7 @@ def adjust(settings, op):
         i = PATIENCE.index(s["patience"]) if s["patience"] in PATIENCE else 1
         s["patience"] = PATIENCE[{"listen_longer": min(i + 1, 2), "listen_shorter": max(i - 1, 0), "listen_normal": 1}[op]]
     elif op in ("follow_up_on", "follow_up_off"):
-        s["follow_up"] = op == "follow_up_on"
+        s["after_answer"] = op == "follow_up_on"
     elif op in ("filming_on", "filming_off"):
         s["filming"] = op == "filming_on"
     return s
@@ -334,7 +336,7 @@ if __name__ == "__main__":  # python -m core.voice
     assert adjust({}, "faster")["speed"] == 1.15 and adjust({"speed": 0.6}, "slower")["speed"] == 0.6 and not adjust({}, "mute")["enabled"]
     assert adjust({}, "listen_longer")["patience"] == "relaxed" and adjust({"patience": "relaxed"}, "listen_longer")["patience"] == "relaxed"
     assert adjust({}, "listen_shorter")["patience"] == "quick" and adjust({"patience": "quick"}, "listen_normal")["patience"] == "normal"
-    assert adjust({}, "follow_up_off")["follow_up"] is False and adjust({"follow_up": False}, "follow_up_on")["follow_up"] is True
+    assert adjust({}, "follow_up_off")["after_answer"] is False and adjust({"after_answer": False}, "follow_up_on")["after_answer"] is True and not DEFAULT["after_answer"]
     assert DEFAULT["filming"] is False and adjust({}, "filming_on")["filming"] is True and adjust({"filming": True}, "filming_off")["filming"] is False
     assert DEFAULT["wake"] is True, "the open microphone waits for “okay Monday” unless the owner turns that off"
     # the owner's other names (2026-11-20): typed or listed, cleaned, and what every wake phrase is made from in this process

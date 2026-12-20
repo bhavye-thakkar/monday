@@ -199,6 +199,8 @@ def readback(name, prompt, project, done):
     what = (what[:300].rsplit(" ", 1)[0] + "…" if len(what) > 300 else what).rstrip(".")
     items = [d["text"].replace(", run after the last change", "") for d in done or ()]
     items = [t[:1].lower() + t[1:] if t[:1] != "`" else t for t in items]
+    if re.match(r"(?:what|which|why|how|who|when|where|whether|if|is|are|does|do|did|can|could|should)\b", what, re.I):  # (a question: "Codex will what the README says", live)
+        what = f"answer “{what}”"
     return (f"{name} will {what}" + (f", in {project}" if project else "") + "."
             + (f" I'll call it done when {'; '.join(items)}." if items else ""))
 
@@ -228,6 +230,7 @@ if __name__ == "__main__":
         "Claude Code will fix the rounding in billing.py, in shop. I'll call it done when `pytest -q` passes.", "read back before it starts"
     assert readback("Codex", "README typos", None, definition("README typos, and commit it")) == \
         "Codex will README typos. I'll call it done when the tests pass; the work is committed.", readback("Codex", "README typos", None, definition("README typos, and commit it"))
+    assert readback("Codex", "what the README says", "shop", []) == "Codex will answer “what the README says”, in shop."
     b = bullets(d, "npm test")
     assert b.startswith("## Definition of done\n\n- `npm test` passes, run after your last change.\n- `npm run lint` passes") and \
         "- Don’t change anything in `migrations`." in b and "- Push when done." in b and b.endswith("then say what you changed and how the tests went."), b

@@ -628,7 +628,7 @@ class Session extends ChangeNotifier {
       if (m.role == 'user' && m.editOf != null && (newest[m.editOf!] ?? -1) < m.id) newest[m.editOf!] = m.id;
     }
     if (newest.isEmpty) return messages;
-    final hidden = <int>{};
+    final hidden = <int>{for (final m in messages) ...m.hides};
     for (final m in messages) {
       if (m.role != 'user') continue;
       final root = m.editOf ?? (newest.containsKey(m.id) ? m.id : null);

@@ -26,6 +26,21 @@ void main() {
     expect(s.shown.map((m) => m.id), [1, 2, 7, 8]);
   });
 
+  test('an earlier message edited: what was said after the old version goes with it (2026-12-20)', () {
+    final s = Session();
+    addTearDown(s.dispose);
+    s.messages.addAll([
+      _m(1, 'user', 'hi'),
+      _m(2, 'assistant', 'Hello!', replyTo: 1),
+      _m(3, 'user', 'and you?'),
+      _m(4, 'assistant', 'Fine.', replyTo: 3),
+      Message.fromJson({'id': 5, 'role': 'user', 'text': 'hello', 'ts': 5, 'edit_of': 1, 'hides': [2, 3, 4]}),
+      _m(6, 'assistant', 'Hey!', replyTo: 5),
+    ]);
+    expect(s.shown.map((m) => m.id), [5, 6]);
+    expect(s.lastOwnId, 5);
+  });
+
   test('a thread with no edits is shown as it is', () {
     final s = Session();
     addTearDown(s.dispose);

@@ -38,10 +38,19 @@ def plan_lines(plan, shown=PLAN_SHOWN):
 
 
 # -- the pure parts ------------------------------------------------------------------------------------------------------------------
+_TABLE_RULE = re.compile(r"\|?\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)*\|?")
+
+
+def _cells(line):
+    """A table row's cells ("| a | b \\| c |" -> ["a", "b | c"])."""
+    return [c.strip().replace("\\|", "|") for c in re.split(r"(?<!\\)\|", line.strip().removeprefix("|").removesuffix("|"))]
+
+
 def md_blocks(text):
     """The markdown Monday's models write, as blocks: ("h", level, text) · ("li", marker, text, depth) · ("code", lang, text) ·
-    ("quote", text) · ("hr",) · ("p", text). A paragraph keeps its line breaks; a fence left open (a reply cut short) is still code."""
-    out, code, lang, para = [], None, "", []
+    ("quote", text) · ("hr",) · ("table", header, aligns, rows) · ("p", text). A paragraph keeps its line breaks; a fence left open (a reply
+    cut short) is still code."""
+    out, code, lang, para, table = [], None, "", [], None
 
     def flush():
         if para:
@@ -56,6 +65,17 @@ def md_blocks(text):
                 code.append(line)
             continue
         s = line.strip()
+        if table is not None:
+            if "|" in s:
+                table[3].append((_cells(s) + [""] * len(table[1]))[:len(table[1])])
+                continue
+            table = None
+        if para and "|" in s and "|" in para[-1] and _TABLE_RULE.fullmatch(s) and len(_cells(s)) == len(_cells(para[-1])):  # (2026-12-20: the row over a
+            head = _cells(para.pop())                                                                                     # rule is its header)
+            flush()
+            table = ("table", head, ["right" if c.endswith(":") and not c.startswith(":") else "center" if c.endswith(":") and c.startswith(":") else "left" for c in _cells(s)], [])
+            out.append(table)
+            continue
         if s.startswith("```"):
             flush()
             code, lang = [], s[3:].strip()
@@ -110,6 +130,52 @@ def md_spans(text):
     return out
 
 
+# Code in a reply, coloured (2026-12-20): what most languages share, read by one pattern; a word list, not a parser, so it never fails and may colour a
+# word it shouldn't. ponytail: pygments if a language ever needs its own rules
+_CODE = re.compile(r"""(?P<comment>(?:\#|//)[^\n]*|/\*[\s\S]*?(?:\*/|$)|<!--[\s\S]*?(?:-->|$))|(?P<string>\"""[\s\S]*?(?:\"""|$)|"(?:\\.|[^"\\\n])*"?|'(?:\\.|[^'\\\n])*'?|`(?:\\.|[^`\\])*`?)"""
+                   r"""|(?P<number>\b(?:0x[0-9a-fA-F]+|\d+(?:\.\d+)?)\b)|(?P<word>[A-Za-z_]\w*)""")
+_KEYWORDS = frozenset("""and as assert async await begin bool break case catch char class const continue def default del do double elif else end enum except export extends false
+ False final finally float fn for foreach from func function global go if impl implements import in include int interface is lambda let long loop match mod module mut namespace new nil none
+ None not null or package param pass private protected pub public raise return self static string struct super switch then this throw throws trait true True try type typeof union
+ unless until use using val var void when where while with yield select insert update delete into values create table join on order by group echo fi done esac""".split())
+
+
+def code_spans(text, lang=""):
+    """Code as (text, kind) pieces: "keyword", "string", "comment", "number", "call" (a name before a bracket) or ""; joined they are the code."""
+    if lang.lower() in ("text", "txt", "console", "output", "log", "markdown", "md") or len(text) > 60000:
+        return [(text, "")]
+    out, at = [], 0
+    for m in _CODE.finditer(text):
+        kind = m.lastgroup
+        if kind == "comment" and m.group().startswith("#") and (lang.lower() in ("c", "cpp", "c++", "cs", "csharp", "css", "html", "xml", "rust", "js", "javascript", "ts", "typescript", "json")
+                                                                or m.start() and text[m.start() - 1] not in " \t\n;"):
+            continue  # (a colour, an include, an anchor: not a comment there)
+        if kind == "comment" and m.group().startswith("//") and (lang.lower() in ("py", "python", "sh", "bash") or m.start() and text[m.start() - 1] == ":"):
+            continue  # (a division, an address)
+        if kind == "word":
+            kind = "keyword" if m.group() in _KEYWORDS or lang.lower() == "sql" and m.group().lower() in _KEYWORDS else "call" if text[m.end():m.end() + 1] == "(" else ""
+            if not kind:
+                continue
+        if m.start() > at:
+            out.append((text[at:m.start()], ""))
+        out.append((m.group(), kind))
+        at = m.end()
+    if at < len(text):
+        out.append((text[at:], ""))
+    return out or [("", "")]
+
+
+def box_words(waiting=0, hearing=False, working=0, name="Monday"):
+    """The chat box's hint, by what goes on (OpenMausBot's placeholder states, 2026-12-20)."""
+    if waiting:
+        return f"{name} is waiting for your OK above" + (f" ({waiting} of them)" if waiting > 1 else "") + ". You can still write."
+    if hearing:
+        return "Hearing you…"
+    if working:
+        return f"{name} is at work. Ask something else, or press Stop."
+    return f"Ask {name} or tell it what to do. / shows the skills, @ a bot"
+
+
 def web_link(url):
     """A link clicked in a reply, as the owner's browser may open it: a web address only (a reply's words are a model's, never a way
     to start a program or open a file), else None. 2026-10-16: research answers list their sources, and a click did nothing."""
@@ -127,6 +193,8 @@ def plain(text):
             lines.append("".join(t for t, _ in md_spans(b[1])))
         elif b[0] == "h":
             lines.append("".join(t for t, _ in md_spans(b[2])))
+        elif b[0] == "table":
+            lines += [" | ".join("".join(t for t, _ in md_spans(c)) for c in row) for row in (b[1], *b[3])]
         elif b[0] == "code":
             lines.append(b[2])
     return "\n".join(lines)
@@ -205,6 +273,17 @@ if __name__ == "__main__":
                                                                                        (" and snake_case_name stays", "")], "an address stays out"
         assert md_spans("a *b* `c`") == [("a ", ""), ("b", "i"), (" ", ""), ("c", "code")]
         assert md_blocks("```\nnot closed") == [("code", "", "not closed")], "a reply cut short is still code"
+        # (2026-12-20) a table: its header, how each column stands, its rows; a line with a pipe is not one
+        _t = md_blocks("Prices:\n| Item | Price |\n|:--|--:|\n| Tea \\| milk | **20** |\n| Bun |\n\nDone.")
+        assert _t == [("p", "Prices:"), ("table", ["Item", "Price"], ["left", "right"], [["Tea | milk", "**20**"], ["Bun", ""]]), ("p", "Done.")], _t
+        assert md_blocks("a | b\nc")[0][0] == "p" and md_blocks("x\n---")[-1] == ("hr",) and plain("| a | b |\n|--|--|\n| 1 | **2** |") == "a | b\n1 | 2", plain("| a | b |\n|--|--|\n| 1 | **2** |")
+        # code, coloured: every character kept, in order
+        for _code, _lang in (("def add(a, b):  # sum\n    return a + 10", "python"), ("const u = 'http://x.y'; // go\nfn(2.5)", "js"), ("a { color: #fff }", "css"), ("x = 7 // 2", "py"), ("\"open", "")):
+            assert "".join(t for t, _ in code_spans(_code, _lang)) == _code, code_spans(_code, _lang)
+        _k = dict((t, k) for t, k in code_spans("def add(a, b):  # sum\n    return a + 10", "python"))
+        assert _k["def"] == _k["return"] == "keyword" and _k["add"] == "call" and _k["# sum"] == "comment" and _k["10"] == "number", _k
+        assert not any(k == "comment" for _, k in code_spans("a { color: #fff }", "css") + code_spans("x = 7 // 2", "py") + code_spans("u = 'a' + \"http://x\"", "js"))
+        assert "your OK" in box_words(2, True, 1) and box_words(0, True, 1) == "Hearing you…" and "Stop" in box_words(0, False, 1) and box_words().startswith("Ask Monday")
         assert md_blocks("line one\nline two\n\nnext") == [("p", "line one\nline two"), ("p", "next")], "a paragraph keeps its breaks"
         assert plain(reply).startswith("Plan\nI'll do two things:\n• open Notepad\n• type hello\n  • then save\n1. first"), plain(reply)
         assert "**" not in plain(reply) and "https://" not in plain(reply)

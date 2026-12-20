@@ -104,8 +104,10 @@ class _ChatPageState extends State<ChatPage> {
     setState(() => _editing = m.id);
     _text.text = m.text;
     _text.selection = TextSelection.collapsed(offset: m.text.length);
-    ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-        content: Text('Editing your last message: Send makes it a new version.')));
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+        content: Text(m.id == context.read<Session>().lastOwnId
+            ? 'Editing your last message: Send makes it a new version.'
+            : 'Editing this message: Send makes it a new version, and what came after it goes with the old one.')));
   }
 
   Future<void> _send() async {
@@ -548,7 +550,7 @@ class _Row extends StatelessWidget {
         context: context,
         builder: (c) => SafeArea(
                 child: Column(mainAxisSize: MainAxisSize.min, children: [
-              if (m.id == session.lastOwnId && onEdit != null)
+              if (m.id > 0 && onEdit != null)
                 ListTile(
                     leading: const Icon(Icons.edit_outlined),
                     title: const Text('Edit'),

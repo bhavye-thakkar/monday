@@ -87,9 +87,18 @@ def jev_check_words(d, err, now=None):
         return "Not asked yet since Monday started."
     mins = round(((now or time.time()) - (last.get("at") or 0)) / 60)
     when = "just now" if mins < 1 else f"{mins} min ago" if mins < 60 else f"{round(mins / 60)} h ago"
+    from .evidence import JEV_FAIL, JEV_PASS
+
+    def read(c):  # ("14:02 passed, 93 %": what it made of each run before that one; 2026-12-20)
+        p = c.get("p")
+        return time.strftime("%H:%M ", time.localtime(c.get("at") or 0)) + (
+            "no answer" if c.get("status") != "ok" or not isinstance(p, (int, float)) else
+            f"{'passed' if p >= JEV_PASS else 'failed' if p <= JEV_FAIL else 'unsure'}, {round(p * 100)} %")
+    before = [read(c) for c in reversed((d.get("checks") or [])[:-1])][:5]
+    more = f" Before that: {' · '.join(before)}." if before else ""
     if last.get("status") == "ok":
-        return f"Jev answered {when} in {last.get('ms')} ms."
-    return f"Jev didn't answer ({when}): {str(last.get('error') or last.get('status') or 'no reason given').rstrip('.')}."
+        return f"Jev answered {when} in {last.get('ms')} ms." + more
+    return f"Jev didn't answer ({when}): {str(last.get('error') or last.get('status') or 'no reason given').rstrip('.')}." + more
 
 
 PET_MOOD_PREVIEW = (("working", "working"), ("waiting", "needing you"), ("happy", "done"), ("sad", "after a failure"))
@@ -1088,6 +1097,7 @@ class Window(QMainWindow):
         self.bots_now: dict = {}          # name (lower case) -> the bot as Core has it: its voice, read aloud and notifications (2026-12-19)
         self.asked: dict = {}             # message id -> {"spoken", "said", "held"}: what was asked from here, so its answer may be said
         self.mom_on, self.ear_before_mom = False, False  # a MOM is recording: the ear stands down and nothing is said (docs/adr/0032); the ear was on before it
+        self._answering = False           # Monday is saying its answer to something the owner said
         self.owner, self.welcome = "", None  # what Monday calls the owner (settings owner_name); the first run's window
         self.call = None                  # the call that is on (CallWindow, 2026-12-20): the ear's sentences and what is said are its own
         self.said_tasks: set = set()      # tasks whose look at the screen was said as it was marked (_explain): their reply isn't said again
@@ -1099,6 +1109,7 @@ class Window(QMainWindow):
         #                                                        events keep the state; a microphone that was lost still waits for Core)
         QShortcut(QKeySequence("Ctrl+M"), self, activated=self.toggle_mic)
         QShortcut(QKeySequence("Esc"), self, activated=self.stop_all)
+        self.setAcceptDrops(True)
         self.hide_on_close, self.quitting = False, False  # the desktop app's: closing leaves Monday in the tray; Quit closes it
         self._geo = QTimer(self)
         self._geo.setSingleShot(True)
@@ -1344,6 +1355,8 @@ class Window(QMainWindow):
             self._mom_mode(bool(d["state"].get("on")))
             if self.mom_flow is not None:  # (Wispr Flow reads a MOM's microphone, core/flow.py MomReader)
                 self.mom_flow.update(d["state"])
+        elif t == "AWAKE" and d.get("by") == "answer":  # after its own answer (voice `after_answer`): no "Yes?", no sound, only the mic's line
+            self._mic_say(f"Still listening: say it within {float(d.get('seconds') or 8):g} s, no name needed")
         elif t == "AWAKE":  # two claps or a snap, awake (2026-10-20 night): Monday's ear is open, as after its name said alone
             self._yes(f"Yes? I'm listening ({d.get('words') or 'you called'}): say it within {float(d.get('seconds') or 8):g} s")
         elif t == "MICROPHONE" and self.ear and d.get("ok") and hasattr(self.ear, "back"):  # the ear has a lost microphone back (2026-10-27)
@@ -1464,6 +1477,7 @@ class Window(QMainWindow):
         text = to_say(m, self.asked, self.voice.get("interaction_mode") or "pure_agent", meeting=self.mom_on, speak=b.get("speak") or "")
         if text and self.speaker.enabled():
             self.speaker.say(text, reply_to=(m.get("meta") or {}).get("reply_to"), voice=b.get("voice") or None)
+            self._answering = True  # (said to something the owner said: _voice_state tells Core when it is over)
 
     def _routines_badge(self):
         """The number beside Routines: its runs that went wrong and weren't looked at (Routines.attention)."""
@@ -1544,6 +1558,10 @@ class Window(QMainWindow):
             self.notch.refresh()
         on = bool(self.ear and self.ear.on)
         self.bridge.post("/api/voice", {"state": "listening" if st == "idle" and on else st})
+        if st == "idle" and self._answering:  # an answer was said to its end (not cut off): Core may listen for one more sentence (Monday.answer_said)
+            self._answering = False
+            if on and self.call is None and self.voice.get("after_answer") is True and time.monotonic() - self.speaker.stopped_at > 1.0:
+                self.bridge.post("/api/voice/answered", None)
 
     def command(self, text, attachments=(), timing=None, utterance=None, spoken=False, done=None, answered=None, edit_of=None):
         """Something said or typed to Monday (POST /api/command: Jev, then the work; one pipeline for the window, the notch and the
@@ -1608,7 +1626,10 @@ class Window(QMainWindow):
         from . import flow
         got, done = {}, threading.Event()
         self.bridge.later(lambda: self.flow_box.take(wait_s, flow.press, lambda words: (got.update(words=words), done.set())))
-        return got.get("words") if done.wait(wait_s + 3) else None
+        if not done.wait(wait_s + 3):
+            return None
+        from .voice import fix_words
+        return fix_words(got["words"], self.voice.get("fixes")) if got.get("words") else got.get("words")  # (the owner's word list, as Core does for its own ear; 2026-12-20)
 
     def _read_reader(self, d=None, err=None):
         """Who reads the owner's words, as Core holds it (settings default_stt): asked when Core comes online and when settings change."""
@@ -1622,6 +1643,16 @@ class Window(QMainWindow):
                 home.hero.title_label.setText(greeting(name=self.owner))
             if d.get("first_run") and self.welcome is None and self.persist:  # (the desktop app's own window, never a test's or a picture's)
                 self.show_welcome()
+
+    def open_bot(self, name, thread=""):
+        """The Bots page with this bot chosen and one of its conversations open."""
+        self.show_page("bots")
+        page = self.screens["bots"]
+
+        def then():
+            page.choose(name)
+            page._thread_post({"id": thread}, name)
+        then() if page.bot(name) else self.bridge.get("/api/bots", lambda d, err: (page.show({**page.data, **(d or {})}), then()) if not err else None)
 
     def show_welcome(self):
         """The first run's window (also Settings → Show the welcome)."""
@@ -1661,9 +1692,19 @@ class Window(QMainWindow):
             return self._send_spoken(text, marks, sid)
 
         def got(d, err):
+            self.dictation_look(f"Not typed: {err}" if err else d.get("how") or "Typed" if d.get("text") else "Nothing to type")
             self._mic_say(f"Not typed: {err}" if err else f"{d.get('how') or 'Typed'}: {(d.get('text') or '')[:80]}" if d.get("text")
                           else "Nothing to type: only ums and taken-back words were heard.")
         self.bridge.later(lambda: self.bridge.post("/api/dictate", {"text": text}, got))
+
+    def dictation_look(self, done=None):
+        """The dictate key's line at the bottom of the screen (qtpill.Dictation): up while it listens; done: how it ended."""
+        if self.notch is None:
+            return
+        if getattr(self, "dictation", None) is None:
+            from .qtpill import Dictation
+            self.dictation = Dictation(self.notch)
+        self.dictation.told_(done) if done else self.dictation.look()
 
     def _send_spoken(self, text, marks, sid):
         """A sentence the ear heard whole (its thread): not Monday's own voice coming back, through the filming gate when that is on,
@@ -1784,6 +1825,19 @@ class Window(QMainWindow):
         if self.ear:
             self.ear.stop()
         super().closeEvent(e)
+
+    def dragEnterEvent(self, e):  # (a page that takes files itself, Chat and MOM, gets them first)
+        if any(u.isLocalFile() for u in e.mimeData().urls()):
+            e.acceptProposedAction()
+
+    def dropEvent(self, e):
+        """Files dropped on any other page: the chat opens with them attached (2026-12-20)."""
+        files = [u.toLocalFile() for u in e.mimeData().urls() if u.isLocalFile()]
+        if files:
+            e.acceptProposedAction()
+            self.show_page("chat")
+            for p in files[:10]:
+                self.screens["chat"]._attach_path(p)
 
     def hideEvent(self, e):
         if self.current:  # hidden to the tray or minimised: a live page stops until it shows again
@@ -2041,6 +2095,11 @@ class HomeScreen(Screen):
         wake_row = ear.row("Only after “Monday, …” or “okay Monday”", self.wake, "…")  # (its names: wake_changed)
         self.wake_title, self.wake_words = wake_row.title, wake_row.hint
         self.wake_title.setWordWrap(True)
+        self.after = K.Toggle("Keep listening after an answer: on or off", False)  # (2026-12-20, the plan's D4: off until the owner's yes)
+        self.after.toggled.connect(lambda on: self.bridge.post("/api/voice/settings", {"after_answer": on}, lambda _d, err: (
+            self.reader_note.say(f"Not changed: {err}"), self.wake_changed()) if err else None))
+        ear.row("Keep listening after an answer", self.after, "After Monday answers you out loud, the next thing you say needs no name, if Jev reads it as said to "
+                "Monday. At most three in a row, never over music. “Bye” ends it.")
         self.reader = dropdown([(k, n) for k, n, _ in READERS], None, "Who reads your words", 250)
         self.reader.activated.connect(self._pick_reader)
         reader_row = ear.row("Who reads your words", self.reader, "…")
@@ -2103,6 +2162,7 @@ class HomeScreen(Screen):
         self.wake_title.setText(f"Only after {forms}")  # every name Monday answers to (the owner's own list, Settings → Also answers to)
         self.wake.setAccessibleName(f"Only after {forms}: on or off")
         self.wake.set_quiet(on)
+        self.after.set_quiet(self.win.voice.get("after_answer") is True)
         self.ear_words.setText(f"Hold Ctrl+Space in any app, speak, let go: Monday does what you said. With the microphone on, start with "
                                f"{spoken}." if on else "Hold Ctrl+Space in any app, speak, let go: Monday does what you said. With the microphone "
                                f"on, it answers what starts with {spoken}, and runs exact commands it hears.")
@@ -3009,6 +3069,8 @@ class AgentsScreen(Screen):
         self.test_line = label("", 12.5, 400, TEXT_2, wrap=True, select=True)
         mine.lay.addWidget(self.test_line)
         mine.lay.addWidget(label("Monday's MCP server in any agent (its ten tools: check_my_work, recap, report_card…)", 13, 600))
+        self.place_rows = Form(stretch=1)
+        mine.lay.addWidget(self.place_rows)
         self.snippets = Form(stretch=1)
         mine.lay.addWidget(self.snippets)
         self.page.add(mine)
@@ -3090,6 +3152,14 @@ class AgentsScreen(Screen):
                 t.toggled.connect(lambda _on: self._save("agents_off", [a for a, x in self.watch_toggles.items() if not x.isChecked()]))
                 self.watch_rows.add(label(agent, 13, 500), t)
             self.watch_toggles[agent].set_quiet(agent not in (d.get("off") or []))
+        self.place_rows.clear()
+        for p in d.get("places") or []:  # (the agents on this PC whose config Monday can change: the owner's click, a dated copy first; 2026-12-20)
+            on, name = p.get("on"), p.get("name") or p.get("key")
+            b = Button("Disconnect" if on else "Connect", "secondary", height=26, size=12, name=f"{'Disconnect' if on else 'Connect'} Monday's MCP server in {name}")
+            b.setEnabled(on is not None)
+            b.clicked.connect(lambda _=False, k=p.get("key"), on=on, n=name: self._place(k, not on, n))
+            self.place_rows.add(label(name, 13, 500), label("Connected" if on else "Its config can't be read: paste the lines yourself" if on is None else "Not connected",
+                                                            12.5, 400, TEXT_2, wrap=True), b)
         server = d.get("server") or {}
         if not server or self.snippets.n:
             return
@@ -3099,10 +3169,23 @@ class AgentsScreen(Screen):
                            ("Codex (~/.codex/config.toml)", "[mcp_servers.monday]\ncommand = '" + cmd + "'\nargs = [" +
                             ", ".join(f"'{a}'" for a in args) + "]"),
                            ("Any agent with mcpServers (Gemini CLI, Cursor, Kiro…)",
-                            json.dumps({"mcpServers": {"monday": {"command": cmd, "args": args}}}, indent=2))):
+                            json.dumps({"mcpServers": {"monday": {"command": cmd, "args": args}}}, indent=2)),
+                           *([("An agent or script Monday can't read: it reports what it does. One line per activity; kind is prompt, run, edit, read, search, "
+                               "result (with ok), said or done. Shown as its own report, never as evidence.",
+                               f'curl.exe -X POST {d["ingest"]} -H "content-type: application/json" '
+                               '-d "{\\"agent\\":\\"My agent\\",\\"session\\":\\"1\\",\\"kind\\":\\"prompt\\",\\"text\\":\\"Fix the login\\"}"')] if d.get("ingest") else [])):
             cp = K.IconButton("copy", f"Copy the lines for {name}", square=True)
             cp.clicked.connect(lambda _=False, t=text: (QGuiApplication.clipboard().setText(t), self.test_line.setText("Copied.")))
             self.snippets.add(label(name, 12.5, 500, TEXT_2, wrap=True), label(text, 12, 400, TEXT, wrap=True, mono=True, select=True), cp)
+
+    def _place(self, key, on, name):
+        """Monday's MCP server put into this agent's own config, or taken out (POST /api/agents/places)."""
+        if not K.confirm(self, f"{'Connect' if on else 'Disconnect'} {name}?",
+                         (f"Monday adds its own entry to {name}'s config, after keeping a dated copy in E:\\monday\\backup. {name} reads it at its next start." if on else
+                          f"Monday takes its own entry out of {name}'s config (a dated copy kept first); yours stay."), "Connect" if on else "Disconnect"):
+            return
+        self.bridge.post("/api/agents/places", {"which": key, "on": on},
+                         lambda d, err: self.test_line.setText(f"Not changed: {err}") if err else self._got_hooks(d, None))
 
     def _test_event(self):
         """Send a test event (POST /api/agents/hooks/test): Core runs the hook as Claude Code would and says what came of it."""
@@ -3137,10 +3220,11 @@ class AgentsScreen(Screen):
         if err:
             return self.loop_rows.add(label(f"Couldn't be read: {err}", 12.5, 400, K.RED_TEXT, wrap=True), span_last=True)
         if not evs:
-            return self.loop_rows.add(label("Nothing yet since Monday started: it tells, sends back or stops a commit only when a test run calls "
+            return self.loop_rows.add(label("Nothing yet: it tells, sends back or stops a commit only when a test run calls "
                                             "for it.", 12.5, 400, TEXT_3, wrap=True), span_last=True)
         for e in evs:
-            when = time.strftime("%H:%M", time.localtime(e.get("at") or 0))
+            at_ = time.localtime(e.get("at") or 0)
+            when = time.strftime("%H:%M" if at_[:3] == time.localtime()[:3] else "%d %b %H:%M", at_)  # (kept across restarts since 2026-12-20)
             self.loop_rows.add(label(when, 12, 500, TEXT_3), label(LOOP_TITLES.get(e.get("kind"), "Tests"), 12.5, 600),
                                label(e.get("text") or "", 12.5, 400, TEXT_2, wrap=True))
 
@@ -3367,12 +3451,16 @@ class SettingsScreen(Screen):
         # the master switches (2026-12-12, Phase 5; Dotpals' hands): on until the owner turns one off
         self.can_act = K.Toggle("Monday can do things on my computer: on or off")
         self.can_act.toggled.connect(lambda on: self._set("can_act", on, self.can_act))
-        a.row("Do things on my computer", self.can_act, "Off: Monday and its agent don't open, click, type, move windows or run commands; "
-              "they say so instead. Dictating still types what you say.")
+        a.row("Do things on my computer", self.can_act, "Off: Monday and its agent don't open, click, type, move windows, run commands, change files, make "
+              "documents, drive a browser or turn the PC off; they say so instead. Reading still works, and dictating still types what you say.")
         self.can_look = K.Toggle("Monday can look at my screen: on or off")
         self.can_look.toggled.connect(lambda on: self._set("can_look", on, self.can_look))
-        a.row("Look at my screen", self.can_look, "Off: no screenshots, no “what's on my screen”, no circling things for you. What you "
-              "circle yourself is still sent.")
+        a.row("Look at my screen", self.can_look, "Off: no screenshots, no “what's on my screen”, no watching it while you share it, no circling things "
+              "for you. What you circle yourself is still sent, and your phone still shows you your own screen.")
+        self.plan_first = Segmented([("spoken", "When I say it"), ("always", "Always"), ("never", "Never")], "spoken", "When the plan is read back first")
+        self.plan_first.changed.connect(lambda k: self._set("confirm_launch", k, None))
+        a.row("Read the plan back first", self.plan_first, "Before a coding agent starts: who, what, in which project, and what “done” means, with Send it or not. “When I "
+              "say it”: only work you asked for out loud, since words can be misheard.")
         self.grants = Form()
         a.lay.addWidget(self.grants)
         self.page.add(a)
@@ -3429,6 +3517,10 @@ class SettingsScreen(Screen):
         fh.addWidget(fix)
         m.row("Words to correct", fb, f"What the ear hears → what you mean, semicolons between them (up to {voices.FIXES_MAX}). Applied to every "
                                       "sentence it reads, as whole words.")
+        self.polish = K.Toggle("Write dictation with capitals and punctuation: on or off")
+        self.polish.toggled.connect(lambda on: self._voice({"polish": on}))
+        m.row("Punctuate what I dictate", self.polish, "The dictate key types your words as they were heard. On: capitals, commas and stops are added by a small model in "
+              "Ollama's cloud; no word is changed, and it takes up to six seconds more.")
         self.only_me = K.Toggle("Only my voice wakes Monday: on or off", True)
         self.only_me.toggled.connect(lambda on: self._voice({"only_me": on}))
         self.only_me_row = m.row("Only my voice wakes Monday", self.only_me, "Once it knows your voice: name yourself “Me” in a MOM's Speakers. Then the room saying its name doesn't wake it.")
@@ -3467,6 +3559,8 @@ class SettingsScreen(Screen):
             self.owner_box.setText(d.get("owner_name") or "")
         self.jev_pics.set_quiet(bool(d.get("jev_images")))
         self.restore.set_quiet(bool(d.get("restore_points")))
+        ask_ = d.get("confirm_launch")
+        self.plan_first.set_value("always" if ask_ is True else "never" if ask_ is False else "spoken")
         self.can_act.set_quiet(d.get("can_act") is not False)
         self.can_look.set_quiet(d.get("can_look") is not False)
         self.cloud_eyes.set_quiet(bool(d.get("vision_cloud")))
@@ -3613,6 +3707,7 @@ class SettingsScreen(Screen):
         i = self.voice_mode.findData(s.get("interaction_mode"))
         self.voice_mode.setCurrentIndex(i)
         self.spoken.set_quiet(s.get("enabled") is not False)
+        self.polish.set_quiet(s.get("polish") is True)
         self.provider.clear()
         for pid, words_ in provider_choices(d):
             self.provider.addItem(words_, pid)
@@ -6036,11 +6131,94 @@ class PhoneScreen(Screen):
                          lambda _d, err: self.dev_note.say(f"Not revoked: {err}") if err else self.refresh())
 
 
+CODE_TONES = {"keyword": "#C792EA", "string": "#A5D6A7", "comment": "#7F858F", "number": "#F0B27A", "call": "#82B1FF"}  # (chat.code_spans)
+
+
+class AtList(QWidget):
+    """The bots to bring in, while "@…" is being typed anywhere in a box (2026-12-20; until then only an "@" alone in an empty chat box opened a
+    menu): narrowed by what follows the @. The box keeps the keyboard: ↑ ↓ move, Enter or Tab take, Esc closes; a click takes too.
+    address: in an empty box the one taken is spoken to ("Scout, "), else brought in ("@Scout ")."""
+
+    def __init__(self, box, names, address=False):
+        from PySide6.QtWidgets import QListWidget
+        super().__init__(box, Qt.WindowType.ToolTip | Qt.WindowType.FramelessWindowHint)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+        self.box, self.names, self.address, self.found = box, names, address, None
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        self.list = QListWidget(self)
+        self.list.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.list.setAccessibleName("Bots to bring in")
+        self.list.setStyleSheet(f"QListWidget {{ background: {K.CARD}; color: {TEXT}; border: 1px solid #2f3439; border-radius: 8px; padding: 4px; }} "
+                                f"QListWidget::item {{ padding: 5px 8px; border-radius: 6px; }} QListWidget::item:selected {{ background: #2a2f36; color: {TEXT}; }}")
+        self.list.itemClicked.connect(lambda it: self.take(it.text()))
+        lay.addWidget(self.list)
+        box.textChanged.connect(self.look)
+        box.installEventFilter(self)
+
+    def _where(self):
+        """(all its words, where the caret is)."""
+        if hasattr(self.box, "toPlainText"):
+            return self.box.toPlainText(), self.box.textCursor().position()
+        return self.box.text(), self.box.cursorPosition()
+
+    def look(self, *_):
+        text, at = self._where()
+        m = re.search(r"(?:^|(?<=\s))@([\w'-]*)$", text[:at])
+        names = [n for n in self.names() if n.lower().startswith(m[1].lower())] if m else []
+        if not names or not self.box.isVisible():
+            self.found = None
+            return self.hide()
+        self.found = (m.start(), at)
+        self.list.clear()
+        self.list.addItems(names[:8])
+        self.list.setCurrentRow(0)
+        h = self.list.sizeHintForRow(0) * self.list.count() + 12
+        self.resize(220, h)
+        self.move(self.box.mapToGlobal(self.box.rect().topLeft()) - QPoint(0, h + 6))
+        self.show()
+
+    def take(self, name):
+        if self.found is None:
+            return
+        (a, b), (text, _at) = self.found, self._where()
+        put = f"{name}, " if self.address and not text[:a].strip() and not text[b:].strip() and name != "everyone" else f"@{name} "
+        self.found = None
+        self.hide()
+        if hasattr(self.box, "toPlainText"):
+            c = self.box.textCursor()
+            c.setPosition(a)
+            c.setPosition(b, c.MoveMode.KeepAnchor)
+            c.insertText(put)
+            self.box.setTextCursor(c)
+        else:
+            self.box.setText(text[:a] + put + text[b:])
+            self.box.setCursorPosition(a + len(put))
+            self.box.textEdited.emit(self.box.text())
+
+    def eventFilter(self, _o, e):
+        if e.type() in (QEvent.Type.FocusOut, QEvent.Type.Hide):
+            self.hide()
+        if e.type() != QEvent.Type.KeyPress or self.found is None or self.isHidden():
+            return False
+        k, n = e.key(), self.list.count()
+        if k in (Qt.Key.Key_Up, Qt.Key.Key_Down):
+            self.list.setCurrentRow((self.list.currentRow() + (1 if k == Qt.Key.Key_Down else -1)) % n)
+        elif k in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Tab):
+            self.take(self.list.currentItem().text())
+        elif k == Qt.Key.Key_Escape:
+            self.found = None
+            self.hide()
+        else:
+            return False
+        return True
+
+
 def md_document(doc, text, color=TEXT):
     """chat.py's markdown (md_blocks / md_spans: what Monday's models write) into a Qt text document, block by block: headings, lists,
     code, quotes, bold, italic, inline code, links (a web address only opens, never a program or a file: chat.web_link)."""
-    from PySide6.QtGui import QTextBlockFormat, QTextCharFormat, QTextCursor
-    from .chat import _SPAN, md_blocks, web_link
+    from PySide6.QtGui import QTextBlockFormat, QTextCharFormat, QTextCursor, QTextFrameFormat, QTextTableFormat
+    from .chat import _SPAN, code_spans, md_blocks, web_link
     doc.clear()
     cur = QTextCursor(doc)
     base = QTextCharFormat()
@@ -6107,7 +6285,32 @@ def md_document(doc, text, color=TEXT):
             cur.insertText(("•" if not b[1][0].isdigit() else b[1]) + "  ", fmt(fg=TEXT_3))
             spans(b[2], base)
         elif k == "code":
-            cur.insertText(b[2], fmt(12.5, mono=True, fg="#d7dadf"))
+            for piece, kind in code_spans(b[2], b[1]):
+                cur.insertText(piece, fmt(12.5, mono=True, fg=CODE_TONES.get(kind, "#d7dadf")))
+        elif k == "table":  # (2026-12-20: it was a paragraph of pipes)
+            tf = QTextTableFormat()
+            tf.setBorder(1)
+            tf.setBorderStyle(QTextFrameFormat.BorderStyle.BorderStyle_Solid)
+            tf.setBorderBrush(QColor("#2f3439"))
+            tf.setBorderCollapse(True)
+            tf.setCellPadding(6)
+            tf.setBottomMargin(8)
+            t = cur.insertTable(1 + len(b[3]), len(b[1]), tf)
+            after = t.lastCursorPosition()
+            for r, row in enumerate((b[1], *b[3])):
+                for c, words_ in enumerate(row):
+                    cell = t.cellAt(r, c)
+                    if r == 0:
+                        cf = cell.format()
+                        cf.setBackground(QColor("#1d2125"))
+                        cell.setFormat(cf)
+                    cur = cell.firstCursorPosition()
+                    al = QTextBlockFormat()
+                    al.setAlignment({"right": Qt.AlignmentFlag.AlignRight, "center": Qt.AlignmentFlag.AlignHCenter}.get(b[2][c], Qt.AlignmentFlag.AlignLeft))
+                    cur.setBlockFormat(al)
+                    spans(words_, fmt(13, 600) if r == 0 else fmt(13))
+            cur = after
+            cur.movePosition(QTextCursor.MoveOperation.End)
         elif k == "quote":
             spans(b[1], fmt(italic=True, fg=TEXT_2))
         elif k == "hr":
@@ -6312,7 +6515,7 @@ class PermCard(Card):
         self.lay.addLayout(top)
         high = (p.get("risk") or "").upper() == "HIGH"  # (router.standing: high risk asks in every approval mode, Auto too)
         self.lay.addWidget(label(f"{(p.get('risk') or 'N/A').capitalize()} risk. Nothing runs until you answer."
-                                 + (" High risk asks in every approval mode, Auto too." if high else ""), 12.5, 600, K.AMBER, wrap=True))
+                                 + (" High risk asks in every approval mode, Auto too." if high else f" {p['why']}" if p.get("why") else ""), 12.5, 600, K.AMBER, wrap=True))
         boxed = len(detail) > 300 or bool(LONG_WORD.search(detail))  # (more than a line or two: all of it in the box, not its first words alone)
         if detail and not boxed:
             self.lay.addWidget(label(detail, 12.5, 400, TEXT_2, wrap=True, select=True))
@@ -6800,6 +7003,7 @@ class ChatScreen(Screen):
         # versions of the owner's last message (an edit, Regenerate: 2026-12-18, Phase 6): each version's bubble and Monday's replies to it,
         # the versions of each first one, which is shown, its ‹ n/N ›; each message's reactions line; the message being edited
         self.by_id, self.reply_ws, self.versions, self.vroot, self.vshown, self.switchers, self.react_lbls = {}, {}, {}, {}, {}, {}, {}
+        self.widgets, self.branch_of = {}, {}  # each message's row; a message said after a version that was replaced -> that version (2026-12-20)
         self.last_user, self.editing = None, None
         # pass 2 (2026-12-18): long pastes held as chips, the day of the last message drawn, the bots for the @ list
         self.pasted: list[str] = []
@@ -6840,7 +7044,10 @@ class ChatScreen(Screen):
         row.addWidget(plus)
         from .qtnotch import Prompt, SendButton
         self.box = Prompt()
-        self.box.setPlaceholderText("Ask Monday or tell it what to do. / shows the skills, /rea reverse-engineers")  # (core/engines.py slash)
+        self.box.setAcceptDrops(False)  # (a file dropped on it is the page's to attach; until 2026-12-20 its file:/// address landed in the words)
+        self.box.viewport().setAcceptDrops(False)
+        self.at = AtList(self.box, lambda: [b["name"] for b in self.win.bots_now.values() if b.get("name") and not b.get("hidden")], address=True)
+        self._hearing = False
         self.box.setAccessibleName("Ask Monday or tell it what to do")
         self.box.send.connect(self.send)
         self.box.escape.connect(self._esc)
@@ -6915,7 +7122,7 @@ class ChatScreen(Screen):
         self.streams.clear()
         self.shown.clear()
         self.reading = None
-        for d in (self.by_id, self.reply_ws, self.versions, self.vroot, self.vshown, self.switchers, self.react_lbls, self.thinks):
+        for d in (self.by_id, self.reply_ws, self.versions, self.vroot, self.vshown, self.switchers, self.react_lbls, self.thinks, self.widgets, self.branch_of):
             d.clear()
         self.last_user, self.last_day = None, None
 
@@ -6960,12 +7167,20 @@ class ChatScreen(Screen):
             if m.get("source") == "webhook":
                 return self.note_line(f"Webhook fired: {m.get('text') or ''}", K.BLUE)
             if str(m.get("source") or "").startswith("bot:"):  # one bot asking another (2026-12-18, Phase 7): said as such, never as yours
-                return self.note_line(f"{m['source'][4:]} messaged {meta.get('to_bot') or 'a bot'}: {m.get('text') or ''}", K.BLUE)
+                line = self.note_line(f"{m['source'][4:]} messaged {meta.get('to_bot') or 'a bot'}: {m.get('text') or ''}", K.BLUE)
+                if meta.get("to_bot"):  # ...and a way to what they said to each other (2026-12-20)
+                    go = Button("Open their conversation", "link", height=22, size=12, name=f"Open {meta['to_bot']}'s conversation with {m['source'][4:]}")
+                    go.KINDS = {**Button.KINDS, "link": ("#00000000", "#00000000", K.BLUE, False)}
+                    go.clicked.connect(lambda _=False, b=meta["to_bot"], t=meta.get("thread") or "": self.win.open_bot(b, t))
+                    self._add(go)
+                return line
             w = self._bubble(m.get("text") or "", meta, m.get("id"))
             self._versioned(m, w)
             return w
         if m.get("kind") == "system" or meta.get("quiet"):
-            return self.note_line(m.get("text") or "")
+            w = self.note_line(m.get("text") or "")
+            self._belongs(m, w)  # ("Stopped." goes with the version it was the answer to)
+            return w
         if m.get("kind") == "options" and meta.get("options"):
             return self._options(m)
         w = self._reply(m)
@@ -7062,22 +7277,14 @@ class ChatScreen(Screen):
         self._add(lbl)
 
     def _typed(self):
-        """The box changed: the draft kept (a moment after the last key), and "@" alone opens the list of bots to address."""
+        """The box changed: the draft kept, a moment after the last key (its @ list: AtList)."""
         if hasattr(self, "_draft_t"):
             self._draft_t.start()
-        if self.box.toPlainText() == "@":
-            self.bridge.get("/api/bots", self._bots_menu)
 
-    def _bots_menu(self, d, err):
-        from PySide6.QtGui import QTextCursor
-        from PySide6.QtWidgets import QMenu
-        names = [b.get("name") for b in (d or {}).get("bots") or [] if b.get("name") and not b.get("hidden")]
-        if err or not names or self.box.toPlainText() != "@":
-            return
-        menu = QMenu(self)
-        for n in names:
-            menu.addAction(n, lambda n=n: (self.box.setPlainText(f"{n}, "), self.box.moveCursor(QTextCursor.MoveOperation.End)))
-        menu.exec(self.box.mapToGlobal(self.box.rect().topLeft()))
+    def _hint(self):
+        """The box's hint, by what goes on: an approval waiting, the ear hearing, work going (chat.box_words)."""
+        from .chat import box_words
+        self.box.setPlaceholderText(box_words(len(getattr(self, "perm_cards", ())), self._hearing, len(self._running()) if hasattr(self, "tasks") else 0, self.win.rail.name.text() or "Monday"))
 
     def _paste_chip(self, text):
         """A long paste (900+ characters or 12+ lines) is held as a chip and sent after what is typed (2026-12-18, Phase 6)."""
@@ -7115,7 +7322,7 @@ class ChatScreen(Screen):
     def _bubble_menu(self, mid, text, at):
         from PySide6.QtWidgets import QMenu
         menu = QMenu(self)
-        if mid == self.last_user:
+        if self._can_edit(mid):
             menu.addAction("Edit", lambda: self._edit(mid, text))
         menu.addAction("Copy", lambda: QGuiApplication.clipboard().setText(text))
         self._react_menu(menu.addMenu("React"), mid)
@@ -7128,6 +7335,7 @@ class ChatScreen(Screen):
         if mid is None:
             return
         self.by_id[mid] = w
+        self._belongs(m, w)
         if not meta.get("superseded"):
             self.last_user = mid
         root = meta.get("edit_of")
@@ -7138,17 +7346,30 @@ class ChatScreen(Screen):
             ids.append(mid)
         for v in ids:
             self.vroot[v] = root
+        for x in meta.get("after") or ():  # (what was said after the version this one replaces)
+            self.branch_of[x] = meta.get("replaces")
+            if x in self.widgets:
+                self._under(meta.get("replaces"), self.widgets[x])
         self._show_version(root, len(ids) - 1)
 
     def _belongs(self, m, w):
-        """Monday's reply goes with the version of the owner's message it answers: hidden while another version is shown."""
-        rt = (m.get("meta") or {}).get("reply_to")
-        if rt is None or m.get("id") is None:
+        """Monday's reply goes with the version of the owner's message it answers, and a message said after a replaced version with that one."""
+        mid = m.get("id")
+        if mid is None:
             return
-        self.reply_ws.setdefault(rt, []).append(w)
-        root = self.vroot.get(rt)
-        if root is not None and self.versions[root][self.vshown.get(root, -1)] != rt:
-            w.hide()
+        self.widgets[mid] = w
+        for vid in {(m.get("meta") or {}).get("reply_to"), self.branch_of.get(mid)} - {None}:
+            self._under(vid, w)
+
+    def _under(self, vid, w):
+        """This row goes with version vid of a message of the owner's: hidden while another version is shown."""
+        self.reply_ws.setdefault(vid, []).append(w)
+        root = self.vroot.get(vid)
+        if root is not None and self.versions[root][self.vshown.get(root, -1)] != vid:
+            try:
+                w.hide()
+            except RuntimeError:  # (scrolled out of the kept rows: gone already)
+                pass
 
     def _show_version(self, root, i):
         ids = self.versions.get(root) or []
@@ -7167,12 +7388,20 @@ class ChatScreen(Screen):
                     self.switchers[vid](k, len(ids))
                 except RuntimeError:
                     pass
+        for q in {self.vroot.get(x) for x, v in self.branch_of.items() if v == ids[i]} - {None, root}:  # (messages under it with versions of their own)
+            self._show_version(q, self.vshown.get(q, 0))
+
+    def _can_edit(self, mid):
+        """A message of the owner's in the chat as it stands: not one in a replaced version, nor on another day's page."""
+        ids = self.versions.get(self.vroot.get(mid)) or [mid]
+        return self.viewing is None and mid in self.by_id and mid not in self.branch_of and ids[-1] == mid
 
     def _edit(self, mid, text):
         self.editing = mid
         self.box.setPlainText(text)
         self.box.setFocus()
-        self._say("Editing your last message: Enter sends it as a new version, Esc cancels.")
+        self._say("Editing your last message: Enter sends it as a new version, Esc cancels." if mid == self.last_user else
+                  "Editing this message: Enter sends it as a new version, and what was said after it goes with the old one (‹ › brings it back). Esc cancels.")
 
     def _edit_last(self):
         if self.last_user is not None and self.said.get(self.last_user) is not None and self.viewing is None:
@@ -7274,7 +7503,25 @@ class ChatScreen(Screen):
             b.clicked.connect(lambda _=False, i=i: pick(i, buttons))
             buttons.append(b)
             card.lay.addWidget(b, 0, Qt.AlignmentFlag.AlignLeft)
-        card.lay.addWidget(label("Or type your own answer below.", 12, 400, TEXT_3))
+        own = field("Or write your own answer", f"Your own answer to: {(m.get('text') or '')[:80]}", width=340)  # (2026-12-20: in the card, and a way out of it)
+
+        def mine():
+            if own.text().strip() and not chosen:
+                chosen.append(-1)
+                own.setEnabled(False)
+                for b in buttons:
+                    b.setEnabled(False)
+                self.send(f"{bot}, {own.text().strip()}" if bot else own.text().strip())
+        own.returnPressed.connect(mine)
+        low = QHBoxLayout()
+        low.setSpacing(8)
+        low.addWidget(own)
+        shut = K.IconButton("x", "Put this question away without an answer", 28)
+        shut.clicked.connect(lambda: card.hide())
+        low.addWidget(shut)
+        low.addStretch(1)
+        card.lay.addLayout(low)
+        card.own, card.shut = own, shut
         return self._add(card)
 
     def task(self, t, new=False):
@@ -7488,6 +7735,8 @@ class ChatScreen(Screen):
     def heard(self, text, final):
         """The ear's words as they come (the old window's line above the box): a black bubble while it hears (2026-12-02, Coucou 0.9.1's
         caption, MIT), its start cut off so the newest words stay in sight; then what was sent, a plain line."""
+        self._hearing = bool(text) and not final
+        self._hint()
         lb = self.heard_lbl
         lb.setStyleSheet(f"color: {TEXT_3}; background: transparent;" if final else
                          f"{BUBBLE} border-radius: 16px; padding: 8px 13px; color: #9A9EA8; font-weight: 500;")
@@ -7518,6 +7767,7 @@ class ChatScreen(Screen):
 
     def _perm_count(self):
         n = len(self.perm_cards)
+        self._hint()
         for i, c in enumerate(self.perm_cards.values(), 1):
             try:
                 c.count.setText(f"{i} of {n}" if n > 1 else "")
@@ -7549,6 +7799,7 @@ class ChatScreen(Screen):
         self.send_btn.setToolTip("Stop" if stop else "Send (Enter)")
         self.send_btn.stopping = stop
         self.send_btn.update()
+        self._hint()
 
     def _send_or_stop(self):
         if getattr(self.send_btn, "stopping", False):
@@ -8943,7 +9194,8 @@ class AgentHistoryScreen(Screen):
         if self.r_bar.value() != i:
             self.r_bar.setValue(i)  # (valueChanged comes back here with the same i)
             return
-        self.r_at.setText(f"Step {i + 1} of {len(turns)}")
+        here = list(dict.fromkeys(x["what"] for x in (self.detail or {}).get("events") or [] if x["turn"] == i))  # (how its tests went, what failed)
+        self.r_at.setText(f"Step {i + 1} of {len(turns)}" + (f" · {', '.join(here)}" if here else ""))
         self.r_turn.setText(turn_line(i, turns[i]))
 
     def _play(self):
@@ -10150,11 +10402,15 @@ def bot_art(look):
     return art
 
 
-def bot_face(look, size, mood="idle", name="A bot's face"):
-    """A bot's face: one of Monday's pets in the bot's colours (OpenMausBot's Maus by default), moving while it works or waits."""
+def bot_face(look, size, mood="idle", name="A bot's face", arts=None):
+    """A bot's face: one of Monday's pets in the bot's colours (OpenMausBot's Maus by default), moving while it works or waits. arts: the faces a
+    page keeps while it draws its rows again, so one knows what it was doing: its work done it hops, failed it shivers (2026-12-20)."""
     look = look or {}
-    art = bot_art(look)
-    return Pet(size, art, mood, live=mood in ("working", "waiting"), name=name)
+    key = (name, size, *sorted(str(v) for v in look.values()))
+    art = (arts.get(key) if arts is not None else None) or bot_art(look)
+    if arts is not None:
+        arts[key] = art
+    return Pet(size, art, mood, live=mood in ("working", "waiting") or art.was not in (None, mood), name=name)
 
 
 def open_mic_settings():
@@ -10490,6 +10746,7 @@ class BotsScreen(Screen):
 
     def build(self):
         self.data, self.models, self.pick, self.room, self.show_hidden, self.room_seen = {}, [], None, None, False, set()
+        self.arts = {}  # the roster's faces, kept (bot_face)
         self.open_thread = ""  # the chosen bot's conversation that is open (not `thread`: every Qt object has a method of that name)
         self.page.add(Hero("Bots", "Monday with a role. Say “Scout, find …”, “Pixel, …” or “Forge, …”, or put several in a room.", "indigo",
                            ("blue", "pink", "yellow")))
@@ -10619,7 +10876,12 @@ class BotsScreen(Screen):
         ed.lay.addLayout(acts)
         ask = QHBoxLayout()
         ask.setSpacing(8)
-        self.b_ask = field("What to ask it", "What to ask the chosen bot")
+        self.drafts = dict(self.win.store.get("drafts") or {})  # "bot:Scout" / "room:<id>" -> what was being written to it (2026-12-20)
+        self._drafts_t = QTimer(self, singleShot=True, interval=600)
+        self._drafts_t.timeout.connect(lambda: self.win.keep("drafts", dict(self.drafts) or None))
+        self.b_ask = field("What to ask it. @ brings another bot in", "What to ask the chosen bot")
+        self.b_ask.textEdited.connect(lambda t: self._draft(f"bot:{self.pick}", t))
+        self.b_at = AtList(self.b_ask, lambda: [b["name"] for b in self.data.get("bots") or [] if b["name"] != self.pick and not b.get("hidden")])
         self.b_ask.returnPressed.connect(self._ask)
         ask.addWidget(self.b_ask, 1)
         go = K.UpButton("Ask the chosen bot", 30)
@@ -10681,6 +10943,13 @@ class BotsScreen(Screen):
             self.b_threads.addItem(t["title"] + (f" · {ago(at)}" if at else ""), t["id"])
         self.b_threads.setCurrentIndex(max(0, self.b_threads.findData(self.open_thread)))
         self.b_threads.setEnabled(self.b_threads.count() > 1)
+
+    def _draft(self, key, text):
+        if text.strip():
+            self.drafts[key] = text[:4000]
+        else:
+            self.drafts.pop(key, None)
+        self._drafts_t.start()
 
     def _thread_post(self, body, name=None):
         name = name or self.pick
@@ -10811,6 +11080,8 @@ class BotsScreen(Screen):
         say = QHBoxLayout()
         say.setSpacing(8)
         self.r_box = field("Message the room", "What to say in the room")
+        self.r_box.textEdited.connect(lambda t: self.room and self._draft(f"room:{self.room['id']}", t))
+        self.r_at = AtList(self.r_box, lambda: [*((self.room or {}).get("members") or []), "everyone"])
         self.r_box.returnPressed.connect(self._say)
         say.addWidget(self.r_box, 1)
         send = K.UpButton("Say it in the room", 30)
@@ -10895,7 +11166,7 @@ class BotsScreen(Screen):
             row = BotRow(f"{name}{', ' + b['role'] if b.get('role') else ''}: {line}" + (f", {b['unread']} unread" if b.get("unread") else "")
                          + (", pinned" if b.get("pinned") else "") + (", hidden" if b.get("hidden") else ""),
                          talk=lambda n=name: self._talk(n), menu=lambda pos, n=name, bb=b: self._menu(bb, pos))
-            row.add(bot_face(b.get("look"), 36, bot_mood(b), f"{name}'s face"))
+            row.add(bot_face(b.get("look"), 36, bot_mood(b), f"{name}'s face", self.arts))
             row.add(self._two_lines(name, line, K.AMBER if st == "waiting" else K.BLUE if st == "working" else TEXT_3,
                                     dim=bool(b.get("hidden"))), 1)
             if b.get("unread"):
@@ -10978,6 +11249,8 @@ class BotsScreen(Screen):
         b = self.bot(name)
         if not b:
             return
+        if name != self.pick:
+            self.b_ask.setText(self.drafts.get(f"bot:{name}", ""))
         self.pick = name
         self._room_mode(False)
         self.editor.title_label.setText(name)
@@ -11184,6 +11457,7 @@ class BotsScreen(Screen):
         self.win.command(f"{name}, {text}", done=lambda _m, err: self.note.say(f"Not asked: {err}" if err else
                                                                               f"Asked {name}: Chat shows its reply.", "red" if err else "green"))
         self.b_ask.clear()
+        self._draft(f"bot:{name}", "")
 
     def _ring(self, who):
         """Call the chosen bot, or the open room."""
@@ -11304,6 +11578,7 @@ class BotsScreen(Screen):
         for card in list(self.r_cards.values()):
             card.deleteLater()
         self.r_cards.clear()
+        self.r_box.setText(self.drafts.get(f"room:{rid}", ""))
         self._room_busy(r.get("busy"))
         self.bridge.post(f"/api/rooms/{rid}/seen", None, lambda _d, _e: self._dirty.start() if r.get("unread") else None)
         self.bridge.get(f"/api/rooms/{rid}/messages", lambda d, err: self.note.say(f"Couldn't read the room: {err}") if err else
@@ -11351,6 +11626,7 @@ class BotsScreen(Screen):
         if not self.room or not text:
             return
         self.r_box.clear()
+        self._draft(f"room:{self.room['id']}", "")
         self.bridge.post(f"/api/rooms/{self.room['id']}/say", {"text": text}, lambda _d, err: self.note.say(f"Not said: {err}") if err else None)
 
     def _room_new(self):
@@ -13889,6 +14165,21 @@ def _check():
           and ("POST", "/api/settings", {"guard_minutes": 15}) in core.calls, f"{shown_loop} {loop_rows}")
     del core.answers["/api/agents/loop"]
     assert jev_check_words({"configured": False}, None).startswith("Jev isn't set up")
+    assert jev_check_words({"configured": True, "checks": [{"at": t_now - 900, "status": "error"}, {"at": t_now - 600, "ms": 1, "status": "ok", "p": 0.04},
+                                                           {"at": t_now - 240, "ms": 227, "status": "ok", "p": 0.93}]}, None, t_now) == (
+        "Jev answered 4 min ago in 227 ms. Before that: " + time.strftime("%H:%M failed, 4 %%", time.localtime(t_now - 600)) + " · "
+        + time.strftime("%H:%M no answer.", time.localtime(t_now - 900)))
+    asked_ = []
+    real_confirm, K.confirm = K.confirm, lambda *a: asked_.append(a[1]) or True
+    ag._got_agents({"places": [{"key": "codex", "name": "Codex", "on": False}, {"key": "gemini", "name": "Gemini CLI", "on": None}]})
+    put = [b for b in ag.place_rows.findChildren(Button)]
+    left9 = not put[1].isEnabled()  # (read now: the rows are drawn again once Core answers)
+    core.answers["/api/agents/places"] = {"approvals": True}
+    put[0].click()
+    bridge.settle()
+    K.confirm = real_confirm
+    check("agents: Monday's MCP server goes into another agent's config only by the owner's click and yes; one it can't read is left alone", asked_ == ["Connect Codex?"]
+          and ("POST", "/api/agents/places", {"which": "codex", "on": True}) in core.calls and left9, (asked_, core.calls[-2:]))
     assert jev_check_words({"configured": True, "checks": []}, None) == "Not asked yet since Monday started."
     assert jev_check_words({"configured": True, "checks": [{"at": t_now - 240, "ms": 227, "status": "ok"}]}, None, t_now) == "Jev answered 4 min ago in 227 ms."
     assert jev_check_words({"configured": True, "checks": [{"at": t_now, "status": "error", "error": "TypeSafe didn't accept the key"}]}, None, t_now) \
@@ -14754,6 +15045,14 @@ def _check():
     bridge.settle()
     se = win.screens["settings"]
     check("settings: the approval mode and its grants from Core", se.mode.value == "always" and se.grants.n == 1)
+    se._got_settings({"confirm_launch": True}, None)
+    always9 = se.plan_first.value
+    se._got_settings({"confirm_launch": "spoken"}, None)
+    se.plan_first.changed.emit("never")
+    se.polish.toggled.emit(True)
+    bridge.settle()
+    check("settings: when the plan is read back first, and punctuated dictation, are the owner's to choose", (always9, se.plan_first.value) == ("always", "spoken")
+          and ("POST", "/api/settings", {"confirm_launch": "never"}) in core.calls and ("POST", "/api/voice/settings", {"polish": True}) in core.calls, (always9, core.calls[-4:]))
     se._pick_mode("auto")
     bridge.settle()
     check("settings: a mode change posts approval_mode", ("POST", "/api/settings", {"approval_mode": "auto"}) in core.calls)
@@ -15689,6 +15988,123 @@ def _check():
           and win.notch.tell_once("T-OTHER") is True and win.notch.tell_once(None) is True, (_told, _first))
     win.asked.pop(9001), win.asked.pop(9002)
     win.notch = _notch
+    import types
+    # any message edited (2026-12-20): what was said after the old version goes with it, and comes back with it, its own versions too
+    ch8 = win.screens["chat"]
+    def say8(i, role, text, **meta):
+        ch8.on_event({"type": "MESSAGE_CREATED", "data": {"message": {"id": i, "role": role, "kind": "text", "text": text, "meta": meta, "created_at": time.time()}}})
+    for row8 in ((8001, "user", "first", {}), (8002, "monday", "one", {"reply_to": 8001, "model": "m"}), (8003, "user", "second", {}), (8004, "monday", "two", {"reply_to": 8003, "model": "m"}),
+                 (8005, "user", "second b", {"edit_of": 8003, "replaces": 8003, "after": [8004]}), (8006, "monday", "two b", {"reply_to": 8005, "model": "m"})):
+        say8(row8[0], row8[1], row8[2], **row8[3])
+    up8 = lambda: [i for i in range(8001, 8009) if i in ch8.widgets and not ch8.widgets[i].isHidden()]  # noqa: E731
+    before8, can8 = up8(), [i for i in (8001, 8003, 8005) if ch8._can_edit(i)]
+    say8(8007, "user", "first, again", edit_of=8001, replaces=8001, after=[8002, 8003, 8004, 8005, 8006])
+    say8(8008, "monday", "one, again", reply_to=8007, model="m")
+    ch8.on_event({"type": "MESSAGE_CREATED", "data": {"message": {"id": 8010, "role": "monday", "kind": "system", "text": "Stopped.", "meta": {"reply_to": 8001, "stopped": True},
+                                                                 "created_at": time.time()}}})
+    gone8 = ch8.widgets[8010].isHidden()  # (the old version's answer was cut short by the edit: its "Stopped." isn't the new one's)
+    new8, can8b = up8(), [i for i in (8001, 8003, 8005, 8007) if ch8._can_edit(i)]
+    ch8._show_version(8001, 0)
+    old8 = up8()
+    ch8._show_version(8001, 1)
+    check("chat: any message can be edited; what was said after the old version goes with it and comes back with it (‹ ›)", before8 == [8001, 8002, 8005, 8006]
+          and can8 == [8001, 8005] and gone8 and new8 == [8007, 8008] == up8() and can8b == [8007] and old8 == [8001, 8002, 8005, 8006], (before8, can8, new8, can8b, old8))
+    # the chat's second look (2026-12-20): a table drawn as one, code coloured, the box's hint, its @ list, files, a question answered in its card
+    md9 = Prose("Prices:\n\n| Item | Price |\n|:--|--:|\n| Tea | **20** |\n| Bun | 15 |\n\n```python\ndef add(a):\n    return a  # sum\n```\n\nDone.")
+    doc9 = md9.view.document()
+    from PySide6.QtGui import QTextCursor as _TC, QTextTable as _TT
+    tab9 = [f for f in doc9.rootFrame().childFrames() if isinstance(f, _TT)]
+    cell9 = tab9[0].cellAt(1, 1).firstCursorPosition() if tab9 else None
+    check("chat: a table is drawn as a table, its columns as they were aligned, what follows after it", len(tab9) == 1 and (tab9[0].rows(), tab9[0].columns()) == (3, 2)
+          and cell9.block().text() == "20" and bool(cell9.blockFormat().alignment() & Qt.AlignmentFlag.AlignRight) and doc9.toPlainText().rstrip().endswith("Done."), doc9.toPlainText())
+    def tone9(word):
+        c = doc9.find(word)
+        return c.charFormat().foreground().color().name().upper()
+    check("chat: code is coloured: its keywords, its names called, its comments", (tone9("def"), tone9("add"), tone9("# sum")) == ("#C792EA", "#82B1FF", "#7F858F"),
+          (tone9("def"), tone9("add"), tone9("# sum")))
+    ch9 = win.screens["chat"]
+    was9, win.bots_now = win.bots_now, {n.lower(): {"name": n} for n in ("Scout", "Pixel", "Pip")}
+    win.show_page("chat")
+    win.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+    shown9 = win.isVisible()
+    win.show()
+    ch9.box.setPlainText("@")
+    ch9.box.moveCursor(_TC.MoveOperation.End)
+    ch9.at.look()
+    all9 = [ch9.at.list.item(i).text() for i in range(ch9.at.list.count())]
+    ch9.at.take("Scout")
+    first9 = ch9.box.toPlainText()
+    ch9.box.setPlainText("Scout, which one, @pi")
+    ch9.box.moveCursor(_TC.MoveOperation.End)
+    ch9.at.look()
+    some9 = [ch9.at.list.item(i).text() for i in range(ch9.at.list.count())]
+    from PySide6.QtTest import QTest as _QT9
+    _QT9.keyClick(ch9.box, Qt.Key.Key_Down)
+    _QT9.keyClick(ch9.box, Qt.Key.Key_Return)
+    check("chat: @ lists the bots, the first one spoken to; in a sentence it is narrowed by its letters and taken with the keys", all9 == ["Scout", "Pixel", "Pip"] and first9 == "Scout, "
+          and some9 == ["Pixel", "Pip"] and ch9.box.toPlainText() == "Scout, which one, @Pip " and ch9.at.isHidden(), (all9, first9, some9, ch9.box.toPlainText()))
+    ch9.box.setPlainText("mail me@pixel.com")
+    ch9.box.moveCursor(_TC.MoveOperation.End)
+    ch9.at.look()
+    check("chat: an address has no bot in it", ch9.at.isHidden())
+    ch9.box.clear()
+    hint9 = []
+    ch9.heard("what is", False)
+    hint9.append(ch9.box.placeholderText())
+    ch9.heard("", True)
+    hint9.append(ch9.box.placeholderText())
+    check("chat: the box says what goes on: hearing you, else what it is for", hint9[0] == "Hearing you…" and "/ shows the skills" in hint9[1], hint9)
+    card9 = ch9._options({"text": "Which size?", "meta": {"bot": "Scout", "options": ["Small", "Big"]}})
+    card9 = card9 if hasattr(card9, "own") else ch9.column.findChildren(Card)[-1]
+    card9.own.setText("medium")
+    card9.own.returnPressed.emit()
+    off9 = not card9.own.isEnabled()  # (read now: the chat may draw itself again once Core answers)
+    bridge.settle()
+    card9 = ch9._options({"text": "Which size?", "meta": {"bot": "Scout", "options": ["Small", "Big"]}})
+    card9 = card9 if hasattr(card9, "own") else ch9.column.findChildren(Card)[-1]
+    card9.shut.click()
+    check("chat: a question is answered in its own card, or put away", any(c[1] == "/api/command" and c[2]["text"] == "Scout, medium" for c in core.calls) and off9 and card9.isHidden(),
+          (off9, core.calls[-2:]))
+    took9, real9 = [], ch9._attach_path
+    ch9._attach_path = took9.append
+    win.show_page("home")
+    win.dropEvent(types.SimpleNamespace(mimeData=lambda: types.SimpleNamespace(urls=lambda: [QUrl.fromLocalFile("C:/x/a.pdf")]), acceptProposedAction=lambda: None))
+    ch9._attach_path = real9
+    check("window: a file dropped on any page goes to the chat", win.current == "chat" and [p.replace("\\", "/") for p in took9] == ["C:/x/a.pdf"] and not ch9.box.acceptDrops(), (win.current, took9))
+    win.bots_now = was9
+    if not shown9:
+        win.hide()
+    win.show_page("bots")  # (where the checks after this one begin)
+    bridge.settle()
+    # keep listening after an answer (2026-12-20): told to Core once an answer was said to its end, only when it is on, never when it was cut off
+    class _Say9:
+        stopped_at, said9 = -99.0, []
+        enabled = staticmethod(lambda: True)
+        talking = staticmethod(lambda: False)
+
+        def say(self, text, **_k):
+            self.said9.append(text)
+
+        def control(self, _op):
+            pass
+    _keep9 = win.speaker, win.ear, dict(win.voice), win.last_partial
+    win.speaker, win.ear, win.last_partial = _Say9(), types.SimpleNamespace(on=True), 0.0
+    _told9 = lambda: sum(c[1] == "/api/voice/answered" for c in core.calls)  # noqa: E731
+    got9 = []
+    for on9, cut9 in ((False, False), (True, True), (True, False)):
+        win.voice = {"interaction_mode": "assistant", "after_answer": on9}
+        win.asked[970] = {"spoken": True, "said": None, "held": False, "at": time.time()}
+        win.speaker.stopped_at = time.monotonic() if cut9 else -99.0
+        win._maybe_say({"id": 971, "role": "monday", "kind": "text", "text": "It is 42.", "meta": {"reply_to": 970}})
+        win._voice_state("idle")
+        bridge.settle()
+        got9.append(_told9())
+        win._voice_state("idle")  # (idle again with nothing said: nothing more is told)
+        bridge.settle()
+    check("voice: an answer said to its end lets the ear open again only when that is on, and not after one that was cut off", got9 == [0, 0, 1] and _told9() == 1
+          and len(win.speaker.said9) == 3, (got9, win.speaker.said9))
+    win.speaker, win.ear, win.voice, win.last_partial = _keep9
+    win.asked.pop(970, None)
     # a bot's conversations, and a room as it happens (2026-12-20)
     _was9 = core.answers
     core.answers = {"/api/bots/Scout/threads": {"thread": "t2", "threads": []}, "/api/bots/Scout/stop": {"stopped": ["T1"]}, "/api/bots/Scout/messages": {
@@ -15765,6 +16181,29 @@ def _check():
     bo.load()
     bridge.settle()
     bo.choose("Scout")  # (a room open had nobody chosen)
+    bridge.settle()
+    win.open_bot("Scout", "with-forge")
+    bridge.settle()
+    check("bots: “messaged …” leads to their conversation", win.current == "bots" and bo.pick == "Scout" and ("POST", "/api/bots/Scout/threads", {"id": "with-forge"}) in core.calls, core.calls[-3:])
+    faces9 = {}
+    for mood9 in ("working", "happy"):
+        f9 = bot_face({"kind": "maus"}, 36, mood9, "Scout's face", faces9)
+        f9.art.motion = True
+        im9 = QImage(36, 36, QImage.Format.Format_ARGB32_Premultiplied)
+        ip9 = QPainter(im9)
+        f9.art.draw(ip9, QRectF(0, 0, 36, 36), 100.0 if mood9 == "working" else 103.0, mood9)
+        ip9.end()
+    check("bots: a face drawn again knows what it was doing: its work done, it hops", len(faces9) == 1 and f9.art.reacting(103.1)[0] == "hop" and f9.live, (len(faces9), f9.art.reaction))
+    bo.b_ask.setText("half a th")
+    bo.b_ask.textEdited.emit("half a thought")
+    bo.choose("Pixel")
+    empty9 = bo.b_ask.text()
+    bo.choose("Scout")
+    bo._drafts_t.timeout.emit()
+    check("bots: what was being written to each is its own draft, kept", empty9 == "" and bo.b_ask.text() == "half a thought" and win.store.get("drafts") == {"bot:Scout": "half a thought"},
+          (empty9, bo.b_ask.text(), win.store.get("drafts")))
+    bo.b_ask.clear()
+    bo._draft("bot:Scout", "")
     bridge.settle()
     # a spoken call (2026-12-20, Phase 9): its window, with a stand-in microphone and voice; its turns are core/call.py's own check
     class _Mic:

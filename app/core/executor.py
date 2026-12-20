@@ -98,20 +98,25 @@ def _speakable(lines, limit=READ_SPOKEN_LINES):
 
 
 LOOKS = {("computer", a) for a in ("read_screen", "screenshot", "point", "inspect")}  # what looks at the screen
-READS = {("computer", a) for a in ("windows", "processes", "now_playing", "wait")}    # what only reads the PC's state
+HERE = ("computer", "applications", "terminal", "filesystem", "office", "power", "browser", "goal", "computer_agent")  # the tools that act on this PC
+# what of theirs only reads (or calls a shutdown off); anything else of theirs is refused while the switch is off, a tool's new ability included
+READS = {("computer", a) for a in ("windows", "processes", "now_playing", "wait")} | {("applications", "list"), ("applications", "find"), ("filesystem", "list"),
+         ("filesystem", "read"), ("power", "status"), ("power", "cancel_shutdown"), ("browser", "search"), ("browser", "read_page"), ("browser", "console"),
+         ("browser", "page_screenshot")}
 ACT_OFF = "You turned off “Monday can do things on my computer” (Settings → Approvals), so it didn't. Turn it on there to let it."
 LOOK_OFF = "You turned off “Monday can look at my screen” (Settings → Approvals), so it didn't look. Turn it on there to let it."
 
 
 def switched_off(core, s):
     """The owner's master switches (2026-12-12, Phase 5; Dotpals' hands): the words why this step can't run, or None. "Monday can look at
-    my screen" off: no look at it; "Monday can do things on my computer" off: none of its hands' steps (apps, clicks, typing, keys,
-    windows, the volume, commands) but what only reads. Both on until the owner turns one off."""
+    my screen" off: no look at it; "Monday can do things on my computer" off: nothing it does here (HERE: apps, clicks, typing, windows, commands,
+    files, documents, its browser, the PC's power) but what only reads. Until 2026-12-20 files, documents, the browser and a shutdown still went to their
+    usual approvals. Both on until the owner turns one off."""
     setting = getattr(core, "setting", None) or (lambda _k, d=None: d)
     key = (s["tool"], s["action"])
     if key in LOOKS:
         return LOOK_OFF if setting("can_look", True) is False else None
-    if s["tool"] in ("computer", "applications", "terminal") and key not in READS and setting("can_act", True) is False:
+    if s["tool"] in HERE and key not in READS and setting("can_act", True) is False:
         return ACT_OFF
     return None
 
@@ -1026,13 +1031,14 @@ async def _act(core, run, s, previous):
             run.attach(r["file"])
             return r
         if action == "point":  # Dotpals' marks: circled where it is, nothing clicked; the desktop app draws them (core/overlay.py)
-            r = await c.point(a["target"])
+            lit = {"kind": "highlight"} if a.get("kind") == "highlight" else {}
+            r = await c.point(a["target"], **lit)
             if r.get("marks"):
                 x, y, w, h = r["marks"][0]["rect"]
                 if core.bus.subs:
                     core.emit("SCREEN_MARKS", {"marks": r["marks"]}, persist=False)
                     core.marked = {"at": time.monotonic(), "marks": r["marks"]}  # ("clear that", "keep that")
-                r["text"] += " It's circled on your screen." if core.bus.subs else \
+                r["text"] += f" It's {'highlighted' if lit else 'circled'} on your screen." if core.bus.subs else \
                     f" It's at {x + w // 2}, {y + h // 2} on your screen; Monday's window isn't open to circle it."
             return r
         if action == "read_screen":
@@ -2086,7 +2092,8 @@ async def _answer(core, run, a, previous):
         async with core.computer.hands:
             page = await _chrome(ch.read(PAGE_TEXT_MAX))
         page = page if isinstance(page, dict) and page.get("ok") and page.get("text") else None
-    subject = webfacts.find_url(request) or (webfacts.find_url(searched["query"]) if searched else None) or page_url
+    subject = a.get("page") or webfacts.find_url(request) or (webfacts.find_url(searched["query"]) if searched else None) or page_url
+    tells = bool(subject) and not searched and router.tells_page(request)  # ("tell me the news": of this page, so nothing else of the site is read)
     state = {"request": request, "context": ("Already done: " + "; ".join(done) + ". " if done else "")
              + (f"The owner searched for “{searched['query']}”. " if searched else "") + (f"Address in play: {subject}." if subject else "")}
     j = await core.jev.ask(state, answer_questions())
@@ -2097,9 +2104,9 @@ async def _answer(core, run, a, previous):
     else:
         routed = ((run.route or {}).get("jev") or {}).get("model_class")
         kind = routed if routed in ANSWER_KINDS else "strong"
-    wants_site = site_a.get("noul", 0) >= ANSWER_SITE_MIN if j["status"] == "ok" else bool(subject)
+    wants_site = tells or (site_a.get("noul", 0) >= ANSWER_SITE_MIN if j["status"] == "ok" else bool(subject))
     look_a = ans.get("look") or {}
-    measure = j["status"] == "ok" and look_a.get("choice") == "measure" and look_a.get("confidence", 0) >= ANSWER_KIND_MIN
+    measure = not tells and j["status"] == "ok" and look_a.get("choice") == "measure" and look_a.get("confidence", 0) >= ANSWER_KIND_MIN
     run.log(f"jev: a {kind} AI writes it ({j['status']}{', ' + str(round(kind_a['confidence'] * 100)) + '%' if kind_a else ''}); "
             f"look at a site: {'yes' if wants_site else 'no'}" + (f" ({round(site_a['noul'] * 100)}%)" if site_a else "")
             + (f", to {look_a.get('choice')} it ({round(look_a.get('confidence', 0) * 100)}%)" if look_a else ""))
@@ -2108,7 +2115,7 @@ async def _answer(core, run, a, previous):
         # written from them with what was and wasn't read under it; a measurement (an SEO report) stays webfacts' below
         try:
             async with core.computer.hands:
-                found = await core.read_sites([webfacts.normalize(subject)], request, say=run.action)
+                found = await core.read_sites([webfacts.normalize(subject)], request, say=run.action, **({"page_only": True} if tells else {}))
         except ManualControl as e:
             return {"ok": False, "text": str(e), "verified": False, "manual": True}
         except Exception as e:  # Chrome not installed, closed mid-read…
@@ -3320,6 +3327,14 @@ if __name__ == "__main__":  # python -m core.executor  -> offline check of the p
     assert switched_off(_hands_off, {"tool": "computer", "action": "windows"}) is None and switched_off(_hands_off, {"tool": "computer", "action": "read_screen"}) is None
     assert switched_off(_looks_off, {"tool": "computer", "action": "point"}) == LOOK_OFF and switched_off(_looks_off, {"tool": "computer", "action": "open"}) is None
     assert switched_off(types.SimpleNamespace(), {"tool": "computer", "action": "click"}) is None, "a core without the setting: on"
+    # (2026-12-20) every ability of every tool that acts here, as Monday lists them: refused with the switch off unless it only reads
+    from . import tools as _all_tools
+    _left = {(t, a) for t in HERE for a in (_all_tools.TOOLS.get(t) or {}).get("capabilities") or {}
+             if switched_off(_hands_off, {"tool": t, "action": a}) is None}
+    assert _left == READS | (LOOKS - {("computer", "inspect")}) | {("computer", "inspect")}, ("what still runs with the switch off", sorted(_left ^ (READS | LOOKS)))
+    assert all(switched_off(_hands_off, {"tool": t, "action": a}) == ACT_OFF for t, a in (
+        ("power", "shutdown"), ("filesystem", "delete"), ("office", "create"), ("browser", "fill_form"), ("terminal", "run"), ("computer", "an ability made tomorrow")))
+    assert switched_off(_hands_off, {"tool": "notes", "action": "create"}) is None and switched_off(_hands_off, {"tool": "mcp", "action": "call"}) is None, "not this PC's"
     s, t = _proposal({"action": "type", "target": "T1", "text": "hello"}, obs)
     assert s["args"] == {"text": "hello", "field": "Log in"} and t["text"] == "Log in"
     s, _ = _proposal({"action": "key", "keys": ["1", "2", "*", "7"]}, obs)

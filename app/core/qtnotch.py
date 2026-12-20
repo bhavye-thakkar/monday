@@ -1787,6 +1787,9 @@ def md_html(text):
         elif b[0] == "quote":
             out.append(f'<table style="margin-top: {top}px;" cellspacing="0" cellpadding="0"><tr><td width="2" bgcolor="#4B5563"></td>'
                        f'<td style="padding-left: 8px; color: #8A8F98;">{_md_line(b[1])}</td></tr></table>')
+        elif b[0] == "table":  # (the notch is narrow: a row a line, its cells apart; the window draws it whole)
+            rows = [" · ".join(c for c in row if c) for row in (b[1], *b[3])]
+            out.append(f'<p style="margin: {top}px 0 0 0;"><b>{_md_line(rows[0])}</b>{"".join("<br>" + _md_line(r) for r in rows[1:])}</p>')
         elif b[0] == "p":
             rows = [" · ".join(c.strip() for c in ln.strip("|").split("|")) if ln[0] == ln[-1] == "|" else ln
                     for ln in b[1].split("\n") if not MD_TABLE_RULE.fullmatch(ln)]
@@ -2966,7 +2969,7 @@ class Notch(QWidget):
             self._card_said = "Ready." if not missing else f"Ready, with something missing: {', '.join(map(str, missing))}"
             self._greet_until = self._fx_at + GREET_CARD_S
             self._card_t.start(int(GREET_CARD_S * 1000))
-            QTimer.singleShot(1300, lambda: self._card_on and self.art.__dict__.update(reaction="wave", react_at=time.monotonic()))
+            QTimer.singleShot(1300, lambda: self._card_on and self.art.play("drop" if self.p["kind"] == "webby" else "wave"))
             self.refresh()
         self._frames.setInterval(FRAME_MS)
         QTimer.singleShot(int(GREET_FX_S * 1000) + 40, self.refresh)
@@ -9316,8 +9319,9 @@ def _check_closed(check, n, bridge, core):
     def moving():
         return n._hov._a.state() == QVariantAnimation.State.Running
 
-    def settle(s=1.2):
-        """The notch's own moves, the pet's and the hover's, to their end."""
+    def settle(s=10.0):
+        """The notch's own moves, the pet's and the hover's, to their end (over as soon as they are; until 2026-12-20 given up on after 1.2 s, so on a busy
+        computer the notch was still too tall for its buttons)."""
         end = time.monotonic() + s
         while time.monotonic() < end and (moving() or any(abs(a - b) > 1 for a, b in zip((n.width(), n.height()), n.target_size()))):
             n._step()
@@ -9655,6 +9659,7 @@ def _check_closed(check, n, bridge, core):
         core.calls.clear()
 
         def stop():
+            assert "stop" in n.controls(), f"no Stop on the notch: {mode} {n.shown} {n.width()}x{n.height()} opened {n.opened} lined {n.lined} result {n.state.result} {n.state.agent_result}"
             QTest.mouseClick(n, Qt.MouseButton.LeftButton, pos=n.controls()["stop"].center().toPoint())
             return len(posts("/api/minutes/stop"))
         light = n.share_light_x(n.width(), n.height()) < n.controls()["stop"].x() if n.light_beside() else True

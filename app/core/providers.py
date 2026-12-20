@@ -229,23 +229,35 @@ def json_parameters(provider):
     return {}
 
 
+OTHER_KEYS = {  # Monday's other keys: whose, the cheapest call that needs the key, the header it goes in, whether a 401 proves it wrong
+    "FISH_AUDIO_API_KEY": ("Fish Audio", "https://api.fish.audio/wallet/self/api-credit", "Authorization", True),
+    "GOOGLE_TTS_API_KEY": ("Google Cloud", "https://texttospeech.googleapis.com/v1/voices?languageCode=en-IN", "X-Goog-Api-Key", True),
+    "CLOUDFLARE_API_TOKEN": ("Cloudflare", "https://api.cloudflare.com/client/v4/user/tokens/verify", "Authorization", False),  # (an account's own token isn't known there)
+}
+
+
 async def check_key(name, value):
     """A key as its own service sees it, before Monday keeps it (2026-12-20, Phase 9): the cheapest call that needs the key, sent to that service
     alone. -> (True, "… accepted it"), (False, why) when the service says it isn't a key of its own, (None, why not known) otherwise: no
     network, a busy service, or a key Monday has no cheap way to try."""
-    p = next((k for k, c in PROVIDERS.items() if c.get("key") == name), None)
-    if not p or PROVIDERS[p].get("open_key"):  # (a service that answers everyone proves nothing)
+    p, proves = next((k for k, c in PROVIDERS.items() if c.get("key") == name), None), True
+    if name not in OTHER_KEYS and (not p or PROVIDERS[p].get("open_key")):  # (a service that answers everyone proves nothing)
         return None, None
-    c = PROVIDERS[p]
+    c = PROVIDERS.get(p)
+    if name in OTHER_KEYS:
+        label, url, header, proves = OTHER_KEYS[name]
+        c = {"label": label}
     try:
         async with httpx.AsyncClient(timeout=10, verify=tls()) as h:
-            r = await h.get(f"{c['base']}{'/key' if p == 'openrouter' else '/models'}", headers=_headers(p, value.strip()))  # (its /models is public)
+            r = await h.get(url, headers={header: ("Bearer " if header == "Authorization" else "") + value.strip()}) if name in OTHER_KEYS else await h.get(f"{c['base']}{'/key' if p == 'openrouter' else '/models'}", headers=_headers(p, value.strip()))  # (its /models is public)
     except (httpx.HTTPError, ValueError) as e:  # (ValueError: characters no header can carry)
         if isinstance(e, ValueError):
             return False, f"{c['label']}: that isn't a key (it has characters no key has)"
         return None, f"{c['label']} couldn't be asked ({type(e).__name__})"
     if r.status_code == 200:
         return True, f"{c['label']} accepted it"
+    if not proves:
+        return None, f"{c['label']} doesn't know it as a user's token (an account's own token isn't known there), so it is kept unproven"
     if r.status_code == 401 or r.status_code == 400 and re.search(r"api.?key", r.text[:2000], re.I):
         return False, f"{c['label']} says this key isn't valid"
     return None, f"{c['label']} answered HTTP {r.status_code}, so it isn't known whether the key works"
@@ -631,6 +643,9 @@ if __name__ == "__main__":  # python -m core.providers  -> offline self-check
         assert _ck("ANTHROPIC_API_KEY", "bad")[0] is False and _asked[-1] == ("api.anthropic.com", "/v1/models", "bad")
         assert _ck("OPENROUTER_API_KEY", "bad")[0] is False and _asked[-1][1] == "/api/v1/key", "its model list answers anyone"
         assert _ck("GEMINI_API_KEY", "google")[0] is False and _ck("OPENAI_API_KEY", "geo")[0] is None and "403" in _ck("OPENAI_API_KEY", "geo")[1]
+        assert _ck("FISH_AUDIO_API_KEY", "good") == (True, "Fish Audio accepted it") and _asked[-1] == ("api.fish.audio", "/wallet/self/api-credit", "Bearer good")
+        assert _ck("FISH_AUDIO_API_KEY", "bad")[0] is False and _ck("CLOUDFLARE_API_TOKEN", "bad")[0] is None and _ck("CLOUDFLARE_API_TOKEN", "good")[0] is True
+        assert _ck("GOOGLE_TTS_API_KEY", "x")[0] is None and _asked[-1][0] == "texttospeech.googleapis.com" and _asked[-1][2] is None, "its key in its own header, never the address"
         _n = len(_asked)
         assert _ck("KILO_API_KEY", "bad") == (None, None) and _ck("TYPESAFE_API_KEY", "x") == (None, None) and len(_asked) == _n, "nothing to ask: not sent anywhere"
         assert _ck("OPENAI_API_KEY", "pasted\nwrong “key”")[0] is False and len(_asked) == _n

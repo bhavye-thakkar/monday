@@ -442,6 +442,14 @@ async def seek(to=None, by=None, app=None):
                 media=view(now or x))
 
 
+async def playing_now():
+    """Something plays here now (Windows' media sessions); False when they can't be read."""
+    try:
+        return any(x["status"] == "playing" for x in await sessions())
+    except Exception:
+        return False
+
+
 async def now_playing(app=None):
     try:
         x = pick(await sessions(), app)

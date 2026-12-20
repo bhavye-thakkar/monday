@@ -192,6 +192,39 @@ class Caption(QWidget):
             y += GAP if text else 0
 
 
+class Dictation(Caption):
+    """The dictate key's own line, at the bottom of the screen while it listens (2026-12-20; Dotpals' dictate pill): the words as they are heard, then
+    that they were typed, or why not. Only while the owner dictates: nothing of it is there otherwise."""
+
+    def kept_back(self):
+        from . import computer
+        return computer.locked()
+
+    def look(self, now=None):
+        ear, now = self.n.win.ear, now or time.monotonic()
+        if ear is not None and ear.dictating:
+            if self.kept_back():
+                return self.drop()
+            self.heard, self.said, self.at = ear.words or "Dictating: speak, then pause.", "", now
+            self.appear()
+            self._t.start()
+        elif self.isVisible() and now - self.at >= GONE_S and not self.leaving:
+            self.leaving = True
+            self._run(0.0)
+
+    def told_(self, words):
+        """The sentence is typed, or it couldn't be: said where the words were."""
+        if not self.kept_back():
+            self.heard, self.said, self.at = "", words, time.monotonic()
+            self.appear()
+            self._t.start()
+
+    def place(self):
+        a = QGuiApplication.primaryScreen().availableGeometry()
+        up = WIN_H if self.n.p.get("bar") not in (None, "", "off") else 0  # (over the bar at the bottom, when the owner has it)
+        self.move(a.center().x() - self.width() // 2, a.bottom() + 1 - FOOT - 16 - up - self.height())
+
+
 class BarPill(QWidget):
     """The bar at the bottom. Its window keeps one size, see-through round the bar (a click there reaches the app under it)."""
     PRESS = 0.9
@@ -413,6 +446,38 @@ class BarPill(QWidget):
         p.end()
 
 
+def _check_dictation(check, n, locked):
+    locked[0] = False
+    keep, globals()["unseen"] = unseen, lambda w: True
+    ear = n.win.ear
+    was = getattr(ear, "dictating", False), getattr(ear, "words", "")
+    d = Dictation(n)
+    ear.dictating, ear.words = False, ""
+    d.look()
+    quiet = d.isVisible()
+    ear.dictating = True
+    d.look()
+    first = d.heard
+    ear.words = "send the plan to Asha"
+    d.look()
+    words, at, area = d.lines[0], d.geometry(), QGuiApplication.primaryScreen().availableGeometry()
+    ear.dictating = False
+    d.told_("Typed into Notepad")
+    end, t = d.lines, d.at
+    d.look(t + 0.5)
+    still = d.isVisible() and not d.leaving
+    d.look(t + GONE_S + 0.1)
+    d.drop()
+    ear.dictating, locked[0] = True, True
+    d.look()
+    check("dictation: its own line at the bottom while the key listens, the words as they come, then that they were typed; never on the lock screen",
+          not quiet and first.startswith("Dictating") and words == "send the plan to Asha" and at.bottom() <= area.bottom() and at.top() > area.center().y()
+          and end == ("", "Typed into Notepad") and still and not d.isVisible(), f"{quiet} {first} {words} {at} {end} {still}")
+    d.deleteLater()
+    locked[0], globals()["unseen"] = False, keep
+    ear.dictating, ear.words = was
+
+
 def _check_bar(check, n, K, locked, shut):
     from PySide6.QtTest import QTest
     did, area = [], QGuiApplication.primaryScreen().availableGeometry()
@@ -599,6 +664,7 @@ def _check():
           bool(c.windowFlags() & Qt.WindowType.WindowTransparentForInput) and bool(c.windowFlags() & Qt.WindowType.WindowDoesNotAcceptFocus) and c.accessibleName() == "Captions")
     globals()["unseen"] = real[0]
     c.drop()
+    _check_dictation(check, n, locked)
     _check_bar(check, n, K, locked, shut)
     computer.locked, K.reduced_motion = real[1:]
     n.hide()

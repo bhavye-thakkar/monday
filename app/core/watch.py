@@ -29,6 +29,7 @@ from . import evidence
 
 HOME = Path(os.path.expanduser("~"))
 ACTIVE_S = 90.0          # a log written this recently, with no end since the last request: the agent is at work
+RAN_KEPT = 40            # a request's commands kept for the history (searched, and copied with how each went)
 RECENT_S = 1800.0        # a session shows this long after its log last changed
 TAIL_BYTES = 1_500_000   # a log seen for the first time is read from its last 1.5 MB; after that, only the lines it gained
 STEPS_KEPT = 24          # a request's steps kept (reads and searches too; the timeline shows its runs and edits)
@@ -90,7 +91,7 @@ def _new(agent):
 def _fresh(s, asked=None, started=None):
     """A summary's per-request part, empty: what the owner asked, and what the agent did about it since."""
     s.update(asked=asked, started=started, steps=[], diff=None, done_at=None, took=None, said=None,
-             files={}, runs=0, read=set(), test_runs=[], test_label=None, pushed=False, sent_back=0,
+             files={}, runs=0, read=set(), test_runs=[], run_words=[], ran=[], test_label=None, pushed=False, sent_back=0,
              flagged=[], cut_at=None, code_after=[], edit_count={}, committed=False,
              bluff_sent=False, unclear_sent=False, usage={})  # the fix loop: changed tests and an unreadable run are each sent back once a request  # Dotpals' flags, why it stopped, readiness, Files
     return s
@@ -111,7 +112,9 @@ def _entry(s):
             "files": {k: list(v) for k, v in s["files"].items()}, "runs": s["runs"], "reads": len(s["read"]),
             "read_in": next(iter(dirs)) if len(dirs) == 1 else None, "test_runs": list(s["test_runs"]),
             "test_label": s["test_label"], "pushed": s["pushed"], "tokens": tokens(s),
-            "code": code, "faked": faked, "held": bool(code and last is True and not s["code_after"] and not faked),
+            "run_words": list(s.get("run_words") or []), "ran": [list(x) for x in s.get("ran") or []],
+            # (held: never on an agent's own word, an ingested session's: 2026-12-20, the overview counted those as tested and passed)
+            "code": code, "faked": faked, "held": bool(code and last is True and not s["code_after"] and not faked and not s.get("untrusted")),
             "untested": bool(code and (not s["test_runs"] or s["code_after"])), "committed": s["committed"],
             "claims": [evidence.claim_line(c) for c in claims_of(s)], "circles": bool(at and stuck({**s, "done_at": None}, at)),
             "fix_tries": fix_tries(s), "risky": [f["text"] for f in flags_of(s) if f["level"] == "warn"], "why": why_stopped(s),
@@ -182,6 +185,8 @@ def _step(s, kind, label, sid=None, test=False, push=False, path=None, cmd=None)
     del s["steps"][:-STEPS_KEPT]
     if kind == "RUN":
         s["runs"] += 1
+        s["steps"][-1]["ran"] = row = [s["steps"][-1]["label"], None, bool(test)]  # (kept for the whole request: its commands are searched and copied)
+        s["ran"] = (s.get("ran") or [])[-(RAN_KEPT - 1):] + [row]
         if cmd:  # Dotpals' "worth a second look", kept for the whole request (its steps are only the last STEPS_KEPT)
             _flag(s, evidence.flags([(cmd, None)]))
     elif kind == "READ" and path:
@@ -213,12 +218,15 @@ def _result(s, sid, ok, ts, out=""):
             if st.get("bg") and ok:
                 return  # started in the background: its call returns at once, its task notification says how it ended (_notified)
             st["ok"] = ok
+            if st.get("ran"):
+                st["ran"][1] = ok
             st["took"] = round(ts - st["at"], 3) if ts and st["at"] else None
             if st["test"]:  # the tests' own output decides, as Dotpals reads it (core/evidence.py): unclear is None, never a pass
                 v = evidence.verdict({"done": True, "ok": ok, "out": evidence.clip(out), "cmd": st.get("cmd") or ""})
                 passed = {"passed": True, "failed": False}.get(v["state"])
                 s["tests"] = {"ok": passed, "at": ts, "changed_since": [], "evidence": evidence.evidence_text(v)}
                 s["test_runs"].append(passed)
+                s.setdefault("run_words", []).append(evidence.evidence_text(v))
                 s["test_label"], st["passed"], s["code_after"] = st["label"], passed, []
                 st["out"] = evidence.clip(out)  # (what failed and whether it failed before: trouble; 2026-12-05)
                 s["test_cmd"] = evidence.test_command(st.get("cmd") or "") or s.get("test_cmd")
@@ -1072,15 +1080,16 @@ def _commit_tested(s):
 def readiness(s):
     """Dotpals' "Ready to merge?" for a finished request that changed code: the checks a reviewer would make. {"ready", "checks": [[ok,
     text]], "problems"} or None (still working, or no code changed). Only the tests the agent ran count: Monday can't see the owner's, or CI."""
-    if not s.get("done_at") or not _code(s):
-        return None
+    if not s.get("done_at") or not _code(s) or s.get("untrusted"):  # (untrusted: an agent's own report, not a log Monday read; until 2026-12-20 the
+        return None                                                 # notch said "Ready to merge" on its word)
     ran = bool(s["test_runs"])
     checks = [[ran, "Tests ran" if ran else "No tests ran"]]
     if ran:
         since, last = s["code_after"], s["test_runs"][-1]
         checks += [[not since, f"Changed {', '.join(since[:3])}{f' +{len(since) - 3}' if len(since) > 3 else ''} after the last test run" if since
                     else "Tests ran after the last change"],
-                   [last is True, "Tests passed" if last else "Tests are failing" if last is False else "Test result unclear"]]
+                   [last is True, ("Tests passed" if last else "Tests are failing" if last is False else "Test result unclear") +
+                    (" (read by Jev: the output alone doesn't show it)" if s.get("jev_read") and last is not None else "")]]
         weak = last and evidence.weakened(_ev_steps(s), s.get("cwd"))
         if weak:  # green because the tests changed, not the code
             checks.append([False, f"Changed the tests to make them pass: {weak['text']}"])
@@ -1096,17 +1105,18 @@ def readiness(s):
     if g and g.get("changed"):
         checks.append([False, f"Not committed yet: {uncommitted(g)}. A merge wouldn't include it"])
     problems = [text for ok, text in checks if not ok]
-    return {"ready": not problems, "checks": checks, "problems": problems}
+    return {"ready": not problems, "checks": checks, "problems": problems, "branch": (g or {}).get("branch")}
 
 
 def readiness_line(r):
     """"✓ Ready to merge: …" or "! Not ready to merge: Tests are failing · Changed .env, which usually holds secrets", for the card."""
     if not r:
         return ""
+    on = f" ({r['branch']})" if r.get("branch") else ""
     if r["ready"]:
-        return "✓ Ready to merge: tests ran after the last change and passed, nothing risky"
+        return f"✓ Ready to merge{on}: tests ran after the last change and passed, nothing risky"
     more = len(r["problems"]) - 3
-    return "! Not ready to merge: " + " · ".join(r["problems"][:3]) + (f" · and {more} more" if more > 0 else "")
+    return f"! Not ready to merge{on}: " + " · ".join(r["problems"][:3]) + (f" · and {more} more" if more > 0 else "")
 
 
 def check_words(s):
@@ -1114,10 +1124,10 @@ def check_words(s):
     second look. [] while there's nothing to say."""
     r = readiness(s)
     if r:
-        out = ["Ready to merge" if r["ready"] else "Not ready to merge"] + [("✓ " if ok else "! ") + text for ok, text in r["checks"]]
+        out = [("Ready to merge" if r["ready"] else "Not ready to merge") + (f" · branch {r['branch']}" if r.get("branch") else "")] + [("✓ " if ok else "! ") + text for ok, text in r["checks"]]
     else:
         out = [x for x in [why_stopped(s)] if x] + ["! " + evidence.claim_line(c) for c in claims_of(s)]
-    return out + [("! " if f["level"] == "warn" else "· ") + f["text"] for f in flags_of(s) if "! " + f["text"] not in out]
+    return out + [("! " if f["level"] == "warn" else "· ") + f["text"] for f in flags_of(s) if "! " + f["text"] not in out] + ["· " + w for w in git_moved(s)]
 
 
 def trouble(s, stopping=False):
@@ -1336,6 +1346,21 @@ def git_now(cwd, run=subprocess.run):
             "more": max(0, len(changed) - 20)}
 
 
+def git_moved(s):
+    """What git says changed while the request ran, beside its own log (Dotpals' ground truth: git at its start and its end; 2026-12-20): its commits, and
+    the files that changed but that it didn't edit itself. [] when the start wasn't seen, or a list was cut."""
+    was, now = s.get("git_was"), s.get("git")
+    if not was or not now or was.get("more") or now.get("more"):
+        return []
+    out = [f"Git went from {was['head']} to {now['head']} while it worked"] if was.get("head") and now.get("head") and was["head"] != now["head"] else []
+    own = {re.split(r"[\\/]", n)[-1].lower() for n in [*s.get("files", {}), *(s.get("edits") or {})]}
+    others = [p for p in now["changed"] if p not in was["changed"] and not p.endswith("/") and p.rsplit("/", 1)[-1].lower() not in own]
+    if others:
+        out.append(f"Also changed while it worked, not by its own edits (a command it ran, another agent or you): {', '.join(others[:3])}"
+                   + (f" +{len(others) - 3}" if len(others) > 3 else ""))
+    return out
+
+
 def uncommitted(g):
     """"math.js, test/math.test.js +3" (Dotpals'), or ""."""
     if not g or not g.get("changed"):
@@ -1377,7 +1402,7 @@ def cross_recap(items, me, cwd, now, states=None, max_n=CROSS_MAX):
     for it in sorted(others, key=lambda it: -(it["summary"].get("last") or 0)):
         s = it["summary"]
         files = [Path((s.get("edit_paths") or {}).get(p) or p).name for p, at in (s.get("edits") or {}).items() if at and now - at <= CROSS_S]
-        t = s.get("tests")
+        t = None if s.get("untrusted") else s.get("tests")  # (an agent's own word on its tests is passed on to no other)
         if not files and not t:
             continue  # only looked around
         newest = max(newest, s.get("last") or 0)
@@ -1419,6 +1444,10 @@ def history(cache, since, now=None, logs=None):
             continue
         entries = [e for e in s["story"] + ([{**_entry(s), "current": True}] if s.get("asked") else []) if (e.get("started") or 0) >= since]
         out.append({"key": path, "state": state(s, mtime, now), "summary": s, "mtime": mtime, "entries": entries})
+    for it in [x for x in antigravity(now, recent=now - since) + cursor(now, recent=now - since) + opencode(now, recent=now - since)
+               if x["summary"].get("agent") not in OFF] if logs is None else ():  # (2026-12-20: offered in its list of agents, never in it)
+        s, at = it["summary"], it["summary"].get("started") or 0
+        out.append({**it, "entries": [{**_entry(s), "current": True, "started": at if at >= since else it["mtime"], "thin": True}] if s.get("asked") else []})
     for it in ingested(since, now) if logs is None else ():  # (what agents reported themselves, marked untrusted: Agent history shows it)
         s = it["summary"]
         out.append({**it, "entries": [e for e in s["story"] + ([{**_entry(s), "current": True}] if s.get("asked") else []) if (e.get("started") or 0) >= since]})
@@ -1646,22 +1675,32 @@ TREE_MAX = 300         # files in one agent's tree on the map
 
 
 def _hit(e, q):
-    """A request a search finds: every word of it in what was asked, the agent's last words, its test command or a file's name."""
-    text = " ".join([e.get("asked") or "", e.get("said") or "", e.get("test_label") or ""] + list(e.get("files") or [])).lower()
+    """A request a search finds: every word of it in what was asked, the agent's last words, a command it ran or a file's name."""
+    text = " ".join([e.get("asked") or "", e.get("said") or "", e.get("test_label") or "", *(r[0] for r in e.get("ran") or [])] + list(e.get("files") or [])).lower()
     return all(w in text for w in str(q or "").lower().split())
+
+
+THIN = "Its app's own table gives only its name, its folder and when it worked: no steps, files or tests."
+MATTERS = re.compile(r"\b(build|compile|commit|push|merge|install|publish|deploy|migrat\w*|lint|format|release)\b", re.I)
 
 
 def request_markdown(e, agent=None, project=None):
     """One request as Markdown (Dotpals' Copy as Markdown): what was asked, its result, each test run with its evidence (✅ ran and passed,
     ❌ failed, ❔ unclear, ⚪ not run after the change), the files, and what's worth a look. Read from the log, not from what the agent said."""
     what = " · ".join(x for x in (agent, project) if x)
+    if e.get("thin"):
+        return "\n".join([f"### {_cut(e.get('asked') or 'A chat', 100)}", ""] + ([f"_{what}_", ""] if what else []) + [f"- {THIN}"])
     out = [f"### {_cut(e.get('asked') or 'A request', 100)}", ""] + ([f"_{what}_", ""] if what else []) + [f"- Result: {entry_sentence(e)}"]
     cmd = _cut(e.get("test_label") or "Tests", 80)  # (how it ran them, as its log names the run: a command, or the agent's words for it)
     runs = e.get("test_runs") or []
+    words_ = e.get("run_words") or []
     for i, r in enumerate(runs):
-        last = i == len(runs) - 1
-        out.append(f"- ✅ {cmd}: passed" if r else f"- ❔ {cmd}: the output didn't say" if r is None else
-                   f"- ❌ {cmd}: failed" + (f" ({e['failed_why']})" if last and e.get("failed_why") else ""))
+        last, said = i == len(runs) - 1, words_[i] if i < len(words_) else ""
+        why = e["failed_why"] if last and e.get("failed_why") else said
+        out.append(f"- ✅ {cmd}: passed" + (f" ({said})" if said else "") if r else f"- ❔ {cmd}: {said or 'the output did not say'}" if r is None else
+                   f"- ❌ {cmd}: failed" + (f" ({why})" if why else ""))
+    done = [x for x in e.get("ran") or [] if not x[2] and x[1] is not None and (x[1] is False or MATTERS.search(x[0]))]  # (what else it ran that counts)
+    out += [f"- {'✅' if x[1] else '❌'} `{_cut(x[0], 100)}`: {'ran' if x[1] else 'failed'}" for x in done[-8:]]
     if e.get("code") and (not runs or e.get("untested")):
         out.append("- ⚪ Not run after the last change" if runs else "- ⚪ No tests run")
     files = e.get("files") or {}
@@ -1675,7 +1714,7 @@ def request_markdown(e, agent=None, project=None):
 def entry_view(e, agent=None, project=None):
     """A request as the window shows it: its fields, its lines (Simple) and its Markdown."""
     return {**e, "said": _cut(e["said"], SAID_MAX) if e.get("said") else e.get("said"),
-            "tokens": token_line(e["tokens"]) if e.get("tokens") else None, "lines": entry_lines(e),
+            "tokens": token_line(e["tokens"]) if e.get("tokens") else None, "lines": [THIN] if e.get("thin") else entry_lines(e),
             "markdown": request_markdown(e, agent, project)}
 
 
@@ -2081,14 +2120,14 @@ def _db_item(agent, key, t, working, done, name=None, asked=None, cwd=None, star
     return {"key": key, "state": "working" if working else "done" if s["done_at"] else "idle", "summary": s, "mtime": t}
 
 
-def antigravity(now=None, dbs=AGY_DBS):
+def antigravity(now=None, dbs=AGY_DBS, recent=RECENT_S):
     """Antigravity's conversations changed in the last RECENT_S: working while its run isn't idle, done once it is after the owner asked."""
     now, rows = now or time.time(), {}
     for db in dbs:
         for r in _rows(db, "SELECT conversation_id, title, preview, last_modified_time, status, not_fully_idle, killed, workspace_uris,"
                            " last_user_input_time FROM conversation_summaries"):
             t = _ts(r[3]) or 0
-            if now - t <= RECENT_S and t >= (rows.get(r[0]) or (0,))[0]:
+            if now - t <= recent and t >= (rows.get(r[0]) or (0,))[0]:
                 rows[r[0]] = (t, *r[1:])
     out = []
     for cid, (t, title, preview, _, status, busy, killed, uris, asked_at) in rows.items():
@@ -2102,11 +2141,11 @@ def antigravity(now=None, dbs=AGY_DBS):
     return [x for x in out if x]
 
 
-def cursor(now=None, db=CURSOR_DB):
+def cursor(now=None, db=CURSOR_DB, recent=RECENT_S):
     """Cursor's chats changed in the last RECENT_S: working while it generates, done once completed (stopped by the owner: idle)."""
     now, out = now or time.time(), []
     for cid, value in _rows(db, "SELECT composerId, value FROM composerHeaders WHERE lastUpdatedAt >= ? AND coalesce(isSubagent, 0) = 0"
-                                " AND coalesce(isArchived, 0) = 0", ((now - RECENT_S) * 1000,)):
+                                " AND coalesce(isArchived, 0) = 0", ((now - recent) * 1000,)):
         try:
             h = json.loads(value or "{}")
             d = json.loads((_rows(db, "SELECT value FROM cursorDiskKV WHERE key = ?", (f"composerData:{cid}",)) or [("{}",)])[0][0] or "{}")
@@ -2121,7 +2160,7 @@ def cursor(now=None, db=CURSOR_DB):
     return [x for x in out if x]
 
 
-def opencode(now=None, db=OPENCODE_DB):
+def opencode(now=None, db=OPENCODE_DB, recent=RECENT_S):
     """opencode's sessions changed in the last RECENT_S: working while a message came after its last idle, done once idle again (opencode
     stamps time_idle and idle_outcome when a run succeeds, fails or is interrupted: each is a finish)."""
     now, out = now or time.time(), []
@@ -2130,7 +2169,7 @@ def opencode(now=None, db=OPENCODE_DB):
                                                             "m.time_created) FROM session_message m WHERE m.session_id = s.id) FROM session_v2 s"
                                                             " WHERE s.parent_id IS NULL AND s.time_archived IS NULL"):
         t = max(sec(updated), sec(idle), sec(last))
-        if now - t <= RECENT_S:
+        if now - t <= recent:
             working = bool(last) and (idle is None or last > idle)
             out.append(_db_item("opencode", f"opencode:{sid}", t, working, idle is not None, title, title, where))
     return [x for x in out if x]
@@ -2335,9 +2374,20 @@ def chat_view(path, agent, n=CHAT_TURNS, steps=True):
     "thinking": "shown"; "hidden" (the log has thinking with no words to read: Codex's encrypted reasoning, a signed block with none); None
     (no thinking in the log: it is off, or this agent's log doesn't carry it, as Gemini CLI's here)}. A log gets a whole block at a time,
     so these words come as its log gets them, never word by word."""
-    out, seen = [], set()
+    out, seen, calls, found = [], set(), {}, []  # calls: a tool call's id -> (its turn, its command); found: (a turn, what happened there)
     if agent not in READERS:  # (Antigravity: no log of turns, see antigravity)
         return {"turns": [], "thinking": None}
+
+    def result(cid, ok, text):
+        """A step's result, for the replay's marks (2026-12-20; Dotpals' replay.js): how its tests went, or that it failed."""
+        turn, cmd = calls.pop(cid, (None, ""))
+        if turn is None:
+            return
+        if evidence.is_test(cmd):
+            v = evidence.verdict({"done": True, "ok": ok, "out": evidence.clip(text or ""), "cmd": cmd})
+            found.append((turn, f"tests {v['state']}"))
+        elif not ok:
+            found.append((turn, "a step failed"))
 
     def add(who, text):
         text = (text or "").strip()
@@ -2351,11 +2401,16 @@ def chat_view(path, agent, n=CHAT_TURNS, steps=True):
         seen.add("shown" if str(text or "").strip() else "hidden")
         add("thinking", text)
 
-    def step(got, call=None):  # a tool call: one run of steps between its words, opened and closed in the notch
+    def step(got, call=None, cid=None):  # a tool call: one run of steps between its words, opened and closed in the notch
         if not got or not steps:
             return
         if not (out and out[-1]["who"] == "steps"):
             out.append({"who": "steps", "items": []})
+        cmd = str((call or {}).get("command") or (call or {}).get("cmd") or "") if isinstance(call, dict) else str(call or "") if got[0] == "run" else ""
+        if cid:
+            calls[cid] = (out[-1], cmd)
+        if cmd and any(f["level"] == "warn" for f in evidence.flags([(cmd, None)])):
+            found.append((out[-1], "worth a second look"))
         out[-1]["items"].append((got[0], " ".join(str(got[1] or "").split())[:160], step_counts(call) if got[0] == "edit" else None))
     for r in read_new(path, None)[0]:
         if isinstance(r, list) and agent == "Kilo Code":  # its task: the first words and "user_feedback" are the owner's
@@ -2402,7 +2457,7 @@ def chat_view(path, agent, n=CHAT_TURNS, steps=True):
                 elif b.get("type") == "text":
                     add(agent, b.get("text"))
                 elif b.get("type") == "tool_use":
-                    step(tool_step(b.get("name") or "", b.get("input")), b.get("input"))
+                    step(tool_step(b.get("name") or "", b.get("input")), b.get("input"), b.get("id"))
         elif agent == "Codex" and p.get("type") == "reasoning":  # (its summary's words; the rest of it is encrypted_content)
             thought("\n".join(str(x.get("text") or "") for x in p.get("summary") or [] if isinstance(x, dict)))
         elif agent == "Codex" and p.get("type") in ("custom_tool_call", "function_call", "local_shell_call") and p.get("name") != "update_plan":
@@ -2412,11 +2467,17 @@ def chat_view(path, agent, n=CHAT_TURNS, steps=True):
             kind = "input_text" if p["role"] == "user" else "output_text"
             text = [{"type": "text", "text": c.get("text") or ""} for c in p.get("content") or [] if c.get("type") == kind]
             add("you", _owner_text(text)) if p["role"] == "user" else add(agent, " ".join(b["text"] for b in text))
+        if agent == "Claude Code" and r.get("type") == "user" and isinstance(msg.get("content"), list):
+            for b in (x for x in msg["content"] if isinstance(x, dict) and x.get("type") == "tool_result"):
+                said = b.get("content")
+                result(b.get("tool_use_id"), not b.get("is_error"), said if isinstance(said, str) else "\n".join(str(x.get("text") or "") for x in said or [] if isinstance(x, dict)))
     for t in out:  # (a run of steps: its head, then a line a step)
         if t["who"] == "steps":
             items = t.pop("items")
             t["text"] = steps_head(items) + "\n" + "\n".join(f"{STEP_VERB[k]} {w}".strip() + _counted(c) for k, w, c in items)
-    return {"turns": out[-n:], "thinking": "shown" if "shown" in seen else "hidden" if seen else None}
+    place = {id(t): i for i, t in enumerate(out[-n:])}
+    events = [{"turn": place[id(t)], "what": w} for t, w in found if id(t) in place]
+    return {"turns": out[-n:], "thinking": "shown" if "shown" in seen else "hidden" if seen else None, **({"events": events} if events else {})}
 
 
 def story(path, agent, now=None):
@@ -2650,7 +2711,7 @@ def words(item):
     (the last edit is diff_words: the notch's code card; the plan, the context and the limits are meters: its bars)."""
     s, st = item["summary"], item["state"]
     # the session's own name first, as its app shows it ("/loop , /ponytail:ponytail-gain": the owner, 2026-10-20), else who and where
-    who = s.get("name") or (f"{s['agent']}" + (f" · {s['project']}" if s.get("project") else ""))
+    who = (s.get("name") or (f"{s['agent']}" + (f" · {s['project']}" if s.get("project") else ""))) + (" (its own report)" if s.get("untrusted") else "")
     last = next((x for x in reversed(s["steps"]) if x["label"]), None)
     if st == "working":
         verb = {"EDIT": "Editing ", "READ": "Reading ", "SEARCH": "Searching ", "AGENT": "A helper: "}.get(last["kind"], "") if last else ""  # a run says itself
@@ -2908,6 +2969,12 @@ if __name__ == "__main__":
         assert chat_view(_lines(_say({"type": "thinking", "thinking": "", "signature": "x"}), _say({"type": "text", "text": "Done."})), "Claude Code") == {
             "thinking": "hidden", "turns": [{"who": "Claude Code", "text": "Done."}]}, "a signed block with no words: thinking, but none to read"
         assert chat_view(_lines(_say({"type": "text", "text": "Done."})), "Claude Code")["thinking"] is None, "none in its log"
+        # (2026-12-20) the replay's marks: how its tests went, what failed, what was risky, each at its turn
+        _use = lambda i, cmd: _say({"type": "tool_use", "id": i, "name": "Bash", "input": {"command": cmd}})  # noqa: E731
+        _got = lambda i, text, bad=False: {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": i, "is_error": bad, "content": text}]}}  # noqa: E731
+        _rv = chat_view(_lines({"type": "user", "message": {"content": "Fix it"}}, _use("a", "pytest -q"), _got("a", "1 failed, 3 passed in 0.1s", True), _say({"type": "text", "text": "Hm."}),
+                               _use("b", "cat nope"), _got("b", "No such file", True), _say({"type": "text", "text": "So."}), _use("c", "pytest -q"), _got("c", "4 passed in 0.1s")), "Claude Code")
+        assert [(x["turn"], x["what"]) for x in _rv["events"]] == [(1, "tests failed"), (3, "a step failed"), (5, "tests passed")], (_rv.get("events"), [t["who"] for t in _rv["turns"]])
         _reason = lambda *text: {"type": "response_item", "payload": {"type": "reasoning", "encrypted_content": "x", "summary": [  # noqa: E731
             {"type": "summary_text", "text": t} for t in text]}}
         assert chat_view(_lines(_reason("**Planning**"), _reason()), "Codex") == {"thinking": "shown", "turns": [{"who": "thinking", "text": "**Planning**"}]}, \
@@ -3552,6 +3619,10 @@ if __name__ == "__main__":
         g = git_now(d, fake_git)
         assert g == {"branch": "feat/vat", "head": "abc1234", "changed": ["src/billing.ts", "notes.md", "b.ts"], "more": 0} and ran == ["status", "rev-parse"], g
         assert uncommitted(g) == "src/billing.ts, notes.md, b.ts" and git_now(Path(d) / "gone", fake_git) is None
+    moved = {**cn, "git": {**g, "head": "def5678"}, "git_was": {"branch": "feat/vat", "head": "abc1234", "changed": ["notes.md"], "more": 0}}
+    assert git_moved(moved) == ["Git went from abc1234 to def5678 while it worked",
+                                "Also changed while it worked, not by its own edits (a command it ran, another agent or you): b.ts"], git_moved(moved)
+    assert git_moved({**moved, "git_was": None}) == [] and git_moved({**moved, "git_was": {**moved["git_was"], "more": 4}}) == [], "its start not seen, or cut: nothing said"
     r = readiness({**cn, "done_at": 5.0, "steps": [], "flagged": [], "said": "", "git": g})
     assert not r["ready"] and "Not committed yet: src/billing.ts, notes.md, b.ts. A merge wouldn't include it" in r["problems"], r
     a, b = {**_new("Claude Code"), "edits": {"p": now - 600}, "edit_paths": {"p": r"C:\shop\src\billing.ts"}, "last": now}, \
@@ -3688,6 +3759,25 @@ if __name__ == "__main__":
     ingest({"agent": "My<Bot>", "session": "s/1", "kind": "result", "text": green, "id": "r1"}, t0 + 3)
     ingest({"agent": "My<Bot>", "session": "s/1", "kind": "done"}, t0 + 4)
     rs = INGESTED[k]["summary"]
+    # (2026-12-20) ...so on its own word it is never ready to merge, never held, and says whose word it is; the same log read by Monday is
+    _own = {**rs, "done_at": rs["done_at"] or t0 + 4}
+    _read = {**_own, "untrusted": False, "git": {"branch": "fix-vat", "changed": 0}}
+    assert readiness(_own) is None and _entry(_own)["held"] is False and "(its own report)" in words({"summary": _own, "state": "done"})[0], words({"summary": _own, "state": "done"})
+    assert not any("Ready to merge" in x for x in words({"summary": _own, "state": "done"})[1] + check_words(_own))
+    if readiness(_read):
+        assert check_words(_read)[0].endswith(" · branch fix-vat") and "(fix-vat)" in readiness_line(readiness(_read)), check_words(_read)[0]
+    # a request's commands: searched, and copied with how each went; each test run with what its output said
+    _c = _fresh(_new("Claude Code"), "Ship it", t0)
+    _c["last"] = t0
+    for _i, (_cmd, _test, _good, _out) in enumerate((("pytest -q", True, False, "1 failed, 3 passed in 0.10s"), ("pytest -q", True, True, "4 passed in 0.10s"), ("ls -la", False, True, "x"),
+                                                     ("npm run build", False, True, "done"), ("git commit -m fix", False, False, "nothing to commit"))):
+        _step(_c, "RUN", _cmd, f"c{_i}", _test, cmd=_cmd)
+        _result(_c, f"c{_i}", _good, t0 + _i, _out)
+    _e = _entry(_c)
+    _md = request_markdown(_e)
+    assert _hit(_e, "npm build") and _hit(_e, "commit") and not _hit(_e, "yarn") and len(_e["ran"]) == 5, _e["ran"]
+    assert "passed (4 passed)" in _md and "❌ pytest -q: failed" in _md and "✅ `npm run build`: ran" in _md and "❌ `git commit -m fix`: failed" in _md and "ls -la" not in _md, _md
+    assert "only its name" in request_markdown({"asked": "A chat", "thin": True}) and entry_view({"asked": "A chat", "thin": True, "said": None})["lines"] == [THIN]
     assert k == "ingest:MyBot:s1" and rs["untrusted"] and rs["project"] == "shop" and rs["test_runs"] == [True] and rs["done_at"] == t0 + 4, rs
     try:
         ingest({"agent": "x", "kind": "delete everything"})

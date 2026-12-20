@@ -499,6 +499,74 @@ def uninstall(which, home=None, backups=None):
     return gone
 
 
+# Monday's MCP server in another agent's own config (2026-12-20, the owner's D7: their click, a dated copy first, taken out only Monday's entry goes).
+PLACES = {"codex": ("Codex", ".codex", "config.toml"), "gemini": ("Gemini CLI", ".gemini", "settings.json"),
+          "cursor": ("Cursor", ".cursor", "mcp.json"), "kiro": ("Kiro", ".kiro", "settings/mcp.json")}
+_TOML_OURS = re.compile(r"(?m)^\[mcp_servers\.monday\][^\n]*\n?(?:(?!\[)[^\n]*(?:\n|\Z))*")
+
+
+def _place(which, home=None):
+    """(its file, what is written there, read, its servers' key)."""
+    _name, folder, file = PLACES[which]
+    path = Path(home or os.path.expanduser("~")) / folder / file
+    text = path.read_bytes().decode("utf-8") if path.exists() else ""
+    if which == "codex":
+        import tomllib
+        return path, text, tomllib.loads(text), "mcp_servers"
+    d = json.loads(text) if text.strip() else {}
+    if not isinstance(d, dict) or not isinstance(d.get("mcpServers", {}), dict):
+        raise ValueError(f"{path} isn't in the shape Monday knows")
+    return path, text, d, "mcpServers"
+
+
+def places(home=None):
+    """{"codex": True, "cursor": False, …}: the agents that are on this PC (their folder is), and whether Monday's MCP server is in each; None: its
+    config can't be read, so Monday leaves it alone. Read only."""
+    out = {}
+    for k, (_n, folder, _f) in PLACES.items():
+        if (Path(home or os.path.expanduser("~")) / folder).is_dir():
+            try:
+                _p, _t, d, key = _place(k, home)
+                out[k] = "agent_hooks.py" in str((d.get(key) or {}).get("monday") or "")
+            except (OSError, ValueError):  # (TOML's and JSON's errors are ValueErrors)
+                out[k] = None
+    return out
+
+
+def place_set(which, on, home=None, backups=None):
+    """Monday's MCP server put into that agent's config, or taken out: everything else in the file stays as it was, byte for byte in Codex's. -> whether
+    anything changed. ValueError when the file can't be read, or holds a "monday" of someone else's: nothing is written then."""
+    path, text, d, key = _place(which, home)
+    entry, there = {"command": PYTHONW, "args": [SCRIPT, "mcp"]}, (d.get(key) or {}).get("monday")
+    if there is not None and "agent_hooks.py" not in str(there):
+        raise ValueError(f"{path} has a server called “monday” that isn't this one: change it yourself")
+    if (there is not None) == on:
+        return False
+    want = {**d, key: {k: v for k, v in (d.get(key) or {}).items() if k != "monday"}}
+    if on:
+        want[key]["monday"] = entry
+    elif not want[key]:
+        want.pop(key)
+    if which == "codex":
+        import tomllib
+        nl = "\r\n" if "\r\n" in text else "\n"
+        block = f"[mcp_servers.monday]{nl}command = '{PYTHONW}'{nl}args = ['{SCRIPT}', 'mcp']{nl}"
+        new = (text.rstrip() + nl * 2 if text.strip() else "") + block if on else _TOML_OURS.sub("", text).rstrip() + nl
+        if tomllib.loads(new) != want:
+            raise ValueError(f"{path} couldn't be changed without touching the rest of it: paste the lines yourself")
+    else:
+        new = json.dumps(want, indent=2, ensure_ascii=False) + "\n"
+    if path.exists():
+        dest = Path(backups or BACKUPS) / f"{time.strftime('%Y-%m-%d')}-agent-configs"
+        dest.mkdir(parents=True, exist_ok=True)
+        (dest / f"{which}-{time.strftime('%H%M%S')}-{path.name}").write_bytes(path.read_bytes())
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".monday-tmp")
+    tmp.write_bytes(new.encode("utf-8"))
+    os.replace(tmp, path)
+    return True
+
+
 STATUS_PREFIX = f"python {SCRIPT.replace(chr(92), '/')} statusline"
 
 
@@ -653,6 +721,30 @@ if __name__ == "__main__":
             assert context({**start, "hook_event_name": "Stop"}, base=fake2, share=on) is None
         finally:
             srv2.shutdown()
+        home = Path(tempfile.mkdtemp(prefix="monday-places-"))  # other agents' own configs: made-up ones, never the owner's
+        bk = Path(tempfile.mkdtemp(prefix="monday-backups-"))
+        for f in (".codex", ".gemini", ".cursor"):
+            (home / f).mkdir()
+        toml = "# mine\r\nmodel = 'gpt-5'\r\n\r\n[projects.'e:\\x']\r\ntrust_level = \"trusted\"  # keep\r\n"
+        (home / ".codex" / "config.toml").write_bytes(toml.encode())
+        (home / ".gemini" / "settings.json").write_text('{"theme": "dark", "mcpServers": {"git": {"command": "x"}}}', encoding="utf-8")
+        assert places(home) == {"codex": False, "gemini": False, "cursor": False}, places(home)
+        assert all(place_set(k, True, home, bk) for k in ("codex", "gemini", "cursor")) and not place_set("codex", True, home, bk)
+        assert places(home) == {"codex": True, "gemini": True, "cursor": True} and (home / ".codex" / "config.toml").read_bytes().decode().startswith(toml.rstrip())
+        assert set(json.loads((home / ".gemini" / "settings.json").read_text(encoding="utf-8"))["mcpServers"]) == {"git", "monday"} and len(list(bk.rglob("*-config.toml"))) == 1
+        assert all(place_set(k, False, home, bk) for k in ("codex", "gemini", "cursor"))
+        assert (home / ".codex" / "config.toml").read_bytes().decode() == toml, "taken out: the file as it was"
+        assert json.loads((home / ".gemini" / "settings.json").read_text(encoding="utf-8")) == {"theme": "dark", "mcpServers": {"git": {"command": "x"}}}
+        (home / ".cursor" / "mcp.json").write_text('{"mcpServers": {"monday": {"command": "theirs"}}}', encoding="utf-8")
+        (home / ".gemini" / "settings.json").write_text("{ // a comment", encoding="utf-8")
+        for k in ("cursor", "gemini"):
+            before = (home / PLACES[k][1] / PLACES[k][2]).read_bytes()
+            try:
+                place_set(k, True, home, bk)
+                raise AssertionError(f"{k}: not Monday's to change")
+            except ValueError:
+                assert (home / PLACES[k][1] / PLACES[k][2]).read_bytes() == before
+        assert places(home)["gemini"] is None and places(home)["cursor"] is False
         home = Path(tempfile.mkdtemp(prefix="monday-install-"))
         bk = Path(tempfile.mkdtemp(prefix="monday-backups-"))
         try:  # Connect / Disconnect: merged into the owner's file, a dated copy first, only Monday's entries taken out

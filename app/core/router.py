@@ -18,6 +18,7 @@ AGENT_NAMES = {"claude_code": "Claude Code", "codex": "Codex", "gemini_cli": "Ge
                "antigravity": "Antigravity IDE", "cursor": "Cursor", "kiro": "Kiro", "vscode": "VS Code"}
 # Agents that do code work: the headless ones Monday drives, then editors whose own agent takes a prompt (agents.EDITORS: the last
 # resort, when no headless one can run; workers.EditorAgent).
+KEEPS_SESSION = ("claude_code", "codex")  # their finished session can be gone on with (--resume, thread/resume), as an engine's that keeps its own
 CODING_AGENTS = ["claude_code", "codex", "gemini_cli", "kilo", "grok_build", "antigravity", "cursor", "kiro", "vscode"]  # + custom engines (core/engines.py register)
 COMPUTER_AGENTS = ("computer", "hermes")                          # Monday's own loop, or Hermes
 
@@ -730,7 +731,7 @@ _IN_APP = re.compile(r"^(?P<x>.+?)(?:\s+(?:button|link|tab|icon|menu|option|item
 # A bare "click" is where the mouse is (or the Camera's shutter when the Camera is in front: executor); "take a photo" is the Camera app's
 # shutter, checked in the Camera Roll (computer.photo). The owner's brief, 2026-10-06: "if I say click then click instantaneously".
 # Dotpals' marks (2026-10-17): Monday circles it on the screen (core/computer.py point; core/overlay.py draws), nothing clicked
-_POINT = re.compile(r"^(?:point\s+(?:to|at)\s+(?:the\s+)?(?P<a>.+?)|(?:circle|highlight|mark)\s+(?:the\s+)?(?P<b>.+?)\s+on\s+(?:my|the|this)\s+screen|"
+_POINT = re.compile(r"^(?:point\s+(?:to|at)\s+(?:the\s+)?(?P<a>.+?)|(?:circle|(?P<hl>highlight)|mark)\s+(?:the\s+)?(?P<b>.+?)\s+on\s+(?:my|the|this)\s+screen|"
                     r"show\s+me\s+where\s+(?:the\s+)?(?P<c>.+?)\s+(?:is|are)|where(?:'s|\s+is|\s+are)\s+(?:the\s+)?(?P<d>.+?)\s+on\s+(?:my|the|this)\s+screen)"
                     r"(?:\s+on\s+(?:my|the|this)\s+screen)?[\s?.!]*$", re.I)
 _CLICK_HERE = re.compile(r"^(?P<how>click|tap|left[\s-]?click|double[\s-]?click|right[\s-]?click)(?:\s+(?:on\s+)?(?:it|that|this|here|there))?$", re.I)
@@ -1081,7 +1082,7 @@ def parse_step(c, projects=(), first=True):
     m = _POINT.match(c)
     if m:
         x = next(g for g in (m["a"], m["b"], m["c"], m["d"]) if g)
-        return step("computer", "point", f"Show where “{x}” is", target=x)
+        return step("computer", "point", f"Show where “{x}” is", target=x, kind="highlight" if m["hl"] else None)  # (lit in yellow, as asked; 2026-12-20)
     m = _CLICK_HERE.match(c)
     if m:
         how = m["how"].lower().replace(" ", "-")
@@ -1303,6 +1304,61 @@ def transfer_step(text):
         return None
     what, src, dst = m["what"].strip(), m["src"].strip(" ."), m["dst"].strip(" .")
     return step("computer", "transfer", f"Copy {what} from {src} and paste it in {dst}", source=src, target=dst, what=what)
+
+
+# A web address and what to tell of it (2026-12-20, live: only "… and tell me the news" had the page read and answered. "give all the news", "top 10 summarized news
+# from that" lost their second half or went to an agent that clicks about the page: 20 of the owner's 43 news runs on one site failed)
+SITE = re.compile(r"(?<![\w@.])(?:https?://)?(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+(?:com|org|net|io|dev|ai|app|co|in|edu|gov|me|tv|gg|uk|us|news|info|xyz|site|online|blog)\b(?:/[^\s\"'<>]*)?", re.I)
+_TOLD = r"(?:news|headlines?|stories|articles?|updates|posts|summary|highlights|main\s+points|gist)"
+_TELL = re.compile(rf"\b(?:give|tell|show|get|fetch|bring|read|list|find)\b(?:\s+(?:me|us|out))?\s+(?:[\w'-]+\s+){{0,6}}?{_TOLD}\b|\b(?:summari[sz]e|sum\s+up)\b|"
+                   rf"\bwhat(?:'s|\s+is|\s+are)\s+(?:[\w'-]+\s+){{0,4}}?(?:{_TOLD}|new|latest)\b|\bwhat\s+(?:does\s+)?(?:it|that|this|the\s+(?:page|site|website))\s+says?\b", re.I)
+_MORE_THAN_TELL = re.compile(r"\b(?:click|log\s*in|sign\s*(?:in|up)|fill|type|search|buy|order|book|download|upload|submit|post|e-?mail|mail|whatsapp|message|save|write|create|make|"
+                             r"document|pdf|docx?|sheet|slides?|presentation|compare|seo|audit|play|watch|remind|schedule|every|daily)\b", re.I)
+_THIS_PAGE = re.compile(r"\b(?:this|that|it|there|here|the\s+(?:page|site|web\s*site|link|tab))\b", re.I)
+
+
+def tells_page(text):
+    """Is this asking only to be told what a page says (its news, a summary)? Then the page itself answers it: one page, read once (executor._answer)."""
+    bare = SITE.sub(" ", text or "")
+    return bool(_TELL.search(bare)) and not _MORE_THAN_TELL.search(bare)
+
+
+def _site_steps(url, text):
+    m = _TELL.search(SITE.sub(" ", text))
+    ask = SITE.sub(" ", text)[m.start():].strip(" .,!?")
+    return [step("browser", "open_url", f"Go to {url}", url=url),
+            step("analysis", "answer", f"Read {url} and answer: {ask[:70]}", request=ask, page=url)]
+
+
+def site_ask(text):
+    """"Open X and give me the top 10 news from it" -> the page opened, then read and answered from; None for anything that does more there, or names two sites."""
+    sites = {m.group(0).rstrip(".,;:)") for m in SITE.finditer(text or "")}
+    return _site_steps(sites.pop(), text) if len(sites) == 1 and tells_page(text) else None
+
+
+def reads_page(d):
+    """Is this plan only a page opened and told of (_site_steps)? It changes nothing, and its rule took the whole sentence: Jev's `plan_fits` doesn't set it
+    aside (2026-12-20: it did for 3 of the owner's 5 wordings, and an agent clicked about the page instead)."""
+    return any((s.get("args") or {}).get("page") for s in d.get("steps") or [] if s.get("tool") == "analysis")
+
+
+def opened_site(prev):
+    """The web address the request before opened (its route's steps), or None."""
+    for s in reversed((prev or {}).get("steps") or []):
+        a = s.get("args") or {}
+        at = a.get("url") if (s.get("tool"), s.get("action")) == ("browser", "open_url") else a.get("target") if (s.get("tool"), s.get("action")) == ("computer", "open") else None
+        if at and SITE.fullmatch(str(at)):
+            return at
+    return None
+
+
+def page_ask(d, prev, text):
+    """"Give me the top 10 news from this", said after "go to X": of the page just opened (live 2026-12-20: "What link, article, or page should I read?", 25 s
+    after Monday had opened it). The route stands for anything else."""
+    url = opened_site(prev)
+    if not url or d["intent"] not in ("CHAT", "TASK") or exact(d) or SITE.search(text) or not _THIS_PAGE.search(text) or not tells_page(text):
+        return d
+    return {**d, "intent": "TOOL", "agent": "computer", "rule": "fast-path", "steps": _site_steps(url, text), "tool": "plan", "page_of": prev.get("message_id")}
 
 
 def parse_plan(text, projects=()):
@@ -2178,6 +2234,8 @@ def route_words(text, projects, default_coder="deepseek_harness", name="Monday",
         return {**d, "intent": "TASK", "agent": agent, "rule": f"named-agent:{agent}", "prompt": _ADDRESS.sub("", t, 1) or t}
     # Exact commands for Monday's own tools run as a plan: no Jev, no model. "… with Hermes" keeps the named agent.
     plan = None if a and _VIA_AGENT.search(t) else parse_plan(t, projects)
+    if not (a and _VIA_AGENT.search(t)):
+        plan = site_ask(t) or plan  # ("go to X and give all the news": the plan alone was "go to X", the rest of the sentence lost)
     if plan:
         proj_name = d["project"] or next((s["args"].get("project") for s in plan if s["args"].get("project")), None)
         return {**d, "intent": "TOOL", "agent": "computer", "rule": "fast-path", "steps": plan, "project": proj_name,
@@ -2477,7 +2535,8 @@ def policy(d, jev, projects, default_coder="deepseek_harness", computer_agent="c
         return {**d, "source": "jev", "confidence": conf, "intent": "TOOL", "agent": "computer", "rule": "jev:show", "tool": "computer",
                 "steps": [step("computer", "read_screen", "Look at the screen", what="screen")]}
     pf = plan_fit(jev)
-    if exact(d) and d["intent"] == "TOOL" and pf is not None and pf < PLAN_FITS_P and not explicit(d) and d.get("tool") not in OWN_DATA_TOOLS:
+    if exact(d) and d["intent"] == "TOOL" and pf is not None and pf < PLAN_FITS_P and not explicit(d) and d.get("tool") not in OWN_DATA_TOOLS \
+            and not reads_page(d):
         # v14 (docs/adr/0024): Jev read the rules' plan as not doing what was asked, where it was meant (2026-11-01, TASK-2026-0454/0456:
         # "open chatgpt and search Monday's chat" became a web search in Monday's Chrome, and was reported done): set aside, the request
         # goes whole to the kind of AI Jev names for it
@@ -3239,6 +3298,8 @@ def grant_key(kind, detail, project=None):
         return urlsplit(d).hostname or d
     if kind in ("WRITE", "READ"):
         return project or kind
+    if kind == "BOT":  # one bot reaching another: that other bot alone ("Forge: is the build green?"; 2026-12-20, it was any bot)
+        return d.split(":", 1)[0].strip()[:80] or kind
     return d.split()[0][:80] if kind == "TOOL" and d else kind  # (an MCP call's detail: its tool "mcp__<server>__<tool>", then its arguments)
 
 
@@ -3246,7 +3307,7 @@ def grant_words(g):
     """A grant as the owner reads it in Settings and on the button: "Codex may run “npm test”"."""
     k, key = g.get("kind"), g.get("key")
     what = {"RUN_COMMAND": f"run “{key}”", "NETWORK": f"reach {key}" if "." in key else f"run “{key}”", "WRITE": f"write files in {key}",
-            "READ": f"read files in {key}", "TOOL": f"use {key}"}.get(k, f"take {str(k).lower().replace('_', ' ')} steps")
+            "READ": f"read files in {key}", "TOOL": f"use {key}", "BOT": f"ask {key}"}.get(k, f"take {str(k).lower().replace('_', ' ')} steps")
     return f"{g.get('who')} may {what}"
 
 
@@ -3271,6 +3332,19 @@ def standing(mode, grants, who, kind, risk, detail="", project=None):
     if mode == "auto" and (not _is_cmd(kind, detail) or command_risk(detail)[0] in (SAFE, LOW_RISK)):
         return "auto mode"
     return None
+
+
+def asked_why(mode, kind, risk, detail=""):
+    """Why this still asks although the owner chose Auto, in words for its card ("" in the other modes; high risk says so itself; 2026-12-20)."""
+    if mode != "auto" or risk == "HIGH":
+        return ""
+    if kind in _NEVER_STANDING:
+        return "This kind of step asks in every mode."
+    if _is_cmd(kind, detail):
+        level, why = command_risk(detail)
+        if level not in (SAFE, LOW_RISK):
+            return f"Auto asks here: {why}."
+    return "Reaching another bot asks each time, unless you allow it always." if kind == "BOT" else ""
 
 
 def ask_kind(tool, inp, cwd=""):
@@ -3653,6 +3727,9 @@ if __name__ == "__main__":  # python -m core.router  -> self-check of the routin
     assert (r["intent"], r["agent"], r["rule"], r["prompt"], r.get("steps"), r["plan_fits"]) == ("TASK", "hermes", "jev:plan", said, None, 0.12) \
         and r["overrode"], r
     assert policy(route(said, P), unfit(0.12, model_class="coding_agent"), P, "codex")["agent"] == "codex", "Jev names a coder: the coder"
+    for q in ("go to this website https://researchengine.netlify.app/ and give all the news", "go to this webiste researchengine.netlify.app and tell me the news"):
+        told = policy(route(q, P), unfit(0.05), P, computer_agent="hermes")
+        assert told["intent"] == "TOOL" and reads_page(told) and len(told["steps"]) == 2, ("a page read and told of is never handed to an agent", q, told)
     kept = policy(route("open notepad", P), unfit(0.93), P, computer_agent="hermes")
     assert kept["intent"] == "TOOL" and kept["steps"][0]["action"] == "open" and kept["rule"] != "jev:plan", "a plan that fits runs as before"
     assert policy(route(said, P), J(intent="computer"), P)["intent"] == "TOOL", "no plan_fits answer (not asked): the policy as before"
@@ -3807,7 +3884,25 @@ if __name__ == "__main__":  # python -m core.router  -> self-check of the routin
     # Dotpals' marks: Monday circles it on the screen, nothing clicked (a look and a drawing: no approval)
     assert tool("point to the save button") == [("computer", "point", {"target": "save button"})], tool("point to the save button")
     assert tool("circle the search box on my screen") == tool("where's the search box on my screen?") == [("computer", "point", {"target": "search box"})]
+    assert tool("highlight the total on my screen") == [("computer", "point", {"target": "total", "kind": "highlight"})], tool("highlight the total on my screen")
     assert tool("show me where the settings are") == [("computer", "point", {"target": "settings"})]
+    # a site and what to tell of it (2026-12-20): the owner's own sentences, as they were said or typed
+    for q, ask in (("Open a new tab and in that Open ResearchEngine.Netlify.App and give me top 10 summarized news from that.", "give me top 10 summarized news from that"),
+                   ("go to this website https://researchengine.netlify.app/ and give all the news", "give all the news"),
+                   ("what are the latest headlines on bbc.com", "what are the latest headlines on"), ("summarize example.org for me", "summarize   for me")):
+        got = tool(q)
+        assert [x[:2] for x in got] == [("browser", "open_url"), ("analysis", "answer")] and got[1][2]["request"] == ask and got[1][2]["page"] == got[0][2]["url"], (q, got)
+    assert [x[:2] for x in tool("go to this webiste researchengine.netlify.app and tell me the news")] == [("browser", "open_url"), ("analysis", "answer")]
+    for q in ("go to a.com and b.com and give me the news", "go to a.com, log in and give me the news", "every morning go to a.com and give me the news", "open github.com",
+              "mail me@news.com the summary", "save the news from a.com as a pdf"):
+        assert site_ask(q) is None, q
+    opened = {"steps": route("So go to the researchengine.netlify.app", P)["steps"], "message_id": 7}
+    said = "Now, now, give me Top 10 News from this."
+    got = page_ask(route(said, P), opened, said)
+    assert got["intent"] == "TOOL" and [s["args"].get("url") or s["args"].get("page") for s in got["steps"]] == ["researchengine.netlify.app"] * 2 and exact(got), got
+    for q, before in ((said, None), (said, {"steps": route("open notepad", P)["steps"]}), ("tell me the news", opened), ("give me the news from cnn.com", opened),
+                      ("save this news as a pdf", opened), ("thank you for that", opened)):
+        assert page_ask(route(q, P), before, q) == route(q, P), (q, "stands as it was")
     assert not any(s.get("action") == "point" for q in ("where is my phone", "show me the weather", "point out the flaws in this plan")
                    for s in route(q, P).get("steps") or []), "a question about the world isn't a look at the screen"
     assert permit(step("computer", "point", "Show where “Save” is", target="Save"))["decision"] == "SAFE"
@@ -4364,6 +4459,8 @@ if __name__ == "__main__":  # python -m core.router  -> self-check of the routin
     assert standing("auto", [], "Hermes", "BROWSER", "MEDIUM", "Click Search") == "auto mode" and standing("auto", [], "Codex", "RUN_COMMAND", "MEDIUM", "git status") == "auto mode"
     assert command_risk("frobnicate --all")[1] == "an unrecognised program"
     assert standing("auto", [], "Codex", "RUN_COMMAND", "MEDIUM", "frobnicate --all") is None, "auto mode still asks before an unrecognised program"
+    assert asked_why("auto", "RUN_COMMAND", "MEDIUM", "frobnicate --all") == "Auto asks here: an unrecognised program." and asked_why("auto", "INSTALL", "MEDIUM") and \
+        not asked_why("ask", "RUN_COMMAND", "MEDIUM", "frobnicate --all") and not asked_why("auto", "POWER", "HIGH") and not asked_why("auto", "BROWSER", "MEDIUM", "Click Search")
     assert grantable("RUN_COMMAND", "MEDIUM", "frobnicate --all") and standing("always", [{"who": "Codex", "kind": "RUN_COMMAND", "key": "frobnicate"}],
                                                                                 "Codex", "RUN_COMMAND", "MEDIUM", "frobnicate --all") == "always allow"
     assert ask_kind("Bash", {"command": "npm test"}) == ("RUN_COMMAND", "npm test", False)

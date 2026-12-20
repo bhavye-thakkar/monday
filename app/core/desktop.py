@@ -396,7 +396,7 @@ def launch_qt():
             return 0
         print(f"{APP_EXE} stopped at once (exit code {code}): Monday runs on Python's pythonw instead", file=sys.stderr)
     from . import qtkit  # noqa: F401  (first: it puts pylib, where Qt is, on the path)
-    from PySide6.QtCore import QLockFile, QObject, QRect, QUrl, Signal
+    from PySide6.QtCore import QLockFile, QObject, QRect, QTimer, QUrl, Signal
     from PySide6.QtGui import QDesktopServices, QGuiApplication, QIcon
     from PySide6.QtNetwork import QLocalServer, QLocalSocket
     from PySide6.QtWidgets import QMenu, QSystemTrayIcon
@@ -465,10 +465,12 @@ def launch_qt():
         win.setGeometry(*qr)
     notch = Notch(win)
     win.notch = notch
+    QTimer.singleShot(1500, lambda: notch.art.play("hello") if notch.art.motion and notch.p["intensity"] else None)  # (it arrives with a hello; 2026-12-20)
     notch.toast = lambda title, words: tray.showMessage(title, words, QSystemTrayIcon.MessageIcon.Information, 8000)
     win.ptt_ok = keys.status("talk")[0] == "on"
     # push-to-talk: the ear opens while the keys are held, the sentence ends when they're let go (native.Ear, Core's microphone)
     keys.fired.connect(lambda a: win.ear.hold(dictate=a == "dictate") if a in ("talk", "dictate") and win.ear else None)  # (dictate: typed
+    keys.fired.connect(lambda a: win.dictation_look() if a == "dictate" and win.ear else None)  # (its line at the bottom: qtpill.Dictation)
     keys.released.connect(lambda a: threading.Thread(target=win.ear.release, daemon=True).start()  # at the cursor, 2026-12-12)
                           if a in ("talk", "dictate") and win.ear else None)
 
@@ -865,7 +867,16 @@ if __name__ == "__main__":
             print("made", p)
         print("icon", ICON)
     elif "--check" in sys.argv:
+        import builtins
+        import dis
         import tempfile
+
+        def unknown(code):  # every name a function here reads from the module or Python exists (2026-12-20: launch_qt, which no check runs, named a QTimer it
+            got = {i.argval for i in dis.get_instructions(code) if i.opname == "LOAD_GLOBAL"} - set(globals()) - set(dir(builtins))  # hadn't imported, so Monday
+            return got.union(*(unknown(c) for c in code.co_consts if hasattr(c, "co_code")))  # didn't open)
+        assert "nothing_by_this_name" in unknown(compile("def f():\n    return nothing_by_this_name", "x", "exec")), "the check itself sees one"
+        bad = {n: u for n, f in list(globals().items()) if hasattr(f, "__code__") and (u := unknown(f.__code__))}
+        assert not bad, f"names that don't exist: {bad}"
         with tempfile.TemporaryDirectory() as d:
             f = Path(d) / "desktop.json"
             assert load_state(f) == {}, "first start: nothing kept yet"

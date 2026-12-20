@@ -4,7 +4,7 @@ CallWindow is its hands (`act`), so it can be checked with a made-up clock.
 
 One side at a time: the microphone is open only while nobody in the call is speaking or working, so a bot's own voice never comes back as the
 owner's words. The owner's sentence goes to Core like any other (Jev, the rules, approvals); what comes back is said in that bot's voice, long
-work is told step by step, and an agent's question is read out and answered by voice. An approval is never given by voice (AGENTS.md rule 3; the
+work shows its step on the window and is never narrated (the owner's rule), and an agent's question is read out and answered by voice. An approval is never given by voice (AGENTS.md rule 3; the
 plan's D3): the call says what waits for the owner's OK, and the answer is their click or keys.
 
     python -m core.call     self-check
@@ -12,7 +12,6 @@ plan's D3): the call says what waits for the owner's OK, and the answer is their
 import re
 import time
 
-NARRATE_S = 7.0     # a step of the work is said at most this often: enough to hear that it goes on
 WAIT_S = 90.0       # nothing at all came back for this long: the microphone opens again
 FAILS = 3           # sentences that ended within SHORT_S without a word, one after another: the microphone isn't working
 SHORT_S = 1.0
@@ -56,8 +55,8 @@ class Call:
         self.mine, self.early, self.ended = set(), [], set()  # the owner's messages of this call; replies that came before their number did; rounds over
         self.tasks, self.due = set(), False             # its tasks still going; a reply (or a room's turn) still owed
         self.ask, self.answers, self.warned = None, {}, set()  # an agent's question and its answers so far; approvals already told
-        self.opened = self.moved = self.told = clock()  # the microphone opened; something happened; something was last said
-        self.fails, self.last_step = 0, ""
+        self.opened = self.moved = clock()              # the microphone opened; something happened
+        self.fails = 0
 
     @property
     def room(self):
@@ -99,7 +98,7 @@ class Call:
                 return self.listen(f"Say who it is for: {', '.join(self.target['members'])}, or everyone.")
         elif not re.match(rf"@?{re.escape(self.target['name'])}\s*[,:]", text, re.I):
             text = f"{self.target['name']}, {text}"
-        self.due, self.told = True, self.clock()  # (the first step is told NARRATE_S after the request, not after the last word before it)
+        self.due = True
         self._to("sending")
         self.act.send(text)
 
@@ -168,10 +167,7 @@ class Call:
         step = " ".join(str(step or "").split())[:120]
         if not step:
             return
-        self.step = step
-        if self.phase == "working" and not self.queue and step != self.last_step and self.clock() - self.told >= NARRATE_S:
-            self.last_step = step
-            return self._say(step, self.who())
+        self.step = step  # (shown, never said: the owner's rule is no narration; until 2026-12-20 17:20 a step was read out every 7 s)
         self.act.drawn()
 
     def room_done(self, mid):
@@ -230,7 +226,7 @@ class Call:
     def spoken(self):
         """The voice finished what it was saying."""
         if self.saying:
-            self.saying, self.told = None, self.clock()
+            self.saying = None
             self._next()
 
     def _next(self):
@@ -318,19 +314,19 @@ def _check():
     assert c.phase == "stuck" and "microphone" in c.note and act.take() == [("listen",)] * (FAILS - 1), act.did
     c.interrupt()
     assert act.take() == [("quiet",), ("listen",)], "Talk: tried again"
-    # work: steps told now and then, an approval told once and never answered by voice, a retry followed, then the answer
+    # work: its steps shown and never said, an approval told once and never answered by voice, a retry followed, then the answer
     c.said("Scout, find a laptop")
     c.sent(7)
     say(10, "On it", kind="task", task_id="T1")
     c.task("TASK_STEP", "T1", "Open the shop")
-    assert act.take() == [("send", "Scout, find a laptop")] and c.step == "Open the shop", "its name isn't said twice; too soon to tell a step"
-    now[0] += NARRATE_S
-    c.task("TASK_STEP", "T1", "Read the prices")
-    assert act.take() == [("say", "Read the prices", "Scout")]
+    assert act.take() == [("send", "Scout, find a laptop")] and c.step == "Open the shop", "its name isn't said twice"
+    for step in ("Read the prices", "Compare them"):
+        now[0] += 60
+        c.task("TASK_STEP", "T1", step)
+        assert act.take() == [] and c.step == step and c.phase == "working", "however long it works, a step is shown and never said (the owner's rule: no narration)"
     c.permission(3, "T1", "Run a command")
     c.permission(3, "T1", "Run a command")
     c.permission(4, "T-other", "Delete it")
-    c.spoken()
     (_s, words, _b), = act.take()
     assert "needs your OK: Run a command" in words and "on the screen" in words and c.phase == "speaking"
     c.said("yes")
@@ -418,7 +414,7 @@ def _check():
     act.take()
     assert picked("13 inch please", ["13 inch", "15 inch"]) == "13 inch" and picked("number two", ["a x", "b y"]) == "b y" and picked("neither", ["a x"]) == "neither"
     assert picked("yes", ["Yes", "No"]) == "Yes" and picked("I know", ["Yes", "No"]) == "I know"
-    print("call self-check: OK (one side at a time; replies by their request, early ones too; steps, retries, questions by voice, approvals never; "
+    print("call self-check: OK (one side at a time; replies by their request, early ones too; steps shown and never said, retries, questions by voice, approvals never; "
           "interrupt, a dead microphone, no answer, hang up; a room's names, voices and turns)")
 
 

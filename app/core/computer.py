@@ -1322,6 +1322,11 @@ def site_word(url):
     return (parts[0] if parts else host).lower()
 
 
+def titled(word, title):
+    """Does a window's title name this site ("researchengine" in "Research Engine · Live Intelligence"; 2026-12-20, its space was read as another name)?"""
+    return bool(word) and word in re.sub(r"[\W_]+", "", title.lower())
+
+
 def default_browser_name():
     """The browser Windows opens web addresses in (the user's https choice), by its registered name ("google chrome"), else None."""
     if not WIN:
@@ -1638,7 +1643,7 @@ class Computer:
         titles = {w.hwnd: w.title for w in self.windows_for(app["name"], app)}
         launch(app, [url])
         w = await self.wait_window(lambda w: not self.is_own(w) and w in self.windows_for(app["name"], app)
-                                   and word in w.title.lower() and titles.get(w.hwnd) != w.title, timeout=URL_WAIT_S)
+                                   and titled(word, w.title) and titles.get(w.hwnd) != w.title, timeout=URL_WAIT_S)
         if w:
             activate(w.hwnd)
             return done(f"Opened {url} in {app['name']}.", verified=True, url=url, window=w.view())
@@ -1887,7 +1892,7 @@ class Computer:
                 return {"point": to_screen(*spot["point"]), "text": label, "via": "jev", "box": (l, t, r - l, b - t) if rr else None}
         return None
 
-    async def point(self, target, w=None):
+    async def point(self, target, w=None, kind="circle"):
         """Dotpals' marks: where `target` is in the window in front, as a rectangle on the screen to circle (UI Automation's bounds, else the
         words read off the window, else Jev's look: find). Nothing is clicked or typed. -> its words and `marks` for SCREEN_MARKS."""
         w = w or self.front()
@@ -1913,7 +1918,7 @@ class Computer:
         name = str(e.get("name") or hit.get("text") or target).strip()
         how = "" if e else " (found by Jev's look at the window)" if hit.get("via") == "jev" else " (found by reading the screen)"
         return done(f"Found “{name}” in {w.title}{how}.", verified=True, window=w.view(),
-                    marks=[{"kind": "circle", "rect": [x, y, max(bw, 8), max(bh, 8)], "label": name}])
+                    marks=[{"kind": kind, "rect": [x, y, max(bw, 8), max(bh, 8)], "label": "" if kind == "highlight" else name}])
 
     # -- act --------------------------------------------------------------------------------------------------------
     async def click(self, target, button="left", count=1, w=None):
@@ -2753,6 +2758,9 @@ if __name__ == "__main__":  # python -m core.computer [--live]
     assert find_text(lines, "login")["x"] == 10 and find_text(lines, "sign up") is None
     assert vk_of("ctrl") == 0x11 and vk_of("F5") == 0x74 and vk_of("a") == ord("A")
 
+    assert titled(site_word("https://researchengine.netlify.app"), "Research Engine · Live Intelligence - Google Chrome") and titled("github", "GitHub · Home") \
+        and not titled("netlify", "Research Engine") and not titled("", "New Tab")
+
     class _W:  # Dotpals' marks: where a thing is, as a rectangle to circle, by each way find() finds it; nothing clicked
         title, hwnd = "Notepad", 1
 
@@ -2769,6 +2777,7 @@ if __name__ == "__main__":  # python -m core.computer [--live]
     assert _r["ok"] and _r["marks"] == [{"kind": "circle", "rect": [100, 50, 60, 24], "label": "Save"}] and _r["text"] == "Found “Save” in Notepad.", _r
     assert _a.run(_pc.point("open"))["marks"][0]["rect"] == [280, 190, 40, 20] and "reading the screen" in _a.run(_pc.point("open"))["text"]
     assert _a.run(_pc.point("gear"))["marks"][0]["rect"] == [476, 376, 48, 48], "a point only (Jev): a square round it"
+    assert _a.run(_pc.point("save", kind="highlight"))["marks"] == [{"kind": "highlight", "rect": [100, 50, 60, 24], "label": ""}]
     assert not _a.run(_pc.point("nothing"))["ok"] and _a.run(Computer.point(type("C", (), {"front": lambda self: None})(), "x"))["ok"] is False
     _pc.own_name = lambda: "Monday"
     assert all(_pc.is_own(Win(1, 2, "Monday", p)) for p in ("pythonw.exe", "Monday.exe")) and not _pc.is_own(Win(1, 2, "Monday", "notepad.exe")), \

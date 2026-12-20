@@ -123,14 +123,21 @@ class Marks(QWidget):
     def show_marks(self, marks, avoid=None, front=None, hold=None, staged=False, keep=False):
         """front: the window the marks are about (a look at the screen's): they fade once another app's window comes in front. hold: how
         long they stay once drawn (MARKS_S; a look's: the time to read its explanation, or while Monday says it). staged: none is drawn
-        until reveal(i) (a look said out loud: each as its part is said). Nothing to draw: what was there goes (Core's "stop")."""
+        until reveal(i) (a look said out loud: each as its part is said). Nothing to draw: what was there goes (Core's "stop").
+        Marks kept ("keep that") are added to, not replaced (Dotpals'; 2026-12-20): the new ones come beside them and are kept with them."""
+        held = [k for k in getattr(self, "held", []) if k not in (marks or [])] if marks and self.isVisible() and getattr(self, "kept", False) else []
+        marks = [*(marks or []), *held]
         if not self.layout_marks(marks, avoid):
             self.clear()
             return False
+        keep = keep or bool(held)
+        self.held = marks if keep else []
         now, n = time.monotonic(), len(self.lines)
         self.t0, self.parts, self.front, self.talking, self.kept = now, [0.0] * n, front, False, keep  # (kept: "keep that", 2026-12-12)
         hold = KEEP_S if keep else hold
         self.starts = [None] * n if staged else [now + i * DRAW_S for i in range(n)]  # when each mark is drawn (None: not yet)
+        if held:  # (those are drawn already)
+            self.starts[n - len(held):] = [now - DRAW_S] * len(held)
         self.end = now + (0 if staged else n * DRAW_S) + (MARKS_S if hold is None else float(hold))  # when they start to fade
         self.setWindowOpacity(1.0)
         self.show()
@@ -139,6 +146,7 @@ class Marks(QWidget):
         return True
 
     def clear(self):
+        self.held, self.kept = [], False
         self._t.stop()
         self.hide()
 
@@ -160,7 +168,7 @@ class Marks(QWidget):
     def speaking(self, on):
         """Monday's voice started or stopped: the marks stay while it speaks (it is saying what they're about), and go GRACE_S after; a
         mark still waiting when it stops comes then (all of it was said). Kept marks ("keep that") stay."""
-        if not self.isVisible() or getattr(self, "kept", False):
+        if not self.isVisible():
             return
         if on:
             self.talking = True
@@ -169,7 +177,8 @@ class Marks(QWidget):
             late = [i for i, s in enumerate(self.starts) if s is None]
             for i in late:
                 self.reveal(i)
-            self.hold_for(GRACE_S + (DRAW_S if late else 0))
+            if not getattr(self, "kept", False):
+                self.hold_for(GRACE_S + (DRAW_S if late else 0))
 
     def fade(self):
         """Stopped (Esc, "stop", "stop talking"): the marks go now."""
@@ -414,6 +423,20 @@ def _check():
           f"{first:.2f} {talking:.2f} {after:.2f} {stopped:.2f}")
     m3.show_marks([])
     check("marks: an empty set takes the marks away (Core's “stop”)", not m3.isVisible())
+    first9 = {"kind": "circle", "rect": [500 * s, 400 * s, 200 * s, 80 * s], "label": "a"}  # "keep that", then another: both stay, and stay kept
+    second9 = {"kind": "highlight", "rect": [500 * s, 600 * s, 200 * s, 30 * s], "label": ""}
+    m3.show_marks([first9])
+    m3.show_marks([first9], keep=True)
+    once9 = len(m3.lines)
+    m3.show_marks([second9], hold=5)
+    both9, drawn9 = list(m3.kinds), m3.starts[1] < time.monotonic()
+    m3.speaking(True), m3.speaking(False)
+    long9 = left(m3)
+    m3.show_marks([])
+    m3.show_marks([second9])
+    check("marks: kept ones are added to, never replaced; “clear that” takes them all", once9 == 1 and both9 == ["highlight", "circle"] and drawn9 and long9 > KEEP_S - 60
+          and m3.kinds == ["highlight"] and left(m3) < 120, f"{once9} {both9} {long9:.0f} {m3.kinds}")
+    m3.clear()
     two = [{"kind": "circle", "rect": [500 * s, 400 * s, 200 * s, 80 * s], "label": "1"}, {"kind": "box", "rect": [500 * s, 600 * s, 200 * s, 80 * s],
            "label": "2"}]
     m3.show_marks(two, hold=600, staged=True)  # a look said out loud: each mark as its part is said

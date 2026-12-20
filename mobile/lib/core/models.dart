@@ -75,6 +75,7 @@ class Message {
   String intent; // a prompt the PC took up: what it read it as (CHAT, RESEARCH, TOOL…); '' until the PC says (PROMPT_ROUTED)
   List<String> reactions; // the owner's reactions on it (2026-12-18)
   final int? editOf; // a new version (an edit, Regenerate) of the owner's message with this id
+  final List<int> hides; // what was said after the version it replaced: gone with that one (2026-12-20)
   Message({
     required this.id,
     required this.role,
@@ -88,6 +89,7 @@ class Message {
     this.intent = '',
     this.reactions = const [],
     this.editOf,
+    this.hides = const [],
   });
   factory Message.fromJson(Map<String, dynamic> j) => Message(
         id: _i(j['id']) ?? 0,
@@ -101,6 +103,7 @@ class Message {
         intent: j['intent'] == null ? '' : _s(j['intent']),
         reactions: [for (final e in (j['reactions'] as List? ?? const [])) _s(e)],
         editOf: _i(j['edit_of']),
+        hides: [for (final e in (j['hides'] as List? ?? const [])) if (_i(e) != null) _i(e)!],
       );
 }
 

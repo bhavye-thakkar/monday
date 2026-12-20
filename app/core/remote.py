@@ -847,7 +847,7 @@ class Remote:
                 "reply_to": meta.get("reply_to"),  # the prompt this row answers: the phone's Prompts (docs/adr/0023)
                 "intent": meta.get("intent") if role == "user" else None,  # set once the PC took the prompt up (ROUTED)
                 # (2026-12-18, Phase 6) its reactions; a new version of an earlier message (edit_of: the first one's id), or one replaced
-                "reactions": [e for e in meta.get("reactions") or [] if isinstance(e, str)], "edit_of": meta.get("edit_of"),
+                "reactions": [e for e in meta.get("reactions") or [] if isinstance(e, str)], "edit_of": meta.get("edit_of"), "hides": [i for i in meta.get("after") or [] if isinstance(i, int)],  # (said after the old version)
                 "superseded": bool(meta.get("superseded"))}
 
     @staticmethod

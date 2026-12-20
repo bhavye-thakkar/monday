@@ -538,7 +538,10 @@ class PetArt:
         self.thrown, self.eyes_, self.eyes_until = [], None, -99.0  # what it threw: (kind, when, which); an emote's eyes, until when
 
     def set(self, p):
+        was = getattr(self, "p", None)
         self.p = pet_prefs(p)
+        if was and was["kind"] != self.p["kind"] and getattr(self, "motion", False) and self.p["intensity"]:
+            self.play("hello")  # (another pet took its place: it comes in with a hello; OpenMausBot's "switch")
         self.body, self.accent, self.ink = QColor(self.p["body"]), QColor(self.p["accent"]), QColor("#16181B")
         self.px = PX.load().get(self.p["kind"])  # a pixel pet (core/pets.py) of this kind, or None: one of Monday's drawn pets
 
@@ -555,6 +558,7 @@ class PetArt:
         """A click on the pet: its reaction; POKES of them within POKE_WINDOW_S: dizzy. -> True when it got dizzy now."""
         now = now if now is not None else time.monotonic()
         self.pokes = [t for t in self.pokes if now - t < POKE_WINDOW_S] + [now]
+        self.emote("squint", 0.65, now)  # (Dotpals' "hey"; a move that brings eyes of its own has them instead)
         self.play(TAPS.get(self.p["kind"], "wave") if self.p["interact"] == "own" else self.p["interact"], now)
         if len(self.pokes) >= POKES:
             self.pokes, self.dizzy_at = [], now
@@ -598,6 +602,7 @@ class PetArt:
                 self.play("drop" if self.p["kind"] == "webby" and beat == "hop" else beat, now)
                 if mood == "happy":
                     self.throw("star", 3, now)
+                    self.emote("star", 1.0, now)
         if self.hover != self.over:
             self.over, self.over_at = self.hover, now
         if not self.motion or not self.p["intensity"]:
@@ -3687,6 +3692,18 @@ def _check():
     early_ = len(a.thrown)
     for t in (100.5, 101.0, 107.0):
         shot(a, t, "working")
+    _a = PetArt({"kind": "blob", "interact": "wave"})
+    _a.motion = True
+    _a.poke(10.0)
+    _eyes = [_a.eyes_]
+    shot(_a, 20.0, "working"), shot(_a, 21.0, "happy")
+    check("pals: a poke narrows its eyes, work done puts stars in them", _eyes + [_a.eyes_] == ["squint", "star"], _eyes + [_a.eyes_])
+    _b = PetArt({"kind": "blob"})
+    _b.motion, _b.reaction = True, None
+    _b.set({"kind": "blob", "body": "#123456"})
+    _same = _b.reaction
+    _b.set({"kind": "maus"})
+    check("pals: another pet comes in with a hello; a new colour alone doesn't", (_same, _b.reaction) == (None, "hello"), (_same, _b.reaction))
     check("pals: ninety seconds of work before it sweats, then a drop now and then", quiet_ and early_ == 0 and [x[:2] for x in a.thrown] == [("sweat", 107.0)]
           and a.drops == 2, (early_, a.thrown, a.drops))
     shot(a, 108.0, "happy")

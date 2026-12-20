@@ -149,6 +149,7 @@ def duplicate(db, name, assistant="Monday"):
 # One endless conversation let every job leak into the next. Each is a context of its own: what the bot reads, what a follow-up may mean, and
 # the agent session that goes on. A bot starts with one, whose id is "" (so everything said before 2026-12-20 is in it).
 THREADS_MAX, NEW_THREAD = 60, "New conversation"
+RUNS = "runs"  # the conversation a bot's routine and webhook runs go to
 # The conversation a message belongs to, in SQL over its meta: "" the main chat's, "Scout" a bot's first, "Scout/1f2e" another of its, "room:<id>" a room's
 CONV_SQL = ("COALESCE('room:' || json_extract(meta, '$.chatroom'), COALESCE(json_extract(meta, '$.to_bot'), json_extract(meta, '$.bot'), '') || "
             "COALESCE('/' || NULLIF(json_extract(meta, '$.thread'), ''), ''))")
@@ -228,20 +229,23 @@ def thread_remove(db, name, tid):
         raise ValueError(f"{b['name']} keeps at least one conversation.")
     b = _put(db, name, threads=left)
     if (b.get("thread") or "") == tid:
-        b = _put(db, name, thread=min(threads(db, b), key=lambda t: t["id"].startswith("with-"))["id"])  # (the latest of the owner's own; another
+        b = _put(db, name, thread=min(threads(db, b), key=lambda t: t["id"].startswith("with-") or t["id"] == RUNS)["id"])  # (the latest of the owner's own; another
     return b                                                                                                # bot's only when nothing else is left)
 
 
 def thread_for(db, b, source=""):
     """Where a request to this bot goes: another bot's (source "bot:Scout") into a conversation of theirs, so its work never mixes with the
     owner's; anything else into the one open now."""
-    if not str(source or "").startswith("bot:"):
+    source = str(source or "")
+    if source in ("routine", "webhook"):  # (its runs: each reads only itself, and the owner's conversation isn't filled with them)
+        tid, title = RUNS, "Routines and webhooks"
+    elif source.startswith("bot:"):
+        tid, title = "with-" + re.sub(r"[^a-z0-9]+", "-", source[4:].lower()).strip("-"), f"With {source[4:]}"
+    else:
         return b.get("thread") or ""
-    who = str(source)[4:]
-    tid = "with-" + re.sub(r"[^a-z0-9]+", "-", who.lower()).strip("-")
     if all(t["id"] != tid for t in _kept(b)):
         try:
-            thread_new(db, b["name"], f"With {who}", tid, to_open=False)
+            thread_new(db, b["name"], title, tid, to_open=False)
         except ValueError:  # (as many as it keeps: the open one, then)
             return b.get("thread") or ""
     return tid
@@ -603,6 +607,8 @@ def _threads_check(db):
     asked = thread_for(db, find(db, "Threader"), "bot:Scout 2")
     b = find(db, "Threader")
     assert asked == "with-scout-2" and b["thread"] == "" and thread_for(db, b, "bot:Scout 2") == asked and len(b["threads"]) == 3, "another bot's requests: their own, made once"
+    assert thread_for(db, b, "routine") == RUNS == thread_for(db, find(db, "Threader"), "webhook") and find(db, "Threader")["thread"] == "", "a run: never in the owner's"
+    thread_remove(db, "Threader", RUNS)
     thread_remove(db, "Threader", "")
     b = find(db, "Threader")
     assert b["thread"] == two and db.one("SELECT COUNT(*) AS n FROM messages WHERE json_extract(meta, '$.bot')='Threader'")["n"] == 1, "removed from the bot, still in the history"
