@@ -4181,9 +4181,7 @@ class Notch(QWidget):
 
     def pet_moves(self, now):
         """A poke's reaction, dizzy, eating, or Monday at work, speaking or hearing."""
-        from .notch import EAT_S, REACT_S
-        a = self.art
-        return now - a.react_at < REACT_S or a.dizzy(now) or now - a.eat_at < EAT_S or self.shown[0] in ("working", "speaking", "hearing")
+        return self.art.lively(now) or self.shown[0] in ("working", "speaking", "hearing")
 
     def _pace(self):
         """The pet's frames: FRAME_MS open (FAST_MS while its pet there moves or its eyes follow the pointer; a pixel pet's few frames don't need it), or

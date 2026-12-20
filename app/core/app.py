@@ -30,6 +30,7 @@ from pydantic import BaseModel, Field
 from . import bots, chrome, google, memory, notes, probes, providers, router, side, speech, tools, webhooks
 from . import files as files_mod
 from .db import ACTIVE as TASK_ACTIVE
+from .voice import person_name
 from . import jev as jevmod  # app.py has an endpoint named jev
 from .monday import GUARD_MINUTES_MAX, GUARD_MINUTES_MIN, ROOT, TEST, TEST_REPAIRS_MAX, VERSION, Monday
 
@@ -213,6 +214,8 @@ async def jev():
 
 class SettingsIn(BaseModel):
     assistant_name: str | None = None
+    owner_name: str | None = None  # what Monday calls the owner (2026-12-20); "" forgets it
+    welcomed: bool | None = None   # the first-run window was answered
     default_coding_agent: str | None = None   # a built-in coder, "fastest", or a coding engine from data/engines.json (DeepSeek Harness, 2026-11-03)
     default_computer_agent: Literal["computer", "hermes"] | None = None
     default_browser: str | None = None
@@ -250,7 +253,7 @@ class SettingsIn(BaseModel):
 
 @app.get("/api/settings")
 async def get_settings():
-    return {"assistant_name": core.name, **core.defaults()}
+    return {"assistant_name": core.name, "owner_name": core.db.setting("owner_name") or "", "first_run": core.first_run(), **core.defaults()}
 
 
 # -- the chat model: the owner's choice (the composer's picker; "use Gemini" by voice goes through Monday.cmd_model) ------------------
@@ -288,6 +291,12 @@ async def settings(body: SettingsIn, request: Request):
         owner_only(request, "turn phone access on or off")
     if body.can_act is not None or body.can_look is not None:  # what Monday may do here: the owner's window only, like approvals
         owner_only(request, "change what Monday may do on this PC")
+    if body.owner_name is not None or body.welcomed is not None:  # (the name goes into what the AI is told: only the owner writes it)
+        owner_only(request, "change what Monday calls you")
+    if body.owner_name is not None:
+        core.db.set_setting("owner_name", person_name(body.owner_name))
+    if body.welcomed is not None:
+        core.db.set_setting("welcomed", body.welcomed)
     if body.assistant_name is not None:
         name = re.sub(r"\s+", " ", body.assistant_name).strip()[:24]
         if not name:
@@ -361,7 +370,7 @@ async def settings(body: SettingsIn, request: Request):
         core.emit("SETTINGS_CHANGED", {"defaults": core.defaults()})
         if "approval_mode" in changed:
             core.emit("APPROVALS_CHANGED", core.approvals(), persist=False)
-    return {"assistant_name": core.name, **core.defaults()}
+    return {"assistant_name": core.name, "owner_name": core.db.setting("owner_name") or "", "first_run": core.first_run(), **core.defaults()}
 
 
 # -- tools, AI tools, apps ----------------------------------------------------------------------------------------
@@ -993,7 +1002,7 @@ async def key_save(body: KeyIn, request: Request):
         raise HTTPException(403, "Keys are added on this computer only.")
     owner_only(request, "add a key")
     try:
-        return {"saved": await core.save_key(body.name, body.value)}
+        return {"checked": await core.save_key(body.name, body.value), "saved": body.name}
     except ValueError as e:
         raise HTTPException(400, str(e))
 

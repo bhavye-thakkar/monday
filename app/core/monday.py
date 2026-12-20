@@ -507,7 +507,7 @@ MONDAY_SELF_CHECKS = ("python -m core.router && python -m core.probes && python 
                       "python -m core.wake && python -m core.recorder && python -m core.native --check && python -m core.hear --check && "
                       "python -m core.notch --check && python -m core.chat --check && python -m core.goals && python -m core.watch && "
                       "python -m core.monday && python -m core.research && python -m core.evidence && python -m core.bots && "
-                      "python -m core.agent_hooks --check && python -m core.approve_hook --check && python -m core.overlay --check && python -m core.restore && python -m core.done && python -m core.pr && python -m core.webhooks && python -m core.routines && "
+                      "python -m core.agent_hooks --check && python -m core.approve_hook --check && python -m core.overlay --check && python -m core.restore && python -m core.done && python -m core.pr && python -m core.webhooks && python -m core.call && python -m core.routines && "
                       "python -m core.qtkit --check && python -m core.qtwindow --check && python -m core.qtnotch --check && python -m core.hotkeys --check && "
                       "python -m core.qtoverlay --check && python -m core.power && python -m core.github && python -m core.island --check && "
                       "python -m core.office && python -m core.pictures && python -m core.remote && python -m core.update && python -m core.usage && "
@@ -1433,6 +1433,10 @@ class Monday:
     def defaults(self):
         return {name: self.db.setting(key, default) for name, (key, default) in DEFAULTS.items()} | {"default_voice": self.voice_settings()}
 
+    def first_run(self):
+        """Nobody has used Monday here yet: the welcome was never answered, and nothing was ever said to it."""
+        return not self.db.setting("welcomed") and not self.db.one("SELECT 1 AS x FROM messages WHERE role='user' AND source IS NOT 'preflight' LIMIT 1")
+
     def voice_settings(self):
         return {**voices.DEFAULT, **(self.db.setting("voice") or {})}
 
@@ -1533,7 +1537,7 @@ class Monday:
         owners = bool(questions) or d.get("tool_name") == "ExitPlanMode"  # a question or a plan: only the owner answers, never a standing yes
         a = {"id": uuid.uuid4().hex, "agent": d.get("agent") or "Claude Code", "what": what, "detail": detail, "tool": d.get("tool_name") or "",
              "flags": watch.ask_flags(d.get("tool_name"), d.get("tool_input")),  # Dotpals' "worth a second look" on its approval card
-             "project": Path(d.get("cwd") or "").name or None, "at": now, "until": now + wait if wait else None, "decision": None,
+             "project": Path(d.get("cwd") or "").name or None, "task": d.get("task"), "at": now, "until": now + wait if wait else None, "decision": None,
              "answered": asyncio.Event(), "kind": kind, "full": full, "risk": risk, "questions": questions, "answers": None,
              "always": not owners and mode["mode"] != "ask" and router.grantable(kind, risk, full)}
         self.asks[a["id"]] = a
@@ -1545,7 +1549,7 @@ class Monday:
             self.emit("AGENT_ASK_DONE", {"id": a["id"], "decision": "allow", "by": yes, "words": f"{a['agent']} may {what}"}, persist=False)
             return a["id"]
         whole = watch.ask_full(d.get("tool_name"), d.get("tool_input"))  # what `detail` shortens, whole: never a blind Allow (2026-12-03)
-        self.emit("AGENT_ASK", {"ask": {**{k: a[k] for k in ("id", "agent", "what", "detail", "flags", "project", "at", "until", "always", "tool",
+        self.emit("AGENT_ASK", {"ask": {**{k: a[k] for k in ("id", "agent", "what", "detail", "flags", "project", "task", "at", "until", "always", "tool",
                                                              "questions")}, **({"full": whole} if whole else {})}}, persist=False)
         return a["id"]
 
@@ -2961,15 +2965,18 @@ class Monday:
     async def _room_turns(self, room, msg, targets):
         """One member at a time, each reading what the others said; a reply's @mentions bring those members in, ROOM_HOPS deep."""
         queue, done = [(b, 0, None) for b in targets], set()
-        while queue:
-            bot, depth, said = queue.pop(0)
-            if bot in done:
-                continue
-            done.add(bot)
-            reply = await self._room_turn(room, msg, bot, said)
-            if reply and depth < bots.ROOM_HOPS:
-                queue += [(m, depth + 1, (bot, reply)) for m in bots.mentions(reply, room["members"])
-                          if m not in ("everyone", bot) and m not in done and all(q[0] != m for q in queue)]
+        try:
+            while queue:
+                bot, depth, said = queue.pop(0)
+                if bot in done:
+                    continue
+                done.add(bot)
+                reply = await self._room_turn(room, msg, bot, said)
+                if reply and depth < bots.ROOM_HOPS:
+                    queue += [(m, depth + 1, (bot, reply)) for m in bots.mentions(reply, room["members"])
+                              if m not in ("everyone", bot) and m not in done and all(q[0] != m for q in queue)]
+        finally:
+            self.emit("ROOM_TURNS_DONE", {"room": room["id"], "message": msg["id"]}, persist=False)  # (a call opens its microphone then)
 
     async def _room_turn(self, room, msg, bot, said=None):
         """A member's turn: the owner's words (or the teammate's mention of it) addressed to it, in its own context (its bot and room)."""
@@ -5205,11 +5212,14 @@ class Monday:
         if name == "CLOUDFLARE_ACCOUNT_ID" and not research.CF_ACCOUNT.fullmatch(value.strip().lower()):  # (2026-11-01: its name was saved)
             raise ValueError("That isn't a Cloudflare Account ID: it is 32 letters and digits, the code in your browser's address bar right after "
                              "dash.cloudflare.com/ once you open your account (its name or e-mail isn't it).")
+        ok, said = await providers.check_key(name, value)  # asked of its own service first (2026-12-20): a mistyped key was kept, and failed later
+        if ok is False:
+            raise ValueError(f"{said}. The key you had is unchanged.")
         jevmod.write_env(name, value.strip() if name == "CLOUDFLARE_ACCOUNT_ID" else value)
         self.receipt(None, "settings.key", "success", {"name": name})  # the name only, never the value
         self.ai_tools_at = 0
         self.spawn(self.refresh_tools())
-        return name
+        return said
 
     async def save_engine(self, key, name, cli, coding=True, mcp=False):
         k = engines.save(self.db.path.parent, key, name, cli, coding, mcp)
@@ -6862,7 +6872,8 @@ class Monday:
         comps = self.components or {}
         ready = ", ".join(f"{k}={v.get('status')}" for k, v in comps.items())
         base = self.context_manager.get_system_prompt(question, running, ready, jev_decision=self.last_route, compact=compact)
-        return base + (f"\n\n{bots.persona(_bot.get())} Answer as {_bot.get()['name']}." if _bot.get() else "") + \
+        owner = self.db.setting("owner_name")
+        return base + (f"\n\nThe owner's name is {owner}." if owner else "") + (f"\n\n{bots.persona(_bot.get())} Answer as {_bot.get()['name']}." if _bot.get() else "") + \
             (f" {bots.room_brief(_chatroom.get(), _bot.get()['name'], bots.all_(self.db))}" if _bot.get() and _chatroom.get() else "")
 
     async def ask_ai(self, d):
@@ -8556,6 +8567,10 @@ if __name__ == "__main__":  # python -m core.monday: the pure rules here (the re
             got = types.SimpleNamespace(events=[], turns=[])
             m = types.SimpleNamespace(db=DB(Path(d) / "t.db"), emit=lambda typ, data=None, tid=None, persist=True: got.events.append(typ),
                                       enrich=lambda x: x, spawn=asyncio.ensure_future)
+            assert Monday.first_run(m) is True, "nothing said to it, the welcome not answered (2026-12-20)"
+            m.db.set_setting("welcomed", True)
+            assert Monday.first_run(m) is False, "answered or skipped: never again"
+            m.db.set_setting("welcomed", None)
             for f in ("message", "reply", "_is_test", "room_say", "_room_turns", "_room_turn"):
                 setattr(m, f, types.MethodType(getattr(Monday, f), m))
 
@@ -8571,10 +8586,12 @@ if __name__ == "__main__":  # python -m core.monday: the pure rules here (the re
                     bots.save(m.db, n, "r", "i")
                 r = bots.room_save(m.db, "Desk", ["Scout", "Pixel", "Forge"], "lead", "Scout")
                 out = await m.room_say(r["id"], "what should we build first?")
+                assert Monday.first_run(m) is False, "someone has used it: no welcome after an update"
                 await asyncio.sleep(0.05)
                 while any(t for t in asyncio.all_tasks() if t is not asyncio.current_task() and not t.done()):
                     await asyncio.sleep(0.01)
                 assert out["targets"] == ["Scout"] and [t[0] for t in got.turns] == ["Scout", "Forge"], got.turns
+                assert got.events.count("ROOM_TURNS_DONE") == 1 and got.events[-1] == "ROOM_TURNS_DONE", "told once, after the last member (a call listens then)"
                 assert got.turns[0][1:] == ("what should we build first?", r["id"], None), "the owner's words, in the room, no bot left over"
                 assert got.turns[1][1].startswith("Scout mentioned you: Agreed. @Forge") and got.turns[1][3] is None, "one hop, with what was said"
                 rows = m.db.all("SELECT role, text, meta FROM messages ORDER BY id")
@@ -9299,6 +9316,18 @@ if __name__ == "__main__":  # python -m core.monday: the pure rules here (the re
             raise AssertionError("an account's name was taken for its ID")
         except ValueError as e:
             assert "32 letters and digits" in str(e) and not _wrote, (str(e), _wrote)
+        # (2026-12-20) a key its service refuses isn't kept; one that can't be tried is, and that is said
+        _kept = _ty.SimpleNamespace(receipt=lambda *a, **k: None, spawn=lambda c: c.close(), refresh_tools=lambda: asyncio.sleep(0), ai_tools_at=1)
+        _real_ck, providers.check_key = providers.check_key, (lambda n, v: asyncio.sleep(0, {"bad": (False, "OpenAI says this key isn't valid")}.get(v, (None, "OpenAI couldn't be asked"))))
+        try:
+            try:
+                asyncio.run(Monday.save_key(_kept, "OPENAI_API_KEY", "bad"))
+                raise AssertionError("a refused key was kept")
+            except ValueError as e:
+                assert "isn't valid" in str(e) and "unchanged" in str(e) and not _wrote, (str(e), _wrote)
+            assert asyncio.run(Monday.save_key(_kept, "OPENAI_API_KEY", "ok")) == "OpenAI couldn't be asked" and _wrote == [("OPENAI_API_KEY", "ok")], _wrote
+        finally:
+            providers.check_key = _real_ck
     finally:
         jevmod.write_env = _real_we
     # with Cloudflare's browsers set up (2026-11-01: "use it from now on for research"): read there, not in Monday's own Chrome; a site the

@@ -37,7 +37,7 @@ from PySide6.QtWidgets import (QAbstractButton, QApplication, QComboBox, QDialog
                                QLineEdit, QPlainTextEdit, QSlider, QStyle, QStyleOptionComboBox, QStylePainter, QVBoxLayout, QWidget)
 
 from .notch import (BAD as BAD_PET, DIZZY_S, DP_K, DP_PRESETS, DP_SHAPES, DP_Y, EAT_S, HATS, POKE_WINDOW_S, POKES,  # noqa: E402
-                    REACT_S, WARN as WARN_PET, prefs as pet_prefs, wear_now)
+                    REACT_S, TAPS, WARN as WARN_PET, prefs as pet_prefs, wear_now)
 from . import pets as PX  # noqa: E402  (the pixel pets of the owner's 2026-11-02 "Mini & Pets" recording)
 
 APP = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -485,6 +485,41 @@ def pixel_frame(pet, frame, k: int, dpr: float) -> QPixmap:
     return pm
 
 
+# One-shot moves (2026-12-20, Phase 9; after Dotpals' src/actions.js, MIT): how long, what it throws, and its keyframes: how far along, how far
+# right and down (% of the pet), its turn, how wide and how tall (from its feet), and its slant.
+MOVES = {
+    "squish": (0.5, None, ((0, 0, 0, 0, 1, 1, 0), (.3, 0, 0, 0, 1.12, .86, 0), (.6, 0, 0, 0, .95, 1.05, 0), (.8, 0, 0, 0, 1.02, .98, 0), (1, 0, 0, 0, 1, 1, 0))),
+    "wiggle": (0.7, None, ((0, 0, 0, 0, 1, 1, 0), (.15, 0, 0, 0, 1, 1, -9), (.35, 0, 0, 0, 1, 1, 8), (.55, 0, 0, 0, 1, 1, -5), (.75, 0, 0, 0, 1, 1, 3),
+                           (1, 0, 0, 0, 1, 1, 0))),
+    "shake": (0.55, None, ((0, 0, 0, 0, 1, 1, 0), (.2, 0, 0, -8, 1, 1, 0), (.4, 0, 0, 7, 1, 1, 0), (.6, 0, 0, -5, 1, 1, 0), (.8, 0, 0, 3, 1, 1, 0), (1, 0, 0, 0, 1, 1, 0))),
+    "nod": (0.6, None, ((0, 0, 0, 0, 1, 1, 0), (.25, 0, 0, 0, 1.04, .92, 0), (.5, 0, 0, 0, 1, 1, 0), (.75, 0, 0, 0, 1.04, .92, 0), (1, 0, 0, 0, 1, 1, 0))),
+    "love": (0.6, "heart", ((0, 0, 0, 0, 1, 1, 0), (.2, 0, 0, 0, 1.1, 1.1, 0), (.45, 0, 0, 0, .97, .97, 0), (.65, 0, 0, 0, 1.05, 1.05, 0), (1, 0, 0, 0, 1, 1, 0))),
+    "hop": (0.56, None, ((0, 0, 0, 0, 1, 1, 0), (.14, 0, 0, 0, 1.08, .92, 0), (.42, 0, -13, 0, .95, 1.06, 0), (.66, 0, 2.5, 0, 1.09, .9, 0),
+                         (.84, 0, -1.5, 0, .98, 1.02, 0), (1, 0, 0, 0, 1, 1, 0))),
+    "jitter": (0.52, None, ((0, 0, 0, 0, 1, 1, 0), (.08, -6, 0, 0, 1, 1, 0), (.2, 6, 0, 0, 1, 1, 0), (.32, -5, 0, 0, 1, 1, 0), (.44, 4, 0, 0, 1, 1, 0),
+                            (.58, -2.5, 0, 0, 1, 1, 0), (.72, 1.5, 0, 0, 1, 1, 0), (1, 0, 0, 0, 1, 1, 0))),
+    "hello": (1.5, None, ((0, 0, 80, 0, .9, 1.08, 0), (.3, 0, -6, 0, .96, 1.05, 0), (.42, 0, 0, 0, 1.09, .9, 0), (.54, 0, 0, 0, 1, 1, 0), (.62, 0, 0, 0, 1.06, .94, 0),
+                          (.75, 0, -11, 0, .96, 1.05, 0), (.87, 0, 0, 0, 1.07, .93, 0), (1, 0, 0, 0, 1, 1, 0))),
+    "drop": (1.3, None, ((0, 0, 0, 0, 1, 1, 0), (.16, 0, -70, 0, .94, 1.08, 0), (.3, 0, -70, 0, 1, 1, 0), (.55, 0, 4, 0, 1.06, .92, 0), (.7, 0, -12, 0, .97, 1.04, 0),
+                         (.84, 0, 2, 0, 1.02, .98, 0), (1, 0, 0, 0, 1, 1, 0))),
+}
+BEATS = {"happy": "hop", "waiting": "hop", "sad": "jitter"}  # what it does once as its state changes; a pal on a thread drops instead
+THROWN = {"heart": ("#FF4D7E", "M0 8.5 C-2.5 6.5 -10 2.5 -10 -3 C-10 -7.8 -4.8 -10 0 -5.5 C4.8 -10 10 -7.8 10 -3 C10 2.5 2.5 6.5 0 8.5 Z"),
+          "sweat": ("#7CC7FF", "M0 -10 C3 -5 7 -1 7 3 C7 7 4 10 0 10 C-4 10 -7 7 -7 3 C-7 -1 -3 -5 0 -10 Z")}  # Dotpals' shapes ("star": _star_points)
+THROW_S, LOVE_S, LOVE_AGAIN_S, LONG_RUN_S, SWEAT_S = 1.1, 2.0, 20.0, 90.0, 6.0  # a thrown one's life; the pointer resting on it this long: hearts,
+#                                                not again for this long; at work this long: it sweats, a drop this often
+
+
+def move_at(name, r):
+    """A move's (right, down, turn, width, height, slant) at r (0..1), eased between its keyframes."""
+    keys = MOVES[name][2]
+    i = next((i for i in range(1, len(keys)) if r <= keys[i][0]), len(keys) - 1)
+    a, b = keys[i - 1], keys[i]
+    k = max(0.0, min(1.0, (r - a[0]) / (b[0] - a[0])))
+    k = k * k * (3 - 2 * k)
+    return tuple(x + (y - x) * k for x, y in zip(a[1:], b[1:]))
+
+
 class PetArt:
     """One pet's look and motion, as notch.py's Pet draws it (the owner's witch by default): draw(p, rect, now, mood) paints a frame
     into a square; poke() and eat() start motions; look_at() turns its eyes towards the pointer. The kinds, colours and the owner's
@@ -499,6 +534,8 @@ class PetArt:
         self.set(p or {})
         self.reaction, self.react_at, self.pokes, self.dizzy_at, self.eat_at = None, -99.0, [], -99.0, -99.0
         self.blink_at, self.motion, self.look = time.monotonic() + 2.0, not reduced_motion(), (0.0, 0.0)
+        self.was, self.since, self.over, self.over_at, self.loved_at, self.drops = None, 0.0, False, 0.0, -99.0, 0  # (_life)
+        self.thrown, self.eyes_, self.eyes_until = [], None, -99.0  # what it threw: (kind, when, which); an emote's eyes, until when
 
     def set(self, p):
         self.p = pet_prefs(p)
@@ -518,11 +555,89 @@ class PetArt:
         """A click on the pet: its reaction; POKES of them within POKE_WINDOW_S: dizzy. -> True when it got dizzy now."""
         now = now if now is not None else time.monotonic()
         self.pokes = [t for t in self.pokes if now - t < POKE_WINDOW_S] + [now]
-        self.reaction, self.react_at = self.p["interact"], now
+        self.play(TAPS.get(self.p["kind"], "wave") if self.p["interact"] == "own" else self.p["interact"], now)
         if len(self.pokes) >= POKES:
             self.pokes, self.dizzy_at = [], now
             return True
         return False
+
+    def play(self, name, now=None):
+        """A one-shot move now (MOVES, or wave, bounce, spin), with the eyes and what it throws when the move has them."""
+        now = now if now is not None else time.monotonic()
+        self.reaction, self.react_at = name, now
+        if MOVES.get(name, (0, None))[1]:
+            self.throw(MOVES[name][1], 3, now)
+            self.emote("heart", 1.6, now)
+
+    def emote(self, eyes, secs, now=None):
+        """Its eyes for a while: "heart", "star", "wide" or "squint"."""
+        self.eyes_, self.eyes_until = eyes, (now if now is not None else time.monotonic()) + secs
+
+    def throw(self, kind, n=1, now=None):
+        now = now if now is not None else time.monotonic()
+        if self.motion and self.p["intensity"]:
+            self.thrown = [t for t in self.thrown if 0 <= now - t[1] < THROW_S][-8:] + [(kind, now, i) for i in range(n)]
+
+    def reacting(self, now):
+        """(the one-shot move being played, how far along: 0..1), or (None, 0.0)."""
+        r = (now - self.react_at) / (MOVES[self.reaction][0] if self.reaction in MOVES else REACT_S)
+        return (self.reaction, r) if self.reaction not in (None, "none") and 0 <= r < 1 else (None, 0.0)
+
+    def lively(self, now):
+        """It moves beyond its rest now: a move, dizzy, eating, something thrown, an emote."""
+        return bool(self.reacting(now)[0] or self.dizzy(now) or now - self.eat_at < EAT_S or now < self.eyes_until or
+                    any(0 <= now - t[1] < THROW_S for t in self.thrown))
+
+    def _life(self, now, mood):
+        """What it does by itself (Dotpals' element.js): a hop when its work is done or waits for the owner, a shiver when it failed (a pal on a
+        thread drops), hearts for a pointer that stays with it, sweat over long work. Nothing while the owner keeps it still."""
+        if mood != self.was:
+            beat = BEATS.get(mood) if self.was is not None and now - self.since >= 0.5 else None  # (one face drawn in two states at once has no beat)
+            self.was, self.since, self.drops = mood, now, 0
+            if beat and self.motion and self.p["intensity"] and not self.reacting(now)[0]:
+                self.play("drop" if self.p["kind"] == "webby" and beat == "hop" else beat, now)
+                if mood == "happy":
+                    self.throw("star", 3, now)
+        if self.hover != self.over:
+            self.over, self.over_at = self.hover, now
+        if not self.motion or not self.p["intensity"]:
+            return
+        if self.hover and now - self.over_at >= LOVE_S and now - self.loved_at >= LOVE_AGAIN_S and mood in ("idle", "listening", "happy", "flat"):
+            self.loved_at = now
+            self.play("squish", now)
+            self.emote("heart", 1.8, now)
+            self.throw("heart", 3, now)
+        n = int((now - self.since - LONG_RUN_S) // SWEAT_S) + 1 if mood == "working" and now - self.since >= LONG_RUN_S else 0
+        if n > self.drops:
+            self.drops = n
+            self.throw("sweat", 1, now)
+
+    def _thrown(self, p, now):
+        """What it threw, on its way: hearts up, stars out, sweat down."""
+        for kind, at, i in self.thrown:
+            k = (now - at) / THROW_S
+            if not 0 <= k < 1:
+                continue
+            side, out = (-1, 1, 0.25)[i % 3], 1 - (1 - k) ** 2
+            p.save()
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setOpacity(p.opacity() * (1 - k) ** 0.6)
+            if kind == "sweat":
+                p.translate(76.0 + 6 * k, 30.0 + 26 * k * k)
+                p.scale(0.42, 0.42)
+            elif kind == "star":
+                p.translate(50.0 + side * (24 + 18 * out), 34.0 - 22 * out - 6 * (i % 3))
+                p.rotate(140 * k)
+            else:
+                p.translate(50.0 + side * (16 + 12 * out), 36.0 - 20 * out - 4 * (i % 3))
+                p.rotate(math.sin(k * math.pi * 3) * 16)
+                p.scale(0.55, 0.55)
+            if kind == "star":
+                p.setBrush(QColor("#FFC933"))
+                p.drawPolygon(_star_points(0.0, 0.0, 6.0))
+            else:
+                p.fillPath(self._svg(THROWN[kind][1]), QColor(THROWN[kind][0]))
+            p.restore()
 
     def eat(self, now=None):
         self.eat_at = now if now is not None else time.monotonic()
@@ -539,8 +654,15 @@ class PetArt:
             mood = "dizzy"
         elif now - self.eat_at < EAT_S:
             mood = "eating"
+        self._life(now, mood)
         if self.px is not None:  # a pixel pet: its frames, whole pixels (core/pets.py), none of the curves below
             self._pixel(p, rect, now, mood, self.p["size"] if scale is None else scale, amp)
+            if self.thrown:
+                p.restore()
+                p.save()
+                p.translate(rect.topLeft())
+                p.scale(rect.width() / 100.0, rect.width() / 100.0)
+                self._thrown(p, now)
             p.restore()
             return
         dy, rot, scale, wave = 0.0, 0.0, self.p["size"] if scale is None else scale, 0.0
@@ -552,9 +674,12 @@ class PetArt:
             dy += math.sin(now * 6.0) * 1.2 * amp
         elif mood == "hearing":
             dy -= abs(math.sin(now * 5.0)) * 2.0 * amp
-        r = (now - self.react_at) / REACT_S
-        if 0 <= r < 1 and amp:
-            if self.reaction == "bounce":
+        (doing, r), sway = self.reacting(now), None
+        rot += self.look[0] / 2.6 * 3.0 * min(1.0, amp / 0.7)  # (it leans a little towards what it looks at)
+        if doing and amp:
+            if doing in MOVES:
+                sway = move_at(doing, r)
+            elif self.reaction == "bounce":
                 dy -= math.sin(r * math.pi) * 10 * amp
             elif self.reaction == "spin":
                 rot += 360 * (1 - (1 - r) ** 3)
@@ -566,9 +691,20 @@ class PetArt:
         k = rect.width() / 100.0  # everything is drawn on a 100 x 100 box
         p.scale(k, k)
         p.save()
+        if self.p["kind"] == "webby" and amp:  # it hangs: a slow swing from the top of its thread
+            p.translate(50.0, 0.0)
+            p.rotate(math.sin(now * 1.3) * 4.0 * amp)
+            p.translate(-50.0, 0.0)
         p.translate(50.0, 56.0 + dy)
         p.rotate(rot)
         p.scale(scale, scale)
+        if sway:  # a move: from its feet, as strong as the owner's Motion says
+            a, (dx_, dy_, turn, wide, tall, slant) = min(1.0, amp / 0.7), sway
+            p.translate(dx_ * 0.55 * a, dy_ * 0.55 * a + 28.0)
+            p.rotate(turn * a)
+            p.shear(math.tan(math.radians(slant * a)), 0.0)
+            p.scale(1 + (wide - 1) * a, 1 + (tall - 1) * a)
+            p.translate(0.0, -28.0)
         p.setPen(Qt.PenStyle.NoPen)
         body = self.body if mood != "offline" else QColor(128, 133, 138)
         pumpkin = self.wearing() == "pumpkin"
@@ -590,15 +726,16 @@ class PetArt:
             self._paw(p, body, wave)
         p.restore()
         self._extras(p, now, mood, dy)
+        if self.thrown:
+            self._thrown(p, now)
         p.restore()
 
     def pixel_state(self, now, mood):
         """The frames a pixel pet shows for a mood: its click reaction while it lasts, hover with the pointer on it at rest, a sleepy
         temper at rest, else the mood itself (core/pets.py falls back to a state the pet has)."""
-        r = (now - self.react_at) / REACT_S
         if mood == "dizzy":
             return "dizzy"
-        if 0 <= r < 1 and self.reaction != "none":
+        if self.reacting(now)[0]:
             return "click"
         if mood in ("idle", "listening", "flat") and self.hover:
             return "hover"
@@ -611,9 +748,8 @@ class PetArt:
         frame. Two equal keys need no repaint: a pixel pet at rest changes its picture a few times a cycle, not 10 or 30 times a second."""
         if self.px is None:
             return None
-        state = self.pixel_state(now, mood)
-        r = (now - self.react_at) / REACT_S
-        moving = (0 <= r < 1) or self.dizzy(now)
+        self._life(now, mood)
+        state, moving = self.pixel_state(now, mood), self.lively(now)
         bob = 1 if (self.motion and self.p["idle"] == "bob" and math.sin(now * 2.1) > 0) else 0
         return (self.px.frame_at(state, now if self.motion else 0.0), bob, moving and round(now * 30))
 
@@ -626,11 +762,11 @@ class PetArt:
         dev = p.device()
         dpr = float(dev.devicePixelRatioF()) if dev is not None else 1.0
         k = int(min(rect.width() * dpr / pet.w, rect.height() * dpr / pet.h) * scale)
-        r = (now - self.react_at) / REACT_S
+        doing, r = self.reacting(now)
         dy = 1 if (amp and self.p["idle"] == "bob" and state in ("idle", "hover") and math.sin(now * 2.1) > 0) else 0
-        if 0 <= r < 1 and amp and self.reaction == "bounce":
+        if doing in ("bounce", "hop") and amp:  # (the other moves bend it: its click frames stand for them)
             dy -= round(math.sin(r * math.pi) * 3)
-        mirror = 0 <= r < 1 and amp and self.reaction == "spin" and 0.25 < r < 0.75
+        mirror = bool(doing == "spin" and amp and 0.25 < r < 0.75)
         if k >= 1:
             pm = pixel_frame(pet, frame, k, dpr)
             lw, lh = pet.w * k / dpr, pet.h * k / dpr
@@ -1014,7 +1150,29 @@ class PetArt:
                 else:
                     p.drawEllipse(QRectF(s * ex - r + dx, ey - r + dy, r * 2, r * 2))
 
-        if mood == "offline":
+        eyes = self.eyes_ if now < self.eyes_until and mood not in ("offline", "dizzy", "eating") else None
+        if eyes in ("heart", "star"):
+            for s in (-1, 1):
+                p.save()
+                p.translate(s * ex, ey)
+                if eyes == "heart":
+                    p.scale(0.62, 0.62)
+                    p.fillPath(self._svg(THROWN["heart"][1]), QColor(THROWN["heart"][0]))
+                else:
+                    p.setBrush(QColor("#FFC933"))
+                    p.drawPolygon(_star_points(0.0, 0.0, 7.0))
+                p.restore()
+        elif eyes == "squint":
+            for s in (-1, 1):  # > <
+                line(s * ex + s * 4.0, ey - 3.5, s * ex - s * 3.0, ey)
+                line(s * ex - s * 3.0, ey, s * ex + s * 4.0, ey + 3.5)
+        elif eyes == "wide" or mood == "surprised":
+            dots(r=6.2)
+        elif mood == "thinking":
+            dots(dx=2.5, dy=-3.0)  # up, where thoughts are
+        elif mood == "shy":
+            dots(r=4.2, dx=-2.5, dy=2.0)  # away, and down
+        elif mood == "offline":
             for s in (-1, 1):
                 line(s * ex - 3.5, ey - 3.5, s * ex + 3.5, ey + 3.5)
                 line(s * ex - 3.5, ey + 3.5, s * ex + 3.5, ey - 3.5)
@@ -1052,7 +1210,15 @@ class PetArt:
         else:
             dots()
         my = my_pal if parts else 5.0 if witch else 10.0  # (the witch's face is lower: its hat)
-        if mood == "eating":
+        mood = {"heart": "happy", "star": "happy", "wide": "surprised", "squint": "surprised"}.get(eyes, mood)
+        if mood == "surprised":
+            p.setBrush(dark)
+            p.drawEllipse(QRectF(-3.5, my - 1.0, 7.0, 8.0))
+        elif mood == "thinking":
+            line(-4.0, my + 2.0, 3.0, my + 1.0)
+        elif mood == "shy":
+            arc(-3.5, my - 3.0, 7.0, 5.0, 20.0, 140.0)
+        elif mood == "eating":
             t = (now - self.eat_at) / EAT_S
             opened = max(0.0, math.sin(t * math.pi * 4)) * 9.0 if 0 <= t < 1 else 0.0
             p.setBrush(dark)
@@ -1071,7 +1237,7 @@ class PetArt:
         elif mood == "dizzy":
             arc(-6.0, my, 6.0, 5.0, 180.0, 180.0)
             arc(0.0, my, 6.0, 5.0, 0.0, 180.0)
-        if not bot and (mood in ("happy", "eating") or (mood == "idle" and temper == "cheerful" and not witch)):
+        if not bot and (mood in ("happy", "eating", "shy") or (mood == "idle" and temper == "cheerful" and not witch)):
             cx = (parts and DP_SHAPES[parts[0]][6] * DP_K) or (15.0 if witch else 22.0)
             p.setBrush(QColor(255, 120, 150, 110))
             for s in (-1, 1):
@@ -1236,6 +1402,10 @@ class PetArt:
                 p.setPen(QColor(180, 190, 200, int(200 * (1 - t))))
                 p.drawText(QRectF(70.0 + t * 12, 26.0 - t * 22, 30, 20), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop, "z")
             p.setPen(Qt.PenStyle.NoPen)
+        elif mood == "thinking":  # three dots over its head, one after another
+            for i in range(3):
+                p.setBrush(QColor(200, 206, 214, int(60 + 190 * max(0.0, math.sin(now * 4 - i * 0.9)))))
+                p.drawEllipse(QRectF(72.0 + i * 8.0, 18.0 - i * 2.0, 5.0, 5.0))
         elif mood == "waiting":
             f = QFont(_families()[0])
             f.setPixelSize(17)
@@ -3188,7 +3358,7 @@ def render(widget: QWidget, path: str, size: QSize | None = None) -> QPixmap:
 
 
 # -- self-check ------------------------------------------------------------------------------------------------------------
-PET_MOODS = ("idle", "working", "listening", "hearing", "speaking", "waiting", "happy", "eating", "flat", "sad", "sleepy", "dizzy",
+PET_MOODS = ("thinking", "surprised", "shy", "idle", "working", "listening", "hearing", "speaking", "waiting", "happy", "eating", "flat", "sad", "sleepy", "dizzy",
              "offline")
 
 
@@ -3486,6 +3656,73 @@ def _check():
     art.hover = False
     check("pixel pets: a state a pet lacks falls back to one it has (core/pets.py FALLBACK)",
           beep.state("notify") == "waiting" and pxs["drip"].state("offline") == "sad")
+    # pal life (2026-12-20, Phase 9): moves, what it does by itself, the new faces
+    def shot(a, t, mood="idle"):
+        im = QImage(100, 100, QImage.Format.Format_ARGB32_Premultiplied)
+        im.fill(Qt.GlobalColor.transparent)
+        ip = QPainter(im)
+        a.draw(ip, QRectF(0, 0, 100, 100), t, mood)
+        ip.end()
+        return im
+    check("pals: every move starts and ends at rest, keyframes in order", all(
+        move_at(n, 0) == (0, 0, 0, 1, 1, 0) or n == "hello" for n in MOVES) and all(move_at(n, 1) == (0, 0, 0, 1, 1, 0) for n in MOVES)
+        and all([k[0] for k in m[2]] == sorted({k[0] for k in m[2]}) for m in MOVES.values()))
+    from .notch import INTERACT
+    check("pals: every choice of move is one it can do", all(k in MOVES or k in ("wave", "bounce", "spin", "own", "none") for k in INTERACT)
+          and all(v in MOVES or v in ("wave", "bounce", "spin") for v in TAPS.values()))
+    a = PetArt({"kind": "webby", "interact": "own"})
+    a.motion = True
+    a.poke(50.0)
+    own = a.reacting(50.6)
+    b = PetArt({"kind": "blob", "interact": "love"})
+    b.motion = True
+    b.poke(50.0)
+    check("pals: “its own move” is the character's (Webby drops); Love throws hearts and shows them in its eyes", own[0] == "drop" and 0.4 < own[1] < 0.5
+          and len(b.thrown) == 3 and b.lively(50.5) and shot(b, 50.3) != shot(PetArt({"kind": "blob"}), 50.3) and not b.lively(53.0))
+    a = PetArt({"kind": "blob"})
+    a.motion = True
+    shot(a, 10.0, "working")
+    quiet_ = not a.thrown and a.reaction is None
+    shot(a, 99.0, "working")
+    early_ = len(a.thrown)
+    for t in (100.5, 101.0, 107.0):
+        shot(a, t, "working")
+    check("pals: ninety seconds of work before it sweats, then a drop now and then", quiet_ and early_ == 0 and [x[:2] for x in a.thrown] == [("sweat", 107.0)]
+          and a.drops == 2, (early_, a.thrown, a.drops))
+    shot(a, 108.0, "happy")
+    beat_ = a.reacting(108.1)[0]
+    shot(a, 108.2, "sad"), shot(a, 108.3, "happy"), shot(a, 108.4, "sad")
+    check("pals: its work done, it hops, with stars; a face drawn in two states at once never starts one move after another", beat_ == "hop"
+          and [x[0] for x in a.thrown][-3:] == ["star"] * 3 and a.react_at == 108.0, (beat_, a.react_at))
+    a = PetArt({"kind": "blob"})
+    a.motion = True
+    a.hover = True
+    shot(a, 200.0), shot(a, 201.5)
+    soon_ = len(a.thrown)
+    shot(a, 202.1)
+    loved_ = [x[0] for x in a.thrown]
+    shot(a, 210.0)
+    a.hover = False
+    still = PetArt({"kind": "blob"})
+    still.motion, still.hover = False, True
+    shot(still, 200.0), shot(still, 203.0, "happy"), shot(still, 205.0)
+    check("pals: the pointer staying two seconds: hearts, not again for a while; a pet kept still does none of it", soon_ == 0 and loved_ == ["heart"] * 3
+          and a.loved_at == 202.1 and not still.thrown and still.reaction is None)
+    a = PetArt({"kind": "cat"})
+    a.motion = False
+    looks_ = {m: shot(a, 1.0, m) for m in ("idle", "thinking", "surprised", "shy", "sad", "waiting")}
+    check("pals: thinking, surprised and shy are faces of their own", all(looks_[x] != looks_[y] for x in looks_ for y in looks_ if x < y))
+    a = PetArt({"kind": "blob"})
+    a.motion = True
+    a.look_at(400, 0)
+    lean_ = shot(a, 1.0)
+    a.look_at(0, 0)
+    check("pals: it leans a little towards the pointer", lean_ != shot(a, 1.0))
+    px_ = PetArt({"kind": next(iter(pxs))})
+    px_.motion = True
+    px_.throw("heart", 3, 5.0)
+    check("pals: a pixel pet throws too, and its picture changes while they fly", shot(px_, 5.3) != shot(px_, 9.0) and px_.frame_key(5.3, "idle") != px_.frame_key(5.4, "idle")
+          and px_.pixel_state(5.0, "thinking") == "thinking" and px_.px.frame_at("thinking", 0.0) is not None)
     fam, mono = _families()
     check("fonts resolved", bool(fam and mono), f"{fam} / {mono}")
     app.processEvents()

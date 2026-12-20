@@ -99,6 +99,29 @@ def perm_question(p):
     return title
 
 
+MIC_SETTINGS = "ms-settings:privacy-microphone"  # Windows' own page for its microphone switches
+
+
+def mic_help(st):
+    """Windows' microphone switches (GET /api/stt "microphone") in words: (is it all right, what to say). None: not known."""
+    m = str((st or {}).get("microphone") or "")
+    if m == "allowed":
+        return True, "Windows lets Monday use the microphone."
+    if m.startswith("off"):
+        where = {"off for this device": "“Microphone access”", "off for apps": "“Let apps access your microphone”",
+                 "off for desktop apps": "“Let desktop apps access your microphone”"}.get(m, "its microphone switch")
+        return False, f"Windows keeps the microphone from Monday. Turn on {where} in Windows' settings; this line changes by itself."
+    return None, "Whether Windows allows the microphone isn't known."
+
+
+def welcome_rows(d):
+    """The first run's list of what can work for Monday here (GET /api/ai-tools): [(name, "ok" | "wait", what it needs or does)], ready ones first."""
+    rows = [(t.get("name") or t.get("key"), "ok" if t["status"] == "available" else "wait",
+             "Ready: Monday can give it work" if t["status"] == "available" else "Installed: sign in on the Agents page")
+            for t in (d or {}).get("tools") or [] if t.get("installed") and t.get("status") in ("available", "not_authenticated")]
+    return sorted(rows, key=lambda r: r[1] != "ok")
+
+
 def mic_line(st, ptt=None):
     """GET /api/stt -> the microphone line: the furthest step Windows has proven (core/stt.py stage), never "listening" alone.
     ptt: whether push-to-talk has its key (PushToTalk; None before it started); said while the mic is off."""
@@ -802,6 +825,7 @@ class Ear:
     far go to Core's early execution (POST /api/early, Monday.early): an exact, safe first clause ("open YouTube and …") starts at once and
     isn't run again when the sentence ends. A pause doesn't end a sentence here: the ear's endpointing (core/hear.py) does. Nothing heard
     is kept here."""
+    calling = on_turn = None  # a call is on (core/call.py, 2026-12-20): what the talk key does in it; told which of its sentences ended
 
     def __init__(self, core, say, heard, send, woke=None, locked_out=None):
         self.core, self.say, self.heard, self.send = core, say, heard, send
@@ -818,17 +842,38 @@ class Ear:
         self.gen, self.resume = 0, False       # which open-mic loop is the live one; reopen the mic after push-to-talk
         self.flow = None  # Wispr Flow as the reader of what follows the name (core/flow.py Reader), when the window gives one (2026-11-21)
         self.dictating, self.typed = False, None  # the dictate key's sentence (2026-12-12): typed at the cursor (typed), not sent
+        self.turn = 0  # the talk key's sentences, numbered: one still closing never touches the next one
 
     # push-to-talk (PushToTalk, from any app): one sentence while the key is held
     def hold(self, dictate=False):
+        if self.calling:  # (in a call the key is its Interrupt: the microphone opens for the owner, and letting go ends the sentence)
+            return self.calling()
+        self._hold(dictate)
+
+    def take_turn(self):
+        """One sentence of a call: as the talk key tapped (no name needed, ended by the owner's pause or TAP_WAIT_S of nothing). -> its number."""
+        self.words, self.still = "", time.monotonic()
+        turn = self._hold(tap=True)
+        threading.Thread(target=self._tap_watch, args=(self.held_at,), daemon=True).start()
+        return turn
+
+    def drop_turn(self):
+        """The call's open sentence closed with nothing taken from it."""
+        self.tapped = False
+        if self.ptt_sid:
+            threading.Thread(target=self.core.call, args=("POST", "/api/stt/stop", {"session": self.ptt_sid}), daemon=True).start()
+
+    def _hold(self, dictate=False, tap=False):
         if self.held:
             return
         self.dictating = dictate
         self.resume = self.on  # the open mic pauses while the key is held and comes back after ("always listening", the owner)
         if self.on:
             self.stop()
-        self.held, self.held_at, self.tapped = True, time.monotonic(), False
-        threading.Thread(target=self._ptt, daemon=True).start()
+        self.held, self.held_at, self.tapped = not tap, time.monotonic(), tap
+        self.turn = turn = self.turn + 1
+        threading.Thread(target=self._ptt, args=(turn,), daemon=True).start()
+        return turn
 
     def release(self):
         """Let go: the sentence ends now, with its words (POST /api/stt/finish). On PushToTalk's thread. A tap (let go within TAP_S,
@@ -843,14 +888,14 @@ class Ear:
 
     def _tap_watch(self, started):
         """A tapped sentence: ended at the owner's pause; pressed again meanwhile, it is push-to-talk's again (its own let-go ends it)."""
-        while self.tapped and not self.held:
+        while self.tapped and not self.held and self.held_at == started:
             time.sleep(0.1)
             if tap_due(self.words, self.still, started, time.monotonic()):
                 self.tapped = False
                 if self.ptt_sid:
                     self.core.call("POST", "/api/stt/finish", {"session": self.ptt_sid})
 
-    def _ptt(self):
+    def _ptt(self, turn=0):
         sid, marks = uuid.uuid4().hex, {"stt_start": time.time() * 1000}
         marks["stt_held"] = marks["stt_start"]  # push-to-talk: said to Monday on purpose, so it needs no name (Core's room rule)
         try:
@@ -866,10 +911,13 @@ class Ear:
         except httpx.HTTPError:
             self.say("Mic: Monday Core stopped answering the microphone stream.")
         finally:
-            self.ptt_sid, self.dictating = None, False
+            if self.ptt_sid == sid or turn == self.turn:
+                self.ptt_sid, self.dictating = None, False
             if self.resume and not self.held:
                 self.resume = False
                 self.start()
+            if self.on_turn:
+                self.on_turn(turn)
 
     def _events(self, r, sid, marks, live):
         """One sentence's events from Core's ear (the open mic's and push-to-talk's): words shown as they come, the final words sent
@@ -946,7 +994,7 @@ class Ear:
         """Listen again when a lasting error turned the mic off (never when the owner did): at once on Core's MICROPHONE event (core/stt.py
         Local.on_microphone: the ear tried the microphone again by itself, hear.MIC_RETRY_S), and from the window's status poll once Core
         says the ear is available again after EAR_BACK_S (a Core reload ends the ear's engine: "unavailable … exited", 2026-10-28)."""
-        if self.lost and not self.on and (force or time.monotonic() - getattr(self, "lost_at", 0.0) >= EAR_BACK_S):
+        if self.lost and not self.on and not self.calling and (force or time.monotonic() - getattr(self, "lost_at", 0.0) >= EAR_BACK_S):
             self.lost = False
             self.start()
 
@@ -1211,6 +1259,10 @@ class Speaker:
     def talking(self):
         return time.monotonic() < self.until
 
+    def busy(self):
+        """Something is being said, or made to be said."""
+        return bool(self.active or self.making or self.jobs.qsize() or self.ready.qsize())
+
     def _make(self):
         """The voice's thread: each piece in turn, none ahead of READY_MAX, none for a request that has moved on."""
         while True:
@@ -1382,6 +1434,40 @@ if __name__ == "__main__":
         _ear.held, _ear.held_at = True, time.monotonic() - 2
         _ear.release()
         assert _calls == [("POST", "/api/stt/finish", {"session": "s1"})] and not _ear.tapped, "held: let go ends it now, as before"
+        # (2026-12-20) a call's sentences: numbered, so one still closing never takes the next one's session or ends its turn
+        import contextlib as _cl
+        _gate, _ended, _opened, _got = threading.Event(), [], [], []
+
+        class _Http:
+            @staticmethod
+            @_cl.contextmanager
+            def stream(_m, url, **_k):
+                n = len(_opened)
+                _opened.append(url.rsplit("=", 1)[1])
+
+                def lines():
+                    if n == 0:
+                        yield from ('data: {"type": "final", "text": "hello all"}', "")
+                        _gate.wait(5)  # (its stream ends late: after the next sentence opened)
+                    else:
+                        _gate.set()
+                        time.sleep(0.3)
+                        yield from ('data: {"type": "final", "text": "Atlas, hello"}', "")
+                    yield from ('data: {"type": "end"}', "")
+                yield types.SimpleNamespace(iter_lines=lines, raise_for_status=lambda: None)
+        _ear = Ear(types.SimpleNamespace(call=lambda *a, **k: ({}, None), http=_Http), say=print, heard=lambda *a: None,
+                   send=lambda text, marks, sid: (_got.append((text, "stt_held" in marks, sid)), len(_got) == 1 and _turns.append(_ear.take_turn())))
+        _turns, _sids = [], []
+        _ear.on_turn = lambda n: (_ended.append(n), _sids.append(_ear.ptt_sid))
+        _turns.append(_ear.take_turn())
+        _end = time.monotonic() + 6
+        while len(_ended) < 2 and time.monotonic() < _end:
+            time.sleep(0.02)
+        assert [g[:2] for g in _got] == [("hello all", True), ("Atlas, hello", True)], ("each said to the call, no name needed", _got)
+        assert sorted(_turns) == [1, 2] and _ended == [1, 2] and _sids[0] in (None, _opened[1]) and _sids[1] is None, (_turns, _ended, _sids, _opened)
+        _ear.calling = lambda: _ended.append("talk")
+        _ear.hold()
+        assert _ended[-1] == "talk" and not _ear.held, "in a call the talk key is the call's"
         jpg1, jpg2 = b"\xff\xd8one\xff\xd9", b"\xff\xd8two\xff\xd9"
         stream = [b"--frame\r\nContent-Type: image/jpeg\r\n\r\n" + jpg1[:4], jpg1[4:] + b"\r\n--frame\r\n\r\n" + jpg2]
         assert list(mjpeg_frames(stream)) == [jpg1, jpg2], "frames split across chunks are put together"
@@ -1422,6 +1508,11 @@ if __name__ == "__main__":
         typed = {"id": 10, "role": "monday", "kind": "text", "text": "It's 3 pm.", "meta": {"reply_to": 6, "answer": True}}
         assert to_say(typed, asked, "pure_agent") is None and to_say(typed, asked, "assistant") is None, "typed is answered on screen, in every mode: voice in, voice out"
         clar = {"id": 20, "role": "monday", "kind": "text", "text": "Which one?", "meta": {"reply_to": 5, "question": "clarify", "speak": "Which one do you mean?"}}
+        # (2026-12-20, Phase 9) the first run's lines: what Windows' switches say, and only agents that can take work
+        assert mic_help({"microphone": "allowed"})[0] is True and mic_help({})[0] is None and "desktop apps" in mic_help({"microphone": "off for desktop apps"})[1]
+        assert welcome_rows({"tools": [{"name": "A", "installed": True, "status": "not_authenticated"}, {"name": "B", "installed": True, "status": "available"},
+                                       {"name": "C", "installed": False, "status": "available"}, {"name": "D", "installed": True, "status": "detected_unsupported"}]}) == [
+            ("B", "ok", "Ready: Monday can give it work"), ("A", "wait", "Installed: sign in on the Agents page")] and welcome_rows(None) == []
         # (2026-12-20) the routines' calendar and receipts, a webhook's line and history
         _v = {"start": 0.0, "runs": [{"id": "a", "scheduled_for": 86400 * 1.5, "minutes": 60, "status": "failed", "name": "Brief"}], "ahead": [{"at": 86400 * 2.5, "name": "Brief"}]}
         assert [(b[0], b[4], b[6]) for b in week_blocks(_v, 700, 264, 24)] == [(102.0, "failed", "a"), (202.0, "ahead", None)]
@@ -1751,6 +1842,13 @@ if __name__ == "__main__":
         assert _calls == [1, 1], "on already, or off by the owner's hand: nothing"
         # 2026-11-19: another window holds the ear (a restart's new window, while the old one's heartbeat is still fresh): no sentence is opened,
         # and the ear is `lost`, so the status poll asks again (back) instead of the microphone staying off for good
+        _was = list(_calls)
+        _e.on, _e.lost, _e.lost_at, _e.calling = False, True, 0.0, lambda: None
+        Ear.back(_e, force=True)
+        assert _calls == _was and _e.lost, "in a call the microphone is the call's: it doesn't open beside it (2026-12-20)"
+        _e.calling = None
+        Ear.back(_e, force=True)
+        assert len(_calls) == len(_was) + 1, "…and is tried again once the call is over"
         _e2, _posts = Ear.__new__(Ear), []
         _e2.page, _e2.gen, _e2.on, _e2.lost, _e2.say = "w2", 1, True, False, lambda t: None
         _e2.core = type("C", (), {"call": lambda self, m, p, b=None: (_posts.append(p), ({"duplicate": True}, None))[1]})()

@@ -229,6 +229,28 @@ def json_parameters(provider):
     return {}
 
 
+async def check_key(name, value):
+    """A key as its own service sees it, before Monday keeps it (2026-12-20, Phase 9): the cheapest call that needs the key, sent to that service
+    alone. -> (True, "… accepted it"), (False, why) when the service says it isn't a key of its own, (None, why not known) otherwise: no
+    network, a busy service, or a key Monday has no cheap way to try."""
+    p = next((k for k, c in PROVIDERS.items() if c.get("key") == name), None)
+    if not p or PROVIDERS[p].get("open_key"):  # (a service that answers everyone proves nothing)
+        return None, None
+    c = PROVIDERS[p]
+    try:
+        async with httpx.AsyncClient(timeout=10, verify=tls()) as h:
+            r = await h.get(f"{c['base']}{'/key' if p == 'openrouter' else '/models'}", headers=_headers(p, value.strip()))  # (its /models is public)
+    except (httpx.HTTPError, ValueError) as e:  # (ValueError: characters no header can carry)
+        if isinstance(e, ValueError):
+            return False, f"{c['label']}: that isn't a key (it has characters no key has)"
+        return None, f"{c['label']} couldn't be asked ({type(e).__name__})"
+    if r.status_code == 200:
+        return True, f"{c['label']} accepted it"
+    if r.status_code == 401 or r.status_code == 400 and re.search(r"api.?key", r.text[:2000], re.I):
+        return False, f"{c['label']} says this key isn't valid"
+    return None, f"{c['label']} answered HTTP {r.status_code}, so it isn't known whether the key works"
+
+
 async def pick_model(provider, prefer=None):
     """<PROVIDER>_MODEL if pinned, else the newest chat model from the provider's /models list."""
     c = PROVIDERS[provider]
@@ -595,6 +617,25 @@ if __name__ == "__main__":  # python -m core.providers  -> offline self-check
     assert json_parameters("deepseek") == {"response_format": {"type": "json_object"}}
     assert ALIASES["x"] == ("xai", None) and ALIASES["claude"][0] == "anthropic"
     assert not _NOT_CHAT.search("claude-sonnet-5") and _NOT_CHAT.search("text-embedding-3-large")
+    # (2026-12-20) a key asked of its own service before it is kept: yes, no, or not known; sent to that service alone, in a header
+    _real_client, _asked = httpx.AsyncClient, []
+
+    def _service(req):
+        _asked.append((req.url.host, req.url.path, req.headers.get("authorization") or req.headers.get("x-api-key")))
+        key = (_asked[-1][2] or "").removeprefix("Bearer ")
+        return httpx.Response({"good": 200, "bad": 401, "geo": 403, "google": 400}.get(key, 500), text='{"error": "API key not valid"}' if key == "google" else "{}")
+    httpx.AsyncClient = lambda **k: _real_client(transport=httpx.MockTransport(_service))
+    try:
+        _ck = lambda n, v: asyncio.run(check_key(n, v))  # noqa: E731
+        assert _ck("OPENAI_API_KEY", "good") == (True, f"{PROVIDERS['openai']['label']} accepted it") and _asked == [("api.openai.com", "/v1/models", "Bearer good")], _asked
+        assert _ck("ANTHROPIC_API_KEY", "bad")[0] is False and _asked[-1] == ("api.anthropic.com", "/v1/models", "bad")
+        assert _ck("OPENROUTER_API_KEY", "bad")[0] is False and _asked[-1][1] == "/api/v1/key", "its model list answers anyone"
+        assert _ck("GEMINI_API_KEY", "google")[0] is False and _ck("OPENAI_API_KEY", "geo")[0] is None and "403" in _ck("OPENAI_API_KEY", "geo")[1]
+        _n = len(_asked)
+        assert _ck("KILO_API_KEY", "bad") == (None, None) and _ck("TYPESAFE_API_KEY", "x") == (None, None) and len(_asked) == _n, "nothing to ask: not sent anywhere"
+        assert _ck("OPENAI_API_KEY", "pasted\nwrong “key”")[0] is False and len(_asked) == _n
+    finally:
+        httpx.AsyncClient = _real_client
     # Gemini is the owner's CLI and its Google sign-in: no key, read-only, the conversation as one prompt
     assert PROVIDERS["gemini"]["style"] == "cli" and key_for("gemini") is None and ALIASES["gemini pro"] == ("gemini", "pro")
     assert asyncio.run(pick_model("gemini")) == "flash" and asyncio.run(pick_model("gemini", "pro")) == "pro"

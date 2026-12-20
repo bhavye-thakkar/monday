@@ -28,7 +28,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 from . import qtkit as K  # noqa: F401  (puts PySide6 on the path first)
 from . import voice as voices
-from .native import Core, Ear, mic_line
+from .native import Core, Ear, mic_help, mic_line
 from .qtkit import (DIVIDER, EDGE, GREEN_TEXT, ORANGE, PANEL, PANEL_EDGE, RADIUS_PANEL, RAIL, RAIL_W, TEXT, TEXT_2, TEXT_3,
                     Button, Card, Dot, Empty, GlowCard, Hero, NavItem, Notice, Page, Pet, PetArt, Segmented, _section, dropdown, field,
                     filled, font, label, make_app, named, render)
@@ -95,9 +95,9 @@ def jev_check_words(d, err, now=None):
 PET_MOOD_PREVIEW = (("working", "working"), ("waiting", "needing you"), ("happy", "done"), ("sad", "after a failure"))
 
 
-def greeting(now=None):
+def greeting(now=None, name=""):
     hour = time.localtime(now).tm_hour
-    return next(words for end, words in GREETINGS if hour < end)
+    return next(words for end, words in GREETINGS if hour < end) + (f", {name}" if name else "")
 
 
 def ago(ts, now=None):
@@ -1088,6 +1088,8 @@ class Window(QMainWindow):
         self.bots_now: dict = {}          # name (lower case) -> the bot as Core has it: its voice, read aloud and notifications (2026-12-19)
         self.asked: dict = {}             # message id -> {"spoken", "said", "held"}: what was asked from here, so its answer may be said
         self.mom_on, self.ear_before_mom = False, False  # a MOM is recording: the ear stands down and nothing is said (docs/adr/0032); the ear was on before it
+        self.owner, self.welcome = "", None  # what Monday calls the owner (settings owner_name); the first run's window
+        self.call = None                  # the call that is on (CallWindow, 2026-12-20): the ear's sentences and what is said are its own
         self.said_tasks: set = set()      # tasks whose look at the screen was said as it was marked (_explain): their reply isn't said again
         self.mine: dict = {}              # client_id -> spoken, for commands sent from this process (window, notch, ear)
         self.last_partial = 0.0
@@ -1311,6 +1313,8 @@ class Window(QMainWindow):
         t, d = ev.get("type"), ev.get("data") or {}
         if t in ("AGENT_ASK", "AGENT_ASK_DONE"):
             self.ask_bar.on_event(t, d)
+        if self.call is not None:
+            self.call.on_event(t, d, ev.get("task_id"))
         if t == "SETTINGS_CHANGED":
             self._read_reader()
         if t in ("HELLO", "CORE_STATE", "PERMISSION_REQUIRED", "PERMISSION_GRANTED", "PERMISSION_DENIED", "SLEEP", "WAKE") or \
@@ -1433,8 +1437,11 @@ class Window(QMainWindow):
         if on == self.mom_on:
             return
         self.mom_on = on
+        before = on and self.call is not None and self.call.ear_was  # (a call had closed the open microphone: it comes back after the MOM)
+        if on and self.call is not None:
+            self.call.call.hang_up()
         if on:
-            self.ear_before_mom = bool(self.ear and self.ear.on)
+            self.ear_before_mom = bool(self.ear and self.ear.on) or bool(before)
             if self.ear_before_mom:
                 self.ear.stop()
             if self.speaker:
@@ -1451,8 +1458,8 @@ class Window(QMainWindow):
     def _maybe_say(self, m):
         """A reply to something asked from here, out loud when Core's voice settings say so (native.to_say's rules); never within 2 s of words still being heard."""
         from .native import to_say
-        if not self.speaker or time.monotonic() - self.last_partial < 2.0 or m.get("task_id") in self.said_tasks:
-            return  # (a look at the screen: its explanation was said as its marks were drawn, _explain)
+        if not self.speaker or self.call is not None or time.monotonic() - self.last_partial < 2.0 or m.get("task_id") in self.said_tasks:
+            return  # (a call says its own replies, in its own order) (a look at the screen: its explanation was said as its marks were drawn, _explain)
         b = self.bots_now.get(str((m.get("meta") or {}).get("bot") or "").lower()) or {}  # a bot's reply: its own voice and rule (2026-12-19)
         text = to_say(m, self.asked, self.voice.get("interaction_mode") or "pure_agent", meeting=self.mom_on, speak=b.get("speak") or "")
         if text and self.speaker.enabled():
@@ -1484,7 +1491,7 @@ class Window(QMainWindow):
         meta, now = m.get("meta") or {}, now or time.time()
         b = self.bots_now.get(str(meta.get("bot") or "").lower())
         if not b or not b.get("notify") or self.notch is None or m.get("role") != "monday" or now - (m.get("created_at") or now) > 60 or \
-                m.get("kind") not in ("text", "completion", "error", "options"):
+                m.get("kind") not in ("text", "completion", "error", "options") or self.call is not None:
             return
         mine = self.asked.get(meta.get("reply_to"))
         looking = self.isActiveWindow() or bool(self.notch.opened)
@@ -1565,6 +1572,8 @@ class Window(QMainWindow):
     def toggle_mic(self):
         if not self.ear:
             return
+        if self.call is not None:
+            return self._mic_say("You're in a call: hang up first")
         if self.ear.on:
             self.ear.stop()
         else:
@@ -1607,10 +1616,23 @@ class Window(QMainWindow):
             return self.bridge.get("/api/settings", self._read_reader)
         if not err and isinstance(d, dict) and "default_stt" in d:
             self.default_stt = d.get("default_stt")
+            self.owner = d.get("owner_name") or ""
+            home = self.screens.get("home")
+            if home is not None and home.built:
+                home.hero.title_label.setText(greeting(name=self.owner))
+            if d.get("first_run") and self.welcome is None and self.persist:  # (the desktop app's own window, never a test's or a picture's)
+                self.show_welcome()
+
+    def show_welcome(self):
+        """The first run's window (also Settings → Show the welcome)."""
+        self.welcome = FirstRun(self)
+        self.welcome.open()
 
     def _heard(self, text, final):
         """The ear's words (its thread): the chat's line above the box and the notch's "Hearing you"."""
         def show():
+            if self.call is not None:
+                return self.call.call.words(text) if text and not final else None
             if not final:
                 self.last_partial = time.monotonic()  # mid-sentence: a reply waits (_maybe_say)
                 self._reflex_feed(text, False)  # debug mode: Jev's read of the words so far
@@ -1649,6 +1671,8 @@ class Window(QMainWindow):
         what follows "okay Monday", so the filming gate's read isn't needed (or paid for)."""
         def go():
             from .native import is_echo
+            if self.call is not None:
+                return self.call.heard(text, marks, sid)
             # push-to-talk is said to Monday on purpose: not gated
             gated = bool(self.voice.get("filming")) and not self.voice.get("wake", True) and "stt_held" not in marks
             turn = self._reflex_feed(text, True, read=not gated)  # debug mode: a gated sentence's one read is the gate's
@@ -1678,6 +1702,17 @@ class Window(QMainWindow):
             elif self.speaker and self.speaker.talking():
                 self.speaker.control("stop_speaking")  # the owner talking over Monday: it stops and listens
         self.command(text, timing=marks, utterance=sid, spoken=True, answered=got)
+
+    def start_call(self, target):
+        """A spoken call with a bot or a room (core/call.py) -> None, or why there can be none now."""
+        why = ("a call is on already" if self.call is not None else "this window has no microphone" if self.ear is None else
+               "Monday's voice is off (Settings → Voice)" if self.speaker is None or not self.speaker.enabled() else
+               "a MOM is recording" if self.mom_on else "Monday is asleep" if self.status.get("asleep") else
+               f"Windows has the microphone {self.stt.get('microphone')}" if (self.stt or {}).get("stage") == "blocked" else None)
+        if not why:
+            self.call = CallWindow(self, target)
+            self.call.start()
+        return why
 
     def _yes(self, words):
         """Monday heard its wake phrase: the mic line says so, and the notch shows "Yes?" with its blip (when its sounds are on)."""
@@ -1975,6 +2010,10 @@ class HomeScreen(Screen):
         talk.lay.addLayout(row)
         self.mic_words = label("", 13, 400, "#b7bbc2", wrap=True)
         talk.lay.addWidget(self.mic_words)
+        self.mic_fix = Button("Open Windows' microphone settings", "secondary", height=28)  # (2026-12-20: shown while Windows keeps it from Monday)
+        self.mic_fix.clicked.connect(open_mic_settings)
+        self.mic_fix.hide()
+        talk.lay.addWidget(self.mic_fix, 0, Qt.AlignmentFlag.AlignLeft)
         more = Button("Voice settings ↓", "link", name="Voice settings: further down this page", height=22)
         more.KINDS = {**Button.KINDS, "link": ("#00000000", "#00000000", ORANGE, False)}  # (a link on an orange card is orange: Coucou's)
         more.clicked.connect(lambda: self.glide(self.ear_card))
@@ -2033,7 +2072,7 @@ class HomeScreen(Screen):
 
     def load(self):
         super().load()
-        self.hero.title_label.setText(greeting())
+        self.hero.title_label.setText(greeting(name=self.win.owner))
         self.bridge.get("/api/activity?limit=%d" % HISTORY_ROWS, self._got_history)
         self.bridge.get("/api/stats?span=day", self._got_stats)
         self.bridge.get("/api/settings", self._got_settings)
@@ -2049,6 +2088,10 @@ class HomeScreen(Screen):
         self.mic.set_quiet(on)
         self.mic_words.setText(mic_line(self.win.stt, self.win.ptt_ok) if on and self.win.stt else
                                "Off: Monday hears nothing until you turn it on (Ctrl+M) or hold Ctrl+Space.")
+        ok, why = mic_help(self.win.stt)
+        self.mic_fix.setVisible(ok is False)
+        if ok is False:
+            self.mic_words.setText(why)
         self.wake_changed()
 
     def wake_changed(self):
@@ -2731,12 +2774,15 @@ class IntegrationsScreen(Screen):
         if not value:
             return self.keys_note.say(f"Paste the key for {name} first.", "amber")
 
-        def done(_d, err):
+        self.keys_note.say(f"Checking {name} with its service…", "amber")
+
+        def done(d, err):
             if err:
-                self.keys_note.say(f"Not saved: {err}")
+                self.keys_note.say(f"Not saved: {err}", "red")
             else:
                 box.clear()
-                self.keys_note.say(f"{name} saved on this computer.", "green")
+                said = (d or {}).get("checked")
+                self.keys_note.say(f"{name} saved on this computer" + (f": {said}." if said else "."), "green" if not said or "accepted" in said else "amber")
                 self.bridge.get("/api/ai-tools", self._got_tools)
         self.bridge.post("/api/keys", {"name": name, "value": value}, done)
 
@@ -3247,6 +3293,18 @@ class SettingsScreen(Screen):
         nh.addWidget(self.name_box)
         nh.addWidget(save)
         c.row("Name", nb, "What Monday answers to (“Monday, …”) and calls itself.")
+        self.owner_box = field("Not given", "Your name", width=240)  # (2026-12-20, Phase 9)
+        mine = Button("Save", "save", height=26, name="Save your name")
+        mine.clicked.connect(self._save_owner)
+        self.owner_box.returnPressed.connect(mine.click)
+        again = Button("Show the welcome", "ghost", height=26)
+        again.clicked.connect(self.win.show_welcome)
+        ob = QWidget()
+        oh = QHBoxLayout(ob)
+        oh.setContentsMargins(0, 0, 0, 0)
+        for w in (self.owner_box, mine, again):
+            oh.addWidget(w)
+        c.row("Your name", ob, "What Monday calls you. Empty: it doesn't.")
         # its other names (2026-11-20, the owner: "instead of Monday I can call you anything … and then too you can understand me")
         self.names_box = field("Buddy, Jarvis, …", "Other names Monday answers to", width=240)
         also = Button("Save", "save", height=26)
@@ -3405,6 +3463,8 @@ class SettingsScreen(Screen):
         d = d or {}
         if not self.name_box.hasFocus():
             self.name_box.setText(d.get("assistant_name") or "")
+        if not self.owner_box.hasFocus():
+            self.owner_box.setText(d.get("owner_name") or "")
         self.jev_pics.set_quiet(bool(d.get("jev_images")))
         self.restore.set_quiet(bool(d.get("restore_points")))
         self.can_act.set_quiet(d.get("can_act") is not False)
@@ -3450,6 +3510,10 @@ class SettingsScreen(Screen):
         self.bridge.post("/api/models/select", {"id": mid}, lambda d, err: (self.note.say(f"Not switched: {err}"),
                                                                             self.bridge.get("/api/models", self._got_models)) if err
                          else self.note.say((d or {}).get("text") or "", "green"))
+
+    def _save_owner(self):
+        self.bridge.post("/api/settings", {"owner_name": self.owner_box.text().strip()}, lambda d, err: (
+            self.win._mic_say(f"Your name wasn't saved: {err}") if err else self.win._read_reader(d, None)))
 
     def _save_name(self):
         name = self.name_box.text().strip()
@@ -10093,6 +10157,280 @@ def bot_face(look, size, mood="idle", name="A bot's face"):
     return Pet(size, art, mood, live=mood in ("working", "waiting"), name=name)
 
 
+def open_mic_settings():
+    """Windows' own page with its microphone switches: Monday never turns them."""
+    from .native import MIC_SETTINGS
+    QDesktopServices.openUrl(QUrl(MIC_SETTINGS))
+
+
+class FirstRun(QDialog):
+    """The first run (2026-12-20, Phase 9; after OpenMausBot's Onboarding.tsx, without its e-mail and its analytics): what to call the owner, the
+    agents found on this computer that can work for Monday, and whether Windows lets it hear. Nothing here is required: Skip is enough."""
+
+    def __init__(self, win):
+        super().__init__(win)
+        self.win, name = win, (win.status.get("name") if getattr(win, "status", None) else None) or "Monday"
+        self.setWindowTitle(f"Welcome to {name}")
+        self.setMinimumWidth(520)
+        self.setStyleSheet(f"QDialog {{ background: {K.CARD}; }}")
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(28, 24, 28, 22)
+        lay.setSpacing(10)
+        hi = Pet(88, mood="idle", live=True, name=name)
+        hi.art.play("hello")
+        lay.addWidget(hi, 0, Qt.AlignmentFlag.AlignHCenter)
+        hello = label(f"Welcome to {name}", 20, 700)
+        hello.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+        lay.addWidget(hello)
+        lay.addWidget(label("What should it call you?", 13, 600))
+        self.box = field("Your name (or leave it empty)", "Your name")
+        self.box.setText(win.owner)
+        lay.addWidget(self.box)
+        lay.addSpacing(6)
+        lay.addWidget(label("Agents on this computer", 13, 600))
+        self.rows = QVBoxLayout()
+        self.rows.setSpacing(4)
+        self.rows.addWidget(label("Looking…", 12.5, 400, TEXT_3))
+        lay.addLayout(self.rows)
+        lay.addSpacing(6)
+        lay.addWidget(label("Microphone", 13, 600))
+        mic = QHBoxLayout()
+        mic.setSpacing(8)
+        self.mic_dot = Dot("off", 8, "the microphone")
+        mic.addWidget(self.mic_dot)
+        self.mic = label("Looking…", 12.5, 400, TEXT_2, wrap=True)
+        mic.addWidget(self.mic, 1)
+        self.fix = Button("Open Windows' settings", "secondary", height=28)
+        self.fix.clicked.connect(open_mic_settings)
+        self.fix.hide()
+        mic.addWidget(self.fix)
+        lay.addLayout(mic)
+        lay.addSpacing(8)
+        acts = QHBoxLayout()
+        acts.addStretch(1)
+        skip, self.go = Button("Skip", "ghost"), Button(f"Start using {name}", "primary")
+        skip.clicked.connect(self.reject)
+        self.go.clicked.connect(self._done)
+        self.box.returnPressed.connect(self._done)
+        acts.addWidget(skip)
+        acts.addWidget(self.go)
+        lay.addLayout(acts)
+        self.timer = QTimer(self)  # (the switch is turned in Windows' window, beside this one: the line follows it)
+        self.timer.setInterval(2000)
+        self.timer.timeout.connect(self._look)
+        self.timer.start()
+        self._look()
+        win.bridge.get("/api/ai-tools", self._got_tools)
+        self.box.setFocus()
+
+    def _look(self):
+        self.win.bridge.get("/api/stt", lambda d, err: self._mic({} if err else d))
+
+    def _mic(self, st):
+        ok, said = mic_help(st)
+        self.mic_dot.set("ok" if ok else "bad" if ok is False else "off")
+        self.mic.setText(said)
+        self.fix.setVisible(ok is False)
+
+    def _got_tools(self, d, err):
+        from .native import welcome_rows
+        while self.rows.count():
+            w = self.rows.takeAt(0).widget()
+            if w:
+                w.deleteLater()
+        found = [] if err else welcome_rows(d)
+        for name, dot, words_ in found:
+            line = QWidget()
+            h = QHBoxLayout(line)
+            h.setContentsMargins(0, 0, 0, 0)
+            h.setSpacing(8)
+            h.addWidget(Dot(dot, 8, words_))
+            h.addWidget(label(name, 12.5, 600))
+            h.addWidget(label(words_, 12.5, 400, TEXT_2), 1)
+            self.rows.addWidget(line)
+        if not found:
+            self.rows.addWidget(label(f"They couldn't be read: {err}" if err else "None found. It works without one; the Agents page adds them later.", 12.5, 400, TEXT_3, wrap=True))
+
+    def _done(self):
+        self._leave({"owner_name": self.box.text().strip(), "welcomed": True})
+
+    def reject(self):  # Skip, Esc and ×: not asked again
+        self._leave({"welcomed": True})
+
+    def _leave(self, body):
+        self.timer.stop()
+        self.win.bridge.post("/api/settings", body, lambda d, err: self.win._read_reader(d, None) if not err else self.win._mic_say(f"Not saved: {err}"))
+        self.accept()
+
+
+class CallWindow(QDialog):
+    """A spoken call (2026-12-20, Phase 9; after OpenMausBot's CallView and GroupCallView): the bot's face or the room's faces, whose turn it is, the
+    words heard or said, Interrupt (Space, or the talk key) and Hang up (Esc, closing it, or saying so). core/call.py takes the turns; this is its
+    microphone (native.Ear.take_turn, one sentence at a time), its voice (native.Speaker, each bot's own) and its way to Core."""
+    SHOWS = {"listening": ("listening", "Listening"), "sending": ("working", "Sending"), "working": ("working", "Working"), "speaking": ("speaking", "Speaking"),
+             "stuck": ("sad", "Can't hear you"), "over": ("idle", "Call ended")}
+
+    def __init__(self, win, target):
+        from .call import Call
+        from .native import speakable
+        super().__init__(win)
+        self.win, self.call, self.said, self.idle = win, Call(target, self, short=speakable), "", 0
+        self.ear_was, self.turn = False, 0  # the open microphone was on before the call: it comes back after; the ear's sentence that is the call's now
+        self.setWindowTitle(f"Call: {target['name']}")
+        self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint)
+        self.setWindowFlag(Qt.WindowType.WindowContextHelpButtonHint, False)
+        self.setFixedWidth(380)
+        self.setStyleSheet(f"QDialog {{ background: {K.CARD}; }}")
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(24, 24, 24, 20)
+        lay.setSpacing(10)
+        row = QGridLayout()
+        row.setHorizontalSpacing(14)
+        names = target.get("members") or [target["name"]]
+        self.faces = {}
+        for i, name in enumerate(names):
+            look = (win.bots_now.get(name.lower()) or {}).get("look")
+            face, under = bot_face(look, 112 if len(names) == 1 else 64, name=f"{name}'s face"), label(name, 13 if len(names) > 1 else 17, 700)
+            face.live = True  # (it listens, works and speaks here, so it moves)
+            row.addWidget(face, i // 4 * 2, i % 4, Qt.AlignmentFlag.AlignHCenter)
+            row.addWidget(under, i // 4 * 2 + 1, i % 4, Qt.AlignmentFlag.AlignHCenter)
+            self.faces[name] = (face, under)
+        lay.addLayout(row)
+        self.state = label("", 13, 600, TEXT_2)
+        self.state.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+        self.state.setAccessibleName("The call's state")
+        lay.addWidget(self.state)
+        self.caption = label("", 14, 400, TEXT, wrap=True)
+        self.caption.setAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop)
+        self.caption.setMinimumHeight(66)
+        self.caption.setAccessibleName("What is being said")
+        lay.addWidget(self.caption)
+        self.note = Notice("", "amber")
+        lay.addWidget(self.note)
+        acts = QHBoxLayout()
+        acts.setSpacing(10)
+        self.stop_, self.end = Button("Interrupt", "secondary", name="Interrupt: stop the voice and its work, and listen to me (Space)"), Button("Hang up", "danger")
+        self.stop_.clicked.connect(self.call.interrupt)
+        self.end.clicked.connect(self.call.hang_up)
+        for b in (self.stop_, self.end):
+            b.setAutoDefault(False) if hasattr(b, "setAutoDefault") else None
+            acts.addWidget(b, 1)
+        lay.addLayout(acts)
+        QShortcut(QKeySequence("Space"), self, activated=self.call.interrupt)
+        self.timer = QTimer(self)
+        self.timer.setInterval(120)
+        self.timer.timeout.connect(self._tick)
+
+    def start(self):
+        ear, win = self.win.ear, self.win
+        self.ear_was = ear.on
+        if ear.on:
+            ear.stop()
+        ear.calling, ear.on_turn = self.call.interrupt, lambda n: win.bridge.later(lambda: self.call.turn_over() if n == self.turn else None)
+        win.speaker.control("stop_speaking")
+        win._pill()
+        self.timer.start()
+        self.show()
+        self.call.listen()
+
+    def _tick(self):
+        """The voice is done once it has been quiet for two looks (a piece may be between its queue and its maker for a moment)."""
+        self.idle = 0 if self.call.phase != "speaking" or self.win.speaker.busy() else self.idle + 1
+        if self.idle >= 2:
+            self.idle = 0
+            self.call.spoken()
+        self.call.tick()
+
+    # the call's hands (core/call.py Call.act)
+    def listen(self):
+        self.turn = self.win.ear.take_turn()
+
+    def hush(self):
+        self.win.ear.drop_turn()
+
+    def say(self, text, bot):
+        self.said, self.idle = text, 0
+        self.drawn()
+        self.win.speaker.say(text, voice=(self.win.bots_now.get(str(bot).lower()) or {}).get("voice") or None)
+
+    def quiet(self):
+        self.win.speaker.control("stop_speaking")
+
+    def send(self, text):
+        marks, sid = getattr(self, "marks", None), getattr(self, "sid", None)
+        room = self.call.room
+        if room:
+            return self.win.bridge.post(f"/api/rooms/{room['id']}/say", {"text": text}, lambda d, err: self.call.sent(((d or {}).get("message") or {}).get("id"), err))
+        self.win.command(text, timing=marks, utterance=sid, spoken=True, answered=lambda d, err: self.call.sent(
+            (d.get("message") or {}).get("id"), err or (str(d["ignored"]) if d.get("ignored") else None)))
+
+    def stop(self, tasks):
+        for tid in tasks:
+            self.win.bridge.post(f"/api/tasks/{tid}/stop", None, lambda _d, err: self.note.say(f"Not stopped: {err}") if err else None)
+
+    def answer(self, aid, answers):
+        self.win.bridge.post(f"/api/agents/ask/{aid}", {"decision": "allow", "answers": answers},
+                             lambda _d, err: self.note.say(f"Your answer didn't get there: {err}") if err else None)
+
+    def over(self):
+        self.timer.stop()
+        ear = self.win.ear
+        ear.calling = ear.on_turn = None
+        ear.lost = False  # (a fault in the call is the call's: a microphone the owner had off stays off)
+        self.win.call = None
+        if self.ear_was and not self.win.mom_on:
+            ear.start()
+        self.win._pill()
+        self.close()
+
+    def drawn(self):
+        c = self.call
+        mood, words_ = self.SHOWS[c.phase]
+        who = c.who()
+        for name, (face, under) in self.faces.items():
+            face.mood(mood if name == who or (not who and c.phase == "listening") else "idle")
+            if len(self.faces) > 1:
+                under.setStyleSheet(f"color: {ORANGE if name == who else TEXT_2}; background: transparent;")
+        self.state.setText(f"{who} is speaking" if c.phase == "speaking" and who else words_)
+        self.caption.setText(self.said if c.phase == "speaking" else c.heard or (f"Say something to {self.call.target['name']}" if c.phase == "listening" else "")
+                             if c.phase != "working" else c.step or "…")
+        self.note.say(c.note, "amber")
+        self.stop_.setText("Talk" if c.phase == "stuck" else "Interrupt")
+        self.stop_.setEnabled(c.phase not in ("listening", "over"))
+
+    # what reaches it
+    def heard(self, text, marks, sid):
+        """A sentence the ear heard whole; one that is the voice's own last words coming back is not the owner's."""
+        from .native import is_echo
+        if self.said and self.win.speaker.talking() and is_echo(text, self.said):
+            return
+        self.marks, self.sid = marks, sid
+        self.call.said(text)
+
+    def on_event(self, t, d, tid=None):
+        c = self.call
+        if t == "MESSAGE_CREATED" and d.get("message"):
+            c.message(d["message"])
+        elif t in ("TASK_STEP", "TASK_PROGRESS"):
+            c.task(t, tid, (d.get("step") or {}).get("label") or d.get("current_action") or "")
+        elif t in ("TASK_COMPLETED", "TASK_FAILED", "TASK_CANCELLED", "TASK_INTERRUPTED"):
+            c.task(t, tid or (d.get("task") or {}).get("id"))
+        elif t == "ROOM_TURNS_DONE":
+            c.room_done(d.get("message"))
+        elif t == "PERMISSION_REQUIRED" and d.get("permission"):
+            p = d["permission"]
+            c.permission(p.get("id"), p.get("task_id"), p.get("title") or "something")
+        elif t == "AGENT_ASK" and d.get("ask"):
+            c.question(d["ask"])
+        elif t == "AGENT_ASK_DONE":
+            c.question_gone(d.get("id"))
+        elif t == "SLEEP":
+            c.hang_up()
+
+    def reject(self):  # Esc, and the window's ×
+        self.call.hang_up() if self.call.phase != "over" else super().reject()
+
+
 class FacePick(QAbstractButton):
     """One expression to pick: the bot's face resting with it, ringed when it is the bot's."""
 
@@ -10244,16 +10582,16 @@ class BotsScreen(Screen):
         ed.field("Face", face, width=150)
         from .bots import EXPRESSIONS, SPEAKS
         faces = QWidget()  # the face it rests with, each drawn as it will look (2026-12-19, Phase 7)
-        xh = QHBoxLayout(faces)
+        xh = QGridLayout(faces)
         xh.setContentsMargins(0, 0, 0, 0)
         xh.setSpacing(4)
         self.b_faces, self.b_expr = {}, "cheerful"
         for key, (words_, _m) in EXPRESSIONS.items():
             pick = FacePick(words_, key)
             pick.clicked.connect(lambda _=False, k=key: self._express(k))
+            xh.addWidget(pick, len(self.b_faces) // 8, len(self.b_faces) % 8)
             self.b_faces[key] = pick
-            xh.addWidget(pick)
-        xh.addStretch(1)
+        xh.setColumnStretch(8, 1)
         ed.field("At rest", faces, width=150)
         self.b_voice = dropdown([("", "Monday's voice")], "", "The voice the bot's replies are read in", 260)
         ed.field("Its voice", self.b_voice, width=150)
@@ -10284,6 +10622,9 @@ class BotsScreen(Screen):
         go = K.UpButton("Ask the chosen bot", 30)
         go.clicked.connect(self._ask)
         ask.addWidget(go)
+        ring = Button("Call", "secondary", icon_name="mic", height=30, name="Call the chosen bot and talk with it")
+        ring.clicked.connect(lambda: self._ring(self.bot(self.b_name.text().strip())))
+        ask.addWidget(ring)
         ed.lay.addLayout(ask)
         # its own conversation (2026-12-18, Phase 7): what you said to it and what it answered, newest at the bottom
         self.b_convo = label("", 12.5, 400, TEXT_2, wrap=True, select=True)
@@ -10329,6 +10670,9 @@ class BotsScreen(Screen):
         self.r_who = dropdown([("lead", "Lead answers")], "lead", "Who answers in the room", 240)
         self.r_who.activated.connect(lambda _i: self.room_apply("responder"))
         head.addWidget(self.r_who)
+        ring = Button("Call", "secondary", icon_name="mic", name="Call the room and talk with everyone in it")
+        ring.clicked.connect(lambda: self._ring(self.room))
+        head.addWidget(ring)
         edit = Button("Edit room", "secondary")
         edit.clicked.connect(lambda: self._room_edit())
         head.addWidget(edit)
@@ -10752,6 +11096,14 @@ class BotsScreen(Screen):
         self.win.command(f"{name}, {text}", done=lambda _m, err: self.note.say(f"Not asked: {err}" if err else
                                                                               f"Asked {name}: Chat shows its reply.", "red" if err else "green"))
         self.b_ask.clear()
+
+    def _ring(self, who):
+        """Call the chosen bot, or the open room."""
+        if not who:
+            return self.note.say("Choose a saved bot first." if not self.room_card.isVisible() else "Save the room first.", "amber")
+        why = self.win.start_call({k: who[k] for k in ("id", "name", "members", "responder")} if "members" in who else {"name": who["name"], "bot": True})
+        if why:
+            self.note.say(f"No call now: {why}.", "amber")
 
     # rooms
     def _room_mode(self, on):
@@ -15161,6 +15513,98 @@ def _check():
           and win.notch.tell_once("T-OTHER") is True and win.notch.tell_once(None) is True, (_told, _first))
     win.asked.pop(9001), win.asked.pop(9002)
     win.notch = _notch
+    # a spoken call (2026-12-20, Phase 9): its window, with a stand-in microphone and voice; its turns are core/call.py's own check
+    class _Mic:
+        on, lost, words, calling, on_turn = True, False, "", None, None
+
+        def __init__(self):
+            self.did, self.n = [], 0
+
+        def take_turn(self):
+            self.n += 1
+            self.did.append("turn")
+            return self.n
+
+        def __getattr__(self, name):
+            return lambda *a, **k: self.did.append(name) or setattr(self, "on", name == "start" if name in ("start", "stop") else self.on)
+
+    class _Voice:
+        text, until, said, going = "", 0.0, [], False
+        enabled = staticmethod(lambda: True)
+
+        def say(self, text, reply_to=None, voice=None, **_k):
+            self.said.append((text, voice))
+            self.going = True
+
+        def busy(self):
+            return self.going
+
+        def control(self, op):
+            self.going = False
+
+        def talking(self):
+            return False
+    _ear0, _spk0, _bn0 = win.ear, win.speaker, win.bots_now
+    check("call: without a microphone or a voice it says why there can be none", win.start_call({"name": "Scout", "bot": True}) == "this window has no microphone" or
+          win.ear is not None)
+    win.ear, win.speaker = _Mic(), _Voice()
+    win.bots_now = {"scout": {"name": "Scout", "voice": "browser:Zira", "look": {}}, "pixel": {"name": "Pixel", "look": {}}}
+    core.answers["/api/command"] = {"message": {"id": 700}}
+    bo.b_name.setText("Scout")
+    bo._ring({"name": "Scout"})
+    cw = win.call
+    check("call: ringing a bot closes the open microphone and opens one sentence for the call", cw is not None and cw.isVisible() and win.ear.did == ["stop", "turn"]
+          and cw.state.text() == "Listening" and not cw.stop_.isEnabled(), (cw and cw.state.text(), win.ear.did))
+    win.start_call({"name": "Pixel", "bot": True})
+    check("call: one at a time", win.call is cw and win.start_call({"name": "Pixel", "bot": True}) == "a call is on already")
+    win._heard("what is six", False)
+    bridge.settle()
+    heard_ = cw.caption.text()
+    win._send_spoken("what is six times seven", {"stt_held": 1.0}, "sid1")
+    bridge.settle()
+    check("call: the words show as they come; the sentence goes to that bot, marked as said to it on purpose", heard_ == "what is six" and any(
+        c[1] == "/api/command" and c[2]["text"] == "Scout, what is six times seven" and "stt_held" in (c[2]["timing"] or {}) for c in core.calls), heard_)
+    win.asked[700] = {"spoken": True, "said": None, "held": True, "at": time.time()}
+    win.on_event({"type": "MESSAGE_CREATED", "data": {"message": {"id": 701, "role": "monday", "kind": "text", "text": "**42**.", "created_at": time.time(),
+                                                                  "meta": {"bot": "Scout", "reply_to": 700}}}})
+    check("call: the answer is said once, by the call, in the bot's own voice", win.speaker.said == [("42.", "browser:Zira")] and cw.state.text() == "Scout is speaking"
+          and cw.caption.text() == "42." and cw.stop_.isEnabled(), (win.speaker.said, cw.state.text()))
+    cw._tick(), cw._tick(), cw._tick()
+    still_ = cw.call.phase
+    win.speaker.going = False
+    cw._tick()
+    once_ = cw.call.phase
+    cw._tick()
+    check("call: the microphone opens once the voice has been quiet for two looks, not before", (still_, once_, cw.call.phase) == ("speaking", "speaking", "listening")
+          and win.ear.did.count("turn") == 2, (still_, once_, cw.call.phase))
+    win.ear.on_turn(1)
+    bridge.settle()
+    stale_ = win.ear.did.count("turn")
+    win.ear.on_turn(2)
+    bridge.settle()
+    check("call: a sentence that ended with nothing opens the next; an older one's end changes nothing", stale_ == 2 and win.ear.did.count("turn") == 3, (stale_, win.ear.did))
+    win.toggle_mic()
+    check("call: Ctrl+M leaves the call's microphone alone", "start" not in win.ear.did)
+    cw.end.click()
+    check("call: Hang up ends it, and the open microphone comes back", win.call is None and not cw.isVisible() and win.ear.did[-1] == "start" and win.ear.on
+          and win.ear.calling is None, win.ear.did)
+    bo._ring({"id": "r1", "name": "Launch", "members": ["Scout", "Pixel"], "responder": "lead"})
+    cw = win.call
+    core.answers["/api/rooms/r1/say"] = {"message": {"id": 710}, "targets": ["Pixel"]}
+    core.answers = {"/api/rooms/r1/say": core.answers.pop("/api/rooms/r1/say"), **core.answers}
+    win._send_spoken("Pixel, what first?", {"stt_held": 1.0}, "sid2")
+    bridge.settle()
+    win.on_event({"type": "MESSAGE_CREATED", "data": {"message": {"id": 711, "role": "monday", "kind": "text", "text": "The icon.", "meta": {"bot": "Pixel", "chatroom": "r1", "reply_to": 710}}}})
+    check("call: in a room “Pixel, …” is for Pixel, whose answer comes with its name lit", ("POST", "/api/rooms/r1/say", {"text": "@Pixel what first?"}) in core.calls
+          and cw.state.text() == "Pixel is speaking" and ORANGE.lower() in cw.faces["Pixel"][1].styleSheet().lower()
+          and ORANGE.lower() not in cw.faces["Scout"][1].styleSheet().lower(), (core.calls[-2:], cw.state.text()))
+    win._mom_mode(True)
+    during_ = list(win.ear.did)
+    check("call: a MOM that starts ends the call", win.call is None and not cw.isVisible() and win.ear.did[-1] != "start", win.ear.did)
+    win._mom_mode(False)
+    check("call: …and the open microphone it had closed comes back after the MOM", win.ear.did[-1] == "start" and len(win.ear.did) > len(during_), win.ear.did)
+    win.ear, win.speaker, win.bots_now = _ear0, _spk0, _bn0
+    core.answers["/api/command"] = {"message": {"id": 9}}
     bo._room_edit(new=True)
     for _t in bo.member_ticks.values():
         _t.setChecked(True)
@@ -15247,6 +15691,41 @@ def _check():
           and refused[0] == "Couldn't check" and "isn't signed with your update key" in refused[1] and not refused[2]
           and down == ("Couldn't check", "Monday Core is unreachable."), f"{up} | {ready} | {refused} | {down}")
     check("every control named", not named(win), ", ".join(named(win)))
+    from PySide6.QtWidgets import QLabel as _QL9
+    # the first run (2026-12-20, Phase 9)
+    core.answers = {"/api/stt": {"stage": "blocked", "microphone": "off for desktop apps"}, "/api/ai-tools": {"tools": [
+        {"name": "Codex", "installed": True, "status": "available"}, {"name": "Cursor", "installed": True, "status": "detected_unsupported"}]},
+        **{k: v for k, v in core.answers.items() if k not in ("/api/stt", "/api/ai-tools")}}
+    win._read_reader({"default_stt": "google", "first_run": True, "owner_name": ""}, None)
+    check("first run: never on a window that isn't the desktop app's own (a test's, a picture's)", win.welcome is None)
+    win.show_welcome()
+    bridge.settle()
+    fr = win.welcome
+    agents_ = [w.text() for w in fr.findChildren(_QL9)]
+    check("first run: the agents that can work, and Windows' switch that keeps the microphone, with its way there", "Codex" in agents_ and "Cursor" not in agents_
+          and "desktop apps" in fr.mic.text() and not fr.fix.isHidden(), (agents_, fr.mic.text()))
+    core.answers["/api/stt"] = {"stage": "closed", "microphone": "allowed"}
+    fr._look()
+    bridge.settle()
+    check("first run: …the line follows the switch", fr.fix.isHidden() and fr.mic_dot.state == "ok", fr.mic.text())
+    core.answers = {"/api/settings": {"default_stt": "google", "owner_name": "Asha", "first_run": False}, **{k: v for k, v in core.answers.items() if k != "/api/settings"}}
+    fr.box.setText(" Asha ")
+    fr.go.click()
+    bridge.settle()
+    check("first run: Start keeps the name, greets with it, and isn't shown again", ("POST", "/api/settings", {"owner_name": "Asha", "welcomed": True}) in core.calls
+          and win.owner == "Asha" and win.screens["home"].hero.title_label.text().endswith(", Asha") and not fr.isVisible() and not fr.timer.isActive(),
+          (win.owner, win.screens["home"].hero.title_label.text()))
+    win.show_welcome()
+    win.welcome.reject()
+    bridge.settle()
+    check("first run: Skip changes no name", core.calls[-1] == ("POST", "/api/settings", {"welcomed": True}) or ("POST", "/api/settings", {"welcomed": True}) in core.calls)
+    home_ = win.screens["home"]
+    win.stt = {"stage": "blocked", "microphone": "off for this device"}
+    home_.mic_changed(False)
+    blocked_ = not home_.mic_fix.isHidden() and "Microphone access" in home_.mic_words.text()
+    win.stt = {"stage": "closed", "microphone": "allowed"}
+    home_.mic_changed(False)
+    check("home: a microphone Windows keeps from Monday says which switch, with the button; gone once it is on", blocked_ and home_.mic_fix.isHidden())
     check("greeting by the hour", greeting(time.mktime((2026, 10, 19, 9, 0, 0, 0, 0, -1))) == "Good morning"
           and greeting(time.mktime((2026, 10, 19, 20, 0, 0, 0, 0, -1))) == "Good evening")
     check("durations as the cards say them", (duration(0), duration(42), duration(95), duration(4500)) == ("0 min", "42 s", "2 min", "1 h 15 min"))

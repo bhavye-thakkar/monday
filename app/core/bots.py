@@ -74,7 +74,7 @@ def pick_name(taken, rng=None):
 # face here: that is a failed task's)
 EXPRESSIONS = {"cheerful": ("Cheerful", None), "calm": ("Calm", "calm"), "dozing": ("Dozing", "sleepy"), "deadpan": ("Deadpan", "flat"),
                "delighted": ("Delighted", "happy"), "curious": ("Curious", "hearing"), "wide-eyed": ("Wide-eyed", "listening"),
-               "dazed": ("Dazed", "dizzy")}
+               "dazed": ("Dazed", "dizzy"), "shy": ("Shy", "shy"), "thoughtful": ("Thoughtful", "thinking")}
 SPEAKS = {"": "As Monday does", "always": "Always, typed questions too", "never": "Never"}  # whether a bot's replies are read aloud (native.to_say)
 _VOICE = re.compile(r"^[a-z][a-z_]{1,19}:\S.{0,199}$")  # a bot's own voice: "<provider>:<voice id>"
 

@@ -360,7 +360,7 @@ async def ask_questions(run, agent, questions):
     core = getattr(run, "core", None)
     if core is None or not hasattr(core, "ask_open") or not questions:
         return None
-    aid = core.ask_open({"tool_name": "AskUserQuestion", "tool_input": {"questions": questions}, "cwd": run.cwd, "agent": agent,
+    aid = core.ask_open({"tool_name": "AskUserQuestion", "tool_input": {"questions": questions}, "cwd": run.cwd, "agent": agent, "task": getattr(run, "task_id", None),
                          "wait_s": ASK_TIMEOUT_S})
     end, d = time.monotonic() + ASK_TIMEOUT_S, None
     while d is None and time.monotonic() < end:

@@ -108,7 +108,10 @@ DP_PRESETS = {  # Dotpals' characters as its builder's parts (Sunny's round glas
     "byte": ("square", "pixel", "ears"), "webby": ("round", "googly", "none"),
 }
 IDLE = {"bob": "Gentle bob", "breathe": "Breathing", "still": "Still"}
-INTERACT = {"wave": "Wave", "bounce": "Bounce", "spin": "Spin", "none": "Nothing"}
+INTERACT = {"wave": "Wave", "bounce": "Bounce", "spin": "Spin", "own": "Its own move", "squish": "Squish", "wiggle": "Wiggle", "shake": "Shake its head",
+            "nod": "Nod", "love": "Fall in love", "hop": "Hop", "jitter": "Shiver", "hello": "Pop up", "drop": "Drop on a thread", "none": "Nothing"}
+TAPS = {"blu": "bounce", "hop": "bounce", "sunny": "wiggle", "lovi": "love", "muse": "spin", "grok": "nod", "nova": "bounce", "byte": "wiggle",
+        "webby": "drop"}  # each of Dotpals' characters' own move (its src/characters.js, MIT); Monday's own wave
 TEMPER = {"cheerful": "Cheerful", "calm": "Calm", "sleepy": "Sleepy"}   # the face it rests with
 # What the pet wears: Dotpals' accessories, then the wardrobe of the 2026-10-26 recording ("Dress Mochi up", seasonal outfits included); in
 # the wardrobe's order. "auto" is the season's (wear_now).
@@ -334,14 +337,14 @@ def mail_draft_parse(text, name):
 # -- what the notch shows: a pure reduction of Core's events ------------------------------------------------------------------------
 STATES = {  # state -> (pet mood, title, the dot's colour)
     "offline": ("offline", "Offline", MUTED), "waiting": ("waiting", "Needs your OK", WARN), "file": ("eating", "Got your file", ACCENT),
-    "hearing": ("hearing", "Hearing you", ACCENT), "working": ("working", "Working", WARN), "asked": ("working", "Asked Monday", WARN),
+    "hearing": ("hearing", "Hearing you", ACCENT), "working": ("working", "Working", WARN), "asked": ("thinking", "Asked Monday", WARN),
     "speaking": ("speaking", "Speaking", ACCENT), "answer": ("happy", "Answer", GOOD), "done": ("happy", "Done", GOOD),
     # a coding task (2026-10-17, core/evidence.py): happy only when the tests passed after its change; done without that evidence is flat
     "verified": ("happy", "Verified", GOOD), "unverified": ("flat", "Done, not verified", WARN),
     "failed": ("sad", "Failed", BAD), "cancelled": ("flat", "Stopped", MUTED), "dizzy": ("dizzy", "Dizzy", ACCENT),
     "asleep": ("sleepy", "Asleep", MUTED), "listening": ("listening", "Listening", ACCENT), "idle": ("idle", "All quiet", GOOD),
     # Dotpals' (2026-10-17): an alert worth a look (a request going in circles, two agents on one file), and the day's first brief
-    "alert": ("waiting", "Worth a look", WARN), "brief": ("happy", "Good morning", ACCENT),
+    "alert": ("surprised", "Worth a look", WARN), "brief": ("happy", "Good morning", ACCENT),
     # 2026-10-30: the owner's screen watched while they share it (core/screenshare.py): red, like a camera's light
     "sharing": ("listening", "Watching your screen", BAD),
     # 2026-11-05: the room being recorded for its minutes (core/minutes.py): red too, shown while it lasts
