@@ -20,6 +20,7 @@ TICK_S = 10.0            # how often Monday looks for a routine that's due
 ALL_DAYS = [0, 1, 2, 3, 4, 5, 6]  # weekdays as OpenMausBot counts them: 0 is Sunday
 DAY_NAMES = ("Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat")
 ACTIVE = ("running", "waiting")
+WRONG = ("failed", "missed")  # how a run ends that needs the owner to look
 
 
 def _days(days):
@@ -128,11 +129,47 @@ class Routines:
         c = clean({**{k: r[k] for k in ("name", "prompt", "bot", "enabled", "schedule", "minutes")}, **{k: v for k, v in patch.items() if v is not None}})
         r.update(c, next_at=self._first(c["schedule"], self.now()) if c["enabled"] else None, updated_at=self.now())
         if not c["enabled"]:
-            for run in self.runs:
-                if run["routine"] == rid and run["status"] == "queued":
-                    run.update(status="cancelled", finished_at=self.now(), error="The routine was paused before this run started")
+            self.cancel_queued(rid, "The routine was paused before this run started")
         self.save()
         return r
+
+    def cancel_queued(self, rid, why):
+        """What waits its turn for this routine (or webhook, "hook:<id>") never starts."""
+        for run in self.runs:
+            if run["routine"] == rid and run["status"] == "queued":
+                run.update(status="cancelled", finished_at=self.now(), error=why)
+        self.save()
+
+    def queue_hook(self, h, files=()):
+        """A webhook's delivery as a run (core/webhooks.py), queued behind its bot's others; its files are what was posted."""
+        run = self._run({"id": f"hook:{h['id']}", "name": h["name"], "prompt": h["prompt"], "bot": h.get("bot") or "", "minutes": 15}, self.now(), False)
+        run.update(hook=h["id"], files=list(files))
+        self.save()
+        return run
+
+    def pending(self, rid):
+        return sum(1 for r in self.runs if r["routine"] == rid and r["status"] in ACTIVE + ("queued",))
+
+    def attention(self):
+        """The runs that went wrong and still matter (2026-12-20), newest first: failed or missed, not marked seen, and nothing of the same
+        routine done since. A deleted routine's are history."""
+        here, done = {r["id"] for r in self.routines}, {}
+        for r in self.runs:
+            if r["status"] == "completed":
+                done[r["routine"]] = max(done.get(r["routine"], 0), r["scheduled_for"])
+        return [r for r in reversed(self.runs) if r["status"] in WRONG and not r.get("seen") and r["scheduled_for"] > done.get(r["routine"], 0)
+                and (r["routine"] in here or r.get("hook"))]
+
+    def seen(self, run_id):
+        """The owner looked at a run that went wrong: it and the same routine's earlier ones ask for nothing more."""
+        run = self.find(run_id)
+        if not run or run["status"] not in WRONG:
+            return None
+        for r in self.runs:
+            if r["routine"] == run["routine"] and r["status"] in WRONG and r["scheduled_for"] <= run["scheduled_for"]:
+                r["seen"] = True
+        self.save()
+        return run
 
     def pause_bot(self, bot):
         """The bot is gone (deleted): each of its routines still on is paused (its queued runs cancelled), so none comes due for no one.
@@ -145,10 +182,7 @@ class Routines:
         if not r:
             return False
         self.routines.remove(r)
-        for run in self.runs:
-            if run["routine"] == rid and run["status"] == "queued":
-                run.update(status="cancelled", finished_at=self.now(), error="The routine was deleted before this run started")
-        self.save()
+        self.cancel_queued(rid, "The routine was deleted before this run started")
         return True
 
     def _run(self, r, scheduled, manual):
@@ -289,6 +323,19 @@ if __name__ == "__main__":
         late = R2.due()
         assert [(r["name"], r["status"]) for r in late] == [("Morning brief", "missed")] and R2.get(brief["id"])["next_at"] == \
             datetime(2026, 10, 21, 8, 30).timestamp(), "two days late: a missed receipt, then on as usual"
+        # what needs the owner: the newest wrong ones, until seen or until the routine works again
+        assert [(r["name"], r["status"]) for r in R2.attention()] == [("Morning brief", "missed"), ("Pay rent", "failed")], R2.attention()
+        assert R2.seen(late[0]["id"])["status"] == "missed" and [r["name"] for r in R2.attention()] == ["Pay rent"] and R2.seen(scout["id"]) is None
+        again = R2.run_now(once["id"])
+        R2.finished(R2.started(again["id"], 43), True, "Paid.")
+        assert R2.attention() == [], "done since: the old failure asks for nothing"
+        hooked = [R2.queue_hook({"id": "h1", "name": "Issues", "prompt": "Summarize", "bot": "Scout"}, ["f1"]) for _ in range(2)]
+        assert R2.pending("hook:h1") == 2 and hooked[0]["files"] == ["f1"] and R2.startable() == [hooked[0]], "a webhook's runs wait their turn too"
+        R2.finished(R2.started(hooked[0]["id"], 44), False, error="No AI answered")
+        assert R2.attention() == [hooked[0]]
+        R2.cancel_queued("hook:h1", "The webhook was turned off")
+        assert hooked[1]["status"] == "cancelled" and R2.pending("hook:h1") == 0
+        R2.seen(hooked[0]["id"])
         R2.update(brief["id"], {"enabled": False})
         assert R2.get(brief["id"])["next_at"] is None and R2.due(datetime(2026, 10, 22, 9, 0).timestamp()) == [], "paused"
         R2.update(brief["id"], {"enabled": True, "schedule": {"type": "daily", "time": "18:00", "weekdays": [3]}})

@@ -221,6 +221,13 @@ MIGRATIONS = [
     """
     CREATE TABLE meeting_voices (meeting_id TEXT NOT NULL, seq INTEGER NOT NULL, voice TEXT NOT NULL, PRIMARY KEY (meeting_id, seq));
     """,
+    # 2026-12-20 (Phase 8): every delivery to one of the owner's webhooks and what became of it (core/webhooks.py keeps the newest 2,000)
+    """
+    CREATE TABLE hook_deliveries (
+        id INTEGER PRIMARY KEY, hook TEXT NOT NULL, at REAL NOT NULL, outcome TEXT NOT NULL, status INTEGER NOT NULL, event TEXT, delivery TEXT,
+        run TEXT, why TEXT, preview TEXT);
+    CREATE INDEX hook_deliveries_of ON hook_deliveries(hook, id);
+    """,
 ]
 
 JSON_COLS = {"meta", "data", "files_changed", "usage", "graphify", "route", "detail", "answers", "steps", "commands", "marks", "jev",

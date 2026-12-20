@@ -567,11 +567,25 @@ def google_rows(st):
              s.get("does") or "", bool(s.get("enabled"))) for s in (st or {}).get("services") or []]
 
 
-def hook_line(h):
-    """A webhook in Settings' list: on or off, its words, how often it fired."""
-    fired = (f"fired {h['runs']} time{'s' if h['runs'] != 1 else ''}, last {time.strftime('%d %b %H:%M', time.localtime(h['last_at']))}"
-             if h.get("runs") and h.get("last_at") else "never fired")
-    return f"{'On ' if h.get('enabled') else 'Off'} · {h.get('prompt') or h.get('name') or ''} · {fired}"
+def hook_line(h, monday="Monday"):
+    """A webhook in Settings' list: where it stands, who does what, how often it ran."""
+    fired = (f"ran {h['runs']} time{'s' if h['runs'] != 1 else ''}, last {time.strftime('%d %b %H:%M', time.localtime(h['last_at']))}"
+             if h.get("runs") and h.get("last_at") else "never ran")
+    stands = "On" if h.get("enabled") else "Off, waiting for a first call to look at" if h.get("waiting") else \
+        "Off, a first call came in: see History" if h.get("sample") and not h.get("runs") else "Off"
+    who = f"{h['bot']} (no such bot now)" if h.get("bot_missing") else h.get("bot") or monday
+    return " · ".join(x for x in (stands, f"{who}: {h.get('prompt') or h.get('name') or ''}", f"only {', '.join(h['events'])}" if h.get("events") else "", fired) if x)
+
+
+OUTCOMES = {"accepted": "✓ taken", "captured": "◎ kept as the sample", "duplicate": "= sent again", "ignored": "– not for it", "rejected": "✗ refused"}
+
+
+def delivery_lines(d):
+    """One delivery in a webhook's history (core/webhooks.py): when, what became of it, its event, how its run went; what was posted under it."""
+    head = " · ".join(x for x in (time.strftime("%d %b %H:%M:%S", time.localtime(d["at"])), OUTCOMES.get(d.get("outcome"), str(d.get("outcome"))),
+                                  f"event {d['event']}" if d.get("event") else "", f"run {d['run_status']}" if d.get("run_status") else "",
+                                  d.get("why") or "", f"({d['status']})" if d.get("outcome") == "rejected" else "") if x)
+    return [head] + ([f"    {d['preview'][:300]}"] if d.get("preview") else [])
 
 
 # OpenMausBot's routines (core/routines.py), as the Routines tab shows them
@@ -590,7 +604,20 @@ def run_line(run):
     """A receipt: "Mon 20 Oct 08:30 · ✓ Morning brief · Scout · Three emails need you."."""
     what = " ".join(str((run.get("output") if run.get("status") == "completed" else run.get("error")) or run.get("status") or "").split())
     return (f"{time.strftime('%a %d %b %H:%M', time.localtime(run['scheduled_for']))} · {RUN_MARKS.get(run.get('status'), '·')} "
-            f"{run.get('name')} · {run.get('bot')}" + (f" · {what[:120]}" if what else ""))
+            f"{run.get('name')} · {run.get('bot') or 'Monday'}" + (f" · {what[:120]}" if what else ""))
+
+
+def run_details(run):
+    """A run in full, for its window: (its title, what happened in a line, all it said or why it went wrong)."""
+    at = lambda t: time.strftime("%H:%M", time.localtime(t))  # noqa: E731
+    took = round(run["finished_at"] - run["started_at"]) if run.get("finished_at") and run.get("started_at") else None
+    ends = {"completed": "Done", "failed": "Failed", "missed": "Missed", "cancelled": "Cancelled", "running": "Going now", "waiting": "Waiting for your OK",
+            "queued": "Waiting for its bot to be free"}.get(run.get("status"), str(run.get("status")))
+    line = " · ".join(x for x in (ends, f"{run.get('bot') or 'Monday'}", "called by a webhook" if run.get("hook") else "run by you" if run.get("manual") else
+                                  time.strftime("due %a %d %b %H:%M", time.localtime(run["scheduled_for"])), f"started {at(run['started_at'])}" if run.get("started_at") else "",
+                                  (f"took {took // 60} min {took % 60} s" if took >= 60 else f"took {took} s") if took is not None else "") if x)
+    said = "\n\n".join(x for x in (run.get("error"), run.get("output")) if x) or "It hasn't said anything yet."
+    return str(run.get("name") or "A run"), line, f"{said}\n\nWhat it was asked:\n{run.get('prompt') or ''}".rstrip()
 
 
 def routine_body(name, bot, prompt, once, when, hhmm, days, minutes, enabled):
@@ -609,16 +636,16 @@ def routine_body(name, bot, prompt, once, when, hhmm, days, minutes, enabled):
             "minutes": int(minutes), "schedule": sched}
 
 
-def week_blocks(view, w, h, head):
-    """The week's calendar (OpenMausBot's): 7 columns from view["start"], each day's 24 hours down the height under the header; the
-    receipts, coloured by how they went, and the times still to come ("ahead", outlined). -> [(x, y, width, height, status, name)]."""
-    start, colw, scale, out = view["start"], w / 7.0, (h - head) / 86400.0, []
-    items = [(r["scheduled_for"], r.get("minutes") or 30, r.get("status"), r.get("name")) for r in view.get("runs") or []] + \
-        [(a["at"], a.get("minutes") or 30, "ahead", a.get("name")) for a in view.get("ahead") or []]
-    for at, minutes, status, name in items:
+def week_blocks(view, w, h, head, days=7):
+    """The routines' calendar (OpenMausBot's): `days` columns from view["start"], each day's 24 hours down the height under the header; the
+    receipts, coloured by how they went, and the times still to come ("ahead", outlined). -> [(x, y, width, height, status, name, the run's id or None)]."""
+    start, colw, scale, out = view["start"], w / float(days), (h - head) / 86400.0, []
+    items = [(r["scheduled_for"], r.get("minutes") or 30, r.get("status"), r.get("name"), r.get("id")) for r in view.get("runs") or []] + \
+        [(a["at"], a.get("minutes") or 30, "ahead", a.get("name"), None) for a in view.get("ahead") or []]
+    for at, minutes, status, name, rid in items:
         day = int((at - start) // 86400)
-        if 0 <= day < 7:  # ponytail: a day is 86400 s, so on a clock change a block sits an hour off; per-day midnights if it matters
-            out.append((day * colw + 2, head + (at - start - day * 86400) * scale, colw - 4, max(14.0, minutes * 60 * scale), status, name))
+        if 0 <= day < days:  # ponytail: a day is 86400 s, so on a clock change a block sits an hour off; per-day midnights if it matters
+            out.append((day * colw + 2, head + (at - start - day * 86400) * scale, colw - 4, max(18.0, minutes * 60 * scale), status, name, rid))
     return out
 
 
@@ -1395,6 +1422,19 @@ if __name__ == "__main__":
         typed = {"id": 10, "role": "monday", "kind": "text", "text": "It's 3 pm.", "meta": {"reply_to": 6, "answer": True}}
         assert to_say(typed, asked, "pure_agent") is None and to_say(typed, asked, "assistant") is None, "typed is answered on screen, in every mode: voice in, voice out"
         clar = {"id": 20, "role": "monday", "kind": "text", "text": "Which one?", "meta": {"reply_to": 5, "question": "clarify", "speak": "Which one do you mean?"}}
+        # (2026-12-20) the routines' calendar and receipts, a webhook's line and history
+        _v = {"start": 0.0, "runs": [{"id": "a", "scheduled_for": 86400 * 1.5, "minutes": 60, "status": "failed", "name": "Brief"}], "ahead": [{"at": 86400 * 2.5, "name": "Brief"}]}
+        assert [(b[0], b[4], b[6]) for b in week_blocks(_v, 700, 264, 24)] == [(102.0, "failed", "a"), (202.0, "ahead", None)]
+        assert [(b[0], round(b[2]), b[6]) for b in week_blocks(_v, 600, 264, 24, days=2)] == [(302.0, 296, "a")], "a shorter view leaves out what is past it"
+        _r = {"name": "Brief", "bot": "", "status": "failed", "hook": "h1", "scheduled_for": 0, "started_at": 100.0, "finished_at": 225.0, "error": "No AI answered",
+              "output": "Opened the page.", "prompt": "Summarize"}
+        _t, _l, _s = run_details(_r)
+        assert _t == "Brief" and _l.startswith("Failed · Monday · called by a webhook · started") and _l.endswith("took 2 min 5 s") and \
+            _s.startswith("No AI answered\n\nOpened the page.") and _s.endswith("Summarize"), (_t, _l, _s)
+        assert hook_line({"enabled": False, "waiting": True, "prompt": "Summarize", "bot": "Scout", "events": ["issues"]}) == \
+            "Off, waiting for a first call to look at · Scout: Summarize · only issues · never ran"
+        _d = delivery_lines({"at": 0, "outcome": "rejected", "status": 429, "why": "Too many", "event": "push", "preview": "{}"})
+        assert "✗ refused · event push · Too many · (429)" in _d[0] and _d[1].strip() == "{}", _d
         # (2026-12-19) a bot's own rule: always reads out what was typed too, never reads nothing; a meeting stays quiet
         typed_, spoken_ = {9: {"spoken": False, "said": None}}, {9: {"spoken": True, "said": None}}
         bot_says = {"id": 90, "role": "monday", "kind": "text", "text": "The X1 Carbon.", "meta": {"reply_to": 9, "bot": "Scout"}}

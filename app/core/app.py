@@ -27,7 +27,7 @@ from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
-from . import bots, chrome, google, memory, notes, probes, providers, router, side, speech, tools
+from . import bots, chrome, google, memory, notes, probes, providers, router, side, speech, tools, webhooks
 from . import files as files_mod
 from .db import ACTIVE as TASK_ACTIVE
 from . import jev as jevmod  # app.py has an endpoint named jev
@@ -743,6 +743,22 @@ async def routine_run(rid: str, request: Request):
     if not run:
         raise HTTPException(404, "No such routine.")
     core.emit("ROUTINE_RUN", {"run": run}, persist=False)
+    return run
+
+
+@app.get("/api/routines/attention")
+async def routines_attention():
+    """The runs that went wrong and still need a look (Routines.attention): the sidebar's number."""
+    return {"attention": core.routines.attention()[:50]}
+
+
+@app.post("/api/routines/runs/{run_id}/seen")
+async def routine_seen(run_id: str, request: Request):
+    owner_only(request, "mark a routine's run seen")
+    run = core.routines.seen(run_id)
+    if not run:
+        raise HTTPException(404, "That run didn't go wrong, or isn't here.")
+    core.emit("ROUTINES_CHANGED", {}, persist=False)
     return run
 
 
@@ -1790,7 +1806,9 @@ async def bot_remove(name: str, request: Request):
         raise HTTPException(404, e.args[0])
     # (2026-12-05) its routines and webhooks go off with it: left on, each fired at no one and failed at every time
     paused = [r["name"] for r in core.routines.pause_bot(b["name"])]
-    hooks_off = [h["name"] for h in bots.hooks_for(core.db, b) if h.get("enabled") and bots.hook_update(core.db, h["id"], enabled=False)]
+    hooks_off = [h["name"] for h in webhooks.for_bot(core.db, b) if h.get("enabled") and webhooks.change(core.db, h["id"], enabled=False)]
+    for h in webhooks.for_bot(core.db, b):
+        core.routines.cancel_queued(f"hook:{h['id']}", f"{b['name']} was deleted before this run started")
     core.receipt(None, "bots.remove", "success", {"name": name, "routines_paused": paused, "webhooks_off": hooks_off, "tasks_stopped": stopped,
                                                   "approvals_denied": denied})
     core.emit("BOTS_CHANGED", {"bots": bots.all_(core.db)}, persist=False)
@@ -3251,14 +3269,14 @@ async def upload(request: Request):
     return rec
 
 
-# -- webhooks (core/bots.py, after OpenMausBot's; the owner, 2026-10-17: "add, each off until enabled") ------------------------------
+# -- webhooks (core/webhooks.py; the owner, 2026-10-17: "add, each off until enabled"): the window's side. A delivery never comes here: it goes
+#    to their own listener, which knows none of these routes (2026-12-20) -----------------------------------------------------------------
 class HookIn(BaseModel):
-    prompt: str = ""
-
-
-class HookChangeIn(BaseModel):
-    enabled: bool | None = None
+    name: str | None = None
     prompt: str | None = None
+    bot: str | None = None            # "": Monday itself
+    events: list[str] | None = None   # the event types it runs for; empty: any
+    enabled: bool | None = None
 
 
 def _hook_file(hid):
@@ -3267,12 +3285,25 @@ def _hook_file(hid):
 
 
 def _hook(h):
-    return {**bots.hook_view(h), "script": str(_hook_file(h["id"]))}
+    return {**webhooks.view(h), "script": str(_hook_file(h["id"])), "bot_missing": bool(h.get("bot")) and not bots.find(core.db, h["bot"])}
+
+
+def _hook_script(h, secret):
+    f = _hook_file(h["id"])
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text(webhooks.script(h, secret, core.webhooks.port), encoding="utf-8")
+
+
+def _hook_changed(tool, h, status="success", **more):
+    core.receipt(None, f"webhook.{tool}", status, {"id": h["id"], "name": h["name"], **more})
+    core.emit("WEBHOOKS_CHANGED", {"id": h["id"]}, persist=False)
+    return _hook(h)
 
 
 @app.get("/api/webhooks")
 async def webhooks_list():
-    return {"webhooks": [_hook(h) for h in bots.hooks(core.db)], "max": bots.HOOK_MAX, "rate": list(bots.HOOK_RATE)}
+    return {"webhooks": [_hook(h) for h in webhooks.all_(core.db)], "max": webhooks.MAX, "rate": list(webhooks.RATE), "bots": [b["name"] for b in bots.all_(core.db)],
+            "monday": core.name, **core.webhooks.state()}
 
 
 @app.post("/api/webhooks")
@@ -3280,34 +3311,64 @@ async def webhook_add(body: HookIn, request: Request):
     """A new webhook, off: its secret goes only into its script (never into this answer or the window)."""
     owner_only(request, "add a webhook")
     try:
-        h, secret = bots.hook_new(core.db, body.prompt)
+        h, secret = webhooks.new(core.db, body.model_dump())
     except ValueError as e:
         raise HTTPException(400, str(e))
-    f = _hook_file(h["id"])
-    f.parent.mkdir(parents=True, exist_ok=True)
-    f.write_text(bots.hook_script(h, secret, PORT), encoding="utf-8")
-    core.receipt(None, "webhook.add", "success", {"id": h["id"], "name": h["name"]})
-    core.emit("WEBHOOKS_CHANGED", {}, persist=False)
-    return _hook(h)
+    await core.webhooks.sync()
+    _hook_script(h, secret)
+    return _hook_changed("add", h)
 
 
 @app.post("/api/webhooks/{hid}")
-async def webhook_change(hid: str, body: HookChangeIn, request: Request):
+async def webhook_change(hid: str, body: HookIn, request: Request):
     owner_only(request, "change a webhook")
-    h = bots.hook_update(core.db, hid, enabled=body.enabled, prompt=body.prompt)
+    try:
+        h = webhooks.update(core.db, hid, body.model_dump())
+    except ValueError as e:
+        raise HTTPException(400, str(e))
     if not h:
         raise HTTPException(404, "No such webhook.")
-    core.receipt(None, "webhook.change", "success", {"id": hid, "enabled": h["enabled"], "name": h["name"]})
-    core.emit("WEBHOOKS_CHANGED", {}, persist=False)
-    return _hook(h)
+    if not h["enabled"]:
+        core.routines.cancel_queued(f"hook:{hid}", "The webhook was turned off before this run started")
+    return _hook_changed("change", h, enabled=h["enabled"])
+
+
+@app.post("/api/webhooks/{hid}/secret")
+async def webhook_secret(hid: str, request: Request):
+    """A new secret, written into its script; the old one stops working at once."""
+    owner_only(request, "change a webhook's secret")
+    got = webhooks.rotate(core.db, hid)
+    if not got:
+        raise HTTPException(404, "No such webhook.")
+    _hook_script(*got)
+    return _hook_changed("secret", got[0])
+
+
+@app.post("/api/webhooks/{hid}/test")
+async def webhook_test(hid: str, request: Request):
+    """The owner's Test: a made-up delivery, taken or refused as a real one is."""
+    owner_only(request, "test a webhook")
+    try:
+        return core.webhooks.test(hid)
+    except webhooks.Refused as e:
+        raise HTTPException(e.status, e.why)
+
+
+@app.get("/api/webhooks/{hid}/deliveries")
+async def webhook_deliveries(hid: str, limit: int = 100):
+    if not webhooks.find(core.db, hid):
+        raise HTTPException(404, "No such webhook.")
+    return {"deliveries": core.webhooks.deliveries(hid, max(1, min(limit, 500)))}
 
 
 @app.delete("/api/webhooks/{hid}")
 async def webhook_delete(hid: str, request: Request):
     owner_only(request, "delete a webhook")
-    if not bots.hook_remove(core.db, hid):
+    if not webhooks.remove(core.db, hid):
         raise HTTPException(404, "No such webhook.")
+    core.routines.cancel_queued(f"hook:{hid}", "The webhook was deleted before this run started")
     _hook_file(hid).unlink(missing_ok=True)
+    await core.webhooks.sync()
     core.receipt(None, "webhook.delete", "success", {"id": hid})
     core.emit("WEBHOOKS_CHANGED", {}, persist=False)
     return {"ok": True}
@@ -3394,39 +3455,6 @@ async def remote_capability(did: int, body: RemoteCapabilityIn, request: Request
         return {"capabilities": core.remote.set_capability(did, body.key, body.value)}
     except KeyError:
         raise HTTPException(404, "No such device.")
-
-
-@app.post("/api/hooks/{hid}")
-async def webhook_fire(hid: str, request: Request):
-    """A program on this computer fires one of the owner's webhooks (the guard admits nothing else). Its words are the command, through
-    Jev and the rules as if typed; what was posted is attached as a file: data, never instructions. Approvals apply as usual. One that is
-    off answers 404 like an unknown one; a wrong secret 403; more than HOOK_RATE fires 429; more than HOOK_BYTES 413."""
-    h = next((x for x in bots.hooks(core.db) if x["id"] == hid), None)
-    if not h or not h.get("enabled"):
-        raise HTTPException(404, "No such webhook.")
-    if not bots.hook_check(h, request.headers.get("x-monday-hook") or ""):
-        core.receipt(None, "webhook.fire", "refused", {"id": hid, "why": "wrong secret"})
-        raise HTTPException(403, "Wrong secret.")
-    now = time.time()
-    if not bots.hook_rate(hid, now):
-        raise HTTPException(429, f"This webhook fires at most {bots.HOOK_RATE[0]} times in {bots.HOOK_RATE[1]:.0f} s.")
-    data = b""
-    async for chunk in request.stream():
-        data += chunk
-        if len(data) > bots.HOOK_BYTES:
-            raise HTTPException(413, f"A webhook takes at most {bots.HOOK_BYTES // 1024} KB.")
-    files = []
-    if data.strip():
-        fid = uuid.uuid4().hex[:12]
-        UPLOADS.mkdir(parents=True, exist_ok=True)
-        dest = UPLOADS / f"{fid}_webhook.txt"
-        dest.write_bytes(data)
-        core.db.insert("files", id=fid, name="webhook payload.txt", path=str(dest), size=len(data), mime="text/plain", created_at=now)
-        files = [fid]
-    bots.hook_update(core.db, hid, fired=now)
-    core.receipt(None, "webhook.fire", "success", {"id": hid, "name": h["name"], "bytes": len(data)})
-    r = await core.command(h["prompt"], "webhook", None, files)
-    return {"ok": True, "message_id": (r.get("message") or {}).get("id")}
 
 
 class MailDraftIn(BaseModel):

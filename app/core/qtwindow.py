@@ -1300,6 +1300,7 @@ class Window(QMainWindow):
         else:
             self.poll()
             self.bridge.get("/api/bots", lambda d, e: self._got_bots((d or {}).get("bots")) if not e else None)
+            self._routines_badge()
             self._read_reader()  # who reads the owner's words (Wispr Flow when they chose it: core/flow.py)
             self.start_screen.done()  # Core answers: the start screen leaves (a fade), the pages show
             if getattr(self, "_down", False) and self.current is not None:  # back after an outage: the page on show is loaded again (it loaded
@@ -1329,6 +1330,10 @@ class Window(QMainWindow):
                 self._bot_note(m)
         elif t == "BOTS_CHANGED":
             self._got_bots(d.get("bots"))
+        elif t == "ROUTINES_CHANGED":
+            self._routines_badge()
+        elif t == "ROUTINE_RUN" and (d.get("run") or {}).get("status") in ("failed", "missed", "completed"):
+            self._routine_ended(d["run"])
         elif t == "VOICE_CHANGED" and isinstance(d.get("voice"), dict):
             self._got_voice({"settings": d["voice"]}, None)
         elif t == "MINUTES" and isinstance(d.get("state"), dict):
@@ -1452,6 +1457,21 @@ class Window(QMainWindow):
         text = to_say(m, self.asked, self.voice.get("interaction_mode") or "pure_agent", meeting=self.mom_on, speak=b.get("speak") or "")
         if text and self.speaker.enabled():
             self.speaker.say(text, reply_to=(m.get("meta") or {}).get("reply_to"), voice=b.get("voice") or None)
+
+    def _routines_badge(self):
+        """The number beside Routines: its runs that went wrong and weren't looked at (Routines.attention)."""
+        def got(d, err):
+            n = len((d or {}).get("attention") or []) if not err else 0
+            self.rail.items["routines"].set_badge(str(n) if n else "")
+        self.bridge.get("/api/routines/attention", got)
+
+    def _routine_ended(self, run):
+        """A routine's or a webhook's run that went wrong is told in a notification (2026-12-20: 23 of the owner's 46 had, and only the page
+        knew), unless its task's end was told already; a good one takes the number away."""
+        self._routines_badge()
+        if run.get("status") != "completed" and self.notch is not None and self.notch.tell_once(run.get("task_id")):
+            self.notch._toast(f"{'Missed' if run['status'] == 'missed' else 'Failed'}: {run.get('name') or 'a routine'}",
+                              " ".join(str(run.get("error") or "").split())[:200])
 
     def _got_bots(self, rows):
         if isinstance(rows, list):
@@ -2644,16 +2664,16 @@ class IntegrationsScreen(Screen):
         self.parts = Form()
         self.parts_card.lay.addWidget(self.parts)
         self.page.add(self.parts_card)
-        hooks = Card("Webhooks", "A program on this computer can ask Monday to do something by calling a webhook's script. Each one "
-                                 "starts off; only its script holds its secret.", out=True)
+        hooks = Card("Webhooks", "Another program can ask Monday or one of your bots to do something. Each one starts off; only its script "
+                                 "holds its secret. What a program sends is read as data, never as orders.", out=True)
         self.hooks = Form()
         hooks.lay.addWidget(self.hooks)
         add = QHBoxLayout()
-        self.hook_text = field("What Monday should do when it is called", "A new webhook's request")
-        add.addWidget(self.hook_text, 1)
-        self.hook_add = Button("Add", "save")
-        self.hook_add.clicked.connect(self._hook_add)
+        self.hook_add = Button("New webhook…", "secondary", icon_name="plus")
+        self.hook_add.clicked.connect(lambda: self._hook_edit(None))
         add.addWidget(self.hook_add)
+        self.hooks_at = label("", 12, 400, TEXT_3, wrap=True, select=True)
+        add.addWidget(self.hooks_at, 1)
         hooks.lay.addLayout(add)
         self.hooks_note = Notice("", "red")
         hooks.lay.addWidget(self.hooks_note)
@@ -2790,19 +2810,72 @@ class IntegrationsScreen(Screen):
         if err:
             return self.hooks_note.say(f"The webhooks couldn't be read: {err}")
         self.hooks_note.say("")
-        hs = (d or {}).get("webhooks") or []
+        hs, self.hooks_view = (d or {}).get("webhooks") or [], d or {}
+        if hs and self.hooks_view.get("error"):
+            self.hooks_note.say(self.hooks_view["error"])
+        self.hooks_at.setText(f"Listening at {self.hooks_view.get('address')}… on this computer only. Runs show on the Routines page." if self.hooks_view.get("listening")
+                              else "")
         if not hs:
             self.hooks.add(label("No webhooks yet.", 12.5, 400, TEXT_3), span_last=True)
         for h in hs:
             sw = K.Toggle(f"Webhook {h.get('name')}: on or off", bool(h.get("enabled")))
             sw.toggled.connect(lambda on, h=h, w=sw: self._hook_switch(h, on, w))
-            line = K.Elided(hook_line(h), 12.5, 400, TEXT_2)
-            script = Button("Show its script", "ghost", name=f"Show webhook {h.get('name')}'s script")
-            script.clicked.connect(lambda _=False, p=h.get("script"): self._reveal(p))
-            script.setVisible(bool(h.get("script")))
-            rm = K.IconButton("trash", f"Delete webhook {h.get('name')}", square=True)
-            rm.clicked.connect(lambda _=False, h=h: self._hook_delete(h))
-            self.hooks.add(sw, label(h.get("name") or "", 13.5, 600), line, script, rm)
+            line = K.Elided(hook_line(h, self.hooks_view.get("monday") or "Monday"), 12.5, 400, K.RED_TEXT if h.get("bot_missing") else TEXT_2)
+            try_ = Button("Test", "ghost", name=f"Test webhook {h.get('name')}")
+            try_.clicked.connect(lambda _=False, h=h: self._hook_test(h))
+            more = K.IconButton("more", f"What to do with webhook {h.get('name')}", square=True)
+            more.clicked.connect(lambda _=False, h=h, b=more: self._hook_menu(h).popup(b.mapToGlobal(b.rect().bottomLeft())))
+            self.hooks.add(sw, label(h.get("name") or "", 13.5, 600), line, try_, more)
+
+    def _hook_menu(self, h):
+        menu = QMenu(self)
+        for text, fn in (("Edit…", lambda: self._hook_edit(h)), ("History…", lambda: self._hook_history(h)), ("Show its script", lambda: self._reveal(h.get("script"))),
+                         ("New secret…", lambda: self._hook_secret(h)), ("Delete…", lambda: self._hook_delete(h))):
+            menu.addAction(text, fn)
+        return menu
+
+    def _hook_edit(self, h):
+        """A webhook made (h None) or changed, in a small window of its own."""
+        v = getattr(self, "hooks_view", {})
+        dlg = self.hook_dialog = HookDialog(self, v.get("bots") or [], v.get("monday") or "Monday", h)
+
+        def saved(d, err):
+            if err:
+                return dlg.note.say(f"Not saved: {err}")
+            dlg.accept()
+            self.hooks_note.say("Saved." if h else "Added, off. Call it once from your program (its script shows how): the first call is kept for you to look at, "
+                                                   "then turn it on.", "green")
+            self.bridge.get("/api/webhooks", self._got_hooks)
+        dlg.save.clicked.connect(lambda: self.bridge.post(f"/api/webhooks/{h['id']}" if h else "/api/webhooks", dlg.body(), saved))
+        dlg.open()
+
+    def _hook_test(self, h):
+        if not h.get("enabled") and not h.get("waiting"):
+            return self.hooks_note.say(f"Turn “{h.get('name')}” on first: a test is taken as a real call is.", "amber")
+
+        def done(d, err):
+            kept = (d or {}).get("outcome") == "captured"
+            self.hooks_note.say(f"The test was refused: {err}" if err else "The test came in and is kept as the sample. Turn it on to start runs." if kept
+                                else "The test was taken: its run is on the Routines page.", "red" if err else "green")
+        self.bridge.post(f"/api/webhooks/{h['id']}/test", None, done)
+
+    def _hook_history(self, h):
+        from .native import delivery_lines
+
+        def got(d, err):
+            if err:
+                return self.hooks_note.say(f"Its history couldn't be read: {err}")
+            rows = (d or {}).get("deliveries") or []
+            lines = [x for r in rows for x in delivery_lines(r)] or ["Nothing has called it yet."]
+            self.history_dialog = TraceDialog(self, f"{h.get('name')}: history", f"The last {len(rows)} calls, newest first." if rows else "", lines, "History")
+            self.history_dialog.show()
+        self.bridge.get(f"/api/webhooks/{h['id']}/deliveries", got)
+
+    def _hook_secret(self, h):
+        if K.confirm(self, "Make a new secret?", f"Whatever calls “{h.get('name')}” with the old secret stops working at once. The new one is written into its script.",
+                     "Make a new one", danger=True):
+            self.bridge.post(f"/api/webhooks/{h['id']}/secret", None, lambda _d, err: self.hooks_note.say(
+                f"Not changed: {err}" if err else "A new secret is in its script. Give it to the program that calls it.", "red" if err else "green"))
 
     def _reveal(self, path):
         err = K.reveal(path) if path else "No script"
@@ -2815,20 +2888,6 @@ class IntegrationsScreen(Screen):
                 sw.set_quiet(not on)
                 self.hooks_note.say(f"Not changed: {err}")
         self.bridge.post(f"/api/webhooks/{h['id']}", {"enabled": on}, done)
-
-    def _hook_add(self):
-        text = self.hook_text.text().strip()
-        if not text:
-            return self.hooks_note.say("Write what Monday should do when it is called.", "amber")
-        self.hook_add.setEnabled(False)
-
-        def done(_d, err):
-            self.hook_add.setEnabled(True)
-            if err:
-                return self.hooks_note.say(f"Not added: {err}")
-            self.hook_text.clear()
-            self.bridge.get("/api/webhooks", self._got_hooks)
-        self.bridge.post("/api/webhooks", {"prompt": text}, done)
 
     def _hook_delete(self, h):
         if K.confirm(self, "Delete this webhook?", f"“{h.get('prompt') or h.get('name')}”: its script stops working.", "Delete", danger=True):
@@ -7644,9 +7703,9 @@ class TraceDialog(QDialog):
     where it went wrong, and whether an interrupted one can resume. Read only; Copy puts the whole trace on the clipboard."""
     open_ = {}  # task id -> its dialog (one per task, kept alive while it shows)
 
-    def __init__(self, parent, title, summary, lines):
+    def __init__(self, parent, title, summary, lines, what="Trace"):
         super().__init__(parent)
-        self.setWindowTitle(f"Trace · {title}")
+        self.setWindowTitle(f"{what} · {title}")
         self.setMinimumSize(720, 460)
         self.setStyleSheet(f"QDialog {{ background: {K.CARD}; }}")
         lay = QVBoxLayout(self)
@@ -9397,22 +9456,123 @@ RUN_DOTS = {"completed": "ok", "failed": "bad", "running": "info", "waiting": "w
 ROUTINE_MINUTES = tuple(range(15, 241, 15))
 
 
+class HookDialog(QDialog):
+    """A webhook's name, who does the work, what to do, and the event types it runs for."""
+
+    def __init__(self, parent, bots_, monday, h=None):
+        super().__init__(parent)
+        h = h or {}
+        self.setWindowTitle("Edit webhook" if h else "New webhook")
+        self.setMinimumWidth(560)
+        self.setStyleSheet(f"QDialog {{ background: {K.CARD}; }}")
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(22, 20, 22, 18)
+        lay.setSpacing(10)
+        self.name = field("New GitHub issue", "The webhook's name")
+        self.name.setText(h.get("name") or "")
+        self.bot = dropdown([("", monday), *((b, b) for b in bots_)], h.get("bot") or "", "Who does it", 240)
+        if h.get("bot") and self.bot.findData(h["bot"]) < 0:
+            self.bot.addItem(f"{h['bot']} (no such bot now)", h["bot"])
+        self.bot.setCurrentIndex(max(0, self.bot.findData(h.get("bot") or "")))
+        self.prompt = QPlainTextEdit(h.get("prompt") or "")
+        self.prompt.setPlaceholderText("Summarize this issue and say how urgent it is")
+        self.prompt.setAccessibleName("What to do each time it is called")
+        self.prompt.setFixedHeight(84)
+        self.events = field("any event; or a few, with commas: issues, release", "The event types it runs for")
+        self.events.setText(", ".join(h.get("events") or []))
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(18)
+        grid.setVerticalSpacing(12)
+        grid.setColumnStretch(1, 1)
+        for i, (words_, w) in enumerate((("Name", self.name), ("Who does it", self.bot), ("What to do", self.prompt), ("Only for", self.events))):
+            grid.addWidget(label(words_, 13, 400, TEXT_2), i, 0)
+            grid.addWidget(w, i, 1)
+        lay.addLayout(grid)
+        self.note = Notice("", "red")
+        lay.addWidget(self.note)
+        row = QHBoxLayout()
+        row.addStretch(1)
+        cancel, self.save = Button("Cancel", "ghost"), Button("Save" if h else "Add", "primary", name="Save the webhook")
+        cancel.clicked.connect(self.reject)
+        row.addWidget(cancel)
+        row.addWidget(self.save)
+        lay.addLayout(row)
+
+    def body(self):
+        return {"name": self.name.text().strip(), "bot": self.bot.currentData() or "", "prompt": self.prompt.toPlainText().strip(),
+                "events": [e.strip() for e in self.events.text().split(",") if e.strip()]}
+
+
+class RunDialog(QDialog):
+    """One run of a routine or a webhook, whole (2026-12-20, Phase 8): what it said or why it went wrong, its task's steps (Trace), Run again,
+    Mark seen, Cancel while it is going. The page does each through Core."""
+
+    def __init__(self, screen, run, again, wrong):
+        from .native import run_details
+        super().__init__(screen)
+        title, line, said = run_details(run)
+        self.setWindowTitle(f"Run · {title}")
+        self.setMinimumSize(620, 380)
+        self.setStyleSheet(f"QDialog {{ background: {K.CARD}; }}")
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(22, 20, 22, 18)
+        lay.setSpacing(10)
+        lay.addWidget(label(title, 15, 700))
+        lay.addWidget(label(line, 13, 400, K.RED_TEXT if run.get("status") == "failed" else TEXT_2, wrap=True))
+        self.text = QPlainTextEdit(said)
+        self.text.setReadOnly(True)
+        self.text.setAccessibleName("What the run said")
+        lay.addWidget(self.text, 1)
+        row = QHBoxLayout()
+        self.buttons = {}
+        going = run.get("status") in ("queued", "running", "waiting")
+        for key, text, kind, on, fn in (("task", "Open task", "secondary", bool(run.get("task_id")), lambda: TraceDialog.show_for(screen, run["task_id"])),
+                                        ("again", "Run again", "secondary", again and not going, lambda: screen.run_again(run)),
+                                        ("seen", "Mark seen", "secondary", wrong, lambda: screen.mark_seen(run["id"])),
+                                        ("cancel", "Cancel this run", "ghost", going, lambda: screen.cancel_run(run["id"])),
+                                        ("close", "Close", "primary", True, lambda: None)):
+            if not on:
+                continue
+            b = self.buttons[key] = Button(text, kind)
+            b.clicked.connect(lambda _=False, fn=fn, stay=key == "task": (fn(), stay or self.close()))
+            if key == "close":
+                row.addStretch(1)
+            row.addWidget(b)
+        lay.addLayout(row)
+
+
 class WeekView(QWidget):
-    """This week as OpenMausBot's calendar draws it (native.week_blocks): a column a day with today's name lit, the receipts in the colour
-    of how they went, the times still to come outlined, and now as a red line."""
+    """The routines' calendar as OpenMausBot draws it (native.week_blocks): a column a day (one, three or seven) with today's name lit, the
+    receipts in the colour of how they went, the times still to come outlined, and now as a red line. A click on a receipt picks it."""
     HEAD = 24
+    picked = Signal(str)
 
     def __init__(self):
         super().__init__()
-        self.view = None
+        self.view, self.days = None, 7
         self.setMinimumHeight(280)
-        self.setAccessibleName("This week's routines")
+        self.setMouseTracking(True)
+        self.setAccessibleName("The routines' calendar")
 
-    def set(self, view):
-        self.view = view
+    def set(self, view, days=7):
+        self.view, self.days = view, days
         runs, ahead = len((view or {}).get("runs") or []), len((view or {}).get("ahead") or [])
-        self.setAccessibleDescription(f"{runs} run{'' if runs == 1 else 's'} this week, {ahead} still to come")
+        self.setAccessibleDescription(f"{runs} run{'' if runs == 1 else 's'}, {ahead} still to come")
         self.update()
+
+    def at(self, pos):
+        """The run under a point, the topmost when two overlap."""
+        from .native import week_blocks
+        return next((b[6] for b in reversed(week_blocks(self.view, self.width(), self.height(), self.HEAD, self.days)) if b[6] and
+                     QRectF(*b[:4]).contains(pos)), None) if self.view else None
+
+    def mouseMoveEvent(self, e):
+        self.setCursor(Qt.CursorShape.PointingHandCursor if self.at(e.position()) else Qt.CursorShape.ArrowCursor)
+
+    def mouseReleaseEvent(self, e):
+        rid = self.at(e.position()) if e.button() == Qt.MouseButton.LeftButton else None
+        if rid:
+            self.picked.emit(rid)
 
     def paintEvent(self, _e):
         from .native import week_blocks
@@ -9422,15 +9582,15 @@ class WeekView(QWidget):
         if not self.view:
             p.setPen(QColor(TEXT_3))
             p.setFont(font(12.5))
-            p.drawText(QRectF(self.rect()), Qt.AlignmentFlag.AlignCenter, "Reading this week…")
+            p.drawText(QRectF(self.rect()), Qt.AlignmentFlag.AlignCenter, "Reading the routines…")
             return p.end()
-        today = time.strftime("%Y%m%d")
+        today, n = time.strftime("%Y%m%d"), self.days
         p.setFont(font(11.5, 600))
-        for i in range(7):
-            x = i * w / 7.0
+        for i in range(n):
+            x = i * w / n
             day = time.localtime(self.view["start"] + i * 86400 + 3600)
             p.setPen(QColor(ORANGE if time.strftime("%Y%m%d", day) == today else TEXT_3))
-            p.drawText(QRectF(x + 6, 0, w / 7.0 - 8, head), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+            p.drawText(QRectF(x + 6, 0, w / n - 8, head), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
                        time.strftime("%a %d", day))
             if i:
                 p.setPen(QPen(QColor(DIVIDER), 1))
@@ -9438,7 +9598,7 @@ class WeekView(QWidget):
         p.setPen(QPen(QColor(DIVIDER), 1))
         p.drawLine(QPointF(0, head), QPointF(w, head))
         p.setFont(font(10.5, 600))
-        for x, y, bw, bh, status, name in week_blocks(self.view, w, h, head):
+        for x, y, bw, bh, status, name, _rid in week_blocks(self.view, w, h, head, n):
             r = QRectF(x, y, bw, bh)
             if status == "ahead":
                 p.setPen(QPen(QColor(ORANGE), 1.4))
@@ -9452,17 +9612,18 @@ class WeekView(QWidget):
                 p.drawText(r.adjusted(4, 1, -3, 0), Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft,
                            p.fontMetrics().elidedText(str(name or ""), Qt.TextElideMode.ElideRight, max(1, int(bw - 7))))
         now = time.time()
-        if self.view["start"] <= now < self.view["start"] + 7 * 86400:
+        if self.view["start"] <= now < self.view["start"] + n * 86400:
             day = int((now - self.view["start"]) // 86400)
             y = head + (now - self.view["start"] - day * 86400) * (h - head) / 86400.0
             p.setPen(QPen(QColor(K.RED), 1.5))
-            p.drawLine(QPointF(day * w / 7.0, y), QPointF((day + 1) * w / 7.0, y))
+            p.drawLine(QPointF(day * w / n, y), QPointF((day + 1) * w / n, y))
         p.end()
 
 
 class RoutinesScreen(Screen):
-    """Routines (OpenMausBot's, the old window's tab): a bot's prompt on a schedule, every day at a time on chosen weekdays or once; this
-    week's calendar and the runs' receipts. Every change goes through Core with Monday's window token."""
+    """Routines (OpenMausBot's, the old window's tab): a bot's prompt on a schedule, every day at a time on chosen weekdays or once; the runs
+    that went wrong and need a look, a calendar of a day, three or a week, for one bot or all, and the runs' receipts, each opened whole.
+    A webhook's runs are here too. Every change goes through Core with Monday's window token."""
     key, icon, name, section = "routines", "clock", "Routines", "Tools"
     narrow_at = 1015
 
@@ -9470,6 +9631,12 @@ class RoutinesScreen(Screen):
         from .native import ROUTINE_DAYS
         self.routines, self.chosen, self.view = [], None, None
         self.page.add(Hero("Routines", "A bot does something on a schedule. Each run leaves a receipt.", "gold", ("yellow", "white")))
+        self.wrong = Card("Needs a look", "Runs that went wrong, until the same routine works again or you mark them seen.", dot="bad", up=True)
+        self.wrong_rows = QVBoxLayout()
+        self.wrong_rows.setSpacing(2)
+        self.wrong.lay.addLayout(self.wrong_rows)
+        self.wrong.hide()
+        self.page.add(self.wrong)
         cols = QHBoxLayout()
         cols.setSpacing(16)
         self.list_card = Card("Your routines")
@@ -9541,8 +9708,24 @@ class RoutinesScreen(Screen):
         ed.lay.addWidget(self.note)
         cols.addWidget(ed, 1)
         self.page.lay.addLayout(cols)
-        week = Card("This week", "Each run as it went, the times still to come outlined; now is the red line.", out=True)
+        week = self.week_card = Card("This week", "Each run as it went, the times still to come outlined; now is the red line. Click a run to open it.", out=True)
+        self.back = 0  # days, three days or weeks from today's
+        bar = QHBoxLayout()
+        bar.setSpacing(8)
+        self.span = Segmented([("1", "Day"), ("3", "3 days"), ("7", "Week")], "7", "How much the calendar shows")
+        self.span.changed.connect(lambda _v: self._move(None))
+        bar.addWidget(self.span)
+        for text, step, words_ in (("‹", -1, "Earlier"), ("Today", None, "Back to today"), ("›", 1, "Later")):
+            b = Button(text, "secondary", height=30, name=words_)
+            b.clicked.connect(lambda _=False, s=step: self._move(s))
+            bar.addWidget(b)
+        bar.addStretch(1)
+        self.only = dropdown([("", "Every bot")], "", "Whose runs are shown", 190)
+        self.only.activated.connect(lambda _i: self._calendar())
+        bar.addWidget(self.only)
+        week.lay.addLayout(bar)
         self.week = WeekView()
+        self.week.picked.connect(self.open_run)
         week.lay.addWidget(self.week)
         self.receipts = QVBoxLayout()
         self.receipts.setSpacing(2)
@@ -9553,14 +9736,36 @@ class RoutinesScreen(Screen):
 
     def load(self):
         super().load()
-        self.bridge.get("/api/routines", lambda d, err: self.note.say(f"Couldn't read the routines: {err}") if err else self.show(d))
+        start, end, words_ = self._range()
+        self.week_card.title_label.setText(words_)
+        self._asked = start
+
+        def got(d, err):
+            if self._asked == start:  # (moved on since: the later answer is the one to show)
+                self.note.say(f"Couldn't read the routines: {err}") if err else self.show(d)
+        self.bridge.get(f"/api/routines?start={start}&end={end}", got)
+
+    def _range(self, now=None):
+        """What the calendar shows: (its start, its end, its title). By the calendar, so a day that isn't 24 hours long still starts at midnight."""
+        from datetime import datetime, timedelta
+        n = int(self.span.value)
+        day = datetime.fromtimestamp(now or time.time()).replace(hour=0, minute=0, second=0, microsecond=0)
+        a = day - timedelta(days=day.weekday() if n == 7 else 0) + timedelta(days=self.back * n)
+        b = a + timedelta(days=n)
+        last = b - timedelta(days=1)
+        title = {7: "This week", 3: "From today", 1: "Today"}[n] if not self.back else a.strftime("%A %d %B") if n == 1 else f"{a:%d %b} to {last:%d %b}"
+        return a.timestamp(), b.timestamp(), title
+
+    def _move(self, step):
+        self.back = 0 if step is None else self.back + step
+        self.load()
 
     def on_event(self, ev):
         if ev.get("type") in ("ROUTINES_CHANGED", "ROUTINE_RUN"):
             self.stale(every=2)
 
     def show(self, view):
-        from .native import routine_line, run_line
+        from .native import routine_line
         self.view, self.routines = view or {}, (view or {}).get("routines") or []
         had = self.r_bot.currentData()
         self.r_bot.clear()
@@ -9572,7 +9777,7 @@ class RoutinesScreen(Screen):
         i = self.r_bot.findData(had)
         self.r_bot.setCurrentIndex(i if i >= 0 else 0)
         rows = []
-        for r in self.routines:
+        for r in sorted(self.routines, key=lambda r: not r.get("enabled")):  # (the ones that are on, then the paused ones)
             row = PickRow(routine_line(r))
             words = QWidget()
             wv = QVBoxLayout(words)
@@ -9585,28 +9790,80 @@ class RoutinesScreen(Screen):
             row.add(words, 1)
             rows.append((r["id"], row))
         pick_list(self.list_rows, rows, self.chosen, self.choose)
+        on = sum(1 for r in self.routines if r.get("enabled"))
+        if on < len(rows):
+            head = label(f"Paused ({len(rows) - on})", 12, 600, TEXT_3)
+            head.setContentsMargins(10, 10, 0, 2)
+            self.list_rows.insertWidget(on, head)
         self.list_empty.setVisible(not rows)
-        self.week.set(self.view)
+        while self.wrong_rows.count():
+            w = self.wrong_rows.takeAt(0).widget()
+            if w:
+                w.deleteLater()
+        wrong = [r for r in self.view.get("attention") or [] if isinstance(r, dict)]
+        for run in wrong:
+            self.wrong_rows.addWidget(self._receipt(run, True))
+        self.wrong.setVisible(bool(wrong))
+        had = self.only.currentData()
+        self.only.clear()
+        for b in ["", *dict.fromkeys([*(self.view.get("bots") or []), *(r.get("bot") for r in self.view.get("runs") or [] if r.get("bot"))])]:
+            self.only.addItem(b or "Every bot", b)
+        self.only.setCurrentIndex(max(0, self.only.findData(had)))
+        self._calendar()
+
+    def _receipt(self, run, wrong):
+        """One run's line: how it went, its words, Details, and what can be done about it."""
+        from .native import run_line
+        line = QWidget()
+        lh = QHBoxLayout(line)
+        lh.setContentsMargins(2, 3, 2, 3)
+        lh.setSpacing(8)
+        lh.addWidget(Dot(RUN_DOTS.get(run.get("status"), "off"), 8, str(run.get("status"))))
+        txt = K.Elided(run_line(run), 12.5, 400, TEXT_2)
+        txt.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        lh.addWidget(txt, 1)
+        name = run.get("name") or "the routine"
+        more = Button("Details", "ghost", height=24, size=12, name=f"Details of this run of {name}")
+        more.clicked.connect(lambda _=False, rid=run["id"]: self.open_run(rid))
+        lh.addWidget(more)
+        if wrong:
+            seen = Button("Mark seen", "ghost", height=24, size=12, name=f"Mark this run of {name} seen")
+            seen.clicked.connect(lambda _=False, rid=run["id"]: self.mark_seen(rid))
+            lh.addWidget(seen)
+        if run.get("status") in ("queued", "running", "waiting"):  # (Core's endpoint was there, nothing called it: 2026-12-05)
+            stop = Button("Cancel", "ghost", height=24, size=12, name=f"Cancel this run of {name}")
+            stop.clicked.connect(lambda _=False, rid=run["id"]: self.cancel_run(rid))
+            lh.addWidget(stop)
+        return line
+
+    def _calendar(self):
+        """The calendar and the receipts under it, for the bot picked."""
+        who = self.only.currentData() or ""
+        mine = lambda xs: [x for x in xs or [] if not who or x.get("bot") == who]  # noqa: E731
+        shown = {**(self.view or {}), "runs": mine((self.view or {}).get("runs")), "ahead": mine((self.view or {}).get("ahead"))}
+        self.week.set(shown if self.view and "start" in self.view else None, int(self.span.value))
         while self.receipts.count():
             w = self.receipts.takeAt(0).widget()
             if w:
                 w.deleteLater()
-        for run in reversed(self.view.get("runs") or []):
-            line = QWidget()
-            lh = QHBoxLayout(line)
-            lh.setContentsMargins(2, 3, 2, 3)
-            lh.setSpacing(8)
-            lh.addWidget(Dot(RUN_DOTS.get(run.get("status"), "off"), 8, str(run.get("status"))))
-            txt = K.Elided(run_line(run), 12.5, 400, TEXT_2)
-            txt.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-            lh.addWidget(txt, 1)
-            if run.get("status") in ("queued", "running", "waiting"):  # (Core's endpoint was there, nothing called it: 2026-12-05)
-                stop = Button("Cancel", "ghost", height=24, size=12, name=f"Cancel this run of {run.get('name') or 'the routine'}")
-                stop.clicked.connect(lambda _=False, rid=run["id"]: self.cancel_run(rid))
-                lh.addWidget(stop)
-            self.receipts.addWidget(line)
-        if not self.view.get("runs"):
-            self.receipts.addWidget(label("No runs this week yet.", 12.5, 400, TEXT_3))
+        for run in shown["runs"]:  # (Core's order, the newest first; until 2026-12-20 this turned it round)
+            self.receipts.addWidget(self._receipt(run, False))
+        if not shown["runs"]:
+            self.receipts.addWidget(label("No runs in these days.", 12.5, 400, TEXT_3))
+
+    def open_run(self, rid):
+        wrong = [r for r in (self.view or {}).get("attention") or [] if isinstance(r, dict)]
+        run = next((r for r in [*wrong, *((self.view or {}).get("runs") or [])] if r.get("id") == rid), None)
+        if run:
+            self.run_dialog = RunDialog(self, run, any(r["id"] == run.get("routine") for r in self.routines), any(r["id"] == rid for r in wrong))
+            self.run_dialog.show()
+
+    def run_again(self, run):
+        self.bridge.post(f"/api/routines/{run['routine']}/run", None, lambda _d, err: (
+            self.note.say(f"Not started: {err}" if err else "Queued: it starts when its bot is free.", "red" if err else "green"), self.load()))
+
+    def mark_seen(self, rid):
+        self.bridge.post(f"/api/routines/runs/{rid}/seen", None, lambda _d, err: (self.note.say(f"Not marked: {err}") if err else None, self.load()))
 
     def choose(self, rid):
         r = next((x for x in self.routines if x["id"] == rid), None)
@@ -9635,7 +9892,7 @@ class RoutinesScreen(Screen):
         self.chosen = None
         for i in range(self.list_rows.count()):
             w = self.list_rows.itemAt(i).widget()
-            if w:
+            if isinstance(w, PickRow):  # (the Paused line is no row)
                 w.setChecked(False)
         self.ed.title_label.setText("A new routine")
         self.r_name.clear()
@@ -13025,6 +13282,51 @@ def _check():
     bridge.settle()
     check("integrations: a key goes to POST /api/keys, and the list read again shows an empty box", ("POST", "/api/keys", {
         "name": "ANTHROPIC_API_KEY", "value": "sk-test-123"}) in core.calls and ig.keys.grid.itemAtPosition(0, 2).widget().text() == "")
+    # webhooks (2026-12-20, Phase 8): the address, who does what, the editor, Test, the history, a new secret
+    hook = {"id": "h1", "name": "build", "prompt": "run the build", "bot": "Scout", "events": ["push"], "enabled": True, "waiting": False, "runs": 2, "last_at": time.time(),
+            "script": os.path.join(os.environ.get("TEMP", "."), "h1.ps1")}
+    del core.answers["/api/webhooks"]
+    core.answers.update({"/api/webhooks/h1/deliveries": {"deliveries": [
+        {"at": time.time(), "outcome": "accepted", "status": 202, "event": "push", "run_status": "completed", "preview": "{}"},
+        {"at": time.time(), "outcome": "rejected", "status": 401, "why": "Wrong secret"}]}, "/api/webhooks/h1/test": {"outcome": "accepted"},
+        "/api/webhooks": {"webhooks": [hook], "listening": True, "address": "http://127.0.0.1:8780/hooks/", "bots": ["Scout"], "monday": "Monday"}})
+    ig.load()
+    bridge.settle()
+    from PySide6.QtWidgets import QLabel as QL3_
+    hook_words = [getattr(w, "_full", "") or w.text() for w in ig.hooks.findChildren(QL3_)]
+    check("webhooks: a line says who does what and for which events, and where it listens", any("On · Scout: run the build · only push · ran 2 times" in w for w in hook_words)
+          and "127.0.0.1:8780" in ig.hooks_at.text(), (hook_words, ig.hooks_at.text()))
+    menu_ = ig._hook_menu(hook)
+    check("webhooks: …its menu", [a.text() for a in menu_.actions()] == ["Edit…", "History…", "Show its script", "New secret…", "Delete…"])
+    ig._hook_edit(hook)
+    hd = ig.hook_dialog
+    check("webhooks: Edit opens it as it is", hd.body() == {"name": "build", "bot": "Scout", "prompt": "run the build", "events": ["push"]}, hd.body())
+    hd.events.setText("push, release,")
+    hd.bot.setCurrentIndex(0)
+    hd.save.click()
+    bridge.settle()
+    check("webhooks: …Save posts it, Monday itself picked as no bot", ("POST", "/api/webhooks/h1", {"name": "build", "bot": "", "prompt": "run the build",
+          "events": ["push", "release"]}) in core.calls and not hd.isVisible(), core.calls[-3:])
+    core.answers = {"/api/webhooks": (None, "Say what to do when it is called."), **{k: v for k, v in core.answers.items() if k != "/api/webhooks"}}
+    ig._hook_edit(None)
+    ig.hook_dialog.save.click()
+    bridge.settle()
+    check("webhooks: a new one Core refuses stays open with why", ig.hook_dialog.isVisible() and "Say what to do" in ig.hook_dialog.note.text_label.text())
+    ig.hook_dialog.reject()
+    core.answers["/api/webhooks"] = {"webhooks": [hook], "bots": ["Scout"]}
+    core.answers = {**{k: core.answers[k] for k in ("/api/webhooks/h1/deliveries", "/api/webhooks/h1/test")}, **core.answers}
+    ig._hook_test({**hook, "enabled": False})
+    check("webhooks: Test on one that is off says to turn it on, and sends nothing", "on first" in ig.hooks_note.text_label.text()
+          and not any(c[1].endswith("/test") for c in core.calls if "webhooks" in c[1]))
+    ig._hook_test(hook)
+    bridge.settle()
+    check("webhooks: …on one that is on, it says where its run shows", "Routines page" in ig.hooks_note.text_label.text(), ig.hooks_note.text_label.text())
+    ig._hook_history(hook)
+    bridge.settle()
+    past = ig.history_dialog.findChildren(QPlainTextEdit)[0].toPlainText()
+    check("webhooks: History tells each call and what became of it", "✓ taken · event push · run completed" in past and "✗ refused · Wrong secret · (401)" in past
+          and ig.history_dialog.windowTitle() == "History · build: history", (ig.history_dialog.windowTitle(), past))
+    ig.history_dialog.close()
     win.show_page("agents")
     bridge.settle()
     ag = win.screens["agents"]
@@ -14685,6 +14987,85 @@ def _check():
         bridge.settle()
     check("routines: only a run still going has Cancel, and it cancels that run through Core (its task stopped there; 2026-12-05)",
           len(cancels) == 1 and ("POST", "/api/routines/runs/x2/cancel", {}) in core.calls, f"{len(cancels)} {core.calls[-3:]}")
+    # (2026-12-20, Phase 8) what went wrong and waits to be looked at; a run opened whole; the calendar's days; one bot's alone; the paused
+    check("routines: nothing wrong, nothing to look at: no card, no number", ro.wrong.isHidden() and not win.rail.items["routines"].badge)
+    lost = {"id": "x0", "routine": "T7", "name": "Morning brief", "bot": "Scout", "status": "failed", "scheduled_for": now - 9 * 86400, "started_at": now - 9 * 86400,
+            "finished_at": now - 9 * 86400 + 75, "task_id": "TASK-9", "error": "No AI answered", "prompt": "Summarize my inbox", "minutes": 30}
+    view_ = core.answers["/api/routines"]
+    core.answers["/api/routines"] = {**view_, "attention": [lost], "routines": [{**view_["routines"][0], "id": "T8", "name": "Old one", "enabled": False}, *view_["routines"]],
+                                     "runs": [*view_["runs"], {"id": "x3", "routine": "hook:h1", "hook": "h1", "name": "build", "bot": "Pixel", "status": "completed",
+                                                               "scheduled_for": now - 7200, "minutes": 15}]}
+    win._routines_badge()
+    ro.load()
+    bridge.settle()
+    check("routines: one that went wrong has a card of its own, even from an earlier week, and its number in the sidebar", not ro.wrong.isHidden()
+          and ro.wrong_rows.count() == 1 and win.rail.items["routines"].badge == "1", win.rail.items["routines"].badge)
+    check("routines: the ones that are on first, the paused under their own line", [getattr(ro.list_rows.itemAt(i).widget(), "text", lambda: "")() for i in range(3)][1]
+          == "Paused (1)" and ro.list_rows.count() == 3)
+    ro.list_rows.itemAt(2).widget().click()
+    was_title = ro.ed.title_label.text()
+    ro.new()
+    check("routines: New clears the editor and the row picked, a paused one's too", was_title == "Routine: Old one" and ro.ed.title_label.text() == "A new routine"
+          and not ro.list_rows.itemAt(2).widget().isChecked())
+    ro.open_run("x0")
+    rd = ro.run_dialog
+    said_ = rd.text.toPlainText()
+    check("routines: a run opened whole: why it went wrong, what it was asked, its task, Run again, Mark seen", said_.startswith("No AI answered")
+          and "Summarize my inbox" in said_ and set(rd.buttons) == {"task", "again", "seen", "close"}, (said_, list(rd.buttons)))
+    rd.buttons["seen"].click()
+    bridge.settle()
+    check("routines: …Mark seen goes to Core and closes it", ("POST", "/api/routines/runs/x0/seen", {}) in core.calls and not rd.isVisible(), core.calls[-4:])
+    ro.open_run("x2")
+    check("routines: …one still going can be cancelled, not run again", set(ro.run_dialog.buttons) == {"cancel", "close"}, list(ro.run_dialog.buttons))
+    ro.run_dialog.close()
+    ro.open_run("x3")
+    check("routines: …a webhook's run isn't a routine to run again", set(ro.run_dialog.buttons) == {"close"}, list(ro.run_dialog.buttons))
+    ro.run_dialog.close()
+    ro.only.setCurrentIndex(ro.only.findData("Pixel"))
+    ro._calendar()
+    ro.only.setCurrentIndex(0)
+    ro._calendar()
+    check("routines: receipts in Core's order, the newest first", [ro.receipts.itemAt(i).widget().findChild(K.Elided)._full.split(" · ")[1] for i in range(3)] == [
+          "✓ Morning brief", "… Morning brief", "✓ build"], [ro.receipts.itemAt(i).widget().findChild(K.Elided)._full for i in range(3)])
+    ro.only.setCurrentIndex(ro.only.findData("Pixel"))
+    ro._calendar()
+    check("routines: one bot's runs alone", ro.receipts.count() == 1 and len(ro.week.view["runs"]) == 1 and not ro.week.view["ahead"][1:])
+    ro.only.setCurrentIndex(0)
+    ro._calendar()
+    from .native import week_blocks as _blocks
+    ro.week.resize(700, 300)
+    spot = next(b for b in _blocks(ro.week.view, 700, 300, ro.week.HEAD, 7) if b[6] == "x2")
+    check("routines: a click on the calendar finds the run under it, none beside it", ro.week.at(QPointF(spot[0] + 4, spot[1] + 4)) == "x2"
+          and ro.week.at(QPointF(spot[0] + 4, 3)) is None)
+    from datetime import datetime as _dt
+    noon = _dt(2026, 12, 20, 12, 0).timestamp()  # (a Sunday)
+    spans = {}
+    for days_, back_ in ((7, 0), (7, -1), (3, 1), (1, 0), (1, 1)):
+        ro.span.value, ro.back = str(days_), back_
+        a_, b_, t_ = ro._range(noon)
+        spans[(days_, back_)] = (_dt.fromtimestamp(a_).day, _dt.fromtimestamp(b_).day, t_)
+    check("routines: the calendar's days: a week from Monday, three days or one from today, and back or on by as many", spans == {
+        (7, 0): (14, 21, "This week"), (7, -1): (7, 14, "07 Dec to 13 Dec"), (3, 1): (23, 26, "23 Dec to 25 Dec"), (1, 0): (20, 21, "Today"),
+        (1, 1): (21, 22, "Monday 21 December")}, spans)
+    ro.span.value, ro.back = "7", 0
+    ro._move(-1)
+    bridge.settle()
+    a_, b_, t_ = ro._range()
+    check("routines: ‹ asks Core for that week", ro.back == -1 and any(c[1] == f"/api/routines?start={a_}&end={b_}" for c in core.calls)
+          and ro.week_card.title_label.text() == t_)
+    ro._move(None)
+    bridge.settle()
+    told_, was_ = [], win.notch
+    import types as _ty8
+    win.notch = _ty8.SimpleNamespace(_toast=lambda title, words: told_.append((title, words)), tell_once=lambda tid: tid != "TASK-TOLD")
+    for run_ in ({**lost, "task_id": None}, {**lost, "status": "missed", "error": "Monday was off"}, {**lost, "task_id": "TASK-TOLD"}, {**lost, "status": "completed"}):
+        win._routine_ended(run_)
+    win.notch = was_
+    check("routines: one that failed or was missed is told once, one that worked isn't", told_ == [("Failed: Morning brief", "No AI answered"),
+          ("Missed: Morning brief", "Monday was off")], told_)
+    core.answers["/api/routines"] = view_
+    ro.load()
+    bridge.settle()
     ro.list_rows.itemAt(0).widget().click()
     check("routines: choosing one fills its editor", ro.r_name.text() == "Morning brief" and ro.r_time.text() == "08:30"
           and ro.r_days[1].isChecked() and not ro.r_days[0].isChecked())

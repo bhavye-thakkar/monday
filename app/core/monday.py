@@ -29,6 +29,7 @@ import httpx
 
 from . import agents, bots, chrome, computer, engines, evidence, executor, files, goals, google, learn, locate, mcphub, media, memory, office, power, probes, providers, recorder, remote, repair, research, router, screenshare, side, speech, taiga, terminal, tools, wake, workers
 from . import done as dod
+from . import webhooks
 from . import feedback  # (2026-11-12: the evidence for learning; core/feedback.py)
 from . import update as updates  # (docs/adr/0010: the update channel; "update" alone is a word used everywhere here)
 from . import routines as routinemod
@@ -506,7 +507,7 @@ MONDAY_SELF_CHECKS = ("python -m core.router && python -m core.probes && python 
                       "python -m core.wake && python -m core.recorder && python -m core.native --check && python -m core.hear --check && "
                       "python -m core.notch --check && python -m core.chat --check && python -m core.goals && python -m core.watch && "
                       "python -m core.monday && python -m core.research && python -m core.evidence && python -m core.bots && "
-                      "python -m core.agent_hooks --check && python -m core.approve_hook --check && python -m core.overlay --check && python -m core.restore && python -m core.done && python -m core.pr && python -m core.routines && "
+                      "python -m core.agent_hooks --check && python -m core.approve_hook --check && python -m core.overlay --check && python -m core.restore && python -m core.done && python -m core.pr && python -m core.webhooks && python -m core.routines && "
                       "python -m core.qtkit --check && python -m core.qtwindow --check && python -m core.qtnotch --check && python -m core.hotkeys --check && "
                       "python -m core.qtoverlay --check && python -m core.power && python -m core.github && python -m core.island --check && "
                       "python -m core.office && python -m core.pictures && python -m core.remote && python -m core.update && python -m core.usage && "
@@ -830,7 +831,9 @@ class Monday:
         self.history_keys = {}  # the sessions the history window last listed: key -> agent (GET /api/agents/history/session opens only these)
         self._eyes = None  # (when, the Ollama models that can see, cloud ones first): vision_model
         self.restore_points, self._roots, self._rewinding = self._restore_load(), {}, set()  # Dotpals' restore points (restore_tick)
-        self.routines = routinemod.Routines(ROOT / "data" / "routines.json")  # OpenMausBot's routines (_routines_loop)
+        # OpenMausBot's routines (_routines_loop), beside the database: a test Core read and wrote the owner's own (until 2026-12-20)
+        self.routines = routinemod.Routines(self.db.path.parent / "routines.json")
+        self.webhooks = webhooks.Receiver(self)  # the webhooks' own listener, and what becomes of a delivery (core/webhooks.py)
         self.asks = {}     # their permission requests waiting on the owner (ask_open; core/approve_hook.py), in memory only
         self._prepass_cache = OrderedDict()  # (sentence, filming) -> (time, result): a final call right after its partial is free
         self.speech = speech.Speech(self.db.path.parent)  # the owner's voice recording lives beside this Core's data (core/speech.py Custom)
@@ -995,6 +998,7 @@ class Monday:
         self.spawn(self._watch_loop())  # the owner's own coding agents (core/watch.py), for the notch
         try:
             await self.remote.start()  # the phone companion, only while remote_access is on (core/remote.py)
+            await self.webhooks.sync()  # the webhooks' own listener, only while the owner has one (core/webhooks.py)
         except Exception as e:  # a listener that can't come up never stops Core; Settings → Phone shows state()["error"]
             print(time.strftime("%H:%M:%S"), f"phone companion: not started: {e!r}", flush=True)
         self.spawn(self._routines_loop())  # OpenMausBot's routines: a bot's prompt on a schedule (core/routines.py)
@@ -1267,6 +1271,7 @@ class Monday:
         self.share.stop("Monday shut down")  # (no capture outlives Core)
         await self.uploads.close()  # (a recording being read stops at its checkpoint: it goes on at the next start)
         await asyncio.to_thread(self.waker.stop)
+        await self.webhooks.stop()
         await self.remote.stop()  # phones hear the stream close before the tasks stop
         workers.drop_spares()
         await self.mcp.stop()  # (stdio servers end with their connection)
@@ -2231,14 +2236,19 @@ class Monday:
 
     async def _routine_start(self, run):
         """One run, as an ordinary request in the bot's name: Jev and the rules decide what it is, approvals as for anything typed."""
-        b = bots.find(self.db, run["bot"])
-        if not b:
+        b = bots.find(self.db, run["bot"]) if run["bot"] else None
+        if run["bot"] and not b:
             self.emit("ROUTINE_RUN", {"run": self.routines.finished(run, False, error=f"{run['bot']} isn't one of your bots any more")}, persist=False)
             return
-        named = bots.address(run["prompt"], [b])
-        r = await self.command(run["prompt"] if named else f"{b['name']}, {run['prompt']}", "routine", None, [])
-        self.routines.started(run["id"], (r.get("message") or {}).get("id"))
-        self.receipt(None, "routine.run", "started", {"routine": run["name"], "bot": b["name"], "manual": run["manual"]})
+        named = not b or bots.address(run["prompt"], [b])  # (a webhook with no bot of its own is Monday's)
+        r = await self.command(run["prompt"] if named else f"{b['name']}, {run['prompt']}", "webhook" if run.get("hook") else "routine", None,
+                               run.get("files") or [])
+        mid = (r.get("message") or {}).get("id")
+        if mid is None:  # (not taken: said, instead of a run that looks as if it were going)
+            self.emit("ROUTINE_RUN", {"run": self.routines.finished(run, False, error=f"Monday didn't take it: {r.get('ignored') or 'no reason given'}")}, persist=False)
+            return
+        self.routines.started(run["id"], mid)
+        self.receipt(None, "routine.run", "started", {"routine": run["name"], "bot": b["name"] if b else self.name, "manual": run["manual"]})
         self.emit("ROUTINE_RUN", {"run": run}, persist=False)
 
     def _routine_event(self, typ, data):
@@ -2280,6 +2290,7 @@ class Monday:
         names = {b["name"].lower(): b for b in bots.all_(self.db)}
         return {"routines": [{**r, "when": routinemod.schedule_words(r["schedule"]), "bot_missing": r["bot"].lower() not in names}
                              for r in self.routines.routines], "runs": runs, "ahead": ahead, "start": start, "end": end,
+                "attention": self.routines.attention()[:20],
                 "bots": [b["name"] for b in names.values()]}
 
     async def _watch_loop(self):
@@ -4604,7 +4615,8 @@ class Monday:
         a = self.approvals()
         # a bot in auto mode (2026-12-19, Phase 7): router.standing's own auto mode for this bot alone, so what may never be given a standing yes
         # (high risk) still asks; nor does it cover reaching another bot (BOT): that is asked each time, or allowed always on its card
-        its = bots.find(self.db, who) if (run.route or {}).get("bot") and kind != "BOT" else None
+        # ... nor a webhook's run (2026-12-20): what it reads came from outside, and only the owner says what may follow from that
+        its = bots.find(self.db, who) if (run.route or {}).get("bot") and kind != "BOT" and t.get("source") != "webhook" else None
         yes = router.standing("auto" if (its or {}).get("auto") else a["mode"], a["grants"], who, kind, risk, detail, t.get("project"))
         pid = self.db.insert("permissions", task_id=run.task_id, agent=run.agent, kind=kind, title=title,
                              detail=detail, project=t.get("project"), risk=risk, status="PENDING", created_at=time.time(),
@@ -7150,7 +7162,10 @@ class Monday:
                 return self.reply(f"I can't answer right now: {await self.no_model()}.", kind="error")
             room = _chatroom.get()  # a room's turn reads that room's messages, each reply named; the main chat never reads a room's
             mine = None if room else (_bot.get() or {}).get("name")  # a bot reads its own conversation, the main chat none of a bot's
-            rows = chat_rows(self.db, 0 if room or mine else self.chat_since(), bots.ROOM_CONTEXT if room else CHAT_HISTORY, room,
+            since = 0 if room or mine else self.chat_since()
+            if not room and (self.db.one("SELECT source FROM messages WHERE id=?", _command.get() or 0) or {}).get("source") in ("routine", "webhook"):
+                since = _command.get() - 1  # a run on its own each time (2026-12-20): yesterday's brief is no part of today's
+            rows = chat_rows(self.db, since, bots.ROOM_CONTEXT if room else CHAT_HISTORY, room,
                              own=_command.get(), bot=mine)
             if room:
                 rows = [{**r, "text": f"{r['bot']}: {r['text']}"} if r["role"] == "monday" and r.get("bot") else r for r in rows]
@@ -8487,6 +8502,10 @@ if __name__ == "__main__":  # python -m core.monday: the pure rules here (the re
                 bots.save(m.db, "Scout", "r", auto=True), bots.save(m.db, "Forge", "r")
                 assert await ask("BROWSER", "Click Search") is True and last()["decided_by"] == "auto mode", "its auto mode, with Monday's on Ask"
                 assert await ask("RUN_COMMAND", "git push origin main") is False and await ask("BOT", "what's 6 x 7") is False
+                was = m.db.task(run.task_id).get("source")
+                m.db.update("tasks", "id", run.task_id, source="webhook")
+                assert await ask("BROWSER", "Click Search") is False, "never for a webhook's run: what it reads came from outside (2026-12-20)"
+                m.db.update("tasks", "id", run.task_id, source=was)
                 run.route = {"bot": "Forge"}
                 assert await ask("BROWSER", "Click Search") is False, "never another bot's"
                 run.route = {}
@@ -8816,7 +8835,8 @@ if __name__ == "__main__":  # python -m core.monday: the pure rules here (the re
     async def routine_checks():  # OpenMausBot's routines in Monday: a due one starts as a request in its bot's name; its receipt follows it
         with tempfile.TemporaryDirectory() as d:
             sent, events = [], []
-            m = types.SimpleNamespace(db=DB(Path(d) / "t.db"), routines=routinemod.Routines(Path(d) / "routines.json"), receipt=lambda *a, **k: None)
+            m = types.SimpleNamespace(db=DB(Path(d) / "t.db"), routines=routinemod.Routines(Path(d) / "routines.json"), receipt=lambda *a, **k: None,
+                                      name="Monday")
             m.emit = lambda typ, data=None, tid=None, persist=True: (events.append(typ), Monday._routine_event(m, typ, data))
 
             async def command(text, source, client_id=None, files=None):
@@ -8847,6 +8867,20 @@ if __name__ == "__main__":  # python -m core.monday: the pure rules here (the re
             rb = next(r for r in m.routines.runs if r["routine"] == b["id"])
             m.emit("MESSAGE_CREATED", {"message": {"role": "monday", "kind": "text", "text": "Nothing new.", "meta": {"reply_to": rb["message_id"]}}})
             assert rb["status"] == "completed" and rb["output"] == "Nothing new.", "a chat answer ends it"
+            # (2026-12-20) a webhook's delivery runs in the same queue, its post attached; one with no bot is Monday's; one not taken says so
+            for hook, want in (({"id": "h1", "name": "Issues", "prompt": "Summarize this", "bot": "Scout"}, "Scout, Summarize this"),
+                               ({"id": "h2", "name": "Log", "prompt": "Note this down", "bot": ""}, "Note this down")):
+                rh = m.routines.queue_hook(hook, ["f1"])
+                await m.routines_tick(now + 3)
+                assert sent[-1] == (want, "webhook") and rh["status"] == "running", (sent[-1], rh)
+                m.routines.finished(rh, True, "ok")
+
+            async def asleep(text, source, client_id=None, files=None):
+                return {"ignored": "asleep"}
+            m.command = asleep
+            rh = m.routines.queue_hook({"id": "h2", "name": "Log", "prompt": "Note this down", "bot": ""})
+            await m.routines_tick(now + 4)
+            assert rh["status"] == "failed" and "asleep" in rh["error"], "not taken: told, never left as if it were going"
             m.db.c.close()
     asyncio.run(routine_checks())
 

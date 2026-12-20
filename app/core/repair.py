@@ -53,6 +53,7 @@ PROTECTED = {
     "core/router.py": ("permit", "tier", "classify", "request_risk", "command_risk", "grant_key", "grantable", "standing", "ask_kind"),
     "core/executor.py": ("_gate",),
     "core/remote.py": ("_device", "_code_ok", "_pair_failed", "_limited", "_refuse", "revoke", "set_capability", "_build"),  # the phone's
+    "core/webhooks.py": ("check", "knock", "rate", "_take", "app", "start"),  # the webhooks' listener: who may call, how much, from where
     #                   auth, pairing, limits and allow-list (docs/adr/0009)
     # (2026-12-05) the scripts Claude Code runs on the owner's own sessions: the approve hook answers their PermissionRequests, and
     # agent_hooks' Stop / PreToolUse / MCP decide what is sent back or let through; and which keys a worker's environment carries
