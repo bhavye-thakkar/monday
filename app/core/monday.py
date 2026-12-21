@@ -401,6 +401,7 @@ MODELS_TTL_S = 600               # a provider's model list (Grok's `grok models`
 WARM_TIMEOUT_S = 30.0
 WARM_EVERY_S = 120.0             # the chat AI is woken (warm) at most this often: when Monday hears its name, or the talk key opens the ear
 CHAT_HEDGE_S = 5.0               # the owner's pick has this long to say its first word before a free AI is asked beside it (chat, _hedge_pair)
+THINK_HEDGE_S = 10.0             # a quick job's AI (think_text) not done in this long: a free AI over the web is asked beside it (_turns short)
 HEDGE_S = 12.0                   # a written answer not done in this long: another AI is asked beside it, the first good one is the answer (write_answer)
 # how long an AI takes to write one, until Monday has seen it here (setting write_s:…): measured 2026-12-20, ten news items from one 22,000-character page
 WRITE_S = {"antigravity": 15.0, "codex": 22.0, "kilo_free": 70.0, "freellmapi": 80.0}
@@ -6569,12 +6570,14 @@ class Monday:
         models = await self.chat_candidates("fast")
         models += await self._fallbacks(models, "fast")
         models.sort(key=ask_order(self))
-        for m in models:
+        turns = self._turns(models, lambda m: asyncio.wait_for(self._complete(m, system, user), timeout), short=True)
+        async for m, t in turns:
             try:
-                out = await asyncio.wait_for(self._complete(m, system, user), timeout)
+                out = t.result()
                 if _GUARD_VERDICT.match(out or ""):
                     raise RuntimeError("it answered with a safety classifier's verdict, not an answer")
                 self._said(m)
+                await turns.aclose()  # (one still at it stops here)
                 return out
             except Exception as e:
                 # slower than a short budget (plain_words' 3 s) isn't failing: kept as failed, FreeLLMAPI went behind the 10 s Codex CLI for
@@ -6623,42 +6626,7 @@ class Monday:
                     {"role": "user", "content": user}]
             return await asyncio.wait_for(self._stream(m, msgs, f"ask{time.time_ns()}", emit=False), ASK_AI_TIMEOUT_S)
 
-        async def in_turn():
-            """(the AI, its finished task), as each ends. The first in order is asked first; the one known to write fastest (write_s) is asked beside it when it
-            isn't done in HEDGE_S, or at once when the first is known to be slow (2026-12-20: the free AIs, first in order, wrote in 72 and 83 s what
-            Gemini wrote in 14). Never a third at a time, never one on this PC beside another; research's leads go in their own order."""
-            queue, running, late, began = list(models), {}, False, {}
-            away = lambda m: bool(m.get("remote")) and not m.get("last_resort")  # noqa: E731
-            best = lambda: queue[0] if kind == "research" else min(queue, key=lambda m: (not away(m), self._last_failed(m), write_s(self.db, m)))  # noqa: E731
-            try:
-                while queue or running:
-                    m = None
-                    if queue and not running:
-                        m = queue[0] if not began else best()
-                    elif queue and len(running) < 2 and kind != "research" and away(best()):
-                        first = next(iter(running.values()))
-                        if late or (write_s(self.db, first) > 2 * HEDGE_S and write_s(self.db, best()) < write_s(self.db, first) / 2):
-                            m = best()
-                    if m:
-                        queue.remove(m)
-                        if progress:
-                            progress(f"Asking {m['name']}" + (" too" if running else ""))
-                        t = asyncio.ensure_future(one(m))
-                        running[t], began[t] = m, time.monotonic()
-                        if len(running) < 2 and queue:
-                            continue  # (perhaps another at once)
-                    done, _ = await asyncio.wait(running, timeout=HEDGE_S if queue and len(running) < 2 else None, return_when=asyncio.FIRST_COMPLETED)
-                    late = not done
-                    for t in done:
-                        m = running.pop(t)
-                        if not t.cancelled() and not t.exception():
-                            wrote(self.db, m, time.monotonic() - began[t])
-                        yield m, t
-            finally:
-                for t, m in running.items():
-                    wrote(self.db, m, time.monotonic() - began[t], done=False)
-                    t.cancel()
-        turns = in_turn()
+        turns = self._turns(models, one, progress=progress, ordered=kind == "research")
         async for m, t in turns:
             blind = blind_(m)
             try:
@@ -6680,6 +6648,46 @@ class Monday:
                     label, said = providers.PROVIDERS[m["provider"]]["label"], str(e).strip().rstrip(".")
                     self._lead_down[m["provider"]] = (time.time() + LEAD_DOWN_S, said if said.startswith(label) else f"{label}: {said}")
         return None, errors
+
+    async def _turns(self, models, ask, progress=None, ordered=False, short=False):
+        """(the AI, its finished task), as each ends. The first in order is asked first; the one known to answer fastest (write_s) is asked beside it when it
+        isn't done in HEDGE_S, or at once when the first is known to be slow (2026-12-20: the free AIs, first in order, wrote in 72 and 83 s what Gemini
+        wrote in 14). Never a third at a time, never one on this PC beside another; `ordered` (research's leads): in their order, one at a time.
+        `short` (think_text's quick jobs, asked often; 2026-12-21: "what's on my screen" waited out the first AI's 60 s): only a free AI over the web
+        joins, after THINK_HEDGE_S, never a CLI that starts a program or bills the owner; and their times aren't written ones."""
+        queue, running, late, began = list(models), {}, False, {}
+        partner = (lambda m: Monday._raceable(m) and m.get("provider") in AUTO_FALLBACK) if short else (lambda m: bool(m.get("remote")) and not m.get("last_resort"))
+        best = lambda: queue[0] if ordered else min(queue, key=lambda m: (not partner(m), self._last_failed(m), write_s(self.db, m)))  # noqa: E731
+        wait_s = THINK_HEDGE_S if short else HEDGE_S
+        try:
+            while queue or running:
+                m = None
+                if queue and not running:
+                    m = queue[0] if not began else best()
+                elif queue and len(running) < 2 and not ordered and partner(best()):
+                    first = next(iter(running.values()))
+                    if late or (not short and write_s(self.db, first) > 2 * HEDGE_S and write_s(self.db, best()) < write_s(self.db, first) / 2):
+                        m = best()
+                if m:
+                    queue.remove(m)
+                    if progress:
+                        progress(f"Asking {m['name']}" + (" too" if running else ""))
+                    t = asyncio.ensure_future(ask(m))
+                    running[t], began[t] = m, time.monotonic()
+                    if len(running) < 2 and queue:
+                        continue  # (perhaps another at once)
+                done, _ = await asyncio.wait(running, timeout=wait_s if queue and len(running) < 2 else None, return_when=asyncio.FIRST_COMPLETED)
+                late = not done
+                for t in done:
+                    m = running.pop(t)
+                    if not short and not t.cancelled() and not t.exception():
+                        wrote(self.db, m, time.monotonic() - began[t])
+                    yield m, t
+        finally:
+            for t, m in running.items():
+                if not short:
+                    wrote(self.db, m, time.monotonic() - began[t], done=False)
+                t.cancel()
 
     async def think_json(self, system, user, timeout=THINK_TIMEOUT_S, models=None):
         """A JSON object from the chat models (the computer agent's next step; the MCP planner's, which may name the models: a local-only
@@ -6996,8 +7004,13 @@ class Monday:
         try:
             models = [m for m in await self.chat_candidates(wait=False) if Monday._raceable(m)][:1]
             models += [m for m in [*(Monday._hedge_pair(models + await self._free_fallbacks(wait=False)) or [])[1:]] if m not in models]
+            v = self.voice_settings()
+            voice = getattr(getattr(self, "speech", None), "natural", None) if v.get("tts_provider") == "natural" and v.get("enabled") is not False \
+                and v.get("interaction_mode") == "assistant" else None  # (its natural voice too, on this PC: 8.6-19.1 s to its first sound after hours of quiet,
+            #                                                              2.7 s as a rule; one word said to nobody brings it back into memory)
             await asyncio.gather(*(asyncio.wait_for(self._complete(m, "Reply with the single word: ok", "ok?", cap=2), WARM_TIMEOUT_S) for m in models),
-                                 return_exceptions=True)  # (what it answers, or doesn't, changes nothing: the next reply asks as ever)
+                                 *([asyncio.wait_for(voice.synthesize(None, None, "Okay.", v.get("voice_id") or "af_heart", "en-US"), WARM_TIMEOUT_S)] if voice else []),
+                                 return_exceptions=True)  # (what they answer, or don't, changes nothing: the next reply asks as ever)
         except Exception as e:
             print("warm:", repr(e)[:160])
 
@@ -9728,6 +9741,7 @@ if __name__ == "__main__":  # python -m core.monday: the pure rules here (the re
                               _fallbacks=lambda models, tier=None: _one([{"name": "alive", "provider": "antigravity", "remote": True}]),
                               _last_failed=lambda m: m["name"] == "dead", _stream=_stream_stub, _said=lambda *a: None, emit=lambda *a, **k: None,
                               db=_ty.SimpleNamespace(setting=lambda k, d=None: d, set_setting=lambda k, v: None))
+    _wa._turns = lambda *a, **k: Monday._turns(_wa, *a, **k)
     assert asyncio.run(Monday.write_answer(_wa, "Write the brief.", "the news")) == ("the brief", "alive") and _wrote == ["alive"], \
         ("the AI that answers writes it, asked first; the dead chat model isn't waited for", _wrote)
     async def _warmed():  # (2026-12-21) the first AIs of a chat woken while the owner talks: one word of each, never more often than WARM_EVERY_S
@@ -9742,11 +9756,22 @@ if __name__ == "__main__":  # python -m core.monday: the pure rules here (the re
 
         async def free(wait=True):
             return [{"name": "auto", "provider": "freellmapi", "remote": True}]
-        w = _ty.SimpleNamespace(chat_candidates=cands, _free_fallbacks=free, _complete=complete, spawn=asyncio.ensure_future)
+        said = []
+
+        async def synth(client, key, text, voice, lang):
+            said.append((text, voice))
+        mode = ["assistant"]
+        w = _ty.SimpleNamespace(chat_candidates=cands, _free_fallbacks=free, _complete=complete, spawn=asyncio.ensure_future,
+                                voice_settings=lambda: {"tts_provider": "natural", "enabled": True, "interaction_mode": mode[0], "voice_id": "af_heart"},
+                                speech=_ty.SimpleNamespace(natural=_ty.SimpleNamespace(synthesize=synth)))
         w._warm = lambda: Monday._warm(w)
         assert Monday.warm(w) is True and Monday.warm(w) is False, "once, then not again for WARM_EVERY_S"
         await asyncio.sleep(0.05)
-        assert asked == [("kilo-auto/free", 2), ("auto", 2)], asked
+        assert asked == [("kilo-auto/free", 2), ("auto", 2)] and said == [("Okay.", "af_heart")], (asked, said)
+        mode[0], w._warmed = "pure_agent", 0.0  # (a silent mode speaks nothing: its voice isn't woken)
+        Monday.warm(w)
+        await asyncio.sleep(0.05)
+        assert len(said) == 1, said
     asyncio.run(_warmed())
 
     async def _hedged():  # (2026-12-20) the next AI beside a slow one, the first good answer wins; never one on this PC, never for research
@@ -9769,7 +9794,7 @@ if __name__ == "__main__":  # python -m core.monday: the pure rules here (the re
                                                   (("slow", "local"), "strong", "slow", ["slow"]), (("quick", "slow"), "strong", "quick", ["quick"]),
                                                   (("slow", "quick"), "research", "slow", ["slow"])):
                 asked.clear(), dropped.clear(), kept.clear()
-                w = _ty.SimpleNamespace(db=kdb, _lead_down={p: (time.time() + 99, "out") for p in RESEARCH_ORDER}, _fallbacks=lambda models, tier=None: _one([]), _last_failed=lambda m: False,
+                w = _ty.SimpleNamespace(_turns=lambda *a, **k: Monday._turns(w, *a, **k), db=kdb, _lead_down={p: (time.time() + 99, "out") for p in RESEARCH_ORDER}, _fallbacks=lambda models, tier=None: _one([]), _last_failed=lambda m: False,
                                         chat_candidates=lambda tier=None, names=names: _one([{"name": n, "remote": n != "local", "last_resort": n == "local"} for n in names]),
                                         _stream=stream, _said=lambda *a: None, emit=lambda *a, **k: None)
                 text, who = await Monday.write_answer(w, "s", "u", kind)
@@ -10507,10 +10532,30 @@ if __name__ == "__main__":  # python -m core.monday: the pure rules here (the re
                 await asyncio.sleep(1)
             return "ok"
         core = _ty.SimpleNamespace(chat_candidates=cands, _fallbacks=none, _complete=complete, _last_failed=lambda m: False,
-                                   _said=lambda m, e=None: said.append((m["name"], e is None)))
+                                   _said=lambda m, e=None: said.append((m["name"], e is None)), db=_ty.SimpleNamespace(setting=lambda k, d=None: d))
+        core._turns = lambda *a, **k: Monday._turns(core, *a, **k)
         assert await Monday.think_text(core, "s", "u", timeout=0.05) == "ok" and said == [("next", True)], said
         said.clear()
         assert await Monday.think_text(core, "s", "broken", timeout=0.05) == "ok" and said == [("auto", False), ("next", True)], said
+        # (2026-12-21) a quick job's first AI stalls: a free one over the web joins after THINK_HEDGE_S and answers; a CLI never joins
+        keep, globals()["THINK_HEDGE_S"] = THINK_HEDGE_S, 0.05
+        asked = []
+
+        async def stall(m, system, user):
+            asked.append(m["name"])
+            await asyncio.sleep(5 if m["name"] == "kilo-auto/free" else 0.01)
+            return f"by {m['name']}"
+        try:
+            core._complete = stall
+            core.chat_candidates = lambda tier=None: none() if False else _ok([{"name": "kilo-auto/free", "provider": "kilo_free", "remote": True},
+                                                                                {"name": "agy", "provider": "antigravity", "remote": True}, {"name": "auto", "provider": "freellmapi", "remote": True}])
+            t0 = time.monotonic()
+            assert await Monday.think_text(core, "s", "u", timeout=60) == "by auto" and asked == ["kilo-auto/free", "auto"] and time.monotonic() - t0 < 1, asked
+        finally:
+            globals()["THINK_HEDGE_S"] = keep
+
+    async def _ok(v):
+        return v
     asyncio.run(_think_budget_check())
     # the camera's naming (2026-11-29): Ollama's cloud out of usage, the model on this PC that can see answers; the switch off, only that one
     _cloud_m, _local_m = {"name": "gemma4:31b-cloud", "remote": True}, {"name": "moondream:latest", "remote": False}
