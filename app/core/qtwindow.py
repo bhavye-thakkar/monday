@@ -13521,6 +13521,8 @@ class WhiteboardScreen(Screen):
         self.picker.addItem("New board", "")
         for r in (d or {}).get("notes") or []:
             self.picker.addItem(r.get("title") or "Whiteboard", r["id"])
+        if self.nid and self.picker.findData(self.nid) < 0:  # (the board open is newer than this list: Monday made it from the chat while
+            self.picker.addItem(self.title, self.nid)          # the list was on its way; dropped, the picker said "New board", 2026-12-21)
         self.picker.blockSignals(False)
         self._pick(self.nid or "")
         rows = (d or {}).get("notes") or []
@@ -15576,6 +15578,10 @@ def _check():
           and wb.picker.currentData() == "wb1", f"{wb.nid} {_kinds()}")
     check("whiteboard: the whole paper is drawn again on each change (2026-12-21: at 125 % the selection box left grey lines behind it)",
           wb.view.viewportUpdateMode() == QGraphicsView.ViewportUpdateMode.FullViewportUpdate, wb.view.viewportUpdateMode().name)
+    wb._listed({"notes": [{"id": "old1", "title": "Older board"}]}, None)  # (a list made before the open board existed)
+    check("whiteboard: a list of boards older than the one open keeps it in the picker, picked (2026-12-21: it said “New board”)",
+          wb.picker.currentData() == "wb1" and wb.picker.currentText() == "Launch" and wb.picker.findData("old1") >= 0, wb.picker.currentText())
+    wb._listed({"notes": [{"id": "wb1", "title": "Launch"}]}, None)
     _wb_n = wb.add_note({"kind": "note", "x": 400, "y": 0, "text": "Ship", "color": "green"})
     wb.add_arrow(next(i for i in wb.scene.items() if isinstance(i, BoardNote) and i.d["id"] == "b"), _wb_n)
     wb.set_tool("pen")

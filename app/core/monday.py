@@ -5850,8 +5850,7 @@ class Monday:
         facts, sources, where = await self.board_facts(f"{title}: {what}" if follow else what, lambda s: live(status=s), title if follow else what)
         print(time.strftime("%H:%M:%S"), f"board: “{what[:60]}”: {len(facts)} characters from {where or 'nothing (the owner’s own)'} "
               f"in {time.monotonic() - began:.0f} s", flush=True)
-        msgs = [{"role": "system", "content": board.SYSTEM}, {"role": "user", "content": board.prompt(what, facts, now, title)}]
-        sent, shown, why, by, rd = [0.0], [None], [], None, None
+        sent, shown, why = [0.0], [None], []
 
         def feeder(m, r):  # (each piece as an AI writes it: a finished line laid out with the rest and shown, a few times a second; with two
             def piece(p):  # AIs at once, the one that wrote a line first is the one shown)
@@ -5863,50 +5862,65 @@ class Monday:
                         live(board=b, status=f"Drawing with {m['name']}: {board.summary(b)}…")
             return piece
 
-        async def ask(m):
-            r, t0 = board.Reader(), time.monotonic()
-            cli = providers.PROVIDERS.get(m.get("provider"), {}).get("style") == "cli"  # (a CLI gets research's time, not a chat reply's 30 s:
-            job = asyncio.ensure_future(asyncio.wait_for(  # 2026-12-21, Codex was cut off 4 notes into a drawing; a CLI with its own web
-                self._stream(dict(m, research=True) if cli else dict(m), msgs, f"board{time.time_ns()}", emit=False,  # search may use it)
-                             on_piece=feeder(m, r)), board.DRAW_S))
-            try:
-                while not job.done():  # (an AI that has written nothing in FIRST_S gives way to the next)
-                    await asyncio.wait({job}, timeout=1.0)
-                    if not job.done() and not r.text and time.monotonic() - t0 > board.FIRST_S:
-                        raise TimeoutError(f"it wrote nothing in {board.FIRST_S} s")
-                job.result()
-            except Exception as e:
-                print(time.strftime("%H:%M:%S"), f"board: {m['name']} failed after {time.monotonic() - t0:.0f} s: {str(e)[:160]}", flush=True)
-                if len(r.spec()["nodes"]) < board.GOOD_NODES:  # (cut off with little drawn: another AI draws it whole, the little kept as a
-                    e.drawn = r                                 # last resort; cut off with a good board drawn: it is the board)
-                    raise
-            finally:
-                job.cancel()  # (done already, or given up on, or this AI's turn ended by another's board: it stops writing)
-            if not r.done()["nodes"]:
-                raise RuntimeError("its answer had no drawing in it")
-            print(time.strftime("%H:%M:%S"), f"board: {m['name']} drew {len(r.spec()['nodes'])} notes in {time.monotonic() - t0:.0f} s", flush=True)
-            return r
-        # the AIs a chat asks, through the same race a written answer runs (_turns): the first in order, and the fastest known beside it
-        # when it isn't done in HEDGE_S (2026-12-21: the free router's model wrote nothing for 96 s, then broke off)
-        turns, scrap = self._turns(await cands_t, ask, progress=lambda s: live(status=s.replace("Asking", "Drawing with", 1) + "…")), None
-        async for m, t in turns:
-            try:
-                rd = t.result()
-            except Exception as e:
-                why.append(f"{m['name']}: {str(e)[:100] or type(e).__name__}")
-                part = getattr(e, "drawn", None)
-                if part is not None and part.spec()["nodes"] and (scrap is None or len(part.spec()["nodes"]) > len(scrap[1].spec()["nodes"])):
-                    scrap = (m["name"], part)
-                if shown[0] == m["name"]:
-                    shown[0] = None
-                continue
-            by = m["name"]
-            await turns.aclose()  # (the other, if one is still writing, stops here)
-            break
-        if by is None and scrap:  # (no AI finished one: the most a cut-off one drew, rather than the subject alone)
-            by, rd = scrap[0], scrap[1]
-            rd.done()
+        async def race(msgs, cands):
+            """One drawing through the AIs a chat asks, in the race a written answer runs (_turns: the first in order, and the fastest known
+            beside it when it isn't done in HEDGE_S; 2026-12-21: the free router's model wrote nothing for 96 s, then broke off). -> (the AI
+            that drew it, its Reader), or (None, None)."""
+            shown[0] = None
+
+            async def ask(m):
+                r, t0 = board.Reader(), time.monotonic()
+                cli = providers.PROVIDERS.get(m.get("provider"), {}).get("style") == "cli"  # (a CLI gets research's time, not a chat reply's
+                job = asyncio.ensure_future(asyncio.wait_for(  # 30 s: 2026-12-21, Codex was cut off 4 notes into a drawing; a CLI with its
+                    self._stream(dict(m, research=True) if cli else dict(m), msgs, f"board{time.time_ns()}", emit=False,  # own web search
+                                 on_piece=feeder(m, r)), board.DRAW_S))                                                    # may use it)
+                try:
+                    while not job.done():  # (an AI that has written nothing in FIRST_S gives way to the next)
+                        await asyncio.wait({job}, timeout=1.0)
+                        if not job.done() and not r.text and time.monotonic() - t0 > board.FIRST_S:
+                            raise TimeoutError(f"it wrote nothing in {board.FIRST_S} s")
+                    job.result()
+                except Exception as e:
+                    print(time.strftime("%H:%M:%S"), f"board: {m['name']} failed after {time.monotonic() - t0:.0f} s: {str(e)[:160]}", flush=True)
+                    if len(r.spec()["nodes"]) < board.GOOD_NODES:  # (cut off with little drawn: another AI draws it whole, the little kept as
+                        e.drawn = r                                 # a last resort; cut off with a good board drawn: it is the board)
+                        raise
+                finally:
+                    job.cancel()  # (done already, or given up on, or this AI's turn ended by another's board: it stops writing)
+                if not r.done()["nodes"]:
+                    raise RuntimeError("its answer had no drawing in it")
+                print(time.strftime("%H:%M:%S"), f"board: {m['name']} drew {len(r.spec()['nodes'])} notes in {time.monotonic() - t0:.0f} s", flush=True)
+                return r
+            turns, scrap = self._turns(cands, ask, progress=lambda s: live(status=s.replace("Asking", "Drawing with", 1) + "…")), None
+            async for m, t in turns:
+                try:
+                    rd = t.result()
+                except Exception as e:
+                    why.append(f"{m['name']}: {str(e)[:100] or type(e).__name__}")
+                    part = getattr(e, "drawn", None)
+                    if part is not None and part.spec()["nodes"] and (scrap is None or len(part.spec()["nodes"]) > len(scrap[1].spec()["nodes"])):
+                        scrap = (m["name"], part)
+                    if shown[0] == m["name"]:
+                        shown[0] = None
+                    continue
+                await turns.aclose()  # (the other, if one is still writing, stops here)
+                return m["name"], rd
+            if scrap:  # (no AI finished one: the most a cut-off one drew, rather than the subject alone)
+                scrap[1].done()
+                return scrap
+            return None, None
+        cands = await cands_t
+        by, rd = await race([{"role": "system", "content": board.SYSTEM}, {"role": "user", "content": board.prompt(what, facts, now, title)}], cands)
         spec = rd.spec() if by else None
+        if spec and board.thin(spec):  # the second pass (2026-12-21, the owner's pick): a thin board is given back with DETAILS to fill in,
+            first = board.layout(spec)  # the AI that drew it asked first, so the slow ones aren't waited out again
+            live(board=first, status=f"Filling in the details: {board.summary(first)}…")
+            print(time.strftime("%H:%M:%S"), f"board: {by}'s {len(spec['nodes'])} notes are thin: asking for the details", flush=True)
+            more_by, more = await race([{"role": "system", "content": board.SYSTEM},
+                                        {"role": "user", "content": board.prompt(board.DETAILS, facts, first, spec["title"] or title)}],
+                                       [m for m in cands if m["name"] == by] + [m for m in cands if m["name"] != by])
+            if more_by and len(more.spec()["nodes"]) > len(spec["nodes"]):
+                by, spec = by if more_by == by else f"{by} and {more_by}", {**more.spec(), "title": spec["title"] or more.spec()["title"]}
         b = board.layout(spec) if spec else now if now and now.get("items") else board.layout(board.fallback(what))
         if spec:
             b["items"] += [i for i in (now or {}).get("items") or [] if i.get("kind") == "stroke"]
@@ -5924,7 +5938,10 @@ class Monday:
             text = (f"No AI answered to {'change' if old else 'draw'} “{title}” ({'; '.join(why)[:200] or 'none is set up'}), so the board is "
                     + ("as it was." if old else "just its subject: draw on it, or ask me again."))
         else:
-            text = (f"I {'changed' if old else 'drew'} “{title}”: {board.summary(b)}, from {where or f'what {by} knows (no web search for this)'}. "
+            said = " and ".join(next((providers.PROVIDERS.get(m.get("provider"), {}).get("label") for m in cands if m["name"] == x and x == "default"),
+                                     None) or x for x in by.split(" and "))  # (Codex's model is called "default": "what Codex knows", not "what default knows")
+            src = f"{where} and what {said} knows" if facts else where or f"what {said} knows (no web search for this)"  # (it may add what it is sure of)
+            text = (f"I {'changed' if old else 'drew'} “{title}”: {board.summary(b)}, from {src}. "
                     "It's open in Monday's window and kept in your notes under Whiteboards.")
         self.emit("BOARD", {"id": nid, "live": False, "board": b, "title": title, "status": text}, persist=False)
         return {"ok": bool(spec), "id": nid, "text": text}

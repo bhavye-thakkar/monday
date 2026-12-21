@@ -42,11 +42,14 @@ SYSTEM = (
     "details), timeline (events in order: a chain, each edge from one event to the next, dates in the text), flow (the steps of a process "
     "and its decisions), system (components, edges labelled with what passes between them), compare (one centre, a branch per thing "
     "compared, the same points under each). Draw the subject whole: 15 to 30 nodes (up to 40 when asked for detail; fewer only for a "
-    "small subject), never just a title and one node. Each node's text at most 14 words, and concrete: names, dates, numbers, "
+    "small subject), never just a title and one node. Each branch has 2 to 4 details, and a detail never says its branch again in other "
+    "words ('World War II' → 'Second World War' is wrong): it adds what happened, with its date, place, number or name. "
+    "Each node's text at most 14 words, and concrete: names, dates, numbers, "
     "what it does; never a vague word like 'Overview', 'Details' or 'Misc'. kind: box for a main branch, a step or a component; note for "
     "a detail. color: one of yellow, blue, green, pink, purple, orange, white; one colour per branch. An edge points from cause to "
     "effect, step to next step, centre to branch, branch to detail; its text is a word or two, or empty. When facts are given, draw from "
-    "them only: leave out what they don't say, and never invent a name, a number or a date. When the board as it is now is given, write "
+    "them first and never against them; where they are silent, add only well-known facts you are sure of, never a guess at a name, a "
+    "number or a date. No two notes say the same thing in other words. When the board as it is now is given, write "
     "the whole board again as asked: the ids of what stays kept, new ids for what is new.")
 
 
@@ -156,6 +159,33 @@ def lines_of(board, title=""):
     return "\n".join([d({"title": title or s["title"], "shape": s["shape"]})] + [d({"node": n["id"], "text": n["text"], "kind": n["kind"], "color": n["color"]})
                                                                               for n in s["nodes"]]
                      + [d({"edge": [e["from"], e["to"]], "text": e["text"]}) for e in s["edges"]])
+
+
+DETAILS = ("fill in the details: keep every node with its id, and give each branch 2 to 4 concrete details under it (a date, a place, "
+           "a number, a name or what happened), 20 to 35 nodes in all. Each new note is a fact not on the board yet: never one already "
+           "there in other words ('Died in Berlin' and 'Death in Berlin in 1945' is one fact)")
+
+
+FULL_NODES = 18  # a mind map or an overview with fewer is thin, however its branches look
+
+
+def thin(spec):
+    """Too little to be the answer, so a second pass asks for DETAILS (2026-12-21, the owner's pick): fewer than GOOD_NODES notes; or a
+    tree (one centre) under FULL_NODES, or whose branches under two in three have 2 details of their own (Hitler's: 11 notes, then 14
+    with "Promoted radical ideology" and its dates on the arrows; WhatsApp's: 15 names, no details). A timeline, a flow or a system is
+    one level by its nature: judged by GOOD_NODES alone."""
+    n = len(spec["nodes"])
+    if n < GOOD_NODES:
+        return True
+    kids, ups = {}, set()
+    for e in spec["edges"]:
+        kids.setdefault(e["from"], []).append(e["to"])
+        ups.add(e["to"])
+    roots = [x["id"] for x in spec["nodes"] if x["id"] not in ups]
+    if spec.get("shape") in ("timeline", "flow", "system") or len(roots) != 1 or all(len(v) <= 1 for v in kids.values()):
+        return False
+    branches = kids.get(roots[0], [])
+    return n < FULL_NODES or bool(branches) and sum(len(kids.get(b, [])) >= 2 for b in branches) < len(branches) * 2 / 3
 
 
 def fallback(what):
@@ -448,6 +478,20 @@ if __name__ == "__main__":  # python -m core.board
                   "edges": [{"from": "a", "to": f"c{k}"} for k in range(14)] + [{"from": "b", "to": "c0"}]})
     xs = sorted({i["x"] for i in layout(many)["items"] if i["kind"] != "arrow" and i["id"].startswith("c")})
     assert len(xs) == 3, ("a column of 14 stands as three side by side", xs)
+    # thin boards get a second pass: few notes, or branches without details; a timeline's one level is its nature
+    _hub = lambda n, per: clean({"nodes": [{"id": "c", "text": "c"}] + [{"id": f"b{k}", "text": "b"} for k in range(n)]  # noqa: E731
+                                + [{"id": f"d{k}{j}", "text": "d"} for k in range(n) for j in range(per[k])],
+                                "edges": [{"from": "c", "to": f"b{k}"} for k in range(n)]
+                                + [{"from": f"b{k}", "to": f"d{k}{j}"} for k in range(n) for j in range(per[k])]})
+    assert thin(_hub(5, [1, 2, 0, 1, 1])), "Hitler's 11: one detail a branch"
+    assert thin(_hub(8, [6, 0, 0, 0, 0, 0, 0, 0])), "WhatsApp's 15: one branch with details, seven bare"
+    assert not thin(_hub(5, [3, 3, 2, 3, 2])), "the Borgias' 20: details under every branch"
+    assert thin(_hub(5, [2, 2, 2, 1, 1])), "Hitler's 14: two branches of five with one detail, and under 18"
+    assert thin(_hub(6, [3, 3, 3, 1, 1, 1])) and not thin(_hub(6, [3, 3, 3, 3, 1, 1])), "branches with 2+ details: fewer than two in three is thin"
+    assert thin(tl) and not thin({**_hub(6, [1, 1, 1, 1, 1, 1]), "shape": "timeline"}), "a timeline is judged by its size alone: 9 is short, 13 whole"
+    assert not thin(clean({"shape": "timeline", "nodes": [{"id": f"e{k}", "text": "e"} for k in range(14)],
+                           "edges": [{"from": f"e{k}", "to": f"e{k + 1}"} for k in range(13)]})), "a 14-event chain is whole"
+    assert "keep every node with its id" in prompt(DETAILS, "", layout(_hub(5, [1, 2, 0, 1, 1])), "Hitler")
     # a follow-up shows the model the board as it is, ids kept
     now = layout(m)
     assert '"node": "a", "text": "Alphonso: Ratnagiri, April-June"' in lines_of(now, "Mango") and "Change the board as asked: in detail" in prompt("in detail", "", now)
