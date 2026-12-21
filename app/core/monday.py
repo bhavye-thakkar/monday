@@ -5865,30 +5865,47 @@ class Monday:
 
         async def ask(m):
             r, t0 = board.Reader(), time.monotonic()
+            cli = providers.PROVIDERS.get(m.get("provider"), {}).get("style") == "cli"  # (a CLI gets research's time, not a chat reply's 30 s:
+            job = asyncio.ensure_future(asyncio.wait_for(  # 2026-12-21, Codex was cut off 4 notes into a drawing; a CLI with its own web
+                self._stream(dict(m, research=True) if cli else dict(m), msgs, f"board{time.time_ns()}", emit=False,  # search may use it)
+                             on_piece=feeder(m, r)), board.DRAW_S))
             try:
-                await asyncio.wait_for(self._stream(dict(m), msgs, f"board{time.time_ns()}", emit=False, on_piece=feeder(m, r)), board.DRAW_S)
+                while not job.done():  # (an AI that has written nothing in FIRST_S gives way to the next)
+                    await asyncio.wait({job}, timeout=1.0)
+                    if not job.done() and not r.text and time.monotonic() - t0 > board.FIRST_S:
+                        raise TimeoutError(f"it wrote nothing in {board.FIRST_S} s")
+                job.result()
             except Exception as e:
                 print(time.strftime("%H:%M:%S"), f"board: {m['name']} failed after {time.monotonic() - t0:.0f} s: {str(e)[:160]}", flush=True)
-                if len(r.spec()["nodes"]) < board.KEEP_NODES:  # (cut off early: another AI draws it whole; cut off late: what it drew is kept)
+                if len(r.spec()["nodes"]) < board.GOOD_NODES:  # (cut off with little drawn: another AI draws it whole, the little kept as a
+                    e.drawn = r                                 # last resort; cut off with a good board drawn: it is the board)
                     raise
+            finally:
+                job.cancel()  # (done already, or given up on, or this AI's turn ended by another's board: it stops writing)
             if not r.done()["nodes"]:
                 raise RuntimeError("its answer had no drawing in it")
             print(time.strftime("%H:%M:%S"), f"board: {m['name']} drew {len(r.spec()['nodes'])} notes in {time.monotonic() - t0:.0f} s", flush=True)
             return r
         # the AIs a chat asks, through the same race a written answer runs (_turns): the first in order, and the fastest known beside it
         # when it isn't done in HEDGE_S (2026-12-21: the free router's model wrote nothing for 96 s, then broke off)
-        turns = self._turns(await cands_t, ask, progress=lambda s: live(status=s.replace("Asking", "Drawing with", 1) + "…"))
+        turns, scrap = self._turns(await cands_t, ask, progress=lambda s: live(status=s.replace("Asking", "Drawing with", 1) + "…")), None
         async for m, t in turns:
             try:
                 rd = t.result()
             except Exception as e:
                 why.append(f"{m['name']}: {str(e)[:100] or type(e).__name__}")
+                part = getattr(e, "drawn", None)
+                if part is not None and part.spec()["nodes"] and (scrap is None or len(part.spec()["nodes"]) > len(scrap[1].spec()["nodes"])):
+                    scrap = (m["name"], part)
                 if shown[0] == m["name"]:
                     shown[0] = None
                 continue
             by = m["name"]
             await turns.aclose()  # (the other, if one is still writing, stops here)
             break
+        if by is None and scrap:  # (no AI finished one: the most a cut-off one drew, rather than the subject alone)
+            by, rd = scrap[0], scrap[1]
+            rd.done()
         spec = rd.spec() if by else None
         b = board.layout(spec) if spec else now if now and now.get("items") else board.layout(board.fallback(what))
         if spec:
@@ -5931,14 +5948,12 @@ class Monday:
             return "", [], "what it knows (offline: no web search)"
         say(f"Searching the web for “{what[:60]}”…")
         text, why, sources = await self.search_text(what)
-        if not text:  # (why, for core.log: "DuckDuckGo: HTTP 202; Bing: results about something else …" isn't the owner's to read in a reply)
-            print(time.strftime("%H:%M:%S"), f"board: no web page read for “{what[:60]}”: {(why or '')[:200]}", flush=True)
-            return "", [], "what it knows (the web search found nothing about it)"
-        if not board.covers(text, subject or what):
-            print(time.strftime("%H:%M:%S"), f"board: the pages read aren't about “{(subject or what)[:60]}”: "
-                  + "; ".join(s.get("title", "")[:50] for s in sources[:3]), flush=True)
-            return "", [], "what it knows (the web search found nothing about it)"
-        return text, sources, f"{len(sources)} web page{'s' * (len(sources) != 1)}" if sources else "the web"
+        if text and board.covers(text, subject or what):
+            return text, sources, f"{len(sources)} web page{'s' * (len(sources) != 1)}" if sources else "the web"
+        # (why, for core.log: "DuckDuckGo: HTTP 202; Bing: results about something else …" isn't the owner's to read in a reply)
+        print(time.strftime("%H:%M:%S"), f"board: nothing about “{(subject or what)[:60]}” on the web: " + (
+            "; ".join(s.get("title", "")[:50] for s in sources[:3]) + " aren't about it" if text else (why or "")[:200]), flush=True)
+        return "", [], "what it knows (the web search found nothing about it)"
 
     async def cmd_minutes(self, d, source="desktop"):
         """MOM in the owner's words (router MINUTES intent; the buttons go straight to core/minutes.py): start, stop, pause, resume, taking an old one up again, its action items as

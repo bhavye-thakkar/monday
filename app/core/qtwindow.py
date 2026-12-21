@@ -13298,6 +13298,9 @@ class BoardView(QGraphicsView):
         self.screen, self.from_note, self.stroke = screen, None, None
         self.setRenderHint(QPainter.RenderHint.Antialiasing)
         self.setDragMode(QGraphicsView.DragMode.RubberBandDrag)
+        # the whole paper drawn again on each change: Qt's own smaller regions are rounded wrong at the owner's 125 % and the selection box
+        # left grey lines behind it (2026-12-21, their screenshot; OpenBoard's Qt whiteboard: every partial mode left trails). <= 40 notes: cheap
+        self.setViewportUpdateMode(QGraphicsView.ViewportUpdateMode.FullViewportUpdate)
         self.setFrameShape(QFrame.Shape.NoFrame)
         self.setMinimumHeight(540)
         self.setAccessibleName("Whiteboard")
@@ -15571,6 +15574,8 @@ def _check():
     _kinds = lambda: sorted(i["kind"] for i in wb.data())  # noqa: E731
     check("whiteboard: the latest board opens drawn from its note (two notes, the arrow between them)", wb.nid == "wb1" and _kinds() == ["arrow", "box", "note"]
           and wb.picker.currentData() == "wb1", f"{wb.nid} {_kinds()}")
+    check("whiteboard: the whole paper is drawn again on each change (2026-12-21: at 125 % the selection box left grey lines behind it)",
+          wb.view.viewportUpdateMode() == QGraphicsView.ViewportUpdateMode.FullViewportUpdate, wb.view.viewportUpdateMode().name)
     _wb_n = wb.add_note({"kind": "note", "x": 400, "y": 0, "text": "Ship", "color": "green"})
     wb.add_arrow(next(i for i in wb.scene.items() if isinstance(i, BoardNote) and i.d["id"] == "b"), _wb_n)
     wb.set_tool("pen")

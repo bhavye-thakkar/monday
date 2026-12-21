@@ -41,7 +41,8 @@ SYSTEM = (
     "node it leads to, so the drawing grows as you write. shape is one of: mindmap (a subject's overview: one centre, its branches, their "
     "details), timeline (events in order: a chain, each edge from one event to the next, dates in the text), flow (the steps of a process "
     "and its decisions), system (components, edges labelled with what passes between them), compare (one centre, a branch per thing "
-    "compared, the same points under each). At most 40 nodes; each node's text at most 14 words, and concrete: names, dates, numbers, "
+    "compared, the same points under each). Draw the subject whole: 15 to 30 nodes (up to 40 when asked for detail; fewer only for a "
+    "small subject), never just a title and one node. Each node's text at most 14 words, and concrete: names, dates, numbers, "
     "what it does; never a vague word like 'Overview', 'Details' or 'Misc'. kind: box for a main branch, a step or a component; note for "
     "a detail. color: one of yellow, blue, green, pink, purple, orange, white; one colour per branch. An edge points from cause to "
     "effect, step to next step, centre to branch, branch to detail; its text is a word or two, or empty. When facts are given, draw from "
@@ -292,7 +293,10 @@ def covers(facts, subject):
     words = {w for w in re.findall(r"[^\W_]{3,}", subject.lower()) if w not in PLAIN}
     low = facts.lower()
     return not words or sum(w not in low for w in words) <= len(words) // 3
-DRAW_S, KEEP_NODES = 180, 4            # one AI's whole drawing at most this long; cut off with this many notes drawn, they are kept
+FIRST_S = 45                           # an AI that has written nothing in this long gives way to the next (2026-12-21: four free AIs took
+#                                        76-180 s each to fail before Codex drew the board in 26 s; a CLI's whole answer comes in ~15-30 s)
+DRAW_S, GOOD_NODES = 180, 12           # one AI's whole drawing at most this long; cut off with this many notes drawn, it is the board (with
+#                                        fewer, another AI is waited for: 2026-12-21, a 4-note scrap of Codex's ended a race a free AI was in)
 
 
 def folder_for(what, projects=(), roots=()):
