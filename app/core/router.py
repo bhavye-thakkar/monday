@@ -1345,6 +1345,19 @@ def reads_page(d):
     return any((s.get("args") or {}).get("page") for s in d.get("steps") or [] if s.get("tool") == "analysis")
 
 
+# The AI behind an agent dropped mid-answer: nothing about the work was wrong (2026-12-19, TASK-2026-0694: a site's QA, 272 s in, "Provider error
+# (Qwen3.5 9B (OVH)): stream interrupted"). Not a refusal, a sign-in, a quota or a rate limit, which asking again at once can't change.
+_DROPPED = re.compile(r"stream\s+interrupted|connection\s+(?:reset|closed|aborted|lost)|server\s+disconnected|remote\s+(?:end\s+)?closed|socket\s+hang\s+up|"
+                      r"\bECONNRESET\b|overloaded|\b50[234]\b|bad\s+gateway|service\s+unavailable|gateway\s+time-?out", re.I)
+_NOT_DROPPED = re.compile(r"\b(?:40[0-3]|429)\b|rate.?limit|quota|usage|credit|sign(?:ed)?\s*in|log(?:ged)?\s*in|api\s*key|max_tokens|refus", re.I)
+
+
+def dropped(error):
+    """Did the task fail only because its AI's connection dropped (it may carry on where it was)?"""
+    e = str(error or "")
+    return bool(_DROPPED.search(e)) and not _NOT_DROPPED.search(e)
+
+
 def opened_site(prev):
     """The web address the request before opened (its route's steps), or None."""
     for s in reversed((prev or {}).get("steps") or []):
@@ -4465,6 +4478,9 @@ if __name__ == "__main__":  # python -m core.router  -> self-check of the routin
     assert standing("auto", [], "Hermes", "BROWSER", "MEDIUM", "Click Search") == "auto mode" and standing("auto", [], "Codex", "RUN_COMMAND", "MEDIUM", "git status") == "auto mode"
     assert command_risk("frobnicate --all")[1] == "an unrecognised program"
     assert standing("auto", [], "Codex", "RUN_COMMAND", "MEDIUM", "frobnicate --all") is None, "auto mode still asks before an unrecognised program"
+    assert dropped("DeepSeek Harness: Internal error: turn failed: Provider error (Qwen3.5 9B (OVH)): stream interrupted") and dropped("HTTP 503: overloaded")
+    assert not any(dropped(e) for e in ("HTTP 429: rate limited", "Gemini: This client is no longer supported", "Monday's agent ran out of room (max_tokens)",
+                                        "HTTP 502 because your API key is invalid", "The tests still fail", "", None))
     assert asked_why("auto", "RUN_COMMAND", "MEDIUM", "frobnicate --all") == "Auto asks here: an unrecognised program." and asked_why("auto", "INSTALL", "MEDIUM") and \
         not asked_why("ask", "RUN_COMMAND", "MEDIUM", "frobnicate --all") and not asked_why("auto", "POWER", "HIGH") and not asked_why("auto", "BROWSER", "MEDIUM", "Click Search")
     assert grantable("RUN_COMMAND", "MEDIUM", "frobnicate --all") and standing("always", [{"who": "Codex", "kind": "RUN_COMMAND", "key": "frobnicate"}],

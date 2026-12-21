@@ -4833,7 +4833,8 @@ class Notch(QWidget):
         self.bridge.get("/api/agents/hooks", self._got_hooks)
 
     def _load_mcp(self):
-        self.bridge.get("/api/mcp", self._got_mcp)
+        self._mcp_asked = n = getattr(self, "_mcp_asked", 0) + 1  # (only the newest answer counts: an older one, come back late, never overwrites it; 2026-12-21)
+        self.bridge.get("/api/mcp", lambda d, err: self._got_mcp(d, err) if n == self._mcp_asked else None)
 
     def _got_mcp(self, d, err):
         """The settings' "Connectors: …" line from Core's hub: how many are connected, and how many need the owner (a sign-in, a token, a fix)."""
