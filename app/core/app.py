@@ -3159,6 +3159,8 @@ async def stt_status(level: int = 0):
 async def stt_start(body: SttIn, request: Request):
     if not is_local(request):
         raise HTTPException(403, "The microphone is the computer's: only the desktop app on it can open it.")
+    if body.hold:  # (the talk key: something will be said to Monday; its chat AI is woken meanwhile)
+        core.warm()
     return {"ok": await core.ear.start(body.session[:64], hold=body.hold)}
 
 

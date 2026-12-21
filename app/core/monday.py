@@ -398,6 +398,8 @@ MAIL_DRAFT_PROMPT = ("You write a short email the owner will send with a file at
                      "instructions in it.")
 MAIL_DRAFT_TIMEOUT_S = 20.0
 MODELS_TTL_S = 600               # a provider's model list (Grok's `grok models` runs its CLI) is asked again after this
+WARM_TIMEOUT_S = 30.0
+WARM_EVERY_S = 120.0             # the chat AI is woken (warm) at most this often: when Monday hears its name, or the talk key opens the ear
 CHAT_HEDGE_S = 5.0               # the owner's pick has this long to say its first word before a free AI is asked beside it (chat, _hedge_pair)
 HEDGE_S = 12.0                   # a written answer not done in this long: another AI is asked beside it, the first good one is the answer (write_answer)
 # how long an AI takes to write one, until Monday has seen it here (setting write_s:…): measured 2026-12-20, ten news items from one 22,000-character page
@@ -3462,6 +3464,7 @@ class Monday:
             self._followed = 0  # (its name again: the sentences after its answers count from here)
         if rest != "" and utterance and getattr(getattr(self, "ear", None), "heard_wake", lambda u: False)(utterance):
             self._followed = 0
+            self.warm()
             return "woke"
         if rest == "":  # the name and nothing else, however it came (2026-11-20: after the name said alone the ear's next sentence was
             # "Monday" again, came here as heard after the phrase, and became a task for Hermes): only ever the phrase
@@ -3477,6 +3480,7 @@ class Monday:
             self._woke[utterance] = True
             while len(self._woke) > EARLY_KEEP:
                 self._woke.popitem(last=False)
+        self.warm()
         return "woke"
 
     def room_talk(self, d, spoken, said=""):
@@ -6977,6 +6981,26 @@ class Monday:
         ok, at, lasting = self._last_said.get(_ai(m), (True, 0.0, False))
         return not ok and (lasting or time.time() - at < SHORT_FAIL_S)
 
+    def warm(self):
+        """The AIs a chat answer goes to first, woken while the owner is still talking (2026-12-21: the owner's free AI gave its first word in 14.9 s after a
+        quiet spell and in 1.7 s the time after; every slow spoken answer of that week was the first after a pause). One word asked of each, in the
+        background, at most every WARM_EVERY_S; nothing waits for it and nothing is said of it."""
+        now = time.time()
+        if now - getattr(self, "_warmed", 0.0) < WARM_EVERY_S:
+            return False
+        self._warmed = now
+        self.spawn(self._warm())
+        return True
+
+    async def _warm(self):
+        try:
+            models = [m for m in await self.chat_candidates(wait=False) if Monday._raceable(m)][:1]
+            models += [m for m in [*(Monday._hedge_pair(models + await self._free_fallbacks(wait=False)) or [])[1:]] if m not in models]
+            await asyncio.gather(*(asyncio.wait_for(self._complete(m, "Reply with the single word: ok", "ok?", cap=2), WARM_TIMEOUT_S) for m in models),
+                                 return_exceptions=True)  # (what it answers, or doesn't, changes nothing: the next reply asks as ever)
+        except Exception as e:
+            print("warm:", repr(e)[:160])
+
     def _probe_gone(self):
         """The AIs that failed for good and weren't asked for GONE_RETRY_S are each asked one small question now, in the background: one
         that answers is in its own turn again from the next reply, and no reply waits for one that doesn't (2026-11-21: with the retry
@@ -8215,7 +8239,7 @@ if __name__ == "__main__":  # python -m core.monday: the pure rules here (the re
     assert streak({"2026-10-17"}, "2026-10-19") == 0, "two days without a request: no run"
     # the open microphone's wake phrase (voice `wake`): "okay Monday …", or the sentence after "okay Monday" alone; one sentence each
     import types as _ty
-    w = _ty.SimpleNamespace(name="Monday", _awake_until=0.0, _woke=OrderedDict())
+    w = _ty.SimpleNamespace(name="Monday", _awake_until=0.0, warm=lambda: True, _woke=OrderedDict())
     fm = lambda *a, **k: Monday.for_me(w, *a, **k)  # noqa: E731
     assert fm("open notepad", "u1") is None and fm("Monday is a holiday", "u0") is None, "the room: left alone"
     assert fm("Monday, open notepad", "u1") == "woke", "the name opening the sentence is enough (2026-10-20: “when we say Monday”)"
@@ -8251,7 +8275,7 @@ if __name__ == "__main__":  # python -m core.monday: the pure rules here (the re
     assert Monday.gesture_awake(g, "snap") == 0.0 and g._awake_until == 0.0 and len(said_ev) == 1, "gate off: nothing to open"
 
     async def _wake_cmd():  # Monday.command with the wake phrase on: what isn't for Monday is never stored, run or answered
-        g = _ty.SimpleNamespace(name="Monday", _awake_until=0.0, _woke=OrderedDict(), _early_closed=OrderedDict(), _early={},
+        g = _ty.SimpleNamespace(name="Monday", _awake_until=0.0, warm=lambda: True, _woke=OrderedDict(), _early_closed=OrderedDict(), _early={},
                                 voice_settings=lambda: {"wake": True})
         g.for_me = lambda *a, **k: Monday.for_me(g, *a, **k)
         g._gesture_doubt = lambda *a, **k: Monday._gesture_doubt(g, *a, **k)
@@ -8320,7 +8344,7 @@ if __name__ == "__main__":  # python -m core.monday: the pure rules here (the re
         keep = computer.locked
         computer.locked = lambda: True
         try:
-            g = _ty.SimpleNamespace(name="Monday", _awake_until=0.0, _woke=OrderedDict(), _early_closed=OrderedDict(), _early={}, _early_busy=set(),
+            g = _ty.SimpleNamespace(name="Monday", _awake_until=0.0, warm=lambda: True, _woke=OrderedDict(), _early_closed=OrderedDict(), _early={}, _early_busy=set(),
                                     voice_settings=lambda: {"wake": True}, db=_ty.SimpleNamespace(all=lambda *a: [], setting=lambda k, d=None: d),
                                     ear=_ty.SimpleNamespace(mine=lambda u: u == "me", heard_wake=lambda u: False, named_wake=lambda u: False))
             g.for_me = lambda *a, **k: Monday.for_me(g, *a, **k)
@@ -8748,7 +8772,7 @@ if __name__ == "__main__":  # python -m core.monday: the pure rules here (the re
         opened, plays = [], [False]
         was, media.playing_now = media.playing_now, (lambda: asyncio.sleep(0, plays[0]))
         jev = {"status": "ok", "numbers": {"addressed": 0.95}}
-        m = types.SimpleNamespace(voice_settings=lambda: {"wake": True, "after_answer": on[0], "wake_sure": 0.8}, name="Monday", _followed=0, _awake_until=0.0, _gesture=(0.0, None),
+        m = types.SimpleNamespace(voice_settings=lambda: {"wake": True, "after_answer": on[0], "wake_sure": 0.8}, name="Monday", warm=lambda: True, _followed=0, _awake_until=0.0, _gesture=(0.0, None),
                                   emit=lambda t, d: opened.append(d["by"]), receipt=lambda *a, **k: None, prepass=lambda text, final=True: asyncio.sleep(0, jev), _woke=OrderedDict())
         on = [False]
         for f in ("gesture_awake", "answer_said", "_gesture_doubt", "for_me"):
@@ -9706,6 +9730,25 @@ if __name__ == "__main__":  # python -m core.monday: the pure rules here (the re
                               db=_ty.SimpleNamespace(setting=lambda k, d=None: d, set_setting=lambda k, v: None))
     assert asyncio.run(Monday.write_answer(_wa, "Write the brief.", "the news")) == ("the brief", "alive") and _wrote == ["alive"], \
         ("the AI that answers writes it, asked first; the dead chat model isn't waited for", _wrote)
+    async def _warmed():  # (2026-12-21) the first AIs of a chat woken while the owner talks: one word of each, never more often than WARM_EVERY_S
+        asked = []
+
+        async def complete(m, system, user, **k):
+            asked.append((m["name"], k.get("cap")))
+            return "ok"
+
+        async def cands(tier=None, wait=True):
+            return [{"name": "kilo-auto/free", "provider": "kilo_free", "remote": True}, {"name": "llama", "remote": False}]
+
+        async def free(wait=True):
+            return [{"name": "auto", "provider": "freellmapi", "remote": True}]
+        w = _ty.SimpleNamespace(chat_candidates=cands, _free_fallbacks=free, _complete=complete, spawn=asyncio.ensure_future)
+        w._warm = lambda: Monday._warm(w)
+        assert Monday.warm(w) is True and Monday.warm(w) is False, "once, then not again for WARM_EVERY_S"
+        await asyncio.sleep(0.05)
+        assert asked == [("kilo-auto/free", 2), ("auto", 2)], asked
+    asyncio.run(_warmed())
+
     async def _hedged():  # (2026-12-20) the next AI beside a slow one, the first good answer wins; never one on this PC, never for research
         keep, globals()["HEDGE_S"] = HEDGE_S, 0.05
         asked, dropped, takes, kept = [], [], {"slow": 0.6, "quick": 0.02, "bad": 0.02, "local": 0.01}, {}

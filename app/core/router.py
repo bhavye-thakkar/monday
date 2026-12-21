@@ -903,6 +903,9 @@ def parse_step(c, projects=(), first=True):
         return step("terminal", "run", f"Run {cmd.strip()[:80]}", command=cmd.strip(), project=proj)
     m = _NEW_TAB.match(c)
     if m:
+        b = re.match(rf"(?:(?:the|my)\s+)?(?P<b>{_BROWSER_WORDS})\b", (m["url"] or "").strip(" .!?"), re.I)
+        if b and not SITE.search(m["url"]):  # (a browser's name, then words that are no address: "…which is on my screen", typed as "whoch")  # "open a new tab on Chrome which is on my screen right now" (2026-12-18: "CHROME WHOCH IS ON MY SCREEN" was opened as an address)
+            return step("browser", "new_tab", f"Open a new tab in {b['b']}", browser=b["b"])
         return step("browser", "new_tab", "Open a new tab" + (f" with {m['url']}" if m["url"] else ""), url=m["url"])
     m = _CLOSE_TAB.match(c)
     if m:
@@ -3907,6 +3910,9 @@ if __name__ == "__main__":  # python -m core.router  -> self-check of the routin
                    for s in route(q, P).get("steps") or []), "a question about the world isn't a look at the screen"
     assert permit(step("computer", "point", "Show where “Save” is", target="Save"))["decision"] == "SAFE"
     # Monday's own Chrome: tabs, back, the page and its console
+    assert tool("OPEN A NEW TAB ON CHROME WHOCH IS ON MY SCREEN Right now") == [("browser", "new_tab", {"browser": "CHROME"})], "the owner's own words, 2026-12-18"
+    assert tool("open a new tab on Chrome which is on my screen right now") == [("browser", "new_tab", {"browser": "Chrome"})] and tool("open a new tab on chrome.com")[0][2] == {"url": "chrome.com"}, \
+        tool("open a new tab on Chrome which is on my screen right now")
     assert tool("open a new tab") == [("browser", "new_tab", {})] and tool("open a new tab with github.com") == [("browser", "new_tab", {"url": "github.com"})]
     assert tool("close this tab") == [("browser", "close_tab", {})] and tool("close tab 2") == [("browser", "close_tab", {"tab": 2})]
     assert tool("switch to tab 3") == [("browser", "switch_tab", {"tab": 3})] and tool("go to the last tab") == [("browser", "switch_tab", {"tab": -1})]
