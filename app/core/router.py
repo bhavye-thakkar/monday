@@ -523,10 +523,17 @@ _MINUTES_PENDING = re.compile(r"\b(?:pending|open|outstanding|unfinished)\s+acti
                               r"\baction\s+items?\s+(?:from|of|across)\s+(?:all\s+)?(?:my|our|all|every)\s+(?:the\s+)?(?:meetings|moms|recordings)\b", re.I)
 
 
-_BOARD = re.compile(rf"^{_POLITE}(?P<verb>make|draw|create|start|open|show|bring\s+up|sketch)\s+(?:me\s+)?(?:(?:a|an|the|my|new)\s+)*"
-                    r"(?:(?P<board>white\s*-?\s*board)|(?P<kind>mind\s*-?\s*map|flow\s*-?\s*chart))"
-                    r"(?:\s+(?:of|for|about|on|showing|with|to\s+explain)\s+(?P<what>.+?))?\s*[.!?]?$", re.I)
-_BOARD_ON = re.compile(rf"^{_POLITE}(?:draw|sketch|put|map\s+out|lay\s+out)\s+(?P<what>.+?)\s+on\s+(?:a|the|my)\s+(?:new\s+)?white\s*-?\s*board\s*[.!?]?$", re.I)
+# (2026-12-21, the owner: "if we wrote like we want graph and whiteboard then we will use the whiteboard automatically from the chat"; their
+# "give me a graph for ne[olean who was he …" went to web research. Their spellings: "whitebord", "whoteboard", "whitebird")
+_WB = r"wh[io]te?\s*-?\s*b(?:oa|o|a|i)r?d"
+_BOARD_NOUN = rf"(?:(?P<board>{_WB})|(?P<kind>mind\s*-?\s*map|flow\s*-?\s*chart|concept\s+map)|(?P<graph>gra(?:ph|f)|grpah|dia?gram))"
+_BOARD = re.compile(rf"^{_POLITE}(?P<verb>make|draw|create|start|open|show|bring\s+up|sketch|give|build|generate|prepare|design|get|"
+                    r"(?:i|we)\s+(?:want|need|would\s+like|'d\s+like)|(?:can|could)\s+(?:i|we)\s+(?:get|have|see))\s+(?:me\s+|us\s+)?"
+                    rf"(?:(?:a|an|the|my|new)\s+)*{_BOARD_NOUN}s?"
+                    r"(?:\s*(?::|of|for|about|on|showing|with|to\s+explain|explaining|that\s+shows|on\s+how)\s+(?P<what>.+?))?\s*[.!?]?$", re.I)
+_BOARD_ON = re.compile(rf"^{_POLITE}(?:draw|sketch|put|map\s+out|lay\s+out)\s+(?P<what>.+?)\s+on\s+(?:a|the|my)\s+(?:new\s+)?{_WB}\s*[.!?]?$", re.I)
+_BOARD_AS = re.compile(rf"^{_POLITE}(?:show|draw|explain|map|lay\s+out|put|give\s+me|make)\s+(?P<what>.+?)\s+(?:as|in|into|on)\s+(?:a|an)\s+"
+                       rf"{_BOARD_NOUN}\s*[.!?]?$", re.I)
 _ELSEWHERE = re.compile(r"\b(?:in|on|using|with)\s+(?:power\s*point|ppt|word|excel|canva|figma|miro|excalidraw|google\s+\w+|paint|notepad)\b", re.I)
 
 
@@ -534,7 +541,7 @@ def board_cmd(c):
     """'make a whiteboard of our launch plan' / 'draw a mind map of my week' / 'draw the login flow on the whiteboard' -> {"rule": "board:draw",
     "op": "draw", "what"}; 'open my whiteboard' -> {"rule": "board:open", "op": "open"} (core/board.py, 2026-11-26); one for another app
     ('a flowchart in PowerPoint') -> None."""
-    m = _BOARD.match(c) or _BOARD_ON.match(c)
+    m = _BOARD.match(c) or _BOARD_ON.match(c) or _BOARD_AS.match(c)
     if not m or _ELSEWHERE.search(c):
         return None
     what, kind = (m["what"] or "").strip(), (m.groupdict().get("kind") or "").strip()
@@ -4271,6 +4278,17 @@ if __name__ == "__main__":  # python -m core.router  -> self-check of the routin
     assert board_cmd("please draw a mind map of my week.")["what"] == "a mind map of my week" and board_cmd("open my whiteboard")["op"] == "open"
     assert board_cmd("draw the login flow on the whiteboard")["what"] == "the login flow" and board_cmd("make a flowchart") is None
     assert board_cmd("make a flowchart of the sales process in PowerPoint") is None and board_cmd("open WhatsApp") is None
+    # (2026-12-21) the owner's own words from the chat: a graph or a whiteboard asked for any way is drawn on the whiteboard
+    assert board_cmd("give me a graph for ne[olean who was he what he has done and what he had done all the thimgs in his lifetime")["what"] \
+        == "ne[olean who was he what he has done and what he had done all the thimgs in his lifetime"
+    assert board_cmd("i want a whitebord of the artham workflow")["what"] == "the artham workflow" and board_cmd("make a whoteboard")["op"] == "open"
+    assert board_cmd("can you make a diagram of how monday works")["what"] == "how monday works"
+    assert board_cmd("show the login flow as a mind map")["what"] == "a mind map of the login flow"
+    assert board_cmd("we need a graph: the history of rome")["what"] == "the history of rome" and board_cmd("draw napoleon's life on the whitebird")
+    assert board_cmd("make a graph") is None and board_cmd("make a graph of my expenses in excel") is None, "a graph of what? one for Excel isn't ours"
+    assert board_cmd("show me which bird this is") is None and board_cmd("what is a graph database") is None and board_cmd("give me the weather") is None
+    assert route("give me a graph for ne[olean who was he what he has done and what he had done all the thimgs in his lifetime", [])["intent"] == "BOARD"
+    assert route("Monday, I want a whiteboard of the history of Russia", [])["intent"] == "BOARD"
     assert route("Monday, make a whiteboard of the app's architecture", [])["intent"] == "BOARD" and reflex({"intent": "BOARD"})
     r = minutes_cmd("add the action items from yesterday's meeting to my sprint notes")
     assert (r["what"], r["where"], r["when"]) == ("action items", "sprint notes", "yesterday's meeting"), r

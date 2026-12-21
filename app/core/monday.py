@@ -5817,25 +5817,128 @@ class Monday:
 
     # -- the workflow recorder (core/recorder.py): record -> replay through the executor -> evidence-based PASSED/FAILED ----------
     async def cmd_board(self, d):
-        """A whiteboard (core/board.py): "open my whiteboard" opens the window's Whiteboard page; "make a whiteboard of X" asks the AIs a chat asks for
-        the boxes and arrows, lays them out, keeps the board as a note (folder Whiteboards) and opens it there. No AI: the subject alone, said so."""
-        from . import board, notes
+        """A whiteboard (core/board.py): "open my whiteboard" opens the window's Whiteboard page; "make a whiteboard of X" draws X on a new one,
+        researched and live (draw_board)."""
         if d.get("op") != "draw":
             self.emit("UI_NAVIGATE", {"page": "whiteboard"}, persist=False)
             return self.reply("Your whiteboard is open in Monday's window.", meta={"quiet": True})
-        what = d["what"]
+        return self.reply((await self.draw_board(d["what"]))["text"], meta={"quiet": True})
+
+    async def draw_board(self, what, nid=None):
+        """`what` drawn on a whiteboard while the owner watches (docs/adr/0051, 2026-12-21: "isn't giving a perfect answer … like it's drawing and
+        researching in the real time"): a new board (a note, made first, so the page opens on it at once), or the board `nid` changed as asked (the
+        page's Draw with a board open: "in detail", "add the costs"; KeyError when it is gone). First what to draw from (board_facts), then the AIs a
+        chat asks, in turn, write it one line at a time (board.SYSTEM); each finished line is laid out and sent to the page (BOARD, not kept), the
+        page saying what is happening. The owner's pen lines stay on a board drawn again. -> {"ok", "id", "text"}."""
+        from . import board, notes
+        old = notes.get(self.db, nid) if nid else None
+        now = board.of_body(old["body"]) if old else None
+        title = old["title"] if old and old.get("title") else what.strip()[:1].upper() + what.strip()[1:80]
+        if old is None:
+            nid = notes.create(self.db, title, board.to_body(title, {"v": 1, "items": []}), tags=[board.TAG], folder=board.FOLDER, source="monday")["id"]
+            self.emit("UI_NAVIGATE", {"page": "whiteboard", "id": nid}, persist=False)
+
+        def live(**k):
+            self.emit("BOARD", {"id": nid, "live": True, **k}, persist=False)
+        live(status="Finding what to draw it from…")
+
+        async def models():  # (looked up while the research runs: 15 s of the first live run, 2026-12-21)
+            c = await self.chat_candidates()
+            return sorted(c + await self._fallbacks(c), key=ask_order(self))
+        cands_t, began = asyncio.ensure_future(models()), time.monotonic()
+        follow = bool(now and now.get("items"))  # (a follow-up, "in detail", is researched with the board's subject)
+        facts, sources, where = await self.board_facts(f"{title}: {what}" if follow else what, lambda s: live(status=s), title if follow else what)
+        print(time.strftime("%H:%M:%S"), f"board: “{what[:60]}”: {len(facts)} characters from {where or 'nothing (the owner’s own)'} "
+              f"in {time.monotonic() - began:.0f} s", flush=True)
+        msgs = [{"role": "system", "content": board.SYSTEM}, {"role": "user", "content": board.prompt(what, facts, now, title)}]
+        sent, shown, why, by, rd = [0.0], [None], [], None, None
+
+        def feeder(m, r):  # (each piece as an AI writes it: a finished line laid out with the rest and shown, a few times a second; with two
+            def piece(p):  # AIs at once, the one that wrote a line first is the one shown)
+                if r.feed(p) and shown[0] in (None, m["name"]):
+                    shown[0] = m["name"]
+                    if time.monotonic() - sent[0] >= board.LIVE_S:
+                        sent[0] = time.monotonic()
+                        b = board.layout(r.spec())
+                        live(board=b, status=f"Drawing with {m['name']}: {board.summary(b)}…")
+            return piece
+
+        async def ask(m):
+            r, t0 = board.Reader(), time.monotonic()
+            try:
+                await asyncio.wait_for(self._stream(dict(m), msgs, f"board{time.time_ns()}", emit=False, on_piece=feeder(m, r)), board.DRAW_S)
+            except Exception as e:
+                print(time.strftime("%H:%M:%S"), f"board: {m['name']} failed after {time.monotonic() - t0:.0f} s: {str(e)[:160]}", flush=True)
+                if len(r.spec()["nodes"]) < board.KEEP_NODES:  # (cut off early: another AI draws it whole; cut off late: what it drew is kept)
+                    raise
+            if not r.done()["nodes"]:
+                raise RuntimeError("its answer had no drawing in it")
+            print(time.strftime("%H:%M:%S"), f"board: {m['name']} drew {len(r.spec()['nodes'])} notes in {time.monotonic() - t0:.0f} s", flush=True)
+            return r
+        # the AIs a chat asks, through the same race a written answer runs (_turns): the first in order, and the fastest known beside it
+        # when it isn't done in HEDGE_S (2026-12-21: the free router's model wrote nothing for 96 s, then broke off)
+        turns = self._turns(await cands_t, ask, progress=lambda s: live(status=s.replace("Asking", "Drawing with", 1) + "…"))
+        async for m, t in turns:
+            try:
+                rd = t.result()
+            except Exception as e:
+                why.append(f"{m['name']}: {str(e)[:100] or type(e).__name__}")
+                if shown[0] == m["name"]:
+                    shown[0] = None
+                continue
+            by = m["name"]
+            await turns.aclose()  # (the other, if one is still writing, stops here)
+            break
+        spec = rd.spec() if by else None
+        b = board.layout(spec) if spec else now if now and now.get("items") else board.layout(board.fallback(what))
+        if spec:
+            b["items"] += [i for i in (now or {}).get("items") or [] if i.get("kind") == "stroke"]
+            title = title if old and now.get("items") else spec["title"] or title  # (a board the owner named keeps its name)
+        if sources or (now or {}).get("sources"):
+            b["sources"] = sources or now["sources"]
         try:
-            spec = board.clean(await self.think_json(board.SYSTEM, board.prompt(what)))
-        except Exception as e:  # (no AI answered with JSON: the board still opens, with its subject on it)
-            print(time.strftime("%H:%M:%S"), f"board: no drawing for “{what[:60]}”: {str(e)[:120]}", flush=True)
-            spec = None
-        b = board.layout(spec if spec and spec["nodes"] else board.fallback(what))
-        title = (spec or {}).get("title") or what[:1].upper() + what[1:80]
-        n = notes.create(self.db, title, board.to_body(title, b), tags=[board.TAG], folder=board.FOLDER, source="monday")
-        self.emit("UI_NAVIGATE", {"page": "whiteboard", "id": n["id"]}, persist=False)
-        return self.reply(f"I drew “{title}” on a whiteboard: {board.summary(b)}. It's open in Monday's window, and kept in your notes under Whiteboards."
-                          if spec and spec["nodes"] else f"No AI answered to draw “{title}”, so the whiteboard has just its subject: draw on it, or ask me again.",
-                          meta={"quiet": True})
+            row = notes.update(self.db, nid, {"title": title, "body": board.to_body(title, b)})
+        except KeyError:  # (the board was deleted while it was drawn: not made again)
+            self.emit("BOARD", {"id": nid, "live": False, "gone": True}, persist=False)
+            return {"ok": False, "id": nid, "text": f"“{title}” was deleted while I drew it, so it isn't kept."}
+        self.emit("NOTE_CHANGED", {"id": nid, "op": "update", "updated_at": row["updated_at"], "by": "monday"}, persist=False)
+        if not spec:
+            print(time.strftime("%H:%M:%S"), f"board: no drawing for “{what[:60]}”: {'; '.join(why)[:300]}", flush=True)
+            text = (f"No AI answered to {'change' if old else 'draw'} “{title}” ({'; '.join(why)[:200] or 'none is set up'}), so the board is "
+                    + ("as it was." if old else "just its subject: draw on it, or ask me again."))
+        else:
+            text = (f"I {'changed' if old else 'drew'} “{title}”: {board.summary(b)}, from {where or f'what {by} knows (no web search for this)'}. "
+                    "It's open in Monday's window and kept in your notes under Whiteboards.")
+        self.emit("BOARD", {"id": nid, "live": False, "board": b, "title": title, "status": text}, persist=False)
+        return {"ok": bool(spec), "id": nid, "text": text}
+
+    async def board_facts(self, what, say, subject=None):
+        """What a drawing is drawn from -> (facts, sources, where): a folder on this PC the words name (board.folder_for: a path, a project Monday
+        knows, "the artham folder" two levels down in the owner's folders and the drives other than Windows'), its files and docs read; else,
+        online and not about the owner's own things, a web search read in Monday's own Chrome (search_text, its sources kept) when the pages
+        are about `subject` (board.covers); else nothing (the model draws from what it knows, and the reply says so)."""
+        from . import board
+        sysdrive = (os.environ.get("SystemDrive") or "C:").upper()
+        roots = [p for p in (files.known_folder(k) for k in ("desktop", "documents", "downloads", "home")) if p] + [
+            Path(d) for d in (os.listdrives() if hasattr(os, "listdrives") else []) if not d.upper().startswith(sysdrive)]
+        folder = await asyncio.to_thread(board.folder_for, what, self.db.all("SELECT * FROM projects"), roots)
+        if folder:
+            say(f"Reading {folder}…")
+            return await asyncio.to_thread(board.folder_brief, folder), [], f"the folder {folder}"
+        if not board.wants_web(subject or what):
+            return "", [], None
+        if (await self.health.internet())["status"] != "online":
+            return "", [], "what it knows (offline: no web search)"
+        say(f"Searching the web for “{what[:60]}”…")
+        text, why, sources = await self.search_text(what)
+        if not text:  # (why, for core.log: "DuckDuckGo: HTTP 202; Bing: results about something else …" isn't the owner's to read in a reply)
+            print(time.strftime("%H:%M:%S"), f"board: no web page read for “{what[:60]}”: {(why or '')[:200]}", flush=True)
+            return "", [], "what it knows (the web search found nothing about it)"
+        if not board.covers(text, subject or what):
+            print(time.strftime("%H:%M:%S"), f"board: the pages read aren't about “{(subject or what)[:60]}”: "
+                  + "; ".join(s.get("title", "")[:50] for s in sources[:3]), flush=True)
+            return "", [], "what it knows (the web search found nothing about it)"
+        return text, sources, f"{len(sources)} web page{'s' * (len(sources) != 1)}" if sources else "the web"
 
     async def cmd_minutes(self, d, source="desktop"):
         """MOM in the owner's words (router MINUTES intent; the buttons go straight to core/minutes.py): start, stop, pause, resume, taking an old one up again, its action items as
@@ -7766,9 +7869,10 @@ class Monday:
             raise
         return None, None, None, None, failed
 
-    async def _stream(self, m, msgs, stream_id, emit=True, opened=None):
+    async def _stream(self, m, msgs, stream_id, emit=True, opened=None, on_piece=None):
         """One streamed reply from Ollama or an API provider. emit=False for health probes (no chat bubble), and for the preflight's tests. opened: (its stream,
-        its first piece, its info) when `_race` already started it."""
+        its first piece, its info) when `_race` already started it. on_piece: called with each piece of the answer as it comes (a whiteboard
+        drawn as the model writes it, draw_board)."""
         emit = emit and not self._is_test(_command.get())
         judging = emit and self._judging()  # speech waits for the judge once the reply so far could claim an action
         if m.get("provider") in providers.PROVIDERS:
@@ -7777,12 +7881,16 @@ class Monday:
             if opened:
                 out.append(opened[1])
                 buf.append(opened[1])
+                if on_piece:
+                    on_piece(opened[1])
             pieces = opened[0] if opened else providers.stream(m["provider"], m["name"], msgs, timeout=(CLI_RESEARCH_TIMEOUT_S if m.get("research")
                                                                                                          else CLI_CHAT_TIMEOUT_S) if cli else 180,
                                                                info=info, research=bool(m.get("research")))
             async for piece in pieces:
                 out.append(piece)
                 buf.append(piece)
+                if on_piece:
+                    on_piece(piece)
                 if emit and time.monotonic() - last > DELTA_FLUSH_S:
                     self.emit("MESSAGE_DELTA", {"stream_id": stream_id, "delta": "".join(buf), "model": m["name"], "reply_to": _command.get(), "answer": _asked.get(), "chatroom": _room_id(),
                                                 "hold": judging and bool(jevmod.CLAIM_WORDS.search("".join(out)))}, persist=False)
@@ -7796,10 +7904,10 @@ class Monday:
             m["usage"] = info.get("usage")  # the provider's own token count (a CLI reports it in its result)
             return text
         if m.get("remote"):
-            return await self._ollama_stream(m["name"], msgs, stream_id, emit)
+            return await self._ollama_stream(m["name"], msgs, stream_id, emit, on_piece=on_piece)
         # Capability lookup is asynchronous background work; an uncached /api/show must not add up to four seconds before the first token.
         cap = LOCAL_THINK_TOKENS if "thinking" in (self._caps.get(m["name"]) or ()) else None
-        return await self._ollama_stream(m["name"], fit_local(msgs), stream_id, emit, cap)
+        return await self._ollama_stream(m["name"], fit_local(msgs), stream_id, emit, cap, on_piece=on_piece)
 
     async def cloud_refused(self):
         """Ollama's cloud refusing this PC now, in words, or None: a refusal _ollama_stream saw within CLOUD_DOWN_S, else one token of a
@@ -7823,8 +7931,8 @@ class Monday:
         self._cloud_down = (time.time() + CLOUD_DOWN_S, words)
         return words
 
-    async def _ollama_stream(self, model, msgs, stream_id, emit=True, cap=None):
-        """cap: at most this many tokens, its thinking included (a thinking model on this PC: LOCAL_THINK_TOKENS)."""
+    async def _ollama_stream(self, model, msgs, stream_id, emit=True, cap=None, on_piece=None):
+        """cap: at most this many tokens, its thinking included (a thinking model on this PC: LOCAL_THINK_TOKENS). on_piece: see _stream."""
         judging = emit and self._judging()  # see _stream: the HUD holds its speech while "hold" is true
         body = {"model": model, "messages": msgs, "stream": True, **({"options": {"num_predict": cap}} if cap else {})}
         # Reasoning models must think in the separate `thinking` channel; with thinking off, qwen3 writes its
@@ -7885,6 +7993,8 @@ class Monday:
                         if piece:
                             out.append(piece)
                             buf.append(piece)
+                            if on_piece:
+                                on_piece(piece)
                         if (j.get("message") or {}).get("thinking"):
                             thought.append(j["message"]["thinking"])
                         if emit and thought and (j.get("done") or piece or time.monotonic() - thought_at > DELTA_FLUSH_S):

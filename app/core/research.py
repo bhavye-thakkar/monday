@@ -224,16 +224,20 @@ def client():
 
 
 async def results(c, query):
-    """-> (engine, [{title, url, snippet}], why): DuckDuckGo first, else Bing; why says what failed when neither listed anything."""
+    """-> (engine, [{title, url, snippet}], why): DuckDuckGo first, else Bing; why says what failed when neither listed anything. Results about
+    something else count as none (chrome.on_topic, the check Monday's Chrome makes): 2026-12-21, with Ollama's web search out of credits,
+    Bing over plain HTTP answered "the history of russia" with WhatsApp's, Gemini's and Zhihu's pages, and a whiteboard was drawn from them."""
+    from .chrome import on_topic
     why = []
     for engine, url, parse in (("DuckDuckGo", "https://html.duckduckgo.com/html/?q={}", parse_ddg),
                                ("Bing", "https://www.bing.com/search?q={}&setlang=en", parse_bing)):
         try:
             r = await c.get(url.format(urllib.parse.quote_plus(query)))
             found = parse(r.text) if r.status_code == 200 else []
-            if found:
+            if found and on_topic(query, found):
                 return engine, found, None
-            why.append(f"{engine}: " + (f"HTTP {r.status_code}" if r.status_code != 200 else "no results it would show (a robot check?)"))
+            why.append(f"{engine}: " + (f"HTTP {r.status_code}" if r.status_code != 200 else f"results about something else ({found[0]['title'][:60]}…)"
+                                        if found else "no results it would show (a robot check?)"))
         except httpx.HTTPError as e:
             why.append(f"{engine}: {type(e).__name__}")
     return None, [], "; ".join(why)

@@ -13064,20 +13064,75 @@ def json_words(v):
 
 
 # -- the whiteboard (core/board.py, 2026-11-26, the owner: "making a whiteboard"; their pick: a page in Monday where it draws boxes, arrows and notes
-# from what is said, and they draw and move things too, kept with their notes) ------------------------------------------------------------
-from PySide6.QtGui import QPolygonF  # noqa: E402
+# from what is said, and they draw and move things too, kept with their notes; 2026-12-21, docs/adr/0051: "we can't edit or delete it … like it's
+# drawing and researching in the real time": Monday's drawing shown as it is written, and everything on the board, the board too, edited or deleted) --
+from PySide6.QtGui import QPainterPathStroker, QPolygonF, QTextCursor  # noqa: E402
 from PySide6.QtWidgets import QGraphicsItem, QGraphicsPathItem, QGraphicsRectItem, QGraphicsScene, QGraphicsTextItem, QGraphicsView  # noqa: E402
 
 from . import board as BD  # noqa: E402
 
 BOARD_INK, BOARD_PEN, BOARD_PAPER, BOARD_DOTS = "#1F2328", "#E5484D", "#FBFBF8", "#D9D9D2"
+BOARD_HIT = 12        # a line (a pen line, an arrow) is picked this close to it: Qt's own shape is only as wide as its pen (3 px), and a pen
+#                       line couldn't be picked at all (2026-12-21)
+BOARD_UNDO = 30       # the changes Ctrl+Z goes back through, per board
+BOARD_GLIDE_MS = 220  # a note moving to its new place as Monday's drawing grows
+BOARD_HINT = "Double-click a note or an arrow to write in it · right-click for colours and Delete · Ctrl+Z undoes"
+
+
+def _wide(path, pen_w):
+    """A line's shape for picking it: BOARD_HIT wide (or its pen and a margin), whatever its pen."""
+    s = QPainterPathStroker()
+    s.setWidth(max(BOARD_HIT, pen_w + 8))
+    s.setCapStyle(Qt.PenCapStyle.RoundCap)
+    return s.createStroke(path)
 
 
 class _BoardText(QGraphicsTextItem):
-    """A note's words: still until double-clicked, edited in place, still again when the owner clicks away."""
+    """Words on the board (a note's, an arrow's): still until written in, edited in place, still again on Esc or a click away."""
+
+    def __init__(self, text, parent, on_change):
+        super().__init__(text, parent)
+        self.setDefaultTextColor(QColor(BOARD_INK))
+        self.document().contentsChanged.connect(on_change)
+
+    def write(self, at=None):
+        """Edit from where it was double-clicked (`at`, in its parent's coordinates), else from its end (before 2026-12-21: always from its start).
+        Words being written elsewhere on the board stop first."""
+        f = self.scene().focusItem() if self.scene() else None
+        if isinstance(f, _BoardText) and f is not self:
+            f.stop()
+        self.setTextInteractionFlags(Qt.TextInteractionFlag.TextEditorInteraction)
+        self.setFocus(Qt.FocusReason.MouseFocusReason)
+        c = self.textCursor()
+        pos = self.document().documentLayout().hitTest(self.mapFromParent(at), Qt.HitTestAccuracy.FuzzyHit) if at is not None else -1
+        if pos >= 0:
+            c.setPosition(pos)
+        else:
+            c.movePosition(QTextCursor.MoveOperation.End)
+        self.setTextCursor(c)
+
+    def writing(self):
+        return bool(self.textInteractionFlags() & Qt.TextInteractionFlag.TextEditorInteraction)
+
+    def stop(self):
+        """Still again. Said here, not left to the focus going: a scene in a window that isn't active gets no focus-out."""
+        self.setTextInteractionFlags(Qt.TextInteractionFlag.NoTextInteraction)
+        c = self.textCursor()
+        c.clearSelection()
+        self.setTextCursor(c)
+        if self.scene() is not None and self.scene().focusItem() is self:
+            self.clearFocus()
+
+    def keyPressEvent(self, e):
+        if e.key() == Qt.Key.Key_Escape:
+            return self.stop()
+        super().keyPressEvent(e)
 
     def focusOutEvent(self, e):
         self.setTextInteractionFlags(Qt.TextInteractionFlag.NoTextInteraction)
+        c = self.textCursor()
+        c.clearSelection()
+        self.setTextCursor(c)
         super().focusOutEvent(e)
 
 
@@ -13090,12 +13145,10 @@ class BoardNote(QGraphicsRectItem):
         self.setPos(d.get("x") or 0, d.get("y") or 0)
         F = QGraphicsItem.GraphicsItemFlag
         self.setFlags(F.ItemIsMovable | F.ItemIsSelectable | F.ItemSendsGeometryChanges)
-        self.words = _BoardText(d.get("text") or "", self)
-        self.words.setDefaultTextColor(QColor(BOARD_INK))
+        self.words = _BoardText(d.get("text") or "", self, self._grew)
         self.words.setFont(font(13, 500))
         self.words.setTextWidth(self.rect().width() - 20)
         self.words.setPos(10, 8)
-        self.words.document().contentsChanged.connect(self._grew)
         self._grew()
 
     def _grew(self):
@@ -13109,8 +13162,10 @@ class BoardNote(QGraphicsRectItem):
 
     def paint(self, p, _opt=None, _w=None):
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        box = self.d.get("kind") == "box"
-        p.setBrush(QColor("#FFFFFF" if box else BD.COLORS.get(self.d.get("color"), BD.COLORS["yellow"])))
+        box, c = self.d.get("kind") == "box", QColor(BD.COLORS.get(self.d.get("color"), BD.COLORS["yellow"]))
+        if box:  # (a box: its branch's colour as a light tint, opaque, so the notes under it read as one group; white before 2026-12-21)
+            c = QColor(*(round(255 - (255 - v) * 0.4) for v in (c.red(), c.green(), c.blue())))
+        p.setBrush(c)
         edge = QColor(ORANGE) if self.isSelected() else QColor(BOARD_INK) if box else QColor(0, 0, 0, 40)
         p.setPen(QPen(edge, 2 if box or self.isSelected() else 1))
         p.drawRoundedRect(self.rect().adjusted(1, 1, -1, -1), 6 if box else 3, 6 if box else 3)
@@ -13122,12 +13177,12 @@ class BoardNote(QGraphicsRectItem):
             self.screen.changed()
         return super().itemChange(change, value)
 
-    def mouseDoubleClickEvent(self, _e):
-        self.edit()
+    def mouseDoubleClickEvent(self, e):
+        self.edit(e.pos())
 
-    def edit(self):
-        self.words.setTextInteractionFlags(Qt.TextInteractionFlag.TextEditorInteraction)
-        self.words.setFocus()
+    def edit(self, at=None):
+        self.screen.snapshot()
+        self.words.write(at)
 
     def set_color(self, c):
         self.d["color"] = c
@@ -13139,19 +13194,22 @@ class BoardNote(QGraphicsRectItem):
 
 
 class BoardArrow(QGraphicsPathItem):
-    """An arrow from one note to another, edge to edge, following them as they move; a word on it maybe."""
+    """An arrow from one note to another, edge to edge, following them as they move; a word on it, written by double-clicking the arrow."""
 
     def __init__(self, a, b, text="", aid=None):
         super().__init__()
-        self.a, self.b, self.aid = a, b, aid or f"a{uuid.uuid4().hex[:6]}"
+        self.a, self.b, self.aid, self.screen = a, b, aid or f"a{uuid.uuid4().hex[:6]}", a.screen
         a.arrows.append(self)
         b.arrows.append(self)
         self.setFlags(QGraphicsItem.GraphicsItemFlag.ItemIsSelectable)
         self.setZValue(-1)
-        self.label = QGraphicsTextItem(text or "", self)
-        self.label.setDefaultTextColor(QColor(BOARD_INK))
+        self.label = _BoardText(text or "", self, self._worded)
         self.label.setFont(font(11.5, 500))
         self.track()
+
+    def _worded(self):
+        self.track()
+        self.screen.changed()
 
     @staticmethod
     def _edge(item, toward):
@@ -13175,17 +13233,27 @@ class BoardArrow(QGraphicsPathItem):
         br = self.label.boundingRect()
         self.label.setPos((p.x() + q.x()) / 2 - br.width() / 2, (p.y() + q.y()) / 2 - br.height())
 
+    def shape(self):
+        return _wide(self.path(), 2)
+
     def paint(self, p, _opt=None, _w=None):
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         p.setPen(QPen(QColor(ORANGE if self.isSelected() else BOARD_INK), 2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
         p.drawPath(self.path())
+
+    def mouseDoubleClickEvent(self, _e):
+        self.edit()
+
+    def edit(self, _at=None):
+        self.screen.snapshot()
+        self.label.write()
 
     def data(self):
         return {"id": self.aid, "kind": "arrow", "from": self.a.d["id"], "to": self.b.d["id"], "text": self.label.toPlainText().strip()}
 
 
 class BoardStroke(QGraphicsPathItem):
-    """The owner's pen: a line as drawn (selected and deleted like the rest)."""
+    """The owner's pen: a line as drawn, picked by clicking near it (BOARD_HIT), deleted like the rest."""
 
     def __init__(self, d):
         super().__init__()
@@ -13204,12 +13272,26 @@ class BoardStroke(QGraphicsPathItem):
             path.lineTo(q)
         self.setPath(path)
 
+    def shape(self):
+        return _wide(self.path(), self.pen().widthF())
+
+    def paint(self, p, _opt=None, _w=None):
+        if self.isSelected():  # (picked: an orange halo under the line, not Qt's dashed box)
+            p.setRenderHint(QPainter.RenderHint.Antialiasing)
+            p.setPen(QPen(QColor(ORANGE), self.pen().widthF() + 5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+            p.drawPath(self.path())
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setPen(self.pen())
+        p.drawPath(self.path())
+
     def data(self):
         return {**self.d, "kind": "stroke", "points": [[round(q.x(), 1), round(q.y(), 1)] for q in self.pts]}
 
 
 class BoardView(QGraphicsView):
-    """The paper: dotted, Ctrl + wheel zooms; what a press does is the page's tool (move, pen, note, box, arrow); Delete takes the selected away."""
+    """The paper: dotted, Ctrl + wheel zooms; what a press does is the page's tool (move, pen, note, box, arrow). Delete or Backspace takes the
+    picked away, Ctrl+Z undoes, Ctrl+A picks everything, Enter or F2 writes in the picked note or arrow, Esc lets go; right-click offers what can
+    be done there (`actions_at`)."""
 
     def __init__(self, screen):
         super().__init__(screen.scene)
@@ -13230,23 +13312,30 @@ class BoardView(QGraphicsView):
             p.drawPoints(QPolygonF([QPointF(x, y) for x in xs for y in ys]))
 
     def note_at(self, pos):
-        for it in self.items(pos):
-            while it is not None and not isinstance(it, BoardNote):
-                it = it.parentItem()
-            if it is not None:
-                return it
+        return next((i for i in self.items(pos) if isinstance(i, BoardNote)), None) or next(
+            (i.parentItem() for i in self.items(pos) if isinstance(i.parentItem(), BoardNote)), None)
+
+    def thing_at(self, pos):
+        """The note, arrow or pen line under a point of the view (a note's words count as the note), or None."""
+        for i in self.items(pos):
+            while i is not None and not isinstance(i, (BoardNote, BoardArrow, BoardStroke)):
+                i = i.parentItem()
+            if i is not None:
+                return i
         return None
 
     def mousePressEvent(self, e):
         tool, at = self.screen.tool, self.mapToScene(e.position().toPoint())
         if e.button() != Qt.MouseButton.LeftButton or tool == "move":
+            if e.button() == Qt.MouseButton.LeftButton and self.thing_at(e.position().toPoint()) is not None:
+                self.screen.snapshot()  # (a drag about to move it: Ctrl+Z puts it back)
             return super().mousePressEvent(e)
         if tool == "pen":
+            self.screen.snapshot()
             self.stroke = self.screen.add_stroke({"points": [[at.x(), at.y()]], "color": BOARD_PEN, "width": 3})
         elif tool in ("note", "box"):
-            n = self.screen.add_note({"kind": tool, "x": at.x() - BD.W / 2, "y": at.y() - BD.H / 2, "text": "", "color": self.screen.color})
+            self.screen.place(tool, at)
             self.screen.set_tool("move")
-            n.edit()
         elif tool == "arrow":
             self.from_note = self.note_at(e.position().toPoint())
 
@@ -13262,6 +13351,7 @@ class BoardView(QGraphicsView):
         if self.from_note is not None:
             to = self.note_at(e.position().toPoint())
             if to is not None and to is not self.from_note:
+                self.screen.snapshot()
                 self.screen.add_arrow(self.from_note, to)
             self.from_note = None
             return
@@ -13274,43 +13364,99 @@ class BoardView(QGraphicsView):
         super().wheelEvent(e)
 
     def keyPressEvent(self, e):
-        f = self.screen.scene.focusItem()
-        writing = isinstance(f, QGraphicsTextItem) and bool(f.textInteractionFlags() & Qt.TextInteractionFlag.TextEditorInteraction)
-        if e.key() == Qt.Key.Key_Delete and not writing:
-            return self.screen.delete_selected()
+        f, s = self.screen.scene.focusItem(), self.screen
+        if isinstance(f, _BoardText) and f.writing() or s.drawing:
+            return super().keyPressEvent(e)
+        k, ctrl = e.key(), bool(e.modifiers() & Qt.KeyboardModifier.ControlModifier)
+        picked = [i for i in s.scene.selectedItems() if isinstance(i, (BoardNote, BoardArrow))]
+        if k in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace):
+            return s.delete_selected()
+        if ctrl and k == Qt.Key.Key_Z:
+            return s.undo_last()
+        if ctrl and k == Qt.Key.Key_A:
+            return s.select_all()
+        if k == Qt.Key.Key_Escape:
+            return s.scene.clearSelection()
+        if k in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_F2) and len(picked) == 1:
+            return picked[0].edit()
         super().keyPressEvent(e)
+
+    def actions_at(self, pos):
+        """What right-clicking at `pos` (the view's point) offers: [(words, do it)], None for a line between. The thing there is picked first."""
+        s, it = self.screen, self.thing_at(pos)
+        if s.drawing:
+            return []
+        out = []
+        if it is not None:
+            if not it.isSelected():
+                s.scene.clearSelection()
+                it.setSelected(True)
+            if isinstance(it, (BoardNote, BoardArrow)):
+                out.append(("Write in it", it.edit))
+            if isinstance(it, BoardNote):
+                out += [(f"Colour: {k.capitalize()}", lambda c=k: s.set_color(c)) for k in BD.COLORS]
+            out += [None, ("Delete", s.delete_selected)]
+        else:
+            at = self.mapToScene(pos)
+            out += [("A note here", lambda: s.place("note", at)), ("A box here", lambda: s.place("box", at)), None, ("Pick everything", s.select_all)]
+        if s.undo:
+            out += [None, ("Undo", s.undo_last)]
+        return out
+
+    def contextMenuEvent(self, e):
+        acts = self.actions_at(e.pos())
+        if not acts:
+            return
+        m = QMenu(self)
+        colours = None
+        for a in acts:
+            if a is None:
+                m.addSeparator()
+            elif a[0].startswith("Colour: "):
+                colours = colours or m.addMenu("Colour")
+                colours.addAction(a[0][8:], a[1])
+            else:
+                m.addAction(a[0], a[1])
+        m.exec(e.globalPos())
 
 
 class WhiteboardScreen(Screen):
-    """Whiteboards (core/board.py): draw on one (Pen, Note, Box, Arrow; Move drags and selects; double-click a note to write in it; Delete), or ask Monday
-    to draw ("the login flow", "a mind map of my week": Core's AIs give the boxes and arrows, Core lays them out). Each board is a note in the folder
-    Whiteboards, saved a moment after every change; the picker opens the others. Nothing shown that Core didn't keep."""
+    """Whiteboards (core/board.py): draw on one (Pen, Note, Box, Arrow; Move drags and picks; double-click a note or an arrow to write in it;
+    right-click; Delete; Ctrl+Z), or ask Monday to draw ("the login flow", "the artham folder's workflow"): Core finds what to draw from (a
+    folder here, else the web) and draws it line by line, each line shown as it comes (BOARD events: `live`, `merge`). With a board open, the
+    ask changes that board ("in detail"). Each board is a note in the folder Whiteboards, saved a moment after every change; the picker opens
+    the others, its ⋯ renames or deletes the one open (Undo brings it back). Nothing shown that Core didn't keep."""
     key, icon, name, section = "whiteboard", "pencil", "Whiteboard", "Monday"
+    always = True  # (Monday's drawing comes as BOARD events while another page is on show too: the board is as it is when the owner comes back)
     SAVE_MS = 800
     TOOLS = [("move", "Move"), ("pen", "Pen"), ("note", "Note"), ("box", "Box"), ("arrow", "Arrow")]
 
     def build(self):
         self.nid, self.title, self.want, self.loading, self.tool, self.color = None, "", None, False, "move", "yellow"
+        self.extra, self.undo, self.latest, self.drawing, self.gen, self.gone, self.asked_new = {}, [], {}, None, 0, None, False
+        self._glider, self._gliding = None, False
         self.scene = QGraphicsScene(self)
-        self.scene.setSceneRect(-2000, -1500, 6000, 4000)
+        self.scene.setSceneRect(-3000, -2000, 8000, 5000)
         self._save = QTimer(self)
         self._save.setSingleShot(True)
         self._save.setInterval(self.SAVE_MS)
         self._save.timeout.connect(self._write)
-        self.page.add(Hero("Whiteboard", "Draw on it, or ask Monday to draw: boxes, arrows and notes. Each board is kept in your notes, under Whiteboards.",
-                           "#7AA2F7"))
+        self.page.add(Hero("Whiteboard", "Draw on it, or ask Monday to draw: it reads up first (a folder on this PC, or the web) and draws as it goes. "
+                           "Each board is kept in your notes, under Whiteboards.", "#7AA2F7"))
         c = Card("Board")
         top = QHBoxLayout()
         top.setSpacing(10)
         self.picker = dropdown([("", "New board")], "", "Your whiteboards", width=260)
         self.picker.activated.connect(lambda _i: self.open_board(self.picker.currentData()) if self.picker.currentData() else self.new_board())
+        self.more_btn = K.IconButton("more", "Rename or delete this whiteboard", 32, square=True)
+        self.more_btn.clicked.connect(self._board_menu)
         self.new_btn = Button("New", "secondary", icon_name="plus", name="A new, empty whiteboard")
         self.new_btn.clicked.connect(self.new_board)
-        self.ask = field("Ask Monday to draw: the login flow, a mind map of my week…", "What Monday should draw")
+        self.ask = field("", "What Monday should draw, or change on this board")
         self.ask.returnPressed.connect(self._ask)
         self.draw_btn = Button("Draw", "primary", icon_name="sparkles", name="Ask Monday to draw it")
         self.draw_btn.clicked.connect(self._ask)
-        for w in (self.picker, self.new_btn):
+        for w in (self.picker, self.more_btn, self.new_btn):
             top.addWidget(w)
         top.addWidget(self.ask, 1)
         top.addWidget(self.draw_btn)
@@ -13321,16 +13467,23 @@ class WhiteboardScreen(Screen):
         self.tools.changed.connect(self.set_tool)
         self.colors = dropdown([(k, k.capitalize()) for k in BD.COLORS], "yellow", "A note's colour", width=120)
         self.colors.activated.connect(lambda _i: self.set_color(self.colors.currentData()))
-        self.del_btn = Button("Delete", "secondary", icon_name="trash", name="Delete what is selected on the whiteboard")
+        self.del_btn = Button("Delete", "secondary", icon_name="trash", name="Delete what is picked on the whiteboard")
         self.del_btn.clicked.connect(self.delete_selected)
+        self.undo_btn = Button("Undo", "secondary", icon_name="undo", name="Undo the last change on the whiteboard (Ctrl+Z)")
+        self.undo_btn.clicked.connect(self.undo_last)
+        self.restore_btn = Button("Bring it back", "link", name="Bring back the whiteboard just deleted")
+        self.restore_btn.clicked.connect(self._restore)
+        self.restore_btn.hide()
         self.state = label("", 12, 400, TEXT_3, wrap=True)
         self.state.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        for w in (self.tools, self.colors, self.del_btn):
+        for w in (self.tools, self.colors, self.del_btn, self.undo_btn):
             tools.addWidget(w)
         tools.addWidget(self.state, 1)
+        tools.addWidget(self.restore_btn)
         c.lay.addLayout(tools)
         self.view = BoardView(self)
         c.lay.addWidget(self.view)
+        c.lay.addWidget(label(BOARD_HINT, 12, 400, TEXT_3, wrap=True))
         self.page.add(c)
         self.new_board()
 
@@ -13341,6 +13494,21 @@ class WhiteboardScreen(Screen):
     def load(self):
         super().load()
         self.bridge.get(f"/api/notes?tag={BD.TAG}&limit=100", self._listed)
+
+    def on_event(self, ev):
+        t, d = ev.get("type"), ev.get("data") or {}
+        if t == "BOARD" and d.get("id"):
+            if d.get("live"):
+                self.latest[d["id"]] = d
+            else:
+                self.latest.pop(d["id"], None)
+            if self.asked_new and d.get("live") and d["id"] != self.nid:  # (the board Monday began for this page's Draw: opened here, notch or not)
+                self.asked_new = False
+                self.open_board(d["id"])
+            elif d["id"] == self.nid:  # (a board still being opened takes what is drawn so far from `latest`)
+                self.live(d)
+        elif t == "WEB_READING" and self.drawing and self.drawing == self.nid and d.get("text"):
+            self.state.setText(d["text"])
 
     def _listed(self, d, err):
         if err:
@@ -13362,29 +13530,43 @@ class WhiteboardScreen(Screen):
             self.picker.setCurrentIndex(i)
 
     def open_board(self, nid):
+        self._flush()
         self.want = nid
+        self.restore_btn.hide()
         self.bridge.get(f"/api/notes/{nid}", self._opened)
 
     def _opened(self, d, err):
         if err or not d:
             self.want = None
             return self.state.setText(f"That whiteboard couldn't be opened: {err or 'it is gone'}")
+        if self.want not in (None, d["id"]):
+            return  # (another board was asked for since)
         self._save.stop()
-        self.nid, self.title, self.want = d["id"], d.get("title") or "Whiteboard", None
-        self.draw(BD.of_body(d.get("body") or ""))
+        self.gen += 1
+        self.nid, self.title, self.want, self.undo = d["id"], d.get("title") or "Whiteboard", None, []
+        live = self.latest.get(self.nid)  # (Monday still drawing it: what is drawn so far, newer than the note)
+        self.drawing = None
+        self.draw(live["board"] if live and live.get("board") else BD.of_body(d.get("body") or ""))
         if self.picker.findData(self.nid) < 0:
             self.picker.addItem(self.title, self.nid)
         self._pick(self.nid)
         self.state.setText(f"“{self.title}”")
+        self._lock(False)
+        if live:
+            self.live(live)
 
     def new_board(self):
-        self._save.stop()
-        self.nid, self.title = None, f"Whiteboard · {time.strftime('%d %b %H:%M')}"
+        self._flush()
+        self.gen += 1
+        self.nid, self.title, self.undo, self.drawing = None, f"Whiteboard · {time.strftime('%d %b %H:%M')}", [], None
         self.draw({"v": 1, "items": []})
         self._pick("")
+        self._lock(False)
+        self.restore_btn.hide()
         self.state.setText("A new board: it is kept from your first mark")
 
     def draw(self, b):
+        """A board drawn whole (opened, undone): what was on the paper goes."""
         self.loading = True
         try:
             self.scene.clear()
@@ -13399,7 +13581,88 @@ class WhiteboardScreen(Screen):
                     self.add_stroke(it)
         finally:
             self.loading = False
+        self.extra = {k: v for k, v in b.items() if k not in ("v", "items")}
+        self._asking()
         QTimer.singleShot(0, self.frame)  # (once the view has its size)
+
+    def live(self, d):
+        """Monday drawing on the board on show (BOARD): what it is doing, what is drawn so far; meanwhile the board can't be changed here (Core
+        keeps the drawing when it ends). Its first line on a board that had things on it is a step Ctrl+Z goes back over."""
+        if d.get("gone"):
+            self.drawing = None
+            self._lock(False)
+            return self.state.setText("That whiteboard was deleted while Monday drew it.")
+        on = bool(d.get("live"))
+        if on and self.drawing != d["id"] and self.data():
+            self.snapshot()
+        self.drawing = d["id"] if on else None
+        if d.get("board"):
+            self.merge(d["board"])
+        if not on and d.get("title"):
+            self.title = d["title"]
+            i = self.picker.findData(self.nid)
+            if i >= 0:
+                self.picker.setItemText(i, self.title)
+        if d.get("status"):
+            self.state.setText(d["status"])
+        self._lock(on)
+
+    def merge(self, b):
+        """Monday's drawing as it grows: notes already on the board glide to their new places, new ones appear, the arrows are drawn again
+        between them; the owner's pen lines stay (and a board's own come with it when there were none)."""
+        self.loading = True
+        moves = []
+        try:
+            have = {i.d["id"]: i for i in self.scene.items() if isinstance(i, BoardNote)}
+            want = [it for it in b.get("items") or [] if it.get("kind") in ("note", "box")]
+            ids = {it["id"] for it in want}
+            for a in [i for i in self.scene.items() if isinstance(i, BoardArrow)]:
+                self.scene.removeItem(a)
+            for n in have.values():
+                n.arrows = []
+                if n.d["id"] not in ids:
+                    self.scene.removeItem(n)
+            for it in want:
+                n = have.get(it["id"])
+                if n is None:
+                    self.add_note(it)
+                    continue
+                if n.words.toPlainText() != (it.get("text") or ""):
+                    n.words.setPlainText(it.get("text") or "")
+                n.d.update(kind=it.get("kind") or "note", color=it.get("color") or "yellow")
+                n.update()
+                moves.append((n, QPointF(n.pos()), QPointF(it.get("x") or 0, it.get("y") or 0)))
+            notes = {i.d["id"]: i for i in self.scene.items() if isinstance(i, BoardNote)}
+            pen = any(isinstance(i, BoardStroke) for i in self.scene.items())
+            for it in b.get("items") or []:
+                if it.get("kind") == "arrow" and it.get("from") in notes and it.get("to") in notes:
+                    self.add_arrow(notes[it["from"]], notes[it["to"]], it.get("text") or "", it.get("id"))
+                elif it.get("kind") == "stroke" and it.get("points") and not pen:
+                    self.add_stroke(it)
+        finally:
+            self.loading = False
+        self.extra = {k: v for k, v in b.items() if k not in ("v", "items")}
+        self._asking()
+        self._glide(moves)
+
+    def _glide(self, moves):
+        moves = [(n, a, z) for n, a, z in moves if (a - z).manhattanLength() > 0.5]
+        if self._glider is not None:
+            self._glider.stop()
+        if not moves or K.reduced_motion():
+            for n, _a, z in moves:
+                n.setPos(z)
+            self._gliding = False
+            return self.frame()
+        an = QVariantAnimation(self)
+        an.setDuration(BOARD_GLIDE_MS)
+        an.setStartValue(0.0)
+        an.setEndValue(1.0)
+        an.setEasingCurve(QEasingCurve.Type.OutCubic)
+        an.valueChanged.connect(lambda t: [n.setPos(a + (z - a) * float(t)) for n, a, z in moves])
+        an.finished.connect(lambda: (setattr(self, "_gliding", False), self.frame()))
+        self._glider, self._gliding = an, True
+        an.start()
 
     def frame(self):
         """The whole board in sight: zoomed out to fit when it is wider or taller than the view (never under 3/4 size, never over full), centred."""
@@ -13411,6 +13674,17 @@ class WhiteboardScreen(Screen):
         self.view.resetTransform()
         self.view.scale(s, s)
         self.view.centerOn(r.center())
+
+    def _lock(self, drawing):
+        """While Monday draws the board on show: looked at, not changed (its drawing is what Core keeps when it ends)."""
+        self.view.setInteractive(not drawing)
+        for w in (self.tools, self.colors, self.del_btn, self.undo_btn, self.draw_btn, self.ask, self.more_btn):
+            w.setEnabled(not drawing)
+        self.undo_btn.setEnabled(not drawing and bool(self.undo))
+
+    def _asking(self):
+        self.ask.setPlaceholderText("Ask Monday to change this board: in detail, add the costs…" if self.data()
+                                    else "Ask Monday to draw: the login flow, the artham folder's workflow, a mind map of my week…")
 
     def add_note(self, d):
         n = BoardNote(self, {"id": d.get("id") or f"n{uuid.uuid4().hex[:6]}", "kind": d.get("kind") or "note", "w": BD.W, "h": BD.H, **d})
@@ -13429,10 +13703,22 @@ class WhiteboardScreen(Screen):
         self.scene.addItem(s)
         return s
 
+    def place(self, kind, at):
+        """A note or a box put where the owner pressed (the Note / Box tool, or right-click), ready to write in."""
+        self.snapshot()
+        n = self.add_note({"kind": kind, "x": at.x() - BD.W / 2, "y": at.y() - BD.H / 2, "text": "", "color": self.color})
+        self.scene.clearSelection()
+        n.setSelected(True)
+        n.words.write()
+        return n
+
     def data(self):
         items = self.scene.items(Qt.SortOrder.AscendingOrder)
         return ([i.data() for i in items if isinstance(i, BoardNote)] + [i.data() for i in items if isinstance(i, BoardArrow)]
                 + [i.data() for i in items if isinstance(i, BoardStroke)])
+
+    def board(self):
+        return {**self.extra, "v": 1, "items": self.data()}
 
     def set_tool(self, t):
         self.tool = t
@@ -13442,13 +13728,24 @@ class WhiteboardScreen(Screen):
 
     def set_color(self, c):
         self.color = c
-        for it in self.scene.selectedItems():
-            if isinstance(it, BoardNote):
+        notes = [it for it in self.scene.selectedItems() if isinstance(it, BoardNote)]
+        if notes:
+            self.snapshot()
+            for it in notes:
                 it.set_color(c)
-                self.changed()
+            self.changed()
+
+    def select_all(self):
+        for i in self.scene.items():
+            if isinstance(i, (BoardNote, BoardArrow, BoardStroke)):
+                i.setSelected(True)
 
     def delete_selected(self):
-        for it in list(self.scene.selectedItems()):
+        picked = [it for it in self.scene.selectedItems() if isinstance(it, (BoardNote, BoardArrow, BoardStroke))]
+        if not picked or self.drawing:
+            return self.state.setText("Pick something first: click it, or drag a box around it" if not self.drawing else self.state.text())
+        self.snapshot()
+        for it in picked:
             if it.scene() is None:
                 continue
             if isinstance(it, BoardNote):
@@ -13456,41 +13753,144 @@ class WhiteboardScreen(Screen):
                     for end in (a.a, a.b):
                         if a in end.arrows:
                             end.arrows.remove(a)
-                    self.scene.removeItem(a)
+                    if a.scene() is not None:
+                        self.scene.removeItem(a)
             elif isinstance(it, BoardArrow):
                 for end in (it.a, it.b):
                     if it in end.arrows:
                         end.arrows.remove(it)
             self.scene.removeItem(it)
         self.changed()
+        self.state.setText(f"Deleted {len(picked)} thing{'s' * (len(picked) != 1)} · Ctrl+Z brings {'them' if len(picked) != 1 else 'it'} back")
+
+    # Ctrl+Z: the board as it was before each change the owner made (a note added, moved, written in, recoloured, deleted; a pen line; an
+    # arrow; Monday's drawing over it), BOARD_UNDO deep, per board
+    def snapshot(self):
+        if self.loading or self.drawing:
+            return
+        now = self.data()
+        if not self.undo or self.undo[-1] != now:
+            self.undo.append(now)
+            del self.undo[:-BOARD_UNDO]
+        self.undo_btn.setEnabled(True)
+
+    def undo_last(self):
+        if self.drawing:
+            return
+        now = self.data()
+        while self.undo and self.undo[-1] == now:  # (a step that changed nothing: a click that didn't move it)
+            self.undo.pop()
+        if not self.undo:
+            self.undo_btn.setEnabled(False)
+            return self.state.setText("Nothing to undo")
+        self.draw({**self.extra, "v": 1, "items": self.undo.pop()})
+        self.undo_btn.setEnabled(bool(self.undo))
+        self.changed()
+        self.state.setText("Undone")
+
+    # the board itself: renamed, deleted (and brought back), its changes saved
+    def _board_menu(self):
+        m = QMenu(self)
+        for words, fn in (("Rename…", self._rename), ("Delete this whiteboard", self._delete_board)):
+            m.addAction(words, fn).setEnabled(bool(self.nid))
+        m.exec(self.more_btn.mapToGlobal(QPoint(0, self.more_btn.height())))
+
+    def _rename(self, title=None):
+        if title is None:
+            title, ok = QInputDialog.getText(self, "Rename the whiteboard", "Its new name:", text=self.title)
+            if not ok:
+                return
+        title = " ".join((title or "").split())[:80]
+        if not title or not self.nid or title == self.title:
+            return
+        self.title = title
+        i = self.picker.findData(self.nid)
+        if i >= 0:
+            self.picker.setItemText(i, title)
+        self._save.stop()
+        g = self.gen
+        self.bridge.call("PATCH", f"/api/notes/{self.nid}", {"title": title, "body": BD.to_body(title, self.board())},
+                         lambda d, err: self._saved(d, err, g))
+
+    def _delete_board(self):
+        nid, title = self.nid, self.title
+        if not nid:
+            return
+        self._save.stop()
+
+        def done(_d, err):
+            if err:
+                return self.state.setText(f"Not deleted: {err}")
+            i = self.picker.findData(nid)
+            if i >= 0:
+                self.picker.removeItem(i)
+            self.gone = (nid, title)
+            if self.nid == nid:
+                self.new_board()
+            self.state.setText(f"Deleted “{title}”.")
+            self.restore_btn.show()
+        self.bridge.call("DELETE", f"/api/notes/{nid}", None, done)
+
+    def _restore(self):
+        if not self.gone:
+            return
+        nid, _title = self.gone
+        self.gone = None
+        self.restore_btn.hide()
+        self.bridge.post(f"/api/notes/{nid}/restore", None,
+                         lambda _d, err: self.state.setText(f"Not brought back: {err}") if err else (self.load(), self.open_board(nid)))
 
     def changed(self):
-        if not self.loading and getattr(self, "_save", None) is not None:
+        if not self.loading and not self.drawing and not self._gliding and getattr(self, "_save", None) is not None:
             self._save.start()
 
-    def _write(self):
-        body = BD.to_body(self.title, {"v": 1, "items": self.data()})
-        if self.nid:
-            return self.bridge.call("PATCH", f"/api/notes/{self.nid}", {"body": body}, self._saved)
-        self.bridge.post("/api/notes", {"title": self.title, "body": body, "tags": [BD.TAG], "folder": BD.FOLDER}, self._saved)
+    def _flush(self):
+        """A change not saved yet, saved now (before another board opens: it was dropped until 2026-12-21)."""
+        if self._save.isActive():
+            self._save.stop()
+            self._write()
 
-    def _saved(self, d, err):
+    def _write(self, then=None):
+        body, g = BD.to_body(self.title, self.board()), self.gen
+        done = lambda d, err: self._saved(d, err, g, then)  # noqa: E731
+        if self.nid:
+            return self.bridge.call("PATCH", f"/api/notes/{self.nid}", {"body": body}, done)
+        self.bridge.post("/api/notes", {"title": self.title, "body": body, "tags": [BD.TAG], "folder": BD.FOLDER}, done)
+
+    def _saved(self, d, err, gen=None, then=None):
+        """A save answered. The note it made becomes this board's only if this is still the board it saved (until 2026-12-21 an answer that came
+        after New tied the new, empty board to the old note, and the next mark wrote over it)."""
         if err:
             return self.state.setText(f"Not saved: {err}")
-        if not self.nid and d and d.get("id"):
+        if gen == self.gen and not self.nid and d and d.get("id"):
             self.nid = d["id"]
             self.picker.addItem(self.title, self.nid)
             self._pick(self.nid)
-        self.state.setText(f"Saved “{self.title}” in your notes")
+        if gen == self.gen and not self.drawing:
+            self.state.setText(f"Saved “{self.title}” in your notes")
+        if then:
+            then()
 
     def _ask(self):
+        """Draw: a new board drawn by Monday, or, with things on this one, this board changed as asked. What is on it reaches Core first."""
         what = self.ask.text().strip()
         if not what:
             return self.ask.setFocus()
-        self.state.setText("Monday is drawing it…")
-        self.bridge.post("/api/command", {"text": f"make a whiteboard of {what}", "client_id": uuid.uuid4().hex},
-                         lambda _d, err: self.state.setText(f"Couldn't ask Monday: {err}") if err else self.ask.clear())
+        if self.drawing:
+            return
+        self.state.setText("Asking Monday…")
+        self.restore_btn.hide()
 
+        def send(*_a):
+            nid = self.nid if self.data() else None
+            self.asked_new = nid is None
+            self.bridge.post("/api/board/draw", {"what": what, "id": nid},
+                             lambda _d, err: (setattr(self, "asked_new", False), self.state.setText(f"Couldn't ask Monday: {err}")) if err else self.ask.clear())
+        if self.data():
+            self._save.stop()
+            self._write(then=send)
+        else:
+            send()
 
 SCREENS = (HomeScreen, ChatScreen, TasksScreen, MinutesScreen, WhiteboardScreen, BrowserScreen, ActivityScreen, AgentHistoryScreen, StatsScreen, SettingsScreen, LibraryScreen, BotsScreen,
            RoutinesScreen, TestsScreen, CameraScreen, GeneralScreen, PetsScreen, PillsScreen, AgentsScreen, IntegrationsScreen, McpScreen, PhoneScreen, ShortcutsScreen)
@@ -15186,11 +15586,112 @@ def _check():
     _wb_n.setSelected(True)
     wb.delete_selected()
     check("whiteboard: Delete takes a note and its arrows away", sorted(i["kind"] for i in wb.data()) == ["arrow", "box", "note", "stroke"], str(_kinds()))
+    # (2026-12-21, docs/adr/0051: "we can't edit or delete it") by real presses and keys where the owner's way in was the fault
+    from PySide6.QtTest import QTest
+    _vp, _L, _no, _ctl = wb.view.viewport(), Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, Qt.KeyboardModifier.ControlModifier
+
+    def _at(pt):
+        wb.view.centerOn(pt)
+        return wb.view.mapFromScene(pt)
+
+    def _dclick(at):  # (as a mouse does it: press, release, double-click, release; QTest's mouseDClick alone leaves the button down)
+        QTest.mouseClick(_vp, _L, _no, at)
+        QTest.mouseDClick(_vp, _L, _no, at)
+        QTest.mouseRelease(_vp, _L, _no, at)
+    wb.set_tool("move")
+    wb.add_stroke({"points": [[600, 300], [700, 340]], "color": BOARD_PEN, "width": 3})
+    _strokes = lambda: sum(i["kind"] == "stroke" for i in wb.data())  # noqa: E731
+    wb.scene.clearSelection()
+    QTest.mouseClick(_vp, _L, _no, _at(QPointF(650, 324)))  # (4 px off the line: Qt's own shape is its 3 px pen)
+    _st = next(i for i in wb.scene.selectedItems() if isinstance(i, BoardStroke)) if wb.scene.selectedItems() else None
+    QTest.keyClick(_vp, Qt.Key.Key_Delete)
+    check("whiteboard: a pen line is picked by clicking near it, and the Delete key takes it away (2026-12-21: it couldn't be picked)",
+          _st is not None and _st.scene() is None and _strokes() == 1, f"{_st} {_strokes()}")
+    QTest.keyClick(_vp, Qt.Key.Key_Z, _ctl)
+    check("whiteboard: Ctrl+Z brings back what was deleted", _strokes() == 2, str(_strokes()))
+    _nb = next(i for i in wb.scene.items() if isinstance(i, BoardNote) and i.d["id"] == "b")
+    _dclick(_at(_nb.mapToScene(QPointF(160, 18))))
+    QTest.keyClicks(_vp, "!")
+    _was_writing = _nb.words.writing()
+    QTest.keyClick(_vp, Qt.Key.Key_Escape)
+    check("whiteboard: double-click writes where it was clicked (after the word, not before it), Esc stops",
+          _nb.words.toPlainText() == "Build!" and _was_writing and not _nb.words.writing(), _nb.words.toPlainText())
+    _ar = next(i for i in wb.scene.items() if isinstance(i, BoardArrow) and i.a.d["id"] == "a")
+    QTest.qWait(K.QApplication.doubleClickInterval() + 50)  # (two things double-clicked half a second apart, as a hand does)
+    _dclick(_at(QPointF((_ar.a.sceneBoundingRect().right() + _ar.b.sceneBoundingRect().left()) / 2, _ar.a.sceneBoundingRect().center().y() + 4)))
+    QTest.keyClicks(_vp, "then")
+    QTest.keyClick(_vp, Qt.Key.Key_Escape)
+    check("whiteboard: double-clicking an arrow writes a word on it (2026-12-21: an arrow's word couldn't be edited)", _ar.data()["text"] == "then",
+          repr(_ar.data()["text"]))
+    _acts = [a[0] for a in wb.view.actions_at(wb.view.mapFromScene(_nb.sceneBoundingRect().center())) if a]
+    _paper = [a[0] for a in wb.view.actions_at(wb.view.mapFromScene(QPointF(1500, 900))) if a]
+    check("whiteboard: right-click: on a note, write in it, its colours, Delete, Undo; on the paper, a note or a box there",
+          _acts[0] == "Write in it" and "Colour: Green" in _acts and "Delete" in _acts and "Undo" in _acts and _paper[:2] == ["A note here", "A box here"],
+          f"{_acts} {_paper}")
+    run_for(0.5)
+    _notes_saved = lambda: len([c for c in core.calls if c[0] in ("PATCH", "POST") and c[1].startswith("/api/notes")])  # noqa: E731
+    wb._save.stop()
+    _before, _had = _notes_saved(), sorted(i.d["id"] for i in wb.scene.items() if isinstance(i, BoardNote))
+    _live = lambda ids: BD.layout(BD.clean({"nodes": [{"id": k, "text": k.upper(), "kind": "box"} for k in ids],  # noqa: E731
+                                            "edges": [{"from": ids[0], "to": k} for k in ids[1:]]}))
+    win.on_event({"type": "BOARD", "data": {"id": "wb1", "live": True, "board": _live(["a", "b", "c"]), "status": "Drawing: 3 notes, 2 arrows…"}})
+    _grew = sorted(i.d["id"] for i in wb.scene.items() if isinstance(i, BoardNote))
+    _locked = not wb.view.isInteractive() and not wb.draw_btn.isEnabled() and wb.state.text().startswith("Drawing")
+    win.on_event({"type": "WEB_READING", "data": {"text": "Reading en.wikipedia.org…"}})
+    _read = wb.state.text()
+    run_for(0.5)
+    check("whiteboard: Monday's drawing shows as it is written (BOARD), what it reads too; the board can't be changed meanwhile, nothing saved",
+          _grew == ["a", "b", "c"] and _locked and _read == "Reading en.wikipedia.org…" and _notes_saved() == _before, f"{_grew} {_locked} {_read}")
+    win.on_event({"type": "BOARD", "data": {"id": "wb1", "live": False, "board": _live(["a", "b", "c", "d"]), "title": "Launch, in detail",
+                                            "status": "I changed “Launch, in detail”: 4 notes, 3 arrows."}})
+    run_for(0.5)
+    check("whiteboard: when Monday ends, the board as Core kept it, unlocked, its new title in the picker",
+          sorted(i.d["id"] for i in wb.scene.items() if isinstance(i, BoardNote)) == ["a", "b", "c", "d"] and wb.view.isInteractive()
+          and wb.draw_btn.isEnabled() and wb.picker.currentText() == "Launch, in detail", wb.picker.currentText())
+    QTest.keyClick(_vp, Qt.Key.Key_Z, _ctl)
+    check("whiteboard: Ctrl+Z after Monday changed it: the board as it was before", sorted(i.d["id"] for i in wb.scene.items() if isinstance(i, BoardNote))
+          == _had, str(_had))
+    core.answers = {"/api/board/draw": {"ok": True, "id": None}, "/api/notes/wb2/restore": {"id": "wb2"},
+                    "/api/notes/wb2": {"id": "wb2", "title": "The login flow", "body": BD.to_body("The login flow", {"v": 1, "items": []})}, **core.answers}
+    wb.ask.setText("in detail")
+    wb._ask()
+    bridge.settle()
+    _posts = [c for c in core.calls if c[1] == "/api/board/draw"]
+    check("whiteboard: with things on the board, Draw changes this board (its own route, its id), what is on it saved first",
+          _posts and _posts[-1][2] == {"what": "in detail", "id": "wb1"} and core.calls.index(_posts[-1]) > max(
+              k for k, c in enumerate(core.calls) if c[0] == "PATCH" and c[1] == "/api/notes/wb1"), str(_posts[-1:]))
+    wb.new_board()
     wb.ask.setText("the login flow")
     wb._ask()
     bridge.settle()
-    check("whiteboard: Draw asks Monday in words (Core draws it and opens it here)",
-          any(c[1] == "/api/command" and (c[2] or {}).get("text") == "make a whiteboard of the login flow" for c in core.calls))
+    win.on_event({"type": "BOARD", "data": {"id": "wb2", "live": True, "status": "Searching the web for “the login flow”…"}})
+    bridge.settle()
+    check("whiteboard: on a new board, Draw asks for a new one, which opens here as Monday begins it (notch or not)",
+          [c for c in core.calls if c[1] == "/api/board/draw"][-1][2] == {"what": "the login flow", "id": None} and wb.nid == "wb2"
+          and wb.drawing == "wb2" and wb.state.text().startswith("Searching the web"), f"{wb.nid} {wb.drawing} {wb.state.text()}")
+    win.on_event({"type": "BOARD", "data": {"id": "wb2", "live": False, "board": _live(["x", "y"]), "title": "The login flow"}})
+    run_for(0.5)
+    wb._rename("Login, drawn")
+    bridge.settle()
+    check("whiteboard: ⋯ Rename: the note's title and its first line, the picker too", any(
+        c[0] == "PATCH" and c[1] == "/api/notes/wb2" and c[2].get("title") == "Login, drawn" and c[2]["body"].startswith("# Login, drawn") for c in core.calls)
+        and wb.picker.currentText() == "Login, drawn", wb.picker.currentText())
+    wb._delete_board()
+    bridge.settle()
+    check("whiteboard: ⋯ Delete: the board goes (into the notes' bin), a new board in its place, Bring it back offered",
+          ("DELETE", "/api/notes/wb2", None) in core.calls and wb.nid is None and wb.picker.findData("wb2") < 0 and wb.restore_btn.isVisibleTo(wb))
+    wb._restore()
+    bridge.settle()
+    check("whiteboard: Bring it back: restored, open again", any(c[:2] == ("POST", "/api/notes/wb2/restore") for c in core.calls) and wb.nid == "wb2",
+          f"{wb.nid} {[c for c in core.calls if 'restore' in c[1]]}")
+    wb.open_board("wb1")
+    bridge.settle()
+    wb.add_note({"kind": "note", "x": 0, "y": 400, "text": "late"})
+    wb.new_board()
+    bridge.settle()
+    _last = [c for c in core.calls if c[0] == "PATCH" and c[1] == "/api/notes/wb1"][-1]
+    check("whiteboard: a change made just before New is saved into its own board, and that save's answer doesn't tie the new board to it "
+          "(2026-12-21: dropped, or the next mark wrote over the old board)", "- late" in _last[2]["body"] and wb.nid is None, str(wb.nid))
     # Mini & Pets (the owner's 2026-11-02 recording): one gallery, one choice (pet.kind), Customize = desk_size, Hide = desk
     win.show_page("pets")
     bridge.settle()

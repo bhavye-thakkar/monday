@@ -2995,6 +2995,27 @@ async def note_duplicate(nid: str):
     return _note("create", notes.duplicate, nid)
 
 
+class BoardDrawIn(BaseModel):
+    what: str
+    id: str | None = None
+
+
+@app.post("/api/board/draw")
+async def board_draw(body: BoardDrawIn):
+    """The Whiteboard page's Draw (docs/adr/0051): a new board drawn live, or the open board `id` changed as asked ("in detail"). Answers at once;
+    the drawing comes as BOARD events and the note is saved when it ends (Monday.draw_board)."""
+    what = (body.what or "").strip()
+    if not what:
+        raise HTTPException(400, "Say what to draw.")
+    if body.id:
+        try:
+            notes.get(core.db, body.id)
+        except KeyError as e:
+            raise HTTPException(404, e.args[0])
+    core.spawn(core.draw_board(what[:2000], body.id))
+    return {"ok": True, "id": body.id}
+
+
 @app.post("/api/side/{kind}/{ref}")
 async def side_update(kind: str, ref: str, body: SideIn):
     """Rename, pin, move to a group (group_id null: out of it), archive. Only the fields sent change."""
