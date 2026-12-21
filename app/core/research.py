@@ -575,6 +575,35 @@ def site_evidence(found, wants=(), most=SITE_EVIDENCE_CHARS):
     return "\n\n".join(parts)
 
 
+PAGE_LINKS_MAX, PAGE_LINK_WORDS = 150, 18  # links of a page told of (page_links): at most this many, each with at least this many characters of words
+
+
+def page_links(found, most=PAGE_LINKS_MAX):
+    """The links a page itself offers with words of their own (a headline's, not a menu's): [(words, address)], its main content first (2026-12-21: the owner
+    asked twice for a news item's link, and the page's links had been read and dropped)."""
+    out, seen = [], set()
+    for p in found["pages"]:
+        for ln in sorted(p.get("links") or [], key=lambda x: AREA_ORDER.get(x.get("area"), 3)):
+            words = " ".join(str(ln.get("text") or "").split())
+            if len(words) >= PAGE_LINK_WORDS and ln.get("url", "").startswith("http") and ln["url"] not in seen and not ACCOUNT_LINK.search(f"{ln['url']} {words}"):
+                seen.add(ln["url"])
+                out.append((words[:160], ln["url"]))
+    return out[:most]
+
+
+_ANY_LINK = re.compile(r"\[([^\]]*)\]\((https?://[^)\s]+)\)|<?(https?://[^\s<>()\]]+[^\s<>()\].,;:!?'\"])>?")
+
+
+def known_links(text, allowed):
+    """`text` with every web address the page didn't offer taken out (a model's made-up link never reaches the owner); a Markdown link keeps its words."""
+    def keep(m):
+        url = m.group(2) or m.group(3)
+        if url in allowed:
+            return m.group(0)
+        return m.group(1) or ""
+    return _ANY_LINK.sub(keep, text or "")
+
+
 def site_cited(found):
     """The pages read, numbered as site_evidence numbers them: what the owner sees under the answer."""
     read = [p for p in found["pages"] if p["access"] == "ok"]
@@ -845,7 +874,16 @@ def _pages_check():
     print("research --pages: OK (short, long, lazy, endless, nested, folded, virtual, 404, sign-in, a site's links, a dead host)")
 
 
+def _check_links():
+    pg = {"pages": [{"links": [{"url": "https://ex.test/a", "text": "Nine killed in a Surat warehouse fire", "area": "main"}, {"url": "https://ex.test/menu", "text": "Home", "area": "nav"},
+                               {"url": "https://ex.test/login", "text": "Sign in to save your reading list", "area": "header"}, {"url": "https://ex.test/a", "text": "Nine killed in a Surat warehouse fire", "area": "main"}]}]}
+    assert page_links(pg) == [("Nine killed in a Surat warehouse fire", "https://ex.test/a")], page_links(pg)
+    said = "1. Fire in Surat ([source](https://ex.test/a)). 2. Made up: https://fake.test/x, and [a story](https://fake.test/y). 3. Bare https://ex.test/a."
+    assert known_links(said, {"https://ex.test/a"}) == "1. Fire in Surat ([source](https://ex.test/a)). 2. Made up: , and a story. 3. Bare https://ex.test/a.", known_links(said, {"https://ex.test/a"})
+
+
 if __name__ == "__main__":
+    _check_links()
     if "--pages" in sys.argv:
         _pages_check()
         sys.exit(0)
