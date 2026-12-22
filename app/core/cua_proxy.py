@@ -10,6 +10,7 @@ Run directly for a self-check: python -m core.cua_proxy --check
 import hashlib
 import itertools
 import json
+import math
 import os
 import re
 import subprocess
@@ -54,9 +55,13 @@ MINE_TTL_S = 5.0  # Monday's own processes looked up again at most this often (i
 _mine = (0.0, frozenset())
 # Monday's cursor (the owner, 2026-10-24: "it should be using its cursor"): cua-driver acts in the background (UIA Invoke, posted keys) and
 # draws nothing for it, so an agent's work was invisible. The driver can draw an agent cursor of its own over the screen (a session's
-# overlay, move_cursor; the owner's real mouse never moves): before each act on an element a snapshot placed, it glides there first.
+# overlay; the owner's real mouse never moves). One arrow (2026-12-22, the owner: "im getting this as two"): every act carries this session, as
+# an act without one drew the driver's own second arrow beside it, and glided twice. The acts in GLIDES take the arrow there themselves and land
+# with it; the others don't move it, so it is moved for them.
 CURSOR = "monday"          # the driver session that owns the cursor
-CURSOR_GLIDE_S = 0.3       # it reaches the element before the act
+GLIDES = {"click", "double_click", "right_click", "type_text", "set_value", "paste_text"}  # (paste_text: by its own click)
+NO_SESSION = {"bring_to_front", "paste_text"}  # acts whose driver call takes no session
+CURSOR_IDLE_MS = 5000      # it leaves the screen: Core and each agent have a driver, so one that is done must not stay beside the next
 CURSOR_WAIT_S = 5.0        # one cursor call's answer, at most
 FRAMES_MAX = 2000          # element centres kept from the latest snapshots
 
@@ -126,10 +131,26 @@ def cursor_point(name, args, frames):
     return point if point and on_screen(point) else None
 
 
-def cursor_calls(point, started):
-    """The driver calls that show Monday's cursor at `point`: its session and cursor once, then the move (the overlay only)."""
-    first = [("start_session", {"session": CURSOR}), ("set_agent_cursor_enabled", {"session": CURSOR, "enabled": True})] if not started else []
-    return first + [("move_cursor", {"session": CURSOR, "x": round(point[0]), "y": round(point[1]), "scope": "window"})]
+def glide_ms(was, point):
+    """How long the cursor takes: OpenAI's Sky arrives in 135 ms at 120 px, 450 at 480, 570 at 1000 (its spring, read 2026-12-22); the driver's own
+    pace was 500-2000. Never 0: that is the driver's word for its own pace."""
+    return round(min(500, 90 + 0.4 * math.dist(was, point))) if was and point else 250
+
+
+def cursor_calls(name, point, was):
+    """The driver calls before an act (`name`; None: only show it) at `point`, the cursor last sent to `was`: its session (the driver ends an idle
+    one, and an act in an ended one is refused; 2 ms, nothing when it is there), its pace, and the move where the act doesn't glide itself."""
+    calls = [("start_session", {"session": CURSOR}),
+             ("set_agent_cursor_motion", {"session": CURSOR, "glide_duration_ms": glide_ms(was, point), "idle_hide_ms": CURSOR_IDLE_MS,
+                                          "turn_radius": 1})]  # straight there: its own 80 px turned like a car, 1.8 times the way going back
+    if point and name not in GLIDES:
+        calls.append(("move_cursor", {"session": CURSOR, "x": round(point[0]), "y": round(point[1]), "scope": "window"}))
+    return calls
+
+
+def in_session(name, args):
+    """An act's arguments in Monday's cursor session, whatever session the agent named: one arrow."""
+    return {**(args or {}), "session": CURSOR} if name in ACTS and name not in NO_SESSION else args or {}
 
 
 def mondays_pids():
@@ -452,7 +473,7 @@ def refusal(line, list_ids):
 def main():
     child = subprocess.Popen([os.environ["MONDAY_CUA_DRIVER"], "mcp", "--direct"],
                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=sys.stderr, bufsize=0)
-    list_ids, lock, frames, started, answered, pastes, n = set(), threading.Lock(), {}, [False], {}, {}, itertools.count(1)
+    list_ids, lock, frames, was, answered, pastes, n = set(), threading.Lock(), {}, [None], {}, {}, itertools.count(1)  # (was: the cursor's last place)
     meta = [None]  # the agent's latest per-request envelope (params._meta), put on Monday's own requests too
     reads, asked, sending = {}, {}, threading.Lock()  # each window's last read; the agent's acts under way {id: (tool, args)}; one line at a time
     before = {}  # {id of a launch_app: the windows there were}
@@ -481,7 +502,7 @@ def main():
 
     def own_paste(args):
         try:
-            return paste(args, hands(), lambda a: call("click", a, PASTE_CLICK_WAIT_S), pastes)
+            return paste(args, hands(), lambda a: call("click", in_session("click", a), PASTE_CLICK_WAIT_S), pastes)
         except Exception as e:  # (the clipboard held by another app, a driver gone: said, nothing pasted)
             return False, f"Nothing was pasted: {type(e).__name__}: {e}"
 
@@ -533,13 +554,13 @@ def main():
                 meta[0] = p["_meta"]
             if with_snapshot(msg, reads):
                 line = (json.dumps(msg) + "\n").encode()
-            point = cursor_point(p.get("name"), p.get("arguments"), frames)
-            if point:  # Monday's cursor goes to the element first, each call answered before the next, as Monday's own hands do: sent at
-                # once, the move came before the cursor was on, unseen
-                for name, args in cursor_calls(point, started[0]):
+            if p.get("name") in ACTS and isinstance(p.get("arguments"), dict):  # Monday's cursor (cursor_calls), each call answered before the
+                point = cursor_point(p["name"], p["arguments"], frames)          # next, as Monday's own hands do
+                for name, args in cursor_calls(p["name"], point, was[0]):
                     call(name, args, CURSOR_WAIT_S)
-                started[0] = True
-                time.sleep(CURSOR_GLIDE_S)
+                was[0] = point or was[0]
+                p["arguments"] = in_session(p["name"], p["arguments"])
+                line = (json.dumps(msg) + "\n").encode()
             if p.get("name") == PASTE_TOOL["name"]:
                 ok, words = own_paste(p.get("arguments") or {})
                 out(result(msg.get("id"), words, error=not ok))
@@ -632,9 +653,17 @@ if __name__ == "__main__":
         assert cursor_point("click", {"pid": 1, "element_token": "s00000002:32"}, fr) == (965.0, 570.5)
         assert cursor_point("set_value", {"snapshot_id": "s00000002", "element_index": 32}, fr) == (965.0, 570.5)
         assert cursor_point("click", {"pid": 1, "x": 5, "y": 5}, fr) is None and cursor_point("get_window_state", {"element_token": "s00000002:32"}, fr) is None
-        assert [n for n, _ in cursor_calls((965.0, 570.5), False)] == ["start_session", "set_agent_cursor_enabled", "move_cursor"]
-        assert cursor_calls((965.0, 570.5), True) == [("move_cursor", {"session": CURSOR, "x": 965, "y": 570, "scope": "window"})], \
+        names = lambda *a: [n for n, _ in cursor_calls(*a)]  # noqa: E731
+        ready = ["start_session", "set_agent_cursor_motion"]
+        assert names("click", (965.0, 570.5), (900, 500)) == ready, "a click glides there itself: moved for it too, it glided twice"
+        assert names("press_key", (965.0, 570.5), (900, 500)) == ready + ["move_cursor"], "a key doesn't move it: moved for it"
+        assert names("click", None, (900, 500)) == ready, "no place known: Monday's pace all the same"
+        assert cursor_calls(None, (965.0, 570.5), (1, 1))[-1] == ("move_cursor", {"session": CURSOR, "x": 965, "y": 570, "scope": "window"}), \
             "the overlay only: scope desktop would move the owner's own mouse"
+        assert in_session("click", {"x": 1, "session": "mine"}) == {"x": 1, "session": CURSOR} and in_session("scroll", None) == {"session": CURSOR}, \
+            "every act in the one session: any other draws a second arrow"
+        assert in_session("bring_to_front", {"pid": 1}) == {"pid": 1} == in_session("get_window_state", {"pid": 1}), "refused with a session it doesn't take"
+        assert glide_ms((0, 0), (0, 0)) == 90 and glide_ms((0, 0), (120, 0)) < 150 and glide_ms((0, 0), (1900, 0)) == 500 and glide_ms(None, (1, 1)) > 0
         # paste_text (Monday's own): exactly the text on the clipboard, Ctrl+V only into the app in front, the owner's clipboard put back
         import types
         board, keys, done, real_front = ["owner's text"], [], {}, front_window

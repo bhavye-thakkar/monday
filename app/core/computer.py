@@ -787,28 +787,24 @@ class Driver:
         self._waiting = {}
         self._reader = None
         self._lock = asyncio.Lock()
-        self.frames, self.cursor_on = {}, False  # Monday's cursor (cua_proxy): where the last snapshots' elements are; shown yet
+        self.frames, self.cursor_at = {}, None  # Monday's cursor (cua_proxy): where the last snapshots' elements are; where it was last sent
 
     def available(self):
         return probes.cua_driver() is not None
 
-    async def _cursor(self, point):
-        """Monday's cursor glides to `point` before it acts there (the driver draws it; the owner's own mouse doesn't move)."""
-        for name, args in cua_proxy.cursor_calls(point, self.cursor_on):
-            r = await self._rpc("tools/call", {"name": name, "arguments": args}, CURSOR_TIMEOUT_S)
-            if r.get("isError"):  # an ended session, or a driver without the cursor: shown again from the start next time
-                self.cursor_on = False
-                return
-        self.cursor_on = True
-        await asyncio.sleep(cua_proxy.CURSOR_GLIDE_S)
+    async def _cursor(self, tool, point):
+        """Monday's cursor made ready for an act (`tool`) at `point` (the driver draws it; the owner's own mouse doesn't move)."""
+        for name, args in cua_proxy.cursor_calls(tool, point, self.cursor_at):
+            await self._rpc("tools/call", {"name": name, "arguments": args}, CURSOR_TIMEOUT_S)
+        self.cursor_at = point or self.cursor_at
 
     async def show_cursor(self, point):
         """Monday's cursor at `point` with nothing to act on there (a document being built in front of the owner: core/office.py)."""
         try:
             await self._ensure()
-            await self._cursor(point)
+            await self._cursor(None, point)
         except ComputerError:
-            self.cursor_on = False
+            self.cursor_at = None
 
     async def _ensure(self):
         if self.proc and self.proc.returncode is None:
@@ -824,7 +820,7 @@ class Driver:
                 env["MONDAY_CUA_DRIVER"], "mcp", "--direct", stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.DEVNULL, env={**probes.worker_env(), **env}, limit=64 << 20, creationflags=NO_WINDOW)
             self._reader = asyncio.create_task(self._read(self.proc))
-            self.cursor_on = False  # (a new driver: its cursor session starts again)
+            self.cursor_at = None  # (a new driver: its cursor was nowhere yet)
             await self._rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
                                            "clientInfo": {"name": "monday-core", "version": "0.2"}})
             self.proc.stdin.write(b'{"jsonrpc":"2.0","method":"notifications/initialized"}\n')
@@ -861,13 +857,12 @@ class Driver:
 
     async def call(self, tool, args=None, timeout=DRIVER_TIMEOUT_S, _retry=True):
         await self._ensure()
-        point = cua_proxy.cursor_point(tool, args, self.frames)
-        if point:
+        if tool in cua_proxy.ACTS:
             try:
-                await self._cursor(point)
+                await self._cursor(tool, cua_proxy.cursor_point(tool, args, self.frames))
             except ComputerError:  # (the act matters, not its cursor)
-                self.cursor_on = False
-        r = await self._rpc("tools/call", {"name": tool, "arguments": args or {}}, timeout)
+                self.cursor_at = None
+        r = await self._rpc("tools/call", {"name": tool, "arguments": cua_proxy.in_session(tool, args)}, timeout)
         text = " ".join(c.get("text", "") for c in r.get("content") or [] if c.get("type") == "text").strip()
         if r.get("isError"):
             if _retry and SESSION_ENDED.search(text):
