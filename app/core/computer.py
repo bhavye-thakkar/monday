@@ -158,6 +158,8 @@ PASTE_SETTLE_S = 0.4     # the app takes the paste a moment after Ctrl+V; the cl
 MOUSE_MOVE, LEFT_DOWN, LEFT_UP, RIGHT_DOWN, RIGHT_UP, WHEEL, HWHEEL = 0x1, 0x2, 0x4, 0x8, 0x10, 0x800, 0x1000
 SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOWNOACTIVATE, SW_SHOWMINNOACTIVE = 3, 6, 9, 4, 7
 WM_CLOSE = 0x0010
+WM_SETTEXT, WM_GETTEXT, BM_CLICK = 0x000C, 0x000D, 0x00F5
+SAVE_NAME_IDS = (1001, 0x47C, 0x480)  # the file name's Edit in Windows' Save boxes: today's, and the older ones'
 NUDGE_PX, SIZE_STEP, MIN_SIZE = 80, 1.25, (320, 240)  # a window nudged this far; made bigger / smaller by this; never smaller (physical px)
 PLACES = ("left", "right", "center", "smaller", "bigger", "up", "down", "nudge_left", "nudge_right")  # (2026-12-12, Phase 5: Blu's windowRect)
 PLACE_WORDS = {"left": "on the left half", "right": "on the right half", "center": "in the middle", "smaller": "smaller", "bigger": "bigger",
@@ -267,6 +269,32 @@ def type_unicode(text):
             _send([INPUT(type=1, u=_INPUTUNION(ki=KEYBDINPUT(wVk=0, wScan=code, dwFlags=KEYEVENTF_UNICODE | up, time=0, dwExtraInfo=0)))
                    for up in (0, KEYEVENTF_KEYUP)])
             time.sleep(TYPE_KEY_DELAY_S)
+
+
+def fill_save_box(dlg, path):
+    """A Save dialog's file name set and its Save button pressed, each by its handle: whichever window is in front meanwhile, nothing lands in it.
+    -> False: no such field or button here, or the field doesn't hold the path (nothing pressed)."""
+    fields = []
+
+    def look(h, _):
+        cls = ctypes.create_unicode_buffer(32)
+        user32.GetClassNameW(h, cls, 32)
+        if cls.value == "Edit" and user32.GetDlgCtrlID(h) in SAVE_NAME_IDS and user32.IsWindowVisible(h):
+            fields.append(h)
+        return True
+    user32.EnumChildWindows(wintypes.HWND(dlg), ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)(look), 0)
+    button = user32.GetDlgItem(wintypes.HWND(dlg), 1)  # IDOK
+    if len(fields) != 1 or not button:
+        return False
+    send = ctypes.WinDLL("user32").SendMessageW  # (its own prototype: text pointers)
+    send.argtypes, send.restype = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, ctypes.c_wchar_p], ctypes.c_ssize_t
+    send(fields[0], WM_SETTEXT, 0, path)
+    held = ctypes.create_unicode_buffer(len(path) + 2)
+    send(fields[0], WM_GETTEXT, len(path) + 2, ctypes.cast(held, ctypes.c_wchar_p))
+    if held.value != path:
+        return False
+    user32.PostMessageW(button, BM_CLICK, 0, 0)
+    return True
 
 
 def click_at(x, y, button="left", count=1):
@@ -2441,9 +2469,9 @@ class Computer:
         if not path:
             return {"ok": False, "verified": False, "needs": "file name", "window": w.view(),
                     "text": f"{w.title} is asking where to save. Say “save it as notes.txt” (or type a name in the dialog)."}
-        press(["ctrl", "a"])
-        await asyncio.to_thread(type_unicode, str(path))
-        tap(VK["enter"])
+        # by the box's own handles, no keys: typed blind, half a path and its Enter went into the chat the owner had clicked on (2026-12-22)
+        if not fill_save_box(dlg, str(path)):
+            return failed(f"I couldn't fill in {w.title}'s Save box, so nothing was saved. It is still open.", window=w.view())
         final = Path(path) if Path(path).suffix else Path(str(path) + ".txt")  # Notepad-style apps add their extension
         end = time.monotonic() + SAVE_WAIT_S
         while time.monotonic() < end:
@@ -2459,7 +2487,7 @@ class Computer:
             for f in (Path(path), final):
                 if f.exists() and f.stat().st_mtime >= t0 - 1:
                     return done(f"Saved {f}.", verified=True, path=str(f), window=w.view())
-        return done(f"Typed {path} into the Save dialog, but no file appeared within {SAVE_WAIT_S:g}s.", verified=False, window=w.view())
+        return done(f"Put {path} into the Save dialog, but no file appeared within {SAVE_WAIT_S:g}s.", verified=False, window=w.view())
 
     async def wait_dialog(self, rx, timeout=3.0):
         """The hwnd of a dialog (#32770) whose title matches rx, once it's in front, else None."""

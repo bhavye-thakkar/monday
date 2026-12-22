@@ -32,6 +32,8 @@ ROOT = Path(__file__).resolve().parent.parent
 # Hard budget for one routing decision; after it Monday falls back. Measured live: warm p50 ~340 ms, p95 ~1.1 s;
 # the first call on a cold TLS connection 1.3-2.0 s, hence 2.5 s plus a kept-alive connection (KEEPALIVE_S).
 JEV_TIMEOUT_S = 2.5
+JEV_FIRST_S = 8.0              # the first decision after a start: the SDK loads and the connection opens while the PC is busy (12-22: over 2.8 s,
+#                                and the prompt that had waited on the phone for the PC went to the rules, which read it as chat)
 KEEPALIVE_S = 120.0            # outlives the 60 s health check, so an open HUD/phone keeps the connection warm
 JEV_HEALTH_TIMEOUT_S = 5.0
 JEV_HEALTH_TTL_S = 60.0
@@ -852,7 +854,15 @@ class JevService:
         """Jev's answer, or Gemini's when Jev is late or fails (GEMINI_AFTER_S): the first good one within `budget`. With neither, what went
         wrong with Jev is raised, as if Gemini weren't there. away: Jev was unreachable seconds ago, so only Gemini is asked."""
         req = gemini_request(state, questions, self.gemini_pictures()) if self._gemini_can() else None
-        ask_jev = lambda: client.system_one(state, questions, timeout=budget, **extra)  # noqa: E731
+        from typesafe_sdk import TypeSafeAPIConnectionError, TypeSafeAPITimeoutError
+
+        async def ask_jev():
+            try:
+                return await client.system_one(state, questions, timeout=budget, **extra)
+            except TypeSafeAPITimeoutError:
+                raise
+            except TypeSafeAPIConnectionError:  # failed at once (12-22: in 16 ms, after quiet minutes; a kept connection the far end had closed):
+                return await client.system_one(state, questions, timeout=budget, **extra)  # once more, inside the same budget
         if req is None:
             return await asyncio.wait_for(ask_jev(), budget + 0.25)
         loop = asyncio.get_running_loop()
@@ -917,7 +927,7 @@ class JevService:
             return self._finish({**base, "status": "offline", "error": h.get("detail"), "latency_ms": 0.0})
         from typesafe_sdk import (TypeSafeAPIConnectionError, TypeSafeAPIError, TypeSafeAPIResponseValidationError,
                                   TypeSafeAPITimeoutError, TypeSafeAuthenticationError, TypeSafeRateLimitError)
-        budget = timeout or JEV_TIMEOUT_S
+        budget = timeout or (JEV_TIMEOUT_S if self._recent else JEV_FIRST_S)
         state = {"request": text, "projects": [p["name"] for p in projects], "agents": AGENTS}
         if previous:
             state["previous"] = {k: previous[k] for k in PREVIOUS_KEYS if previous.get(k)}
@@ -1775,6 +1785,25 @@ if __name__ == "__main__":
     assert asyncio.run(race(0.01, 0.01, jev_ok=False))[:2] == ("ok", GEMINI_MODEL) and asyncio.run(race(0.3, 0.01, gem_ok=False))[:2] == ("ok", "jev")
     assert asyncio.run(race(9, 9))[0] == "timeout" and "jev" in asyncio.run(race(0.01, 0.01, jev_ok=False, gem_ok=False))[3], "neither: Jev's own error"
     assert asyncio.run(race(9, 0.01, key=False))[:3] == ("timeout", None, ["jev"]), "no key: as before"
+    from typesafe_sdk import TypeSafeAPIConnectionError
+    for falls, want in ((1, ("ok", 2)), (2, ("error", 2))):  # a dropped connection is tried once more, and only once
+        k, tries = JevService(), []
+
+        async def drops(*a, **kw):
+            tries.append(1)
+            if len(tries) <= falls:
+                raise TypeSafeAPIConnectionError("dropped")
+            return ours
+        k._get_client, k._gemini_can = (lambda: SimpleNamespace(system_one=drops)), (lambda: False)
+        assert (asyncio.run(k.ask({"request": "hi"}, asked, budget=0.4))["status"], len(tries)) == want, (falls, tries)
+    k, budgets = JevService(), []
+
+    async def timed(client, state, questions, budget, away=False, **extra):
+        budgets.append(budget)
+        raise asyncio.TimeoutError
+    k.configured, k._get_client, k._first = (lambda: True), (lambda: object()), timed
+    asyncio.run(k.decide("one", [], use_cache=False)), asyncio.run(k.decide("two", [], use_cache=False))
+    assert budgets == [JEV_FIRST_S, JEV_TIMEOUT_S], "only the first decision after a start may take longer"
     j.wants_images = lambda: False
     assert not j.images_on() and asyncio.run(j.look({}, {}))["status"] == "not_configured", "the owner's switch turns pictures off"
     print(f"jev self-check: OK ({QUESTION_SET}, {len(q)} questions + live ones; {PREPASS_SET}, {JUDGE_SET})")

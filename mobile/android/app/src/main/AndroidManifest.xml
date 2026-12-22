@@ -4,10 +4,9 @@
     <uses-permission android:name="android.permission.INTERNET"/>
     <!-- the phone app's new version from the PC, through Android's installer (the owner confirms it there; 2026-11-30) -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES"/>
-    <!-- a task finished on the PC, as a notification; the app kept in the pocket meanwhile (2026-12-05, Notes.kt) -->
+    <!-- Monday's notices, and the check for them kept through a restart of the phone (Notes.kt; no foreground service since 2026-12-22) -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
-    <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
-    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_REMOTE_MESSAGING"/>
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
     <application
         android:label="Monday"
         android:name="${applicationName}"
@@ -53,7 +52,7 @@
                 <data android:mimeType="text/plain"/>
             </intent-filter>
         </activity>
-        <service android:name=".Keep" android:exported="false" android:foregroundServiceType="remoteMessaging"/>
+        <service android:name=".Check" android:exported="false" android:permission="android.permission.BIND_JOB_SERVICE"/>
         <!-- Skia, not Impeller (2026-12-05, the owner's grey/dead pixels while scrolling): Flutter 3.27's Impeller draws with Vulkan on
              their Infinix (MT6833, Mali-G57 MC2, driver r32p1, Android 12), a MediaTek + Mali r32p1 + vendor SDK 31 set that Flutter 3.47
              itself took off Vulkan for a gralloc bug (flutter/flutter#186067, #193148). Skia is what every release before 3.27 drew with.

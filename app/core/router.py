@@ -250,7 +250,12 @@ _SLEEP = re.compile(r"^(?:(?:go|going)\s+(?:to\s+)?sleep|sleep(?:\s+now)?|good\s
 _WAKE = re.compile(r"^(?:wake\s+up|good\s+morning|rise\s+and\s+shine|are\s+you\s+(?:awake|up))$", re.I)
 _TIME = re.compile(r"^(?:what(?:'s|\s+is)\s+the\s+(?:time|date|day)(?:\s+(?:now|today|right\s+now))?|what\s+time\s+is\s+it(?:\s+(?:now|right\s+now))?|"
                    r"what\s+(?:day|date)\s+is\s+(?:it|today)|(?:tell\s+me\s+)?the\s+time)$", re.I)
-_SYSTEM = re.compile(r"^(?:system\s+status|computer\s+status|status\s+report|how(?:'s|\s+is)\s+(?:the|my)\s+(?:computer|pc|system|laptop)(?:\s+doing)?|"
+# (2026-12-22: the battery needs no internet, so a dropped connection, when Jev can't read the question, must not turn it into chat; only a question
+# about this PC's own charge: "what battery should I buy" stays chat)
+_BATTERY = (r"(?:(?:how\s+much|what(?:'s|\s+is))\s+(?:is\s+)?(?:the\s+|my\s+)?(?:(?:laptop|computer|pc)(?:'s)?\s+)?(?:battery|charge)(?:\s+(?:level|percentage|percent|status))?"
+            r"(?:\s+(?:does\s+(?:my|the)\s+(?:laptop|computer|pc)\s+have|do\s+i\s+have|(?:is\s+)?(?:left|remaining)))?(?:\s+(?:left|on\s+(?:my|the)\s+(?:laptop|computer|pc)))?|"
+            r"(?:laptop\s+|my\s+)?battery(?:\s+(?:level|percentage|status))?|is\s+(?:my|the)\s+(?:laptop|computer|pc)\s+(?:charging|plugged\s+in))")
+_SYSTEM = re.compile(r"^(?:" + _BATTERY + r"|system\s+status|computer\s+status|status\s+report|how(?:'s|\s+is)\s+(?:the|my)\s+(?:computer|pc|system|laptop)(?:\s+doing)?|"
                      r"(?:what(?:'s|\s+is)\s+(?:the\s+|my\s+)?)?(?:cpu|ram|memory|gpu)\s+(?:usage|load)|how\s+much\s+(?:ram|memory)\s+(?:is\s+)?(?:free|used|left))$", re.I)
 _AI_TOOLS = [
     ("coding", re.compile(r"^(?:what|which)\s+coding\s+(?:agents?|tools|assistants|clis?)\s+(?:are|is|do\s+(?:i|you|we)\s+have)(?:\s+(?:available|installed|ready|set\s+up|here))?$|"
@@ -4170,7 +4175,8 @@ if __name__ == "__main__":  # python -m core.router  -> self-check of the routin
             "use the Gemini voice": ("VOICE", "provider"), "switch to Google Cloud voices": ("VOICE", "provider"),
             "use browser voices": ("VOICE", "provider"), "use the google voice": ("VOICE", "provider"),
             "Monday, show me my brain.": ("UI", "brain"), "Monday, show me everything connected to JEV.": ("UI", "brain"),
-            "show messages": ("UI", "messages"), "go home": ("UI", "home"), "system status": ("SYSTEM", None),
+            "show messages": ("UI", "messages"), "go home": ("UI", "home"), "system status": ("SYSTEM", None), "how much battery does my laptop have": ("SYSTEM", None), "what's my battery": ("SYSTEM", None),
+            "how much battery is left": ("SYSTEM", None), "is my laptop charging": ("SYSTEM", None), "battery": ("SYSTEM", None),
             "open your pet for me": ("UI", "pet"), "Monday, show the notch": ("UI", "pet"), "bring back your pet": ("UI", "pet"),
             "go back to the notch": ("UI", "pet"), "hide your pet": ("UI", "pet_hide"), "show yourself": ("UI", "home"),
             "Close ypurself fully": ("UI", "pet"), "quit yourself": ("UI", "pet"), "close yourslef": ("UI", "pet"),

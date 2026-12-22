@@ -34,6 +34,7 @@ from . import done as dod
 from . import webfacts, webhooks
 from . import feedback  # (2026-11-12: the evidence for learning; core/feedback.py)
 from . import update as updates  # (docs/adr/0010: the update channel; "update" alone is a word used everywhere here)
+from . import notices as noticemod
 from . import routines as routinemod
 from . import jev as jevmod
 from . import voice as voices
@@ -548,7 +549,7 @@ MONDAY_SELF_CHECKS = ("python -m core.router && python -m core.probes && python 
                       "python -m core.agent_hooks --check && python -m core.approve_hook --check && python -m core.overlay --check && python -m core.restore && python -m core.done && python -m core.pr && python -m core.webhooks && python -m core.call && python -m core.routines && "
                       "python -m core.qtkit --check && python -m core.qtwindow --check && python -m core.qtnotch --check && python -m core.hotkeys --check && "
                       "python -m core.qtoverlay --check && python -m core.power && python -m core.github && python -m core.island --check && "
-                      "python -m core.office && python -m core.pictures && python -m core.remote && python -m core.update && python -m core.usage && "
+                      "python -m core.office && python -m core.pictures && python -m core.remote && python -m core.notices && python -m core.update && python -m core.usage && "
                       "python -m core.meeting --check && python -m core.minutes --check && python -m core.uploads --check && python -m core.audio --check && python -m core.say --check && "
                       "python -m core.screenshare && python -m core.engines")
 # Words that say "recall" rather than what to recall; memory search ignores them.
@@ -901,6 +902,7 @@ class Monday:
         self.runs = {}
         self.talking, self.stop_talk = set(), set()  # answers being written (chat, research, another AI: no task of their own), and those Stop ended
         self.talk_req = {}  # an answer being written -> the message it answers (cmd_stop, stop_request: a Stop reaches its own request's work)
+        self.notices = noticemod.Notices(self.db)  # what the owner's phone is told (core/notices.py)
         self.remote = remote.Remote(self)  # the phone companion's listener (core/remote.py, docs/adr/0009): off until Settings → Phone
         self.waiters = {}
         self.chatting = 0
@@ -1046,8 +1048,10 @@ class Monday:
         if back:  # Monday stopped itself to load a change (restart): it says that it is back, once
             self.db.set_setting("restarted_for", None)
             what = back.get("what") or "The change"  # (POST /api/shutdown's restart says "the desktop app": its new code, asked by no one)
-            self.reply("I'm back: I restarted to load my latest code." if what == "the desktop app" else
-                       f"I'm back. {what[:1].upper()}{what[1:]} is loaded now: ask again to see that it holds.", meta={"speak": "I'm back."})
+            desk = what == "the desktop app"
+            self.reply("I'm back: I restarted to load my latest code." if desk else
+                       f"I'm back. {what[:1].upper()}{what[1:]} is loaded now: ask again to see that it holds.",
+                       meta={"speak": "I'm back.", **({"notice": False} if desk else {})})  # (the owner's phone doesn't ring for a restart: core/notices.py)
         v = self.db.setting("voice")  # 2026-10-13, once: the owner's own voice is the one voice; a browser voice picked before stays in `choices`
         if isinstance(v, dict) and v.get("tts_provider") != "custom" and not self.db.setting("voice_policy"):
             self.db.set_setting("voice", voices.selected({**v, "tts_provider": "custom"}, self.speech.custom.voice(v.get("language"))))
@@ -1570,7 +1574,16 @@ class Monday:
     def emit(self, type_, data=None, task_id=None, persist=True):
         ev = self.bus.publish(type_, data or {}, task_id, persist)
         self._routine_event(type_, data)  # OpenMausBot's routines follow their runs: their requests' replies, tasks and approvals
+        try:
+            self.tell_phone(self.notices.of(type_, data))
+        except Exception as e:  # (a notice never stops the event it is about)
+            print("notices:", repr(e)[:200])
         return ev
+
+    def tell_phone(self, notice):
+        """A notice (core/notices.py) kept and streamed: the phone rings with it now, or finds it when it next looks (GET /remote/notices)."""
+        if notice:
+            self.bus.publish("NOTICE", notice, notice.get("task"), True)
 
     def compute_state(self):
         if self.db.one("SELECT 1 AS x FROM permissions WHERE status='PENDING'"):
@@ -2473,9 +2486,11 @@ class Monday:
             await asyncio.sleep(LOCK_POLL_S)
 
     async def _pulse(self):
-        last_health = 0.0
+        last_health, tick = 0.0, time.time()
         while True:
             await asyncio.sleep(SYSTEM_PUSH_S)
+            was, tick = tick, time.time()
+            self.tell_phone(self.notices.woke(tick - was))  # (the clock jumped: the laptop slept)
             if not self.bus.subs:
                 continue
             try:
@@ -6821,6 +6836,10 @@ class Monday:
         parts = [f"CPU {round(s['cpu'])}%" if s.get("cpu") is not None else "CPU N/A",
                  f"RAM {round(ram['percent'])}% ({round(ram['used'] / 2**30, 1)} of {round(ram['total'] / 2**30, 1)} GB)" if ram else "RAM N/A",
                  f"GPU {round(gpu['util'])}%" if gpu else "GPU N/A"]
+        import psutil
+        b = psutil.sensors_battery()  # (None: a PC without one)
+        if b:
+            parts.append(f"battery {round(b.percent)}%, {'plugged in' if b.power_plugged else 'not plugged in'}")
         return (", ".join(parts) + "." + (f" In front: {app['title'] or app['process']}." if app else "")
                 + f" {len(running)} task{'s' if len(running) != 1 else ''} running."
                 + (f" Needs attention: {', '.join(k.replace('_', ' ') for k in down)}." if down else " All components I check are up."))

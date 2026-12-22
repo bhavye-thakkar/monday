@@ -22,8 +22,9 @@ from the PC (Settings → Files and updates: the newest APK in `E:\monday\releas
   `look_test.dart` a small phone with big text.
 - `tool/scroll_specks.py`: grey/dead pixels while scrolling, on the phone attached with adb (lossless screenshots during a slow drag,
   each checked against the frames beside it); `--self-test` checks the checker.
-- Finished tasks notify the phone (`android/.../Notes.kt`): Monday's tasks and the AI sessions the PC watches (Claude Code, Codex, Gemini CLI, Kilo Code, Kiro, Antigravity, Cursor, opencode), only while
-  Monday is out of sight; a quiet "Connected to …" line keeps the app listening in the pocket until it is swiped away.
+- What the PC tells (`core/notices.py`: tasks, approvals, answers, fixes, the laptop online…) notifies the phone, only while Monday is out of sight: over the live
+  stream while Android lets the app run, else by Android's own check about every 15 minutes (`Notes.kt` `Check`, `lib/core/notices.dart`). No permanent notification.
+- A prompt written while the PC is away is kept on the phone and sent when it is back (up to 12 hours).
 
 Build (this PC: `E:\flutter`; Gradle needs IPv4 and its home on E:):
 

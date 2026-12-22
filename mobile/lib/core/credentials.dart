@@ -110,6 +110,26 @@ class CredentialStore {
     }
   }
 
+  // What the PC told last (a NOTICE event's id), and the prompts waiting for the PC. Read by the app and by Android's check (notices.dart).
+  Future<int?> seen() async => int.tryParse(await _s.read(key: 'notice_seen') ?? '');
+  Future<void> setSeen(int id) => _put('notice_seen', '$id');
+
+  Future<List<PendingSend>> waiting() async {
+    try {
+      return [for (final j in jsonDecode(await _s.read(key: 'waiting') ?? '[]') as List) PendingSend.fromJson(Map<String, dynamic>.from(j as Map))];
+    } catch (_) {
+      return [];
+    }
+  }
+
+  Future<void> setWaiting(List<PendingSend> all) => _put('waiting', jsonEncode([for (final p in all) p.toJson()]));
+
+  Future<void> _put(String key, String value) async {
+    try {
+      await _s.write(key: key, value: value);
+    } catch (_) {} // (a store that fails: they hold while the app runs)
+  }
+
   static List<String> _list(String? raw) {
     if (raw == null || raw.isEmpty) return const [];
     try {

@@ -5,11 +5,16 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 
+import 'core/notices.dart';
 import 'core/prefs.dart';
 import 'core/session.dart';
 import 'theme.dart';
 import 'ui/pair_screen.dart';
 import 'ui/shell.dart';
+
+// Android's check starts here, by name, without a screen (Notes.kt Check)
+@pragma('vm:entry-point')
+void noticesMain() => checkNotices();
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();

@@ -288,6 +288,12 @@ class RemoteApi {
     );
   }
 
+  /// What the PC told since the notice `since`, oldest first; without it, only where its list stands.
+  Future<({int latest, List<Map<String, dynamic>> notices})> notices({int? since}) async {
+    final j = await _call('GET', '/remote/notices${since == null ? '' : '?since=$since'}');
+    return (latest: (j['latest'] as num?)?.toInt() ?? 0, notices: [for (final n in j['notices'] as List? ?? const []) Map<String, dynamic>.from(n as Map)]);
+  }
+
   /// The thread: the newest page, or the page after `after`, or the page before `before` (older history).
   Future<List<Message>> messages(
       {int? after, int? before, int limit = 50}) async {

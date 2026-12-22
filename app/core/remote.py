@@ -85,6 +85,7 @@ NGROK_EXE = ROOT.parent / "ngrok" / "ngrok.exe"   # E:\monday\ngrok\ngrok.exe (2
 TUNNEL_RETRY_S = 15              # ngrok gone: started again after this
 TOKEN_POLL_S = 30                # no ngrok token yet: .env read again this often, so saving it is all it takes
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+NOTICES_MOST = 10                # a phone back after days rings for the newest, not for everything
 TEST_SOURCE = "preflight"        # Monday.TEST: the preflight's rows never reach the phone
 HOME_S = 30                      # GET /remote/home's answer is kept this long (every phone and every refresh shares it), or until a decision or a task's end
 DECISION_WORDS = 2000            # one past decision's words in the list
@@ -1084,6 +1085,8 @@ class Remote:
             typ, out = "PROMPT_ROUTED", {"message_id": r["message_id"], "intent": r.get("intent") or "", "parts": len(r.get("parts") or []) or None}
         elif typ == "CORE_STATE":
             out = {"state": d.get("state"), "tasks_running": self._running()}
+        elif typ == "NOTICE":  # what the phone rings with (core/notices.py)
+            out = self._notice(d)
         elif typ == "DEVICE_REVOKED":
             out = {"device_id": d.get("device_id")}
         elif typ == "MCP_CHANGED":  # the phone's MCP page reloads on it: its state and tool count only, never an error's text
@@ -1095,6 +1098,10 @@ class Remote:
         else:
             return []
         return [_sse(ev.get("id"), typ, {"type": typ, "id": ev.get("id"), "ts": ev.get("ts"), "task_id": ev.get("task_id"), "data": out})]
+
+    @staticmethod
+    def _notice(d):
+        return {k: d.get(k) or "" for k in ("key", "kind", "title", "text")}
 
     def _agents_frame(self):
         return _sse(None, "AGENTS", {"type": "AGENTS", "id": None, "ts": time.time(), "task_id": None, "data": {"agents": self.agents()}})
@@ -1301,6 +1308,15 @@ class Remote:
                 rows = db.all(f"{MESSAGE_COLS}m.id < ?{MESSAGE_CUT} ORDER BY m.id DESC LIMIT ?", before, TEST_SOURCE, limit)[::-1]
             latest = (db.one("SELECT MAX(id) AS m FROM messages") or {}).get("m") or 0
             return {"messages": [self._message(m) for m in rows], "latest_id": latest}
+
+        @app.get("/remote/notices")
+        async def notices(request: Request, since: int | None = None):
+            """What the phone missed while it slept, oldest first, at most the newest NOTICES_MOST; without `since`, only where the list stands."""
+            await dev(request)
+            latest = (db.one("SELECT MAX(id) AS m FROM events WHERE type='NOTICE'") or {}).get("m") or 0
+            rows = [] if since is None else db.all("SELECT id, ts, data FROM events WHERE type='NOTICE' AND id > ? ORDER BY id DESC LIMIT ?",
+                                                   max(0, min(since, 2 ** 62)), NOTICES_MOST)[::-1]
+            return {"latest": latest, "notices": [{**self._notice(r["data"] or {}), "id": r["id"], "ts": r["ts"]} for r in rows]}
 
         @app.get("/remote/search")
         async def search(request: Request, q: str = "", limit: int = 30):
@@ -1783,6 +1799,15 @@ def _selfcheck():
     assert db.one("SELECT name, platform, capabilities FROM devices WHERE id=1") == {"name": "Bhavy's Pixel", "platform": "android", "capabilities": {"approve": True, "control": True}}
     secrets_seen += [code, p["secret"]]
     bearer1 = {"authorization": f"Bearer 1.{p['secret']}"}
+    # the notices the phone rings with (core/notices.py): where the list stands, then what came after, oldest first
+    n0 = c.get("/remote/notices", headers=bearer1).json()
+    told = [core.bus.publish("NOTICE", {"key": f"T{i}", "kind": "task", "title": f"Done: {i}", "text": "ok", "task": None}) for i in range(NOTICES_MOST + 2)]
+    n1 = c.get(f"/remote/notices?since={n0['latest']}", headers=bearer1).json()
+    assert n0["notices"] == [] and n1["latest"] == told[-1]["id"] and [x["key"] for x in n1["notices"]] == [f"T{i}" for i in range(2, NOTICES_MOST + 2)], n1
+    assert c.get(f"/remote/notices?since={n1['latest']}", headers=bearer1).json()["notices"] == [] and c.get("/remote/notices").status_code == 401
+    assert r._frames(told[-1])[0].count("Done: 11") == 1 and "NOTICE" in r._frames(told[-1])[0], "and live on the stream"
+    for ev in told:
+        db.update("events", "id", ev["id"], type="CHECKED")  # (the stream's replay below counts what it brings: not these)
     assert c.post("/remote/pair", json={"code": code, "name": "again"}).status_code == 401, "single use"
     r.start_pairing()
     r._pairing[1] = time.time() - 1

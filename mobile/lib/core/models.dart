@@ -269,6 +269,26 @@ class AgentRow {
 }
 
 /// One event of Core's bus as the remote stream relays it (`GET /remote/events`).
+/// A prompt written here and not taken by the PC yet: sent when the PC is back, kept on the phone meanwhile.
+class PendingSend {
+  final String clientId; // the PC answers the same prompt once, however often it is sent
+  final String text;
+  final int tempId;
+  final int? editOf; // a new version of the owner's last message (2026-12-18)
+  final double at;
+  String? error;
+  bool refused = false; // the PC said no: shown with its error, never sent again by itself
+  PendingSend(this.clientId, this.text, this.tempId, {this.editOf, double? at}) : at = at ?? DateTime.now().millisecondsSinceEpoch / 1000;
+
+  /// Too old to be done unasked: "shut it down", written last night, must not meet the PC this evening.
+  bool get stale => DateTime.now().millisecondsSinceEpoch / 1000 - at > 12 * 3600;
+
+  Map<String, dynamic> toJson() => {'id': clientId, 'text': text, 'at': at, if (editOf != null) 'edit_of': editOf};
+  factory PendingSend.fromJson(Map<String, dynamic> j) => PendingSend(_s(j['id']), _s(j['text']), 0, editOf: _i(j['edit_of']), at: _d(j['at']));
+}
+
+const kStaleWords = 'Not sent: the PC was away for more than 12 hours. Send it again if you still want it.';
+
 class RemoteEvent {
   final int? id;
   final String type;

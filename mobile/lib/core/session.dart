@@ -16,6 +16,7 @@ import 'api.dart';
 import 'credentials.dart';
 import 'device.dart';
 import 'models.dart';
+import 'notices.dart';
 
 enum Connection {
   unpaired,
@@ -43,16 +44,6 @@ extension ConnectionWords on Connection {
         Connection.authRequired => 'authentication required',
         Connection.unpaired => '',
       };
-}
-
-class PendingSend {
-  final String clientId;
-  final String text;
-  final int tempId;
-  final int? editOf; // a new version of the owner's last message (2026-12-18)
-  String? error;
-  bool refused = false; // the PC said no: shown with its error, never sent again by itself
-  PendingSend(this.clientId, this.text, this.tempId, {this.editOf});
 }
 
 const _backoff = [1, 2, 4, 8, 15];
@@ -114,6 +105,9 @@ class Session extends ChangeNotifier {
       return;
     }
     _api = RemoteApi(creds!);
+    for (final w in await _store.waiting()) { // (written while the PC was away, the app closed since)
+      _show(PendingSend(w.clientId, w.text, _tempId--, editOf: w.editOf, at: w.at));
+    }
     await connect();
   }
 
@@ -167,8 +161,7 @@ class Session extends ChangeNotifier {
       _tries = 0;
       lastError = null;
       _set(Connection.connected);
-      final pc = hello!.pc.name.isNotEmpty ? hello!.pc.name : 'the PC';
-      unawaited(Device.keep('Connected to $pc: tells you when a task finishes'));
+      unawaited(Device.checks(true));
       unawaited(refreshModels());
       unawaited(refreshHome());
       await _openStream();
@@ -382,10 +375,7 @@ class Session extends ChangeNotifier {
       case 'TASK_INTERRUPTED':
       case 'TASK_WAITING':
         if (d['id'] != null) tasks[d['id'].toString()] = Task.fromJson(d);
-        if (ev.type == 'TASK_COMPLETED' || ev.type == 'TASK_FAILED') {
-          _homeChanged();
-          _tell(ev.type == 'TASK_COMPLETED', d);
-        }
+        if (ev.type == 'TASK_COMPLETED' || ev.type == 'TASK_FAILED') _homeChanged();
       case 'PERMISSION_REQUIRED':
         final a = Approval.fromJson(d);
         approvals.removeWhere((x) => x.id == a.id);
@@ -396,16 +386,13 @@ class Session extends ChangeNotifier {
         approvals.removeWhere((x) => x.id == d['id']?.toString());
         _homeChanged();
       case 'AGENTS':
-        final was = {for (final a in agents) a.id: a.state};
         agents = ((d['agents'] as List?) ?? const [])
             .map((a) => AgentRow.fromJson(Map<String, dynamic>.from(a)))
             .toList();
-        // the owner's own Claude Code / Codex sessions the PC watches finish no Monday task: their working -> done is the finish
-        for (final a in agents) {
-          if (a.kind == 'watched' && was[a.id] == 'working' && a.state == 'done') {
-            _notify(a.id, true, a.name, a.step);
-          }
-        }
+      case 'NOTICE': // what the PC tells the owner (core/notices.py): a notification out of sight; in sight the page says it, and it counts as seen
+        if (WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed) unawaited(ring(d));
+        if (ev.id != null) unawaited(_store.setSeen(ev.id!));
+        return;
       case 'CORE_STATE':
         if (hello != null && d['state'] != null) {
           hello = Hello(
@@ -441,28 +428,12 @@ class Session extends ChangeNotifier {
       case 'DEVICE_REVOKED':
         _cancelStream?.call();
         _set(Connection.authRequired, 'This phone was revoked on the PC.');
-        unawaited(Device.keep(null));
+        unawaited(Device.checks(false));
         return;
       default:
         return; // an event the phone does not show
     }
     notifyListeners();
-  }
-
-  final _told = <String>{}; // tasks already notified: a replay after a reconnect doesn't ring again
-
-  /// A finished task as a notification, only while Monday is out of sight (in sight, its card says it).
-  void _tell(bool done, Map<String, dynamic> d) {
-    final id = d['id']?.toString();
-    if (id == null || !_told.add(id)) return;
-    final t = Task.fromJson(d);
-    _notify(id, done, t.prompt.trim().isEmpty ? id : t.prompt.trim(), (done ? t.result : t.error)?.trim() ?? '');
-  }
-
-  void _notify(String id, bool done, String what, String more) {
-    if (WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed) return;
-    unawaited(Device.notifyTask(id, '${done ? 'Done' : 'Failed'}: ${what.length > 80 ? '${what.substring(0, 80)}…' : what}',
-        more.length > 400 ? '${more.substring(0, 400)}…' : more));
   }
 
   void _upsertMessage(Message m) {
@@ -510,18 +481,26 @@ class Session extends ChangeNotifier {
     final t = text.trim();
     if (t.isEmpty || _api == null) return;
     final p = PendingSend(_clientId(), t, _tempId--, editOf: editOf);
-    pending.add(p);
-    messages.add(Message(
-        id: p.tempId,
-        role: 'user',
-        text: t,
-        ts: DateTime.now().millisecondsSinceEpoch / 1000,
-        source: 'phone'));
-    notifyListeners();
+    _show(p);
+    unawaited(_store.setWaiting(_waiting)); // (Android may end the app at any moment; a slow keystore never holds the prompt)
     await _deliver(p);
   }
 
+  void _show(PendingSend p) {
+    pending.add(p);
+    messages.add(Message(id: p.tempId, role: 'user', text: p.text, ts: p.at, source: 'phone'));
+    notifyListeners();
+  }
+
+  List<PendingSend> get _waiting => pending.where((p) => !p.refused).toList();
+
   Future<void> _deliver(PendingSend p) async {
+    if (p.stale) {
+      p.error = kStaleWords;
+      p.refused = true;
+      unawaited(_store.setWaiting(_waiting));
+      return notifyListeners();
+    }
     try {
       final r = await _api!.command(p.text, p.clientId, editOf: p.editOf);
       _settlePending(p.clientId, r.messageId);
@@ -535,6 +514,7 @@ class Session extends ChangeNotifier {
           ? 'Not sent: the PC is unreachable. It will be sent when the PC is back.'
           : 'The PC refused it: ${e.reason}';
       p.refused = !e.unreachable; // a refusal is final; the owner can send again
+      unawaited(_store.setWaiting(_waiting));
       notifyListeners();
       if (e.unauthorized) _set(Connection.authRequired, e.reason);
     }
@@ -545,6 +525,7 @@ class Session extends ChangeNotifier {
     final i = pending.indexWhere((p) => p.clientId == clientId);
     if (i < 0) return;
     final p = pending.removeAt(i);
+    unawaited(_store.setWaiting(_waiting));
     final mi = messages.indexWhere((m) => m.id == p.tempId);
     if (mi >= 0) {
       final old = messages[mi];
@@ -841,7 +822,7 @@ class Session extends ChangeNotifier {
     _homeSoon = null;
     pending.clear();
     lastEventId = null;
-    unawaited(Device.keep(null));
+    unawaited(Device.checks(false));
     await _store.clear();
     _set(Connection.unpaired);
   }

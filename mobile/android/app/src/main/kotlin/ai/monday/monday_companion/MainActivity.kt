@@ -30,14 +30,13 @@ class MainActivity : FlutterActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         if (savedInstanceState == null) note(intent)
         super.onCreate(savedInstanceState)
-        // Android 13+ asks before an app may notify (finished tasks, Notes.kt); 12 and older allow it
+        // Android 13+ asks before an app may notify (Notes.kt); 12 and older allow it
         if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission("android.permission.POST_NOTIFICATIONS") != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(arrayOf("android.permission.POST_NOTIFICATIONS"), NOTIFY)
         }
     }
 
     override fun onDestroy() {
-        if (isFinishing) keep(this, null) // (closed with Back: no screen, no stream to keep)
         tts?.shutdown()
         super.onDestroy()
     }
@@ -139,12 +138,13 @@ class MainActivity : FlutterActivity() {
                         speak(call.argument<String>("text")!!)
                         result.success(null)
                     }
-                    "notifyTask" -> {
-                        notifyTask(this, call.argument<String>("id")!!, call.argument<String>("title")!!, call.argument<String>("text") ?: "")
+                    "notice" -> {
+                        notice(this, call.argument<String>("key")!!, call.argument<String>("title")!!, call.argument<String>("text") ?: "",
+                            call.argument<String>("page") ?: "chat")
                         result.success(null)
                     }
-                    "keep" -> {
-                        keep(this, call.argument<String>("text"))
+                    "checks" -> {
+                        checks(this, call.argument<Boolean>("on") == true)
                         result.success(null)
                     }
                     "confirmOwner" -> confirmOwner(call.argument<String>("title"), call.argument<String>("detail"), result)
