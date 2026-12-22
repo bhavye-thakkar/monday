@@ -1016,12 +1016,17 @@ class JevService:
             return {"status": "not_configured", "answers": {}, "error": "Jev's pictures are off (settings jev_images) or no key."}
         return await self.ask(state, questions, budget=budget, model=IMAGE_MODEL, headers=IMAGES_HEADER)
 
+    # The rule the screen agent works by (workers.Acp.note), told to whoever judges it: without it Jev took "write hii to him" for sent, and the finished
+    # TASK-2026-0741 was stored FAILED. Live 2026-12-22 on eight pictures: written and unsent 0.05 -> 0.88 and 0.11 -> 0.95, the four undone 0.02-0.19.
+    WRITTEN = (" A goal to “write” or “type” a text is achieved once that text stands in the right field, unsent; only a goal to “send”, “reply”, "
+               "“message” or “submit” needs it sent.")
+
     async def sees(self, goal, img, context=None):
         """Does the picture of the screen show `goal` done? Jev's 0..1, or None when it couldn't look (executor.achieved)."""
         from typesafe_sdk import Noul
         r = await self.look({"goal": goal, "screen": picture(img), **({"what_monday_read": context} if context else {})},
                             {"achieved": Noul(instructions="Does the picture `screen` show that `goal` has been fully achieved (not just started)? "
-                                                           "`what_monday_read` is the text Monday read from the same window.")})
+                                                           "`what_monday_read` is the text Monday read from the same window." + self.WRITTEN)})
         return ((r.get("answers") or {}).get("achieved") or {}).get("noul") if r["status"] == "ok" else None
 
     async def sees_all(self, goal, shots):
@@ -1031,7 +1036,7 @@ class JevService:
         r = await self.look({"goal": goal, "windows": [{"picture": picture(img), "what_monday_read": text} for img, text in shots]},
                             {"achieved": Noul(instructions="`windows` holds a picture of each open app window that `goal` names, with the text Monday "
                                                            "read there. Taken together, do they show that everything `goal` asks for has been done, "
-                                                           "each part in its own app's window?")})
+                                                           "each part in its own app's window?" + self.WRITTEN)})
         return ((r.get("answers") or {}).get("achieved") or {}).get("noul") if r["status"] == "ok" else None
 
     async def locate(self, target, img):

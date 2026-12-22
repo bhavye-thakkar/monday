@@ -55,6 +55,21 @@ ENGINE_THINK_NOTE = (
     "on in_progress as you reach it and completed when it is done, and add steps the work reveals. The owner watches this list live and "
     "Jev reads it against the request before you start, so a list written only at the end is worth nothing. End with every step completed "
     "or taken out.]")
+# The screen agent's own (2026-12-22, docs/adr/0052): the same to-do, never a turn of its own. TASK-2026-0739 spent three of its nine turns on todo_write
+# alone, and told to put it beside an act a free AI still didn't, at 3-38 s a turn: so the list travels inside the act (cua_proxy: `todos`), and the
+# harness' own to-do tool, whose words ask for a call after every step, is off for it (monday-screen.patch.yml).
+SCREEN_THINK_NOTE = (
+    "[Monday: think before you act. Read the request for what has to be true on the screen at the end: which app or page, which person or thing, "
+    "which exact words, and what was not asked for. Then make your first call straight away, with your to-do in its todos (2 to 6 short steps, in order, "
+    "the last one checking the result; the first in_progress), and send todos again with an act whenever a step is done. The owner watches that list live. "
+    "In your last message, say what the window shows.]")
+# A turn cut short that the same session can go on from (Acp.run)
+ROOM_NOTE = ("[Monday: you ran out of room in the middle of the work, and room was made. Look at the window you were working in, then go on from there; "
+             "don't do again what is done.]")
+EYES_NOTE = ("[Monday: the AI that sees pictures stopped answering, so you go on without pictures, from the controls and words each window lists. Look at the "
+             "window you were working in, then go on from there; don't do again what is done.]")
+AGAIN_NOTE = ("[Monday: your last answer took too long and was cut off. Everything your tools did before it counts and is above: go on from there. If all of "
+              "the request is done already, tell the owner so now.]")
 # An engine with `think: true` (DeepSeek Harness) gets a planning turn of its own first (live 2026-11-03 22:31: with the note alone, gpt-oss
 # read, edited and tested before writing its list): the to-do alone, then Monday's go-ahead with Jev's reading of it, in the same session.
 PLAN_TURN_NOTE = (
@@ -90,10 +105,10 @@ AI_APPS = {"chatgpt": "ChatGPT", "claude": "Claude", "claude.ai": "Claude", "gem
 AI_APP_NOTE = ("[Monday: this is work inside {ai}, in its own window: the owner's {ai} desktop app if it is installed, else its website in their "
                "browser (mcp__computer__launch_app); find that window's window_id with mcp__computer__list_windows and pass it on every act "
                "and paste (another window of the same app, a second browser window, shares the pid). Put the owner's words into its message "
-               "box with mcp__computer__paste_text and send them: the "
+               "box with mcp__computer__do_steps and send them: the "
                "owner asked you to. Then wait until the answer has finished (no Stop button, the text no longer growing: read the window again every "
                "few seconds) before you use it. To copy the answer use the Copy button under it, else select its text and press ctrl+c; put it where "
-               "the owner said with mcp__computer__paste_text {{pid, window_id, element_token, clipboard: true}}: exactly what was copied, never "
+               "the owner said with the step {{do: paste}}: exactly what was copied, never "
                "retyped. Then do what "
                "the owner said next, in the app they named (Claude Code is the message box of the Code tab in the Claude desktop app): paste there, "
                "and send it only if they said so. End by saying, in a line, what you put where.]")
@@ -911,37 +926,38 @@ class Acp(Worker):
                        f"Offline: {self.label} works on {local.split(':', 1)[1]}, on this PC, for this task.")
 
     def note(self, mcp):
-        # cua-driver 0.28's contract (its own tool descriptions): an element_index needs the snapshot_id of the get_window_state it came
-        # from, or its element_token (both in one). The old note named only element_index: 2026-10-16 every click of a Calculator task
-        # failed for want of a snapshot_id, the driver paused the tool, and Hermes ended the turn as if done
-        return ("\n\n[Monday: to use desktop apps on this computer, use the mcp__computer__* tools. mcp__computer__launch_app opens an "
-                "app and gives its pid; mcp__computer__list_windows gives window_id; mcp__computer__get_window_state {pid, window_id} reads "
-                "a window: its first line gives the snapshot_id and each control's element_token (snapshot_id:<its [index]>). Act on a control by "
-                "passing that element_token (with pid) to "
-                "mcp__computer__click, mcp__computer__set_value or mcp__computer__type_text; never an element_index alone (it needs the "
-                "snapshot_id it came from). A token is good only until the next get_window_state of that window, so read the window again "
-                "after each change, and check the result there before you say it is done. mcp__computer__press_key / "
-                "mcp__computer__hotkey {pid, window_id} send keys. Two windows of one app share a pid (a browser's ChatGPT and Claude, two "
-                "Notepads): pass the window_id of the one you mean with the pid on every act, or an element_token read from it; an act "
-                "with a pid alone that has several windows is refused. For more than a few words, several lines, code, a URL or non-English "
-                "text use mcp__computer__paste_text {pid, window_id, text, element_token}: one exact paste, where type_text sends a key per "
-                "character. Never "
-                "press Enter or a Send button after typing or pasting unless the owner asked you to send or submit it. When the owner asks you to "
-                "copy what an app shows (an answer, a result), paste only that, never something you wrote yourself; if you couldn't get it, "
-                "say so plainly instead of saying it is done (2026-11-30: an agent typed its own code and reported a copy); paste what you copied "
-                "with mcp__computer__paste_text {pid, window_id, element_token, clipboard: true}. If a click or keys "
-                "don't take effect (Electron or Store apps), call mcp__computer__bring_to_front and click again with delivery_mode: "
-                "foreground. To find something inside an app (a chat, a conversation, a project, a file in it), use that app's own search "
-                "box or sidebar on the screen, never a web search. To write something new in an editor (Notepad, Word…), start a new document or tab "
-                "first (ctrl+n) unless the owner names one that is open: never add it to what is already there. A browser likewise: to open it "
-                "and write or search there, call mcp__computer__launch_app {\"name\": \"Chrome\"} even when it is already open (that gives a new "
-                "window), and never type over a page the owner has open. Open apps by name, not by a file's path. "
-                "Use the owner's installed desktop apps, where they are already signed in "
-                "(e.g. WhatsApp Desktop, Calculator, Notepad). Websites too are the owner's own browser on this desktop: open a web "
-                "address with mcp__computer__launch_app {\"urls\": [\"https://…\"]} (Windows opens it in their default browser, signed in as "
-                "they are, as a new tab of its window), then mcp__computer__list_windows to find that browser's window and work in it "
-                "like any other app. NEVER use browser_navigate, browser_click, browser_type, browser_exec or any other browser tool of "
-                "your own: those run a separate hidden browser the owner can't see, and Monday stops the task if you do.]" if mcp else "")
+        # after OpenAI's Sky and Claude's computer use (docs/adr/0052): look, several acts in one go, check. What a call looks like is in the tools' own
+        # words (cua_proxy.TOOLS), so this says only how to work, and the owner's rules
+        if not mcp:
+            return ""
+        eyes = (" You also get the window's picture: trust it where it and the list differ, and click by x, y in it for what has no number."
+                if getattr(self, "sees", False) else " You don't get pictures here: go by the controls and those words.")
+        return ("\n\n[Monday: you work the owner's real Windows screen with the mcp__computer__* tools, the way a careful person does: look, act, check.\n"
+                "- Look: mcp__computer__launch_app and every act end by showing you the window as it is now, so read that instead of looking again. Use "
+                "mcp__computer__get_window_state {pid, window_id} for a window you haven't seen or that needed time, and with query to find a control in a long "
+                "one. Controls have numbers; words that are only drawn come with their x, y." + eyes + "\n"
+                "- Act: every click, key and text goes through mcp__computer__do_steps {pid, window_id, steps}. Put all the next acts you already know in one call, "
+                "in order: click the search box, type, wait 1 second, click the result by its name, click the message field, type. It stops by itself where something "
+                "isn't as you expected, so one act a call only wastes the owner's time. Click a field before you type in it. Keys are often quicker: ctrl+l for a "
+                "browser's address, ctrl+f, ctrl+n, esc, enter. When something fails twice, find another way; never a third time the same.\n"
+                "- Check: after each answer, say in one short sentence what the window shows and whether the step worked. You are done only when the window itself "
+                "shows the result; if you couldn't do it, say so plainly.\n"
+                "- Windows: pass the window_id with the pid on every act: two windows of one app share a pid (a browser's ChatGPT and Claude, two Notepads).\n"
+                "- Apps: use the owner's installed apps, where they are signed in (e.g. WhatsApp Desktop, Calculator, Notepad), unless they name another place such as "
+                "Chrome. Open apps by name, not by a file's path. To find something inside an app (a chat, a project, a file in it), use that app's own search box or "
+                "sidebar, never a web search. To write something new in an editor (Notepad, Word…), start a new document or tab first (ctrl+n) unless the owner names "
+                "one that is open: never add it to what is already there.\n"
+                "- Websites are in the owner's own browser on this desktop: open an address with mcp__computer__launch_app {\"urls\": [\"https://…\"]} (a new tab, "
+                "signed in as they are). When they name the browser, or to search or write there, open it with mcp__computer__launch_app {\"name\": \"Chrome\", "
+                "\"urls\": [\"https://…\"]} even when it is already open: that gives a new window, and never type over a page the owner has open. NEVER use "
+                "browser_navigate, browser_click, browser_type, browser_exec or any other browser tool of your own: those run a separate hidden browser the owner "
+                "can't see, and Monday stops the task if you do.\n"
+                "- Sending: \"write\" or \"type\" means leave it typed, unsent; \"send\", \"reply\", \"message\" or \"submit\" means press Send too, once. If you can't see "
+                "whether it went, look, never send again. A message goes to the person they named: "
+                "see that the open chat is that person's before you write, and if several fit, stop and ask which one.\n"
+                "- Copying: when the owner asks you to copy what an app shows (an answer, a result), copy it there (its Copy button, or select it and ctrl+c) and paste it "
+                "with the step {do: paste}: only that, never something you wrote yourself. If you couldn't get it, "
+                "say so instead of saying it is done.]")
 
     async def _send(self, obj):
         async with self._send_lock:
@@ -960,12 +976,6 @@ class Acp(Worker):
         route = getattr(run, "route", None) or {}
         resume = route.get("acp_session") if route.get("resumed_from") else None  # (2026-11-02) the session the interrupted task kept
         sp = None if resume else await take_spare(self, self.workdir(run))  # (Run.started): opened again, never a new one
-        if sp is None and not resume and route.get("mcp_only") and self.key != SCREEN_KEY:  # a connector task: Monday's agent's spare is the same program,
-            sp = await take_spare(types.SimpleNamespace(key=SCREEN_KEY), self.workdir(run))   # environment and folder (one engine entry); its start is done
-            if sp and (sp.get("argv") != self.argv() or sp.get("env") != self.env()):  # (never another program's process: then a start of its own)
-                kill_tree(sp["proc"])
-                sp["drain"].cancel()
-                sp = None
         # Monday's agent's tasks carry the owner's integrations only when Jev sent them to one (route `mcp_only`, router.mcp_route): every tool's schema is
         # read again at every turn, and on 2026-11-26 a one-word answer carried 50,690 tokens, a quarter of them Firecrawl's 25 tools (docs/adr/0044).
         # Other engines (the Harness as the coder, Kilo, the owner's own) keep theirs as before.
@@ -982,7 +992,7 @@ class Acp(Worker):
             err = []
             drain = asyncio.create_task(_drain(proc.stderr, err))
         tools, messages = {}, {}  # toolCallId -> info ; messageId -> text
-        state = {"msg": None, "heard": time.monotonic(), "asking": 0, "doing": None, "trace": {}}
+        state = {"msg": None, "heard": time.monotonic(), "asking": 0, "calling": set(), "doing": None, "trace": {}}
         # the idle watchdog's view (ACP_IDLE_S), plus the actual tool-call/result rows persisted in the task timeline
 
         def trace_step(tid, info, status, update=None):
@@ -1067,11 +1077,11 @@ class Acp(Worker):
             await self._answer_permission(msg, ok)
 
         def todo_list(title, raw):
-            """An agent's to-do off its own tool call (TODO_TOOLS; the input may arrive whole only with the call's update): to Run.plan once
+            """An agent's to-do off its own tool call (TODO_TOOLS, or inside a screen act: SCREEN_THINK_NOTE; the input may arrive whole only with the call's update): to Run.plan once
             per list, never an empty one (dsh's todo_write starts with none)."""
             raw = raw if isinstance(raw, dict) else {}
             items = raw.get("todos") or raw.get("items") or raw.get("plan")
-            if str(title or "").lower() in TODO_TOOLS and isinstance(items, list) and items and items != state.get("todo") \
+            if (str(title or "").lower() in TODO_TOOLS or str(title or "").startswith("mcp__computer__")) and isinstance(items, list) and items and items != state.get("todo") \
                     and callable(getattr(run, "plan", None)):
                 state["todo"] = items
                 run.plan(items)
@@ -1094,6 +1104,7 @@ class Acp(Worker):
             elif su == "tool_call":
                 flush_message()
                 tools[u.get("toolCallId")] = u
+                state["calling"].add(u.get("toolCallId"))
                 state["doing"] = u.get("title") or u.get("kind") or "tool"
                 run.action(state["doing"])
                 trace_step(str(u.get("toolCallId") or f"tool-{len(state['trace']) + 1}"), u, "started")
@@ -1114,6 +1125,7 @@ class Acp(Worker):
                 status = u.get("status")
                 trace_step(tid, info, status, u)
                 if status in ("completed", "failed"):
+                    state["calling"].discard(tid)
                     run.log(f"{info.get('title') or tid}: {status}")
                     kind = u.get("kind") or info.get("kind")
                     title_ = str(info.get("title") or "").lower()
@@ -1212,9 +1224,11 @@ class Acp(Worker):
             body = run.prompt + self.note([m for m in mcp if m.get("name") != GATEWAY]) + self.engine_note(run)
             think = isinstance(self, AcpEngine) and self.think_turn and (not resume or bool(words))  # a planning turn of its own first (docs/adr/0029;
             #                                                 a resumed session with the owner's words too: live 22:42 it planned, then waited for a go-ahead)
-            prompt = (((CONTINUE_NOTE.format(words=words) + (("\n\n" + memo) if memo else "") + "\n\n" + ENGINE_THINK_NOTE) if words else RESUME_NOTE) if resume
-                      else ((ENGINE_THINK_NOTE + "\n\n") if isinstance(self, AcpEngine) else "")  # think first: ahead of the request (docs/adr/0029)
+            prompt = (((CONTINUE_NOTE.format(words=words) + (("\n\n" + memo) if memo else "") + "\n\n" + self.think_note) if words else RESUME_NOTE) if resume
+                      else ((self.think_note + "\n\n") if self.think_note else "")  # think first: ahead of the request (docs/adr/0029)
                       + body) + gateway_note(mcp, run)
+
+            waits = list(self.patience) if any(w in str(model) for w in ("kilo", "freellmapi", "cloud")) else []  # (never an AI on this PC: slow, not hung)
 
             async def one_turn(text):
                 """One session/prompt to its end, watched (ACP_TICK_S): quiet for ACP_IDLE_S or past ACP_MAX_S, it is stopped and said as that."""
@@ -1225,9 +1239,16 @@ class Acp(Worker):
                     await asyncio.wait({turn}, timeout=ACP_TICK_S)
                     if turn.done():
                         break
-                    quiet = not state["asking"] and time.monotonic() - state["heard"] > ACP_IDLE_S
+                    still = 0 if state["asking"] else time.monotonic() - state["heard"]
+                    if waits and still > waits[0] and not state["calling"]:  # (its AI hangs, no tool at work: asked again in this session, work_turn)
+                        await self._send({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": self.session}})
+                        await asyncio.wait({turn}, timeout=8)
+                        if turn.done():
+                            raise Quiet(f"nothing for {waits.pop(0):g} s")
+                    quiet = still > ACP_IDLE_S
                     if quiet or time.monotonic() - t0 > ACP_MAX_S:  # stuck, or the whole turn past its cap (ACP_MAX_S): stopped, said as that
                         turn.cancel()
+                        state["over"] = True
                         await self.stop()
                         doing = f" (its last step: {state['doing']})" if state["doing"] else ""
                         why = f"went quiet for {ACP_IDLE_S // 60} minutes" if quiet else f"ran for {ACP_MAX_S // 60} min"
@@ -1245,6 +1266,30 @@ class Acp(Worker):
                                       f"stopped it. Web pages are your own browser's: nothing was opened or done there.")
                 return turn.result()
 
+            async def work_turn(text):
+                """One turn, and on in the same session where it can (2026-12-22, docs/adr/0052): the agent ran out of room (the harness makes some before its
+                next turn; TASK-2026-0739 was handed to Monday's own hands instead, which went round in circles); its AI hangs (`waits`); or the AI that sees
+                pictures stopped answering, and the one the task would have had takes over."""
+                roomed = False
+                while True:
+                    try:
+                        res = await one_turn(text)
+                    except WorkerError as e:
+                        if not (self.reader or isinstance(e, Quiet)) or state.get("over") or state.get("strayed") or proc.returncode is not None:
+                            raise
+                        if self.reader:
+                            run.log(f"{self.label}'s AI that sees pictures stopped answering ({str(e)[:160]}), so it goes on with {self.reader.split(':', 1)[1]}.")
+                            await self.set_model(self.reader)
+                            self.sees, self.reader, text = False, None, EYES_NOTE
+                        else:
+                            run.log(f"{self.label}'s AI said {e}, so Monday asked it again.")
+                            text = AGAIN_NOTE
+                        continue
+                    if res.get("stopReason") != "max_tokens" or roomed:
+                        return res
+                    run.log(f"{self.label} ran out of room and goes on in the same session.")
+                    roomed, text = True, ROOM_NOTE
+
             if think:  # the to-do alone, Jev's reading of it (Monday.plan_check, PLAN_WAIT_S), then the work, told the verdict: one session
                 first = ((CONTINUE_NOTE.format(words=words) + (("\n\n" + memo) if memo else "") + "\n\n" + PLAN_TURN_NOTE) if resume
                          else PLAN_TURN_NOTE + "\n\n" + body + gateway_note(mcp, run))
@@ -1255,10 +1300,10 @@ class Acp(Worker):
                             break
                         await asyncio.sleep(0.2)
                     flush_message()
-                    res = await one_turn(WORK_TURN_NOTE.format(verdict=PLAN_VERDICTS[getattr(run, "plan_verdict", None)]) if state.get("todo")
+                    res = await work_turn(WORK_TURN_NOTE.format(verdict=PLAN_VERDICTS[getattr(run, "plan_verdict", None)]) if state.get("todo")
                                          else NO_PLAN_NOTE)
             else:
-                res = await one_turn(prompt)
+                res = await work_turn(prompt)
         except Exception:  # a handshake or turn that failed (a session that can't be resumed, a refused set_model, a turn the agent errored):
             read_task.cancel()  # nothing of the agent stays running or listening (2026-11-02; Monday.execute stops a worker only on Stop)
             drain.cancel()
@@ -1296,6 +1341,11 @@ class Acp(Worker):
         except (OSError, ConnectionError, RuntimeError, AttributeError):
             pass  # the agent already exited; nothing is waiting for this answer
 
+    think_note = ""  # what goes ahead of the request (docs/adr/0029); an engine's: ENGINE_THINK_NOTE
+    sees = False     # whether its AI gets pictures (ScreenAgent.pick_model)
+    reader = None    # the model to go on with when the one that sees stops answering
+    patience = ()    # a cloud AI's silence, in seconds, after which its answer is dropped and it is asked again, each once (ScreenAgent)
+
     def engine_note(self, run):
         return ""
 
@@ -1312,8 +1362,13 @@ class Acp(Worker):
         kill_tree(self.proc)
 
 
+class Quiet(WorkerError):
+    """An engine's AI said nothing for as long as Monday waits (AcpEngine.patience)."""
+
+
 class AcpEngine(Acp):
     """An engine from data/engines.json (core/engines.py): its own command line, Monday's desktop-control MCP server only when its entry asks."""
+    think_note = ENGINE_THINK_NOTE
 
     def __init__(self, entry):
         super().__init__()
@@ -1433,16 +1488,98 @@ class AcpEngine(Acp):
         return await super().pick_model(run, current)
 
 
+# Eyes for a screen task (2026-12-22, docs/adr/0052). The models monday-acp.patch.yml lists as seeing pictures; the free ones are on the gateway a Kilo
+# task's words go to already. Free models come and go (that day every picture was answered "content safety screening is temporarily unavailable"), and one
+# that can't tell where things are is worse than none, so a task moves to one only once it has clicked right in a picture Monday drew, asked again at most
+# every EYES_BAD_S while it can't and every EYES_GOOD_S while it can.
+SEEING = ("kilo:nvidia/nemotron-3.5-super-vl:free", "kilo:nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free")
+SEES = {*SEEING, "ollama:gemma4:31b-cloud"}
+EYES_GOOD_S, EYES_BAD_S, EYES_WAIT_S = 3600, 600, 8
+_eyes = {}  # model -> (when it was asked, whether it clicked right)
+
+
+def eye_chart():
+    """A window Monday draws for the test, nothing of the owner's in it: (PNG, what to click, the box that is in)."""
+    import io
+    import random
+    from PIL import Image, ImageDraw, ImageFont
+    img = Image.new("RGB", (1280, 800), "#f4f4f4")
+    d, font = ImageDraw.Draw(img), ImageFont.load_default(size=20)
+    names = random.sample(["Save", "Cancel", "Archive", "Print", "Share", "Rename"], 4)
+    spots = random.sample([(x, y) for x in (80, 380, 680, 980) for y in (120, 300, 480, 660)], 4)
+    for name, (x, y) in zip(names, spots):
+        d.rounded_rectangle((x, y, x + 180, y + 56), 10, fill="white", outline="#888888", width=2)
+        d.text((x + 90, y + 28), name, font=font, fill="black", anchor="mm")
+    out = io.BytesIO()
+    img.save(out, "PNG")
+    return out.getvalue(), names[0], (spots[0][0], spots[0][1], spots[0][0] + 180, spots[0][1] + 56)
+
+
+def clicks_right(model):
+    """Does this model of Kilo's free gateway find a named button in the eye chart, with a tool call? False too when it doesn't answer. Blocking."""
+    import base64
+    import urllib.request
+    from . import providers
+    png, name, (x1, y1, x2, y2) = eye_chart()
+    body = {"model": model, "max_tokens": 2000, "tools": [{"type": "function", "function": {"name": "click", "description": "Click a point of the picture, in its pixels", "parameters": {
+        "type": "object", "properties": {"x": {"type": "integer"}, "y": {"type": "integer"}}, "required": ["x", "y"]}}}], "messages": [{"role": "user", "content": [
+            {"type": "text", "text": f"This is a window, 1280 x 800 pixels. Click the button {name}: one click call with x and y in the picture's pixels."},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64," + base64.b64encode(png).decode()}}]}]}
+    try:
+        req = urllib.request.Request(providers.PROVIDERS["kilo_free"]["base"] + "/chat/completions", json.dumps(body).encode(),
+                                     {"Content-Type": "application/json", **providers._headers("kilo_free", providers.key_for("kilo_free"))})
+        with urllib.request.urlopen(req, timeout=EYES_WAIT_S) as r:
+            at = json.loads(json.load(r)["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"])
+        return x1 <= at["x"] <= x2 and y1 <= at["y"] <= y2
+    except Exception:  # (refused, slow, no call, words where numbers belong: it can't be used for this)
+        return False
+
+
+async def seeing_model(models, ask=clicks_right):
+    """The first of `models` ("kilo:<its name>") that clicks right now, or None."""
+    now = time.monotonic()
+    due = [m for m in models if m not in _eyes or now - _eyes[m][0] > (EYES_GOOD_S if _eyes[m][1] else EYES_BAD_S)]
+    for m, ok in zip(due, await asyncio.gather(*(asyncio.to_thread(ask, m.split(":", 1)[1]) for m in due))):
+        _eyes[m] = (time.monotonic(), ok)
+    return next((m for m in models if _eyes[m][1]), None)
+
+
 class ScreenAgent(AcpEngine):
     """Monday's agent for open-ended screen tasks (the owner, 2026-11-23: "remove the hermes agent … deepseek harness for the thinking"):
     DeepSeek Harness (probes.SCREEN_ENGINE's entry in data/engines.json) with Monday's desktop-control MCP server, in the engine's own
     folder, never coding. Its key stays "hermes": the screen agent's role in stored tasks, routes, grants and the owner's
     default_computer_agent setting (Hermes itself, the program, is no longer started anywhere)."""
     own_browser_blocked = True  # the owner's browser is worked through the screen (executor._owner_browser), never a hidden one
+    think_note = SCREEN_THINK_NOTE
+    # 331 turns of the free AIs (2026-12-22): half within 6 s, one in ten over 33 s and nearly all of that waiting, up to 111 s; asked again it is 6 s once more
+    # (the harness passes an answer on whole, so writing it counts as silence too: at 25 s a finished task's closing words were cut off, TASK-2026-0741)
+    patience = (40, 60)
 
     def __init__(self, entry):
         super().__init__({**entry, "mcp": True, "coding": False, "think": False})
         self.key, self.label = "hermes", "Monday's agent"  # (the owner, 2026-10-20: no agent's own name in what they read)
+
+    def argv(self):
+        """The engine's own command, with monday-screen.patch.yml after its monday-acp.patch.yml: what a screen task never uses left out."""
+        argv = super().argv()
+        own = next((Path(a).with_name("monday-screen.patch.yml") for a in argv or () if str(a).endswith("monday-acp.patch.yml")), None)
+        return [*argv, "--patch", str(own)] if own and own.is_file() else argv
+
+    async def pick_model(self, run, current):
+        """The model as for any engine; then, for a Kilo one that only reads, a free one of the same gateway that sees pictures, when the owner's switches
+        "Monday can look at my screen" and "cloud eyes" are on and it has just clicked right (seeing_model)."""
+        pick = await super().pick_model(run, current)
+        model, setting = pick[0] if pick else current or "", getattr(getattr(run, "core", None), "setting", None)
+        look = callable(setting) and setting("can_look", True) is not False
+        self.sees, self.reader = look and model in SEES, None
+        if self.sees or not look or not model.startswith("kilo:") or setting("vision_cloud", False) is not True:
+            return pick
+        eyes = await seeing_model([m for m in SEEING if m in self.model_choices()])
+        if not eyes:
+            return pick
+        self.sees, self.reader = True, model
+        return eyes, (f"{self.label} sees the windows' pictures for this task: it works on {eyes.split(':', 1)[1]}, free on the same Kilo gateway as "
+                      f"{model.split(':', 1)[1]}, which goes on if it stops answering.")
 
     def engine_note(self, run):
         """Work inside an AI app (router "ai-app", 2026-11-29): how its message box, its answer and the owner's next step go."""
@@ -1891,6 +2028,50 @@ if __name__ == "__main__":  # python -m core.workers  -> JSON-lines adapters aga
     screen = ScreenAgent({"key": probes.SCREEN_ENGINE, "name": "DeepSeek Harness", "argv": None, "cwd": None})
     assert "new document or tab" in screen.note(["computer"]) and not screen.note([]), \
         "2026-10-20: Hermes typed into the open Notepad document ('here therehello im hello'), not a new one"
+    with tempfile.TemporaryDirectory() as d:  # its own settings after the engine's, for the screen alone, and only when they are there
+        both = ["node", "dsh", "--patch", str(Path(d) / "monday-acp.patch.yml")]
+        own = ScreenAgent({"key": probes.SCREEN_ENGINE, "name": "DeepSeek Harness", "argv": both})
+        assert own.argv() == both
+        (Path(d) / "monday-screen.patch.yml").write_text("", encoding="utf-8")
+        assert own.argv() == [*both, "--patch", str(Path(d) / "monday-screen.patch.yml")]
+        assert AcpEngine({"key": probes.SCREEN_ENGINE, "name": "DeepSeek Harness", "argv": both}).argv() == both, "the coder's stays as it was"
+
+    async def eyes():
+        """A screen task moves to an AI that sees pictures only when the owner lets it and the AI has just clicked right."""
+        asked = []
+
+        def ask(m, sees=()):
+            asked.append(m)
+            return m in sees
+        _eyes.clear()
+        assert await seeing_model(["kilo:a", "kilo:b"], lambda m: ask(m, ("b",))) == "kilo:b" and sorted(asked) == ["a", "b"]
+        assert await seeing_model(["kilo:a", "kilo:b"], ask) == "kilo:b" and len(asked) == 2, "asked again only later"
+        _eyes["kilo:b"] = (time.monotonic() - EYES_GOOD_S - 1, True)
+        assert await seeing_model(["kilo:a", "kilo:b"], ask) is None and asked[2:] == ["b"], "one that no longer can is not used"
+        a = ScreenAgent({"key": probes.SCREEN_ENGINE, "name": "DeepSeek Harness"})
+        a.model_choices = lambda: [*SEEING, "kilo:kilo-auto/free"]
+        base = AcpEngine.pick_model
+
+        async def kilo(self, run, current):
+            return "kilo:kilo-auto/free", "as before"
+        AcpEngine.pick_model = kilo
+        try:
+            for look, cloud, sees, want in ((True, True, True, SEEING[0]), (True, True, False, "kilo:kilo-auto/free"), (False, True, True, "kilo:kilo-auto/free"),
+                                            (True, False, True, "kilo:kilo-auto/free")):
+                _eyes.update({m: (time.monotonic(), sees) for m in SEEING})
+                core = types.SimpleNamespace(setting=lambda k, default=None: {"can_look": look, "vision_cloud": cloud}[k])
+                got = (await a.pick_model(types.SimpleNamespace(core=core), "x"))[0]
+                assert (got, a.sees, a.reader) == (want, want == SEEING[0], "kilo:kilo-auto/free" if want == SEEING[0] else None), (look, cloud, sees, got)
+        finally:
+            AcpEngine.pick_model = base
+            _eyes.clear()
+    asyncio.run(eyes())
+    png, name, box = eye_chart()
+    assert png[:4] == b"\x89PNG" and name and 0 < box[0] < box[2] < 1280 and 0 < box[1] < box[3] < 800
+    assert "get the window's picture" not in screen.note([{"name": "computer"}])
+    screen.sees = True
+    assert "get the window's picture" in screen.note([{"name": "computer"}]), "told of the picture only when it gets one"
+    screen.sees = False
     g, st = GeminiCLI(), {"final": "", "failure": None, "text": []}
     for ev in ({"type": "init", "model": "gemini-2.5-pro"}, {"type": "message", "role": "assistant", "content": "RE", "delta": True},
                {"type": "message", "role": "assistant", "content": "ADY", "delta": True}, {"type": "result", "status": "success", "stats": {}}):
@@ -2078,6 +2259,27 @@ for line in sys.stdin:
               "content": {"type": "text", "text": "ran dir" if ok else "was told no"}}}})
         send({"jsonrpc": "2.0", "id": pid, "result": {"stopReason": sys.argv[1] if len(sys.argv) > 1 else "end_turn", "usage": {"inputTokens": 5, "outputTokens": 2}}})
 '''
+    # A screen agent that is cut short once (2026-12-22, docs/adr/0052): out of room, or its AI that sees pictures gone; what it is told next is its answer
+    CUT_ACP = r'''
+import json, sys
+def send(o): sys.stdout.write(json.dumps(o) + "\n"); sys.stdout.flush()
+turns, model = 0, ""
+for line in sys.stdin:
+    m = json.loads(line)
+    if m.get("method") == "initialize": send({"jsonrpc": "2.0", "id": m["id"], "result": {"agentInfo": {"name": "stand-in", "version": "1"}}})
+    elif m.get("method") == "session/new": send({"jsonrpc": "2.0", "id": m["id"], "result": {"sessionId": "s1"}})
+    elif m.get("method") == "session/prompt":
+        turns += 1
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {"update": {"sessionUpdate": "tool_call", "toolCallId": "t%d" % turns, "title": "mcp__computer__do_steps",
+              "rawInput": {"pid": 3, "window_id": 26, "steps": [], "todos": [{"content": "Turn %d" % turns, "status": "in_progress"}]}}}})
+        if sys.argv[1] != "busy": send({"jsonrpc": "2.0", "method": "session/update", "params": {"update": {"sessionUpdate": "tool_call_update", "toolCallId": "t%d" % turns, "status": "completed"}}})
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {"update": {"sessionUpdate": "agent_message_chunk", "messageId": "m%d" % turns,
+              "content": {"type": "text", "text": m["params"]["prompt"][0]["text"]}}}})
+        if turns == 1 and sys.argv[1] in ("hang", "busy"): hung = m["id"]
+        elif turns == 1 and sys.argv[1] == "error": send({"jsonrpc": "2.0", "id": m["id"], "error": {"code": -32000, "message": "503 screening unavailable"}})
+        else: send({"jsonrpc": "2.0", "id": m["id"], "result": {"stopReason": "max_tokens" if turns == 1 or sys.argv[1] == "full" else "end_turn"}})
+    elif m.get("method") == "session/cancel": send({"jsonrpc": "2.0", "id": hung, "result": {"stopReason": "cancelled"}})
+'''
     # One shaped like DeepSeek Harness (2026-10-31): its ask carries only the call's id, the call itself came just before; it says where it ran
     DSH_ACP = r'''
 import json, os, sys
@@ -2254,6 +2456,35 @@ for line in sys.stdin:
             details = json.dumps(dsh_steps[2]["result"]["details"], ensure_ascii=False)
             assert "[REDACTED]" in details and "sk-test-very-long-secret123" not in details, details
             assert "Created notes.txt" in dsh_steps[3]["result"]["text"], dsh_steps
+            cut = Path(d) / "cut.py"
+            cut.write_text(CUT_ACP, encoding="utf-8")
+            for how, eyes in (("room", False), ("error", True), ("hang", True), ("hang", False), ("busy", False), ("error", False), ("full", False)):
+                moved, logs, lists = [], [], []
+
+                class CutShort(ScreenAgent):
+                    patience = (0.2, 0.2)
+
+                    def argv(self):
+                        return [sys.executable, str(cut), how]
+
+                    def mcp(self):
+                        return []
+
+                    async def pick_model(self, run, current):
+                        self.sees, self.reader = eyes, "kilo:kilo-auto/free" if eyes else None
+                        return "kilo:x", "a cloud AI"
+
+                    async def set_model(self, model):
+                        moved.extend([model] if model != "kilo:x" else [])
+                mine = types.SimpleNamespace(**{**vars(run), "prompt": "write hii", "cwd": d, "log": logs.append, "plan": lists.append, "route": {}})
+                try:
+                    out = await asyncio.wait_for(CutShort({"key": probes.SCREEN_ENGINE, "name": "DeepSeek Harness"}).run(mine), 30)
+                except WorkerError as e:
+                    out = f"failed: {e}"
+                assert (out, moved) == {("room", False): (ROOM_NOTE, []), ("error", True): (EYES_NOTE, ["kilo:kilo-auto/free"]),
+                                       ("hang", True): (EYES_NOTE, ["kilo:kilo-auto/free"]), ("hang", False): (AGAIN_NOTE, [])}.get((how, eyes), (out, [])), (how, eyes, out, moved)
+                assert out.startswith("failed: ") == (how in ("full", "busy") or not eyes and how == "error"), ("once more, not for ever, and only what can go on", how, eyes, out)
+                assert [x[0]["content"] for x in lists] == (["Turn 1"] if how == "busy" or out.startswith("failed") and how == "error" else ["Turn 1", "Turn 2"]), ("its to-do, off its acts", lists)
             for stop in ("max_tokens", "max_turn_requests", "something_new"):  # only end_turn finishes a turn (DeepSeek Harness' allow-list)
                 w = worker_for("cut", {"cut": {"key": "cut", "name": "Cut", "argv": [sys.executable, str(script), stop], "mcp": False}})
                 try:

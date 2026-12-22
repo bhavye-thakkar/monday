@@ -35,7 +35,7 @@ from .computer import browser_named as computer_browser_named, browsers as compu
 from .computer import open_web_app as computer_open_web_app
 from .computer import web_app as computer_web_app
 from .computer import windows as computer_windows
-from .jev import answer_questions
+from .jev import JevService, answer_questions
 from .workers import WorkerError
 
 MAX_GOAL_STEPS = 15
@@ -496,12 +496,11 @@ LOOK_THINK_S, LOOK_TOTAL_S = 60, 90  # a screen explained in words by an AI that
 OWN_PLAY_WAIT_S = 12.0     # ...and when it didn't, the media session gets only this long before Hermes takes over as before (live 2026-10-20: the page
 #                            had opened on the click but the video sat loading, then paused, past 12 s: with the title changed, the full wait applies)
 HERMES_GOAL_NOTE = ("[Monday: {hint} Work in THAT window only, with the mcp__computer__* tools: mcp__computer__get_window_state {{pid, "
-                    "window_id}} reads it (a long page: look for the elements you need in it), act on a control by its element_token with "
-                    "mcp__computer__click / type_text / set_value, keys with press_key or hotkey {{pid}}; mcp__computer__bring_to_front {{pid}} "
-                    "only if the window is hidden. Do not open another browser, app or window, and never use browser_navigate, browser_click, "
+                    "window_id}} reads it (a long page: query finds the controls you need in it), and every act goes through mcp__computer__do_steps "
+                    "{{pid, window_id, steps}}, which shows you the window after them. Do not open another browser, app or window, and never use browser_navigate, browser_click, "
                     "browser_type, browser_exec or any other browser tool of your own: the page is already open in the owner's own signed-in "
-                    "browser, and anything else runs outside it. An ad or a pop-up in the way: skip or dismiss it first, accept nothing. Read the "
-                    "window again after each action; when you finish, say in one line what the window shows, and say plainly if it didn't work.]")
+                    "browser, and anything else runs outside it. An ad or a pop-up in the way: skip or dismiss it first, accept nothing. "
+                    "When you finish, say in one line what the window shows, and say plainly if it didn't work.]")
 
 
 def monday_chrome(browser):
@@ -2449,7 +2448,7 @@ def loop_questions(cands, last_failed):
     crit["stuck"] = "None of these would move `goal` forward."
     q = {"next": Choice(instructions="Which ONE action should Monday take next to move `goal` forward, given what `screen` "
                                      "shows now and what is in `done_so_far`?", criteria=crit),
-         "achieved": Noul(instructions="Does `screen` show that `goal` has been fully achieved (not just started)?")}
+         "achieved": Noul(instructions="Does `screen` show that `goal` has been fully achieved (not just started)?" + JevService.WRITTEN)}
     if last_failed:
         q["recovery"] = Choice(instructions="The last action (`last`) failed or had no visible effect on `screen`. What should "
                                             "Monday do now?", criteria=RECOVERY)
