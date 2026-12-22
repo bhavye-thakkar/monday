@@ -595,6 +595,17 @@ def page_links(found, most=PAGE_LINKS_MAX):
     return out[:most]
 
 
+def own_words(found, most=12, chars=1500):
+    """What the pages read say by themselves, for when no AI could write the answer (2026-12-22: the owner's morning news, read whole, ended as nine
+    AIs' error messages): a page told of, its headlines with their links; else the start of the text read. "" when nothing was read."""
+    read = [p for p in found["pages"] if p["access"] == "ok"]
+    own = {p["url"].rstrip("/") for p in read}
+    links = [(w, u) for w, u in page_links(found) if u.split("#")[0].rstrip("/") not in own][:most] if found.get("by") == "page" else []
+    if len(links) >= 3:
+        return "\n".join(f"- [{w.replace('[', '(').replace(']', ')')}]({u})" for w, u in links)
+    return "\n\n".join(f"{s.get('heading') or ''}\n{s.get('text') or ''}".strip() for p in read for s in p.get("sections") or [])[:chars].strip()
+
+
 _ANY_LINK = re.compile(r"\[([^\]]*)\]\((https?://[^)\s]+)\)|<?(https?://[^\s<>()\]]+[^\s<>()\].,;:!?'\"])>?")
 
 
@@ -882,6 +893,12 @@ def _check_links():
     pg = {"pages": [{"links": [{"url": "https://ex.test/a", "text": "Nine killed in a Surat warehouse fire", "area": "main"}, {"url": "https://ex.test/menu", "text": "Home", "area": "nav"},
                                {"url": "https://ex.test/login", "text": "Sign in to save your reading list", "area": "header"}, {"url": "https://ex.test/a", "text": "Nine killed in a Surat warehouse fire", "area": "main"}]}]}
     assert page_links(pg) == [("Nine killed in a Surat warehouse fire", "https://ex.test/a")], page_links(pg)
+    news = {"by": "page", "pages": [{"access": "ok", "url": "https://ex.test/", "sections": [{"heading": "Top", "text": "Rain in Surat"}], "links": [
+        {"url": u, "text": t, "area": "main"} for u, t in (("https://ex.test/#main", "Skip to the latest stories"), ("https://ex.test/1", "Rain floods [old] Surat streets"),
+                                                           ("https://ex.test/2", "New trains to Bihar announced"), ("https://ex.test/3", "A lion seen near Mount Datar"))]}]}
+    assert own_words(news).splitlines() == ["- [Rain floods (old) Surat streets](https://ex.test/1)", "- [New trains to Bihar announced](https://ex.test/2)",
+                                            "- [A lion seen near Mount Datar](https://ex.test/3)"], own_words(news)
+    assert own_words({**news, "by": "jev"}) == "Top\nRain in Surat" and own_words({"pages": [{"access": "failed", "url": "https://ex.test/"}]}) == "", "a study of a site: its text"
     said = "1. Fire in Surat ([source](https://ex.test/a)). 2. Made up: https://fake.test/x, and [a story](https://fake.test/y). 3. Bare https://ex.test/a."
     assert known_links(said, {"https://ex.test/a"}) == "1. Fire in Surat ([source](https://ex.test/a)). 2. Made up: , and a story. 3. Bare https://ex.test/a.", known_links(said, {"https://ex.test/a"})
 

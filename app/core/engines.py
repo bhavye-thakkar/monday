@@ -40,7 +40,10 @@ def path_for(data_dir):
 # The owner's Claude skills for Monday's agent (2026-11-26, the owner: "all the things that claude can do now … except the meeting one";
 # Monday has MOM). DeepSeek Harness reads Claude's own SKILL.md format from DSH_HOME/skills, one folder deep, with no way to leave one
 # out, so that folder is made one link per skill (a junction: nothing copied, a plugin's update seen at the next start).
-SKILL_SKIP = re.compile(r"meeting", re.I)
+# Out too (2026-12-22, TASK-2026-0706): the skills that only explain the Claude app's own screen and browser tools (mcp__computer-use__*, Claude in
+# Chrome). The harness has none of those: its screen agent read 12 KB of them first, "browsers are read-only" among it, then worked out they weren't
+# about its tools. What its own are and how they go is Monday's note (workers.Acp.note).
+SKILL_SKIP = re.compile(r"meeting|^(?:computer-use|built-in-browser|chrome-browser)$", re.I)
 
 
 def claude_skill_roots(home=None):
@@ -303,7 +306,7 @@ if __name__ == "__main__":  # python -m core.engines
         # the owner's Claude skills linked into the harness's skills folder (2026-11-26): meeting ones out, theirs first, links only
         h = Path(d) / "h"
         for p in ("skills/graphify", "skills/synced/acct/pptx", "plugins/synced/acct/engineering/skills/debug",
-                  "plugins/synced/acct/legal/skills/meeting-briefing", "plugins/synced/acct/dup/skills/graphify", "plugins/cache/m/pony/1.0/skills/ponytail"):
+                  "plugins/synced/acct/legal/skills/meeting-briefing", "skills/synced/acct/computer-use", "plugins/synced/acct/dup/skills/graphify", "plugins/cache/m/pony/1.0/skills/ponytail"):
             (h / ".claude" / p).mkdir(parents=True)
             (h / ".claude" / p / "SKILL.md").write_text("---\nname: x\ndescription: y\n---\n", encoding="utf-8")
         (h / ".claude" / "plugins" / "installed_plugins.json").write_text(json.dumps({"plugins": {"pony@m": [

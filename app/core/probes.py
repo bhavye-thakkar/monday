@@ -184,6 +184,15 @@ def ollama_env(env=None, home=None):
     return env
 
 
+def ollama_lost(models=None):
+    """What to do when Ollama lists no model of this PC though some are downloaded (their manifests are on disk): its app's own Model location, which wins
+    over OLLAMA_MODELS, goes through a folder link it can't follow (ollama_env; 2026-12-21: 11 models gone, unseen for a day). None when none is there."""
+    d = Path(models or os.environ.get("OLLAMA_MODELS") or HOME / ".ollama" / "models")
+    n = sum(1 for p in (d / "manifests").rglob("*") if p.is_file())
+    return (f"Ollama can't read the {n} model{'s' * (n != 1)} downloaded to this PC, so nothing answers offline. In Ollama's Settings, set Model location to "
+            f"{os.path.realpath(d)}, then restart Ollama.") if n else None
+
+
 def start_ollama():
     """`ollama serve`, hidden and detached so it keeps running like the tray app's own server would (its log:
     %LOCALAPPDATA%\\Ollama\\monday_serve.log), with its models folder's real path (ollama_env). Returns the pid, or None when there's no
@@ -460,7 +469,8 @@ class Health:
                     tags = r.json().get("models", [])
                 listed = [{"name": m["name"], "remote": bool(m.get("remote_host")), "size": m.get("size")} for m in tags]
                 # the owner's cloud models first and in their order (chat tries them so: gpt-oss first), listed by Ollama or not; then the rest
-                return {"status": "online", "url": OLLAMA, "models": [{"name": n, "remote": True} for n in OLLAMA_CLOUD]
+                lost = None if any(not m["remote"] for m in listed) else await asyncio.to_thread(ollama_lost)
+                return {"status": "online", "url": OLLAMA, **({"detail": lost} if lost else {}), "models": [{"name": n, "remote": True} for n in OLLAMA_CLOUD]
                         + [m for m in listed if m["name"] not in OLLAMA_CLOUD]}
             except Exception as e:
                 return {"status": "offline", "url": OLLAMA, "models": [], "detail": type(e).__name__}
@@ -808,6 +818,11 @@ if __name__ == "__main__":  # python -m core.probes: the checks that need no ser
         assert same(got.get("OLLAMA_MODELS", ""), real) and got["PATH"] == "x", ("Ollama gets the models folder's real path", got)
         assert "OLLAMA_MODELS" not in ollama_env({}, plain), "a plain folder: Ollama's own default, nothing set"
         assert ollama_env({"OLLAMA_MODELS": "Z:/m"}, home)["OLLAMA_MODELS"] == "Z:/m", "the owner's own OLLAMA_MODELS stays"
+        kept = Path(d) / "kept" / "manifests" / "registry" / "library" / "llama3.2"
+        kept.mkdir(parents=True)
+        assert ollama_lost(Path(d) / "kept") is None, "nothing downloaded: nothing lost"
+        (kept / "1b").write_text("{}", encoding="utf-8")
+        assert ollama_lost(Path(d) / "kept").startswith("Ollama can't read the 1 model downloaded"), ollama_lost(Path(d) / "kept")
     # the internet (2026-10-24): a host that took the connection and was slow to answer is there; nothing connecting, asked twice, is offline
     _real_client, _asked = httpx.AsyncClient, []
 

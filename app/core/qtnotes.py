@@ -24,8 +24,8 @@ from . import island as I
 from . import notes as NT
 from . import qtkit as K
 from .qtkit import TEXT, TEXT_2, TEXT_3, Button, IconButton, font, label, mix
-from PySide6.QtCore import QPoint, QRectF, QSize, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import (QColor, QDesktopServices, QFontMetricsF, QKeySequence, QPainter, QTextBlockFormat, QTextCharFormat, QTextCursor,
+from PySide6.QtCore import QPoint, QRectF, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import (QColor, QDesktopServices, QKeySequence, QPainter, QTextBlockFormat, QTextCharFormat, QTextCursor,
                            QTextDocument, QTextFormat, QTextLength, QTextListFormat)
 from PySide6.QtWidgets import (QAbstractButton, QFrame, QHBoxLayout, QInputDialog, QLineEdit, QMenu, QScrollArea, QSizePolicy, QTextEdit,
                                QVBoxLayout, QWidget)

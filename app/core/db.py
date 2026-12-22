@@ -340,7 +340,13 @@ class DB:
             self.update("tasks", "id", t["id"], status="INTERRUPTED", finished_at=now, error=INTERRUPTED_WHY,
                         **({"steps": steps} if steps else {}))
         self.c.execute("UPDATE permissions SET status='EXPIRED', decided_at=? WHERE status='PENDING'", (now,))
+        self.end_runs()
         return [t["id"] for t in orphans]
+
+    def end_runs(self, recording_id=None):
+        """A replay still marked running that nothing runs any more (this recording's, or at a start every one's) is INTERRUPTED (2026-12-22)."""
+        self.c.execute("UPDATE test_runs SET status='INTERRUPTED', finished_at=? WHERE status='RUNNING' AND recording_id=COALESCE(?, recording_id)",
+                       (time.time(), recording_id))
 
     # -- latency traces ------------------------------------------------------
     def mark(self, message_id, source=None, **marks):

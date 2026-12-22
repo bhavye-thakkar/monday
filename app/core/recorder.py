@@ -15,6 +15,13 @@ where `plan` is a router step (the action to replay) and `expect` is the asserti
   {"type": "media", "playing": true, "contains": ...}          -> Windows' media session is playing it
 A click succeeding is never proof: only the assertion's evidence is.
 
+The goal and the repair loop (2026-12-21; the owner: "monday does the same thing and do the qa and then reprompt it and fix it until the
+desired output"; their test that day saved only "Open claude": they told Monday in chat, which the recorder never sees, and stopped before
+Monday's agent began). What the owner says to Monday while recording is kept as the workflow's `goal` (goal_of), and Stop waits for a
+screen task Monday started meanwhile (Monday.stop_recording). A replay that fails its checks is re-prompted (repair_prompt: the goal, the
+steps, each failed check's expected and seen) to the screen agent, and the SAME checks run again, at most `test_repairs` times
+(Monday.replay_recording). The checks stay the judge: an agent's "done" proves nothing.
+
 python -m core.recorder   -> offline self-check (record -> build -> plan -> fake replay -> verify PASSED, then FAILED)
 """
 import asyncio
@@ -57,20 +64,23 @@ async def snapshot(c):
 
 
 def diff(prev, cur):
-    """The meaningful transitions from one snapshot to the next: a new app in front, or an editable area whose text changed.
-    Incidental movement and focus flicker produce nothing."""
-    out = []
-    if not cur or not cur.get("app"):
-        return out
-    if cur["app"] != (prev or {}).get("app"):
-        out.append({"kind": "open", "app": cur["app"], "name": cur["name"], "title": cur["title"], "at": cur["at"]})
-    same_app = prev and prev.get("app") == cur.get("app")
-    before = cur if False else (prev["docs"] if same_app else {})
-    for field, value in cur["docs"].items():
-        if value and value != before.get(field, ""):
-            out.append({"kind": "type", "app": cur["app"], "name": cur["name"], "field": field,
-                        "value": value, "before": before.get(field, ""), "at": cur["at"]})
-    return out
+    """The meaningful transitions from one snapshot to the next: another app came to the front, or an editable area of the same app
+    changed its text. The first look is where the recording starts, and what an app already shows when it comes to the front was there
+    before: neither is something done (2026-12-21, the live test: the Claude window in front at Start became "Open claude" and its
+    own address "Type claude-ui://…"; Notepad's restored tabs would have been typing too). Focus flicker produces nothing."""
+    if not cur or not cur.get("app") or not prev:
+        return []
+    if cur["app"] != prev.get("app"):
+        return [{"kind": "open", "app": cur["app"], "name": cur["name"], "title": cur["title"], "at": cur["at"]}]
+    return [{"kind": "type", "app": cur["app"], "name": cur["name"], "field": field, "value": value,
+             "before": prev["docs"].get(field, ""), "at": cur["at"]}
+            for field, value in cur["docs"].items() if value and value != prev["docs"].get(field, "")]
+
+
+def _open_step(index, ev):
+    return {"index": index, "kind": "open", "essential": True, "_app": ev["app"],
+            "plan": router.step("computer", "open", f"Open {ev['name']}", target=ev["name"]),
+            "expect": {"type": "window", "app": ev["name"], "desc": f"{ev['name']} is open"}}
 
 
 def _type_step(index, ev):
@@ -80,16 +90,32 @@ def _type_step(index, ev):
             "expect": {"type": "text", "app": ev["name"], "contains": text, "desc": f'the text “{text[:40]}” appears in {ev["name"]}'}}
 
 
-def build_workflow(events, name, target_app=None):
+_NAME = re.compile(r"^(?:(?:hey|hi|ok|okay)\s+)?monday[\s,]*", re.I)
+
+
+def goal_of(said):
+    """What the owner asked Monday for while recording, in their words: their messages without the recorder's own commands ("stop
+    recording…"), each once. -> the workflow's goal, or None."""
+    out = []
+    for s in said or ():
+        s = _NAME.sub("", (s or "").strip())
+        if s and not router.record_cmd(s.rstrip(" .!?")) and s not in out:
+            out.append(s)
+    return " / ".join(out)[:600] or None
+
+
+def build_workflow(events, name, target_app=None, goal=None):
     """Raw transitions -> a structured, replayable workflow. Continuous typing into one field is coalesced to one step with the
     final text (the brief: don't blindly replay every keystroke); every step carries the assertion that proves its real outcome."""
-    steps = []
+    steps, opened = [], set()
     for ev in events[:MAX_STEPS]:
         if ev["kind"] == "open":
-            steps.append({"index": len(steps) + 1, "kind": "open", "essential": True, "_app": ev["app"],
-                          "plan": router.step("computer", "open", f"Open {ev['name']}", target=ev["name"]),
-                          "expect": {"type": "window", "app": ev["name"], "desc": f"{ev['name']} is open"}})
+            steps.append(_open_step(len(steps) + 1, ev))
+            opened.add(ev["app"])
         elif ev["kind"] == "type":
+            if ev["app"] not in opened:  # typed in the app that was in front at Start: the replay opens it first
+                steps.append(_open_step(len(steps) + 1, ev))
+                opened.add(ev["app"])
             if TYPE_COALESCE and steps and steps[-1]["kind"] == "type" and steps[-1]["_app"] == ev["app"] \
                     and steps[-1]["_field"] == ev["field"]:
                 keep = steps[-1]["index"]
@@ -98,7 +124,7 @@ def build_workflow(events, name, target_app=None):
                 steps.append(_type_step(len(steps) + 1, ev))
     app = target_app or (steps[0]["_app"] if steps else None)
     clean = [{k: v for k, v in s.items() if not k.startswith("_")} for s in steps]
-    return {"name": name, "created_at": time.time(), "target_app": app,
+    return {"name": name, "created_at": time.time(), "target_app": app, "goal": goal,
             "initial_state": {"note": "recorded from the foreground app's UI Automation state"}, "steps": clean}
 
 
@@ -187,6 +213,60 @@ def summarize(results, duration_ms, cancelled=False, blocked_reason=None):
             "reason": blocked_reason, "results": results}
 
 
+def repair_prompt(workflow, results, attempt, tries):
+    """The re-prompt after a replay failed its checks, for the screen agent (Reflexion's shape: what was wanted, what was expected, what is
+    really there): the owner's goal, the recorded steps, each failed check with what was seen, and what already holds (left alone)."""
+    failed = [r for r in results if r.get("status") == "failed"]
+    held = [r["label"] for r in results if r.get("status") == "passed"]
+    steps = "\n".join(f"{s['index']}. {s['plan']['label']}" for s in workflow.get("steps", []) if s.get("essential", True))
+    parts = [f"I replayed a workflow the owner recorded on this computer, and {len(failed)} of its checks failed. Put them right on the real "
+             f"desktop (repair {attempt} of {tries})."]
+    if workflow.get("goal"):
+        parts.append(f"What the owner asked for while recording, in their words: {workflow['goal']}")
+    parts.append("The recorded steps:\n" + steps)
+    parts.append("The failed checks (expected → what is really there now):\n" +
+                 "\n".join(f"- {r['label']}: expected {r.get('expected')} → {r.get('actual')}" for r in failed))
+    if held:
+        parts.append("Already true, leave them as they are: " + "; ".join(held))
+    parts.append("Do only what the failed checks need, then stop. I check the screen again myself afterwards.")
+    return "\n\n".join(parts)
+
+
+def adopt(workflow, captured, failed):
+    """A repair made the replay pass: the steps the next replay should take, or None to keep the recorded ones. `captured` is the steps
+    a Recorder saw while the agent repaired (build_workflow's, each with its plan and expect); the workflow's own steps are as recorded;
+    `failed` is the set of their indexes whose checks failed on the plain replay (the ones the repair put right).
+    The owner's rule (2026-12-21): steps that passed stay; each failed one is swapped for what the repair did in the same app (an action
+    already kept isn't taken twice). A failed step with nothing of the repair in its app: None, the way that worked isn't known."""
+    if not captured or not failed:
+        return None
+    out = []
+    for s in workflow.get("steps", []):
+        if s["index"] not in failed:
+            out.append(s)
+            continue
+        app = (s.get("expect") or {}).get("app")
+        swap = [c for c in captured if (c.get("expect") or {}).get("app") == app]
+        if not swap:
+            return None
+        out += [c for c in swap if all(c["plan"] != k["plan"] for k in out)]  # ponytail: same-app match; a repair done in another app is dropped
+    return [{**s, "index": i} for i, s in enumerate(out, 1)]
+
+
+class Watch:
+    """A Recorder's eyes on one app's window, in front or not: a repair's agent works an app through UI Automation without bringing it
+    to the front (2026-12-21, the live test: its set_value into Notepad passed the checks, and the foreground capture saw nothing to keep)."""
+
+    def __init__(self, computer, app):
+        self.c, self.app = computer, app
+
+    def front(self):
+        return next(iter(self.c.windows_for(self.app)), None)
+
+    def __getattr__(self, name):
+        return getattr(self.c, name)
+
+
 class Recorder:
     """Captures the owner's foreground workflow while active. One at a time. The capture loop only reads the screen (UIA); it
     never acts. Pause/resume/stop are immediate. `on_event(ev)` (optional) lets a page show steps as they are captured."""
@@ -201,15 +281,19 @@ class Recorder:
         self.name = None
         self.started_at = None
         self._task = None
+        self.said = []     # what the owner said to Monday while recording (Monday.command): the goal (goal_of)
+        self.tasks = []    # the tasks Monday started while recording (Monday.create_task): Stop waits for its screen ones
+        self.waiting = []  # the tasks a Stop is waiting for; a second Stop saves at once
 
     def state(self):
         return {"active": self.active, "paused": self.paused, "name": self.name, "steps": len(self.events),
-                "started_at": self.started_at}
+                "started_at": self.started_at, "waiting": list(self.waiting)}
 
     def start(self, name="Recording", loop=None):
         if self.active:
             return False
         self.active, self.paused, self.events, self.snap = True, False, [], None
+        self.said, self.tasks, self.waiting = [], [], []
         self.name, self.started_at = name, time.time()
         self._task = (loop or asyncio.get_event_loop()).create_task(self._loop())
         return True
@@ -227,7 +311,8 @@ class Recorder:
                 await asyncio.wait_for(self._task, 2)
             except Exception:
                 self._task.cancel()
-        return build_workflow(self.events, self.name or "Recording")
+        self.waiting = []
+        return build_workflow(self.events, self.name or "Recording", goal=goal_of(self.said))
 
     async def _loop(self):
         while self.active:
@@ -336,6 +421,11 @@ if __name__ == "__main__":
         assert [r["status"] for r in res4] == ["failed", "skipped"] and res4[1]["evidence"] == "left out of the replay", res4
         assert summarize(res4, 10)["skipped"] == 1
 
+        # 6b) (2026-12-21, live) the first look and an app's own text when it comes to the front are where things start, not typing
+        assert diff(None, {"app": "claude", "name": "claude", "title": "Claude", "at": 0, "docs": {"x": "claude-ui://bundle/main"}}) == []
+        assert [e["kind"] for e in diff({"app": "claude", "name": "claude", "docs": {}},
+                                        {"app": "notepad", "name": "notepad", "title": "N", "at": 1, "docs": {"Text editor": "the owner's tab"}})] == ["open"]
+
         # 6) secrets are never captured
         assert diff({"app": "chrome", "name": "chrome", "docs": {}},
                     {"app": "chrome", "name": "chrome", "docs": {}, "title": "x", "at": 1}) == []
@@ -351,6 +441,44 @@ if __name__ == "__main__":
         await asyncio.sleep(CAPTURE_EVERY_S + 0.1)
         wf_live = await rec.stop()
         assert any(s["kind"] == "type" and s["plan"]["args"]["text"] == "typed while recording" for s in wf_live["steps"]), wf_live
+
+        # 8) the goal (2026-12-21): what the owner said to Monday while recording, without its name or the recorder's own commands
+        assert goal_of(["Monday, open chrome and write hello", "stop recording and save it as Hello.", "open chrome and write hello"]) \
+            == "open chrome and write hello"
+        assert goal_of([]) is None and wf_live["goal"] is None, "no words, no goal"
+        rec2 = Recorder(rec_c)
+        rec2.start("Goal", loop=asyncio.get_event_loop())
+        rec2.said += ["Monday, type hello in notepad", "stop recording"]
+        rec2.waiting = ["TASK-1"]
+        assert rec2.state()["waiting"] == ["TASK-1"], "the page says what Stop waits for"
+        wf_goal = await rec2.stop()
+        assert wf_goal["goal"] == "type hello in notepad" and rec2.state()["waiting"] == [], wf_goal
+
+        # 9) the re-prompt after a failed replay: the goal, the failed check's expected and seen, what already holds left alone
+        p = repair_prompt({**wf2, "goal": "type hello there recorder"}, res2, 1, 2)
+        assert "repair 1 of 2" in p and "1 of its checks failed" in p and "in their words: type hello there recorder" in p, p
+        assert "the text isn't there" in p and "Already true, leave them as they are: Open notepad" in p, p
+        assert "in their words" not in repair_prompt(wf2, res2, 2, 2), "no goal recorded, none claimed"
+        # 10) a repair that passed: the steps that passed stay, the failed one is swapped for what the repair did in its app
+        chrome = build_workflow([{"kind": "open", "app": "chrome", "name": "chrome", "title": "New Tab", "at": 1}], "c")["steps"]
+        new = adopt(wf, wf_live["steps"] + chrome, {2})
+        assert [(s["index"], s["plan"]["action"], s["plan"]["args"].get("text")) for s in new] == \
+            [(1, "open", None), (2, "type", "typed while recording")], ("kept open, swapped type, no second open, chrome dropped", new)
+        assert new[0] is not wf["steps"][0] and wf["steps"][1]["plan"]["args"]["text"] == "hello there recorder", "the recording itself untouched"
+        assert adopt(wf, chrome, {2}) is None, "nothing of the repair in the failed step's app: keep the recorded steps"
+        assert adopt(wf, wf_live["steps"], set()) is None and adopt(wf, [], {2}) is None
+
+        # 11) (2026-12-21, live) a repair typed into Notepad in the background, Chrome in front: Watch still sees Notepad, and adopt keeps it
+        bg = FakeComputer({"notepad": {"title": "Untitled - Notepad", "open": True, "docs": {"Text editor": "goodbye"}},
+                           "chrome": {"title": "New Tab", "open": True, "docs": {}}}, "chrome")
+        cap = Recorder(Watch(bg, "notepad"))
+        cap.start("Repair", loop=asyncio.get_event_loop())
+        await asyncio.sleep(0.01)
+        bg.state["notepad"]["docs"]["Text editor"] = "hello there recorder"
+        await asyncio.sleep(CAPTURE_EVERY_S + 0.1)
+        got = await cap.stop()
+        assert [(s["kind"], s["plan"]["args"].get("text")) for s in got["steps"]] == [("open", None), ("type", "hello there recorder")], got
+        assert [s["plan"]["args"].get("text") for s in adopt(wf2, got["steps"], {2})] == [None, "hello there recorder"], "the repair's way kept"
 
     asyncio.run(check())
     print("recorder self-check: OK")

@@ -8,8 +8,10 @@ Hermes' model searched them, then fell back to its slow browser tool (measured 2
 Run directly for a self-check: python -m core.cua_proxy --check
 """
 import hashlib
+import itertools
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -42,6 +44,10 @@ PASTE_TOOL = {"name": "paste_text", "description": (
         "again": {"type": "boolean", "description": "true only when reading the window showed an earlier paste of this text didn't arrive"}}}}
 PASTE_REPEAT_S = 60.0   # the same text into the same app again this soon is refused unless `again`: no blind repeats
 PASTE_CLICK_WAIT_S = 10.0
+PRESS, PRESS_SETTLE_S = "own_press", 0.4  # again()'s word for a hotkey Monday presses itself; the app's time to act on it
+LAUNCH_WAIT_S = 6.0     # the browser's new window (new_window), at most
+ACT_WAIT_S = 20.0       # an act Monday does again itself (again()): the driver's answer, at most
+LANDED_CHARS = 60       # after a paste: the field that has the keyboard is read back for this much of the text's start
 MINE = ("Monday's own window, notch and pet are the owner's: an agent may not act on them (only the owner answers Monday's approvals). "
         "Work on the other apps.")
 MINE_TTL_S = 5.0  # Monday's own processes looked up again at most this often (its window restarts with a new pid)
@@ -65,13 +71,59 @@ def frames_of(result, frames):
         frames.pop(next(iter(frames)))
 
 
+def with_snapshot(msg, reads):
+    """An act named by a bare element_index: the index is one of the agent's own last read of that window (`reads`: {window_id: snapshot_id}, and
+    the driver takes no older one), so Monday says which read it was, where the driver refused it and the agent spent a turn on saying so
+    (2026-12-21). -> True when the call was completed."""
+    p = msg.get("params") if isinstance(msg, dict) else None
+    a = p.get("arguments") if isinstance(p, dict) else None
+    if not isinstance(a, dict) or p.get("name") not in ACTS or a.get("element_index") is None or a.get("element_token") or a.get("snapshot_id"):
+        return False
+    sid = reads.get(address(a)[1])
+    if sid:
+        a["snapshot_id"] = sid
+    return bool(sid)
+
+
+def again(name, args, said):
+    """A refusal that says nothing was done, for a reason Monday can put right: the calls that do it now ([(tool, args), …]; the last one's answer
+    is the agent's). None: the refusal stands. The agent did the same a turn later, and a turn is 15-100 s of a free AI: TASK-2026-0706 spent
+    four turns on these, and its AI dropped before the last (2026-12-21). Text goes in by Monday's own paste, which reads the field back: the driver's
+    foreground typing said "Typed 16 char(s)" while Chrome's address bar held something else."""
+    pid, wid, _ = address(args)
+    if name == "launch_app" and "temporarily unavailable" in said:  # (Windows' app list, slow for a moment: "retry"; the agent took Notepad's old .exe instead)
+        return [(name, args)]
+    if "window_minimized" in said and pid is not None and wid is not None:
+        return [("bring_to_front", {"pid": pid, "window_id": wid}), (name, args)]
+    if name == "hotkey" and "AcceleratorKey" in said:  # (a Store app, e.g. Notepad's Ctrl+N: the driver says so in the foreground too, 2026-12-22)
+        return [(PRESS, args)]
+    if args.get("delivery_mode") != "foreground" and "Background delivery is not available" in said:
+        return [(PASTE_TOOL["name"] if name == "type_text" and args.get("x") is None else name, {**args, "delivery_mode": "foreground"})]
+    return None
+
+
+def on_screen(point):
+    """Is the point on a display? True where that can't be told (off Windows)."""
+    if sys.platform != "win32":
+        return True
+    import ctypes
+    from ctypes import wintypes
+    hands()  # (core.computer makes this process count in real pixels, as the driver does)
+    u = ctypes.windll.user32
+    u.MonitorFromPoint.argtypes, u.MonitorFromPoint.restype = [wintypes.POINT, wintypes.DWORD], ctypes.c_void_p
+    return bool(u.MonitorFromPoint(wintypes.POINT(round(point[0]), round(point[1])), 0))
+
+
 def cursor_point(name, args, frames):
-    """Where an acting call lands, when a snapshot placed its element (a token is "<snapshot_id>:<element_index>"), else None."""
+    """Where an acting call lands, when a snapshot placed its element (a token is "<snapshot_id>:<element_index>"), else None. None off every
+    display too: a minimized window's controls are at -31606, and a cursor sent there froze the driver, that act and every later one with it
+    (2026-12-22, live: no answer for 74 s)."""
     if name not in ACTS or not isinstance(args, dict):
         return None
     token = args.get("element_token") or (f"{args['snapshot_id']}:{args['element_index']}"
                                           if args.get("snapshot_id") and args.get("element_index") is not None else None)
-    return frames.get(token)
+    point = frames.get(token)
+    return point if point and on_screen(point) else None
 
 
 def cursor_calls(point, started):
@@ -135,9 +187,27 @@ def target_pid(args):
     return pid.value or None
 
 
-def pid_windows(pid):
-    """The app windows of `pid` (core.computer.windows: visible, titled, top-level), top of the z-order first."""
-    return [w for w in hands().windows() if w.pid == pid]
+def mondays_chrome(pid):
+    """Is `pid` Monday's own research Chrome (its profile in the command line, as chrome.Chrome.mine has it)? The owner never sees that window."""
+    import psutil
+    hands()
+    from core.chrome import PROFILE
+    return str(PROFILE).lower().replace("\\", "/") in " ".join(psutil.Process(pid).cmdline()).lower().replace("\\", "/")
+
+
+def theirs(h, exe, mine):
+    """The owner's windows of a program ("chrome.exe"), the one used last first: never Monday's own Chrome's."""
+    return [w for w in h.windows() if w.process.lower() == exe.lower() and not mine(w.pid)]
+
+
+def launched(exe, wins, before):
+    """launch_app's answer in Monday's words: the first window's process and its windows, the new ones first."""
+    wins = sorted(wins, key=lambda w: w.hwnd in before)
+    wins = [w for w in wins if w.pid == wins[0].pid]
+    rows = "\n".join(f'- "{w.title}" [window_id: {w.hwnd}]{"" if w.hwnd in before else " (new)"}' for w in wins)
+    return {"content": [{"type": "text", "text": f"Launched {exe} (pid {wins[0].pid}), the owner's own.\n\nWindows:\n{rows}\n"
+                                                 f"Call get_window_state(pid: {wins[0].pid}, window_id) to inspect."}],
+            "structuredContent": {"pid": wins[0].pid, "windows": [{"window_id": w.hwnd, "title": w.title} for w in wins]}}
 
 
 def front_window():
@@ -146,6 +216,68 @@ def front_window():
         return None
     import ctypes
     return ctypes.windll.user32.GetForegroundWindow() or None
+
+
+def own_press(args, h, front=front_window):
+    """A key combination by Monday's own hands -> (ok, words): only with that very window in front, never into another."""
+    pid, wid, _ = address(args)
+    wid = wid or next((w.hwnd for w in h.windows() if w.pid == pid), None)
+    keys = "+".join(args["keys"])
+    if not wid or not h.activate(wid) or front() != wid:
+        return False, f"Windows kept another window in front, so {keys} was not pressed."
+    h.press(args["keys"])
+    time.sleep(PRESS_SETTLE_S)
+    return True, f"Pressed {keys} in that window. Read it to see what it did."
+
+
+def last_profile(exe):
+    """The profile folder ("Profile 1") a Chromium browser was last used in, by its own "Local State" file; None for a browser it isn't known of."""
+    home = {"chrome.exe": "Google/Chrome", "msedge.exe": "Microsoft/Edge", "brave.exe": "BraveSoftware/Brave-Browser"}.get(exe.lower())
+    try:
+        with open(os.path.join(os.environ["LOCALAPPDATA"], home, "User Data", "Local State"), encoding="utf-8") as f:
+            return json.load(f)["profile"]["last_used"] or None
+    except (OSError, KeyError, TypeError, ValueError):
+        return None
+
+
+def new_window(args, h, mine=mondays_chrome, profile=last_profile, run=subprocess.Popen):
+    """launch_app of a browser the owner has open, Monday's own way: a new window in the profile they used last, asked of the browser itself (no
+    keys and nothing brought to the front: Ctrl+N failed while the owner was typing elsewhere). The driver's launch took 20-27 s and brought up
+    Chrome's "Who's using Chrome?" page, which has no address bar (2026-12-22, live: that page is on at every start here). None: not a browser
+    by name, none of its windows open, or no new one came: the driver's launch, as before."""
+    b = h.browser_named(str(args["name"])) if set(args) == {"name"} else None
+    if not b:
+        return None
+    exe = os.path.basename(b["exe"])
+    before, last = {w.hwnd for w in theirs(h, exe, mine)}, profile(exe)
+    if not before or not last:  # (not open: started here, it would be this short-lived process's child)
+        return None
+    run([b["exe"], f"--profile-directory={last}", "--new-window"])
+    end = time.monotonic() + LAUNCH_WAIT_S
+    while time.monotonic() < end:
+        time.sleep(0.1)
+        now = theirs(h, exe, mine)
+        if any(w.hwnd not in before for w in now):
+            return launched(exe, now, before)
+    return None
+
+
+def owners_app(res, before, h, mine=mondays_chrome):
+    """launch_app's answer when the driver named Monday's own Chrome for the owner's (2026-12-22, live: with both open, it gave the research
+    one's pid, off the screen's edge): the owner's windows of that program instead. None: the answer is right as it is."""
+    pid = (res.get("structuredContent") or {}).get("pid")
+    if not pid or not mine(pid):
+        return None
+    import psutil
+    exe = os.path.basename(psutil.Process(pid).exe())
+    wins = theirs(h, exe, mine)
+    return launched(exe, wins, before) if wins else {"isError": True, "content": [{"type": "text", "text": (
+        "Only Monday's own research browser is open, which the owner can't see; their own didn't open. Nothing was done in it.")}]}
+
+
+def pid_windows(pid):
+    """The app windows of `pid` (core.computer.windows: visible, titled, top-level), top of the z-order first."""
+    return [w for w in hands().windows() if w.pid == pid]
 
 
 def which_window(pid, wins):
@@ -164,7 +296,10 @@ def filter_line(line, list_ids):
         return line
     if isinstance(msg, dict) and msg.get("id") in list_ids and isinstance(msg.get("result"), dict):
         list_ids.discard(msg["id"])
-        msg["result"]["tools"] = [t for t in msg["result"].get("tools", []) if t.get("name") in ALLOWED - {PASTE_TOOL["name"]}] + [PASTE_TOOL]
+        # (no outputSchema: with one, the agent's MCP client throws away an answer of Monday's own as "did not return structured content", so an act
+        # that had been done was told as failed and done again: TASK-2026-0734, 2026-12-22)
+        msg["result"]["tools"] = [{k: v for k, v in t.items() if k != "outputSchema"} for t in msg["result"].get("tools", [])
+                                  if t.get("name") in ALLOWED - {PASTE_TOOL["name"]}] + [PASTE_TOOL]
         return (json.dumps(msg) + "\n").encode()
     return line
 
@@ -216,6 +351,15 @@ def hands():
     return computer
 
 
+def landed(text, got):
+    """Does the field hold the pasted text? By its letters and digits: a phone or card field writes 5551234567 as (555) 123-4567, and "not that
+    text" made the agent paste it twice. Text of signs alone is compared as it is."""
+    for keep in (lambda t: re.sub(r"[\W_]+", "", t).casefold(), lambda t: "".join(t.split())):
+        if want := keep(text)[:LANDED_CHARS]:
+            return want in keep(got)
+    return True  # (nothing but spaces: nothing to look for)
+
+
 def paste(args, h, click, pastes):
     """paste_text -> (ok, words). `h`: core.computer (hands()); `click(args)`: a driver click's result (the field first); `pastes`:
     {pid: (sha256, when)} of the pastes so far. The window in front is checked to be the pid's before Ctrl+V: never into another app."""
@@ -256,13 +400,18 @@ def paste(args, h, click, pastes):
             return False, f"{w.title} was no longer in front, so nothing was pasted."
         h.press(["ctrl", "v"])
         time.sleep(h.PASTE_SETTLE_S)
+        got = h.focus_text()  # (while it is still in front: what the field with the keyboard holds now, None when it can't be told)
     finally:
         if before is not None:
             h.set_clipboard(before)
     pastes[pid] = (digest, time.monotonic())
+    if got is not None and not landed(text, got):
+        return False, (f"Ctrl+V was pressed in {w.title}, but the field that has the keyboard holds “{got[:80]}”, not that text. Read the window: "
+                       "if the text is nowhere in it, call paste_text again with the right field's element_token and again: true.")
     return True, (f"Pasted {len(text)} characters ({text.count(chr(10)) + 1} lines) into {w.title}: the clipboard held exactly them (sha256 "
                   f"{digest[:12]}), " + ("what was copied, and keeps it. " if copied else "then the owner's clipboard text went back. "
-                  if before is not None else "and stay on it (it held no text before). ") + "Nothing was sent. Read the window to check it arrived.")
+                  if before is not None else "and stay on it (it held no text before). ")
+                  + ("The field holds it now. Nothing was sent." if got is not None else "Nothing was sent. Read the window to check it arrived."))
 
 
 def refusal(line, list_ids):
@@ -303,27 +452,71 @@ def refusal(line, list_ids):
 def main():
     child = subprocess.Popen([os.environ["MONDAY_CUA_DRIVER"], "mcp", "--direct"],
                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=sys.stderr, bufsize=0)
-    list_ids, lock, frames, started, answered, pastes, n = set(), threading.Lock(), {}, [False], {}, {}, [0]
+    list_ids, lock, frames, started, answered, pastes, n = set(), threading.Lock(), {}, [False], {}, {}, itertools.count(1)
     meta = [None]  # the agent's latest per-request envelope (params._meta), put on Monday's own requests too
+    reads, asked, sending = {}, {}, threading.Lock()  # each window's last read; the agent's acts under way {id: (tool, args)}; one line at a time
+    before = {}  # {id of a launch_app: the windows there were}
 
     def out(data):
         with lock:
             sys.stdout.buffer.write(data)
             sys.stdout.buffer.flush()
 
+    def send(line):
+        with sending:
+            child.stdin.write(line)
+            child.stdin.flush()
+
     def call(name, args, wait):
         """One driver call of Monday's own (its id never shown to Hermes), answered before the next: its result, or None."""
-        n[0] += 1
-        rid = f"monday-{n[0]}"
+        rid = f"monday-{next(n)}"
         answered[rid] = [threading.Event(), None]
-        child.stdin.write(own_request(rid, name, args, meta[0]))
-        child.stdin.flush()
+        send(own_request(rid, name, args, meta[0]))
         answered[rid][0].wait(wait)
         msg = answered.pop(rid)[1] or {}
         if "result" in msg:
             return msg["result"]
         return {"isError": True, "content": [{"type": "text", "text": (msg.get("error") or {}).get("message")  # (the driver's reason: a stale
                                               or f"the driver didn't answer in {wait:.0f} s"}]}               # token said so, 2026-11-30)
+
+    def own_paste(args):
+        try:
+            return paste(args, hands(), lambda a: call("click", a, PASTE_CLICK_WAIT_S), pastes)
+        except Exception as e:  # (the clipboard held by another app, a driver gone: said, nothing pasted)
+            return False, f"Nothing was pasted: {type(e).__name__}: {e}"
+
+    def redo(rid, steps):
+        """again()'s calls, one after the other; the agent gets the last answer (or the first that fails), and is told whose doing it was."""
+        res = {}
+        for name, args in steps:
+            if name == PASTE_TOOL["name"]:
+                ok, words = own_paste({**args, "again": True})  # (a new act of the agent's, not a blind repeat: the driver did none of it)
+                res = {"isError": not ok, "content": [{"type": "text", "text": words}]}
+            elif name == PRESS:
+                try:
+                    ok, words = own_press(args, hands())
+                except Exception as e:  # (a key Monday has no name for: said, nothing pressed)
+                    ok, words = False, f"Nothing was pressed: {type(e).__name__}: {e}"
+                res = {"isError": not ok, "content": [{"type": "text", "text": words}]}
+            else:
+                res = call(name, args, ACT_WAIT_S)
+            if res.get("isError"):
+                break
+        first = [{"type": "text", "text": "[Monday: that couldn't be done in the background, " + (
+            "and doing it with the window in front failed too:]" if res.get("isError") else "so I brought the window to the front and did it there.]")}]
+        if steps[-1][0] == "launch_app":
+            first = [{"type": "text", "text": "[Monday: Windows' app list was busy, so I tried twice.]"}]
+        out((json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"resultType": "complete", **res, "content": first + (res.get("content") or [])}})
+             + "\n").encode())
+
+    def opened(msg, was):
+        """launch_app's answer, with the owner's own browser in it, never Monday's (owners_app)."""
+        try:
+            right = owners_app(msg["result"], was, hands())
+        except Exception as e:  # (a process gone in between, no windows to list: the driver's own answer, as before)
+            print(f"owners_app: {type(e).__name__}: {e}", file=sys.stderr)
+            right = None
+        out((json.dumps({**msg, "result": {"resultType": "complete", **right}} if right else msg) + "\n").encode())
 
     def to_child():
         for line in sys.stdin.buffer:
@@ -338,6 +531,8 @@ def main():
                 msg, p = {}, {}
             if isinstance(p, dict) and isinstance(p.get("_meta"), dict) and p["_meta"]:
                 meta[0] = p["_meta"]
+            if with_snapshot(msg, reads):
+                line = (json.dumps(msg) + "\n").encode()
             point = cursor_point(p.get("name"), p.get("arguments"), frames)
             if point:  # Monday's cursor goes to the element first, each call answered before the next, as Monday's own hands do: sent at
                 # once, the move came before the cursor was on, unseen
@@ -346,14 +541,23 @@ def main():
                 started[0] = True
                 time.sleep(CURSOR_GLIDE_S)
             if p.get("name") == PASTE_TOOL["name"]:
-                try:
-                    ok, words = paste(p.get("arguments") or {}, hands(), lambda a: call("click", a, PASTE_CLICK_WAIT_S), pastes)
-                except Exception as e:  # (the clipboard held by another app, a driver gone: said, nothing pasted)
-                    ok, words = False, f"Nothing was pasted: {type(e).__name__}: {e}"
+                ok, words = own_paste(p.get("arguments") or {})
                 out(result(msg.get("id"), words, error=not ok))
                 continue
-            child.stdin.write(line)
-            child.stdin.flush()
+            if p.get("name") == "launch_app":
+                try:
+                    own = new_window(p.get("arguments") or {}, hands())
+                except Exception as e:  # (no window to press in, a process gone: the driver's launch)
+                    print(f"new_window: {type(e).__name__}: {e}", file=sys.stderr)
+                    own = None
+                if own:
+                    out((json.dumps({"jsonrpc": "2.0", "id": msg.get("id"), "result": {"resultType": "complete", **own}}) + "\n").encode())
+                    continue
+            if p.get("name") in (*ACTS, "launch_app") and isinstance(p.get("arguments"), dict):
+                asked[msg.get("id")] = (p["name"], p["arguments"])
+                if p["name"] == "launch_app":
+                    before[msg.get("id")] = {w.hwnd for w in hands().windows()}
+            send(line)
         child.stdin.close()  # Hermes is done: cua-driver exits when its stdin closes
 
     threading.Thread(target=to_child, daemon=True).start()
@@ -368,9 +572,26 @@ def main():
                     continue
             except (ValueError, AttributeError):
                 pass
+        if asked and len(line) < 1 << 20:  # an act's answer: one the driver refused undone, Monday does again itself (again)
+            try:
+                msg = json.loads(line)
+                act, res = asked.pop(msg.get("id"), None), msg.get("result") or {}
+                steps = again(*act, " ".join(c.get("text", "") for c in res.get("content") or [])) if act and res.get("isError") else None
+            except (ValueError, AttributeError, TypeError):
+                act = steps = None
+            if act and act[0] == "launch_app" and not res.get("isError"):
+                threading.Thread(target=opened, args=(msg, before.pop(msg["id"], set())), daemon=True).start()
+                continue
+            if steps:
+                threading.Thread(target=redo, args=(msg["id"], steps), daemon=True).start()  # (its answers come through this very loop)
+                continue
         if b'"elements"' in line:
             try:
-                frames_of(json.loads(line).get("result"), frames)
+                res = json.loads(line).get("result")
+                frames_of(res, frames)
+                sc = res.get("structuredContent") or {}
+                if sc.get("snapshot_id") and sc.get("window_id") is not None:
+                    reads[sc["window_id"]] = sc["snapshot_id"]
             except (ValueError, AttributeError, KeyError, TypeError):
                 pass
             line = with_tokens(line)
@@ -383,7 +604,8 @@ if __name__ == "__main__":
         ids = set()
         assert refusal(b'{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n', ids) is None and ids == {1}
         got = json.loads(filter_line(json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"tools": [
-            {"name": "click"}, {"name": "kill_app"}, {"name": "clipboard_read"}]}}).encode(), ids))
+            {"name": "click", "outputSchema": {"type": "object"}}, {"name": "kill_app"}, {"name": "clipboard_read"}]}}).encode(), ids))
+        assert not any("outputSchema" in t for t in got["result"]["tools"]), "no answer of Monday's own is thrown away for its shape"
         assert [t["name"] for t in got["result"]["tools"]] == ["click", "paste_text"] and not ids, "denied ones out, Monday's own paste in"
         r = json.loads(refusal(b'{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"kill_app","arguments":{}}}\n', ids))
         assert r["id"] == 7 and r["result"]["isError"]
@@ -405,6 +627,8 @@ if __name__ == "__main__":
             {"element_index": 32, "element_token": "s00000002:32", "frame": {"x": 917, "y": 539, "w": 96, "h": 63}, "label": "Seven"},
             {"element_index": 33, "element_token": "s00000002:33", "label": "no frame"}]}}, fr)
         assert fr == {"s00000002:32": (965.0, 570.5)}, fr
+        assert on_screen((20, 20)) and not (sys.platform == "win32" and on_screen((-31606, -31966)))
+        assert cursor_point("click", {"element_token": "s:1"}, {"s:1": (-31606, -31966)}) is None or sys.platform != "win32", "off every display: no cursor sent"
         assert cursor_point("click", {"pid": 1, "element_token": "s00000002:32"}, fr) == (965.0, 570.5)
         assert cursor_point("set_value", {"snapshot_id": "s00000002", "element_index": 32}, fr) == (965.0, 570.5)
         assert cursor_point("click", {"pid": 1, "x": 5, "y": 5}, fr) is None and cursor_point("get_window_state", {"element_token": "s00000002:32"}, fr) is None
@@ -416,7 +640,7 @@ if __name__ == "__main__":
         board, keys, done, real_front = ["owner's text"], [], {}, front_window
         fake = types.SimpleNamespace(windows=lambda: [types.SimpleNamespace(hwnd=7, pid=31, title="Claude")], activate=lambda h: True,
                                      clipboard_text=lambda: board[0], set_clipboard=lambda t: board.__setitem__(0, t), press=keys.append,
-                                     PASTE_SETTLE_S=0, shows_secret=lambda t: t.startswith("sk-"))
+                                     PASTE_SETTLE_S=0, shows_secret=lambda t: t.startswith("sk-"), focus_text=lambda: None)
         target_pid = lambda a: 31  # noqa: E731  (the Claude window is in front)
         front_window = lambda: 7  # noqa: E731
         prompt = "Fix the MCP OAuth flow:\n  def f(x):\n      return x  # ünïcode ✓ 日本\nhttps://example.com/a?b=1&c=2"
@@ -480,6 +704,16 @@ if __name__ == "__main__":
         ok, said = paste({"pid": 31, "window_id": 7, "text": "fresh", "element_token": "s9:4"}, fake,
                          lambda a: {"isError": True, "content": [{"type": "text", "text": "stale snapshot s9"}]}, done)
         assert not ok and "stale snapshot s9" in said and "fresh element_token" in said, said
+        # the field read back after the paste (2026-12-22: "Typed 16 char(s)", and Chrome's address bar held another address)
+        assert landed("5551234567", "+1 (555) 123-4567") and landed("4111111111111111", "4111 1111 1111 1111"), "a field that sets it out its own way"
+        assert not landed("5551234567", "(555) 123-") and not landed("hello", "") and landed("->", "a -> b") and not landed("->", "a <- b")
+        fake.focus_text = lambda: "https://dashboard.example.com/"
+        ok, said = paste({"pid": 31, "window_id": 7, "text": "hello I'm monday"}, fake, None, {})
+        assert not ok and "dashboard.example.com" in said and "again: true" in said, said
+        fake.focus_text = lambda: "hello I'm monday"
+        ok, said = paste({"pid": 31, "window_id": 7, "text": "hello  I'm monday\n"}, fake, None, {})
+        assert ok and "holds it now" in said, said
+        fake.focus_text = lambda: None
         pid_windows, front_window = real_wins, real_front
         target_pid = real
         r = json.loads(refusal((call % ("paste_text", '{"pid":4242,"text":"yes"}')).encode(), ids))
@@ -504,6 +738,84 @@ if __name__ == "__main__":
         env = {"io.modelcontextprotocol/protocolVersion": "2026-07-28"}
         assert json.loads(own_request("monday-1", "click", {"pid": 1}, env))["params"]["_meta"] == env
         assert "_meta" not in json.loads(own_request("monday-2", "click", {"pid": 1}))["params"]
+        # a bare element_index is the agent's own last read of that window; a refusal that did nothing is done again by Monday (TASK-2026-0706)
+        bare = {"params": {"name": "click", "arguments": {"element_index": 135, "window_id": 26, "pid": 3}}}
+        assert with_snapshot(bare, {26: "s00000002"}) and bare["params"]["arguments"]["snapshot_id"] == "s00000002"
+        assert not with_snapshot(bare, {26: "s00000009"}), "one it names stays"
+        assert not with_snapshot({"params": {"name": "click", "arguments": {"element_index": 1, "window_id": 27}}}, {26: "s1"}), "a window never read: refused as before"
+        assert not with_snapshot({"method": "tools/list"}, {}) and not with_snapshot({}, {})
+        act = {"pid": 3, "window_id": 26, "element_token": "s1:5"}
+        chrome = "Background delivery is not available for target window class 'Chrome_WidgetWin_1' on this event kind (text_input). Retry this action with delivery_mode:\"foreground\""
+        front = {"delivery_mode": "foreground"}
+        assert again("launch_app", {"name": "Notepad"}, 'App name lookup for "Notepad" is temporarily unavailable: … retry') == [("launch_app", {"name": "Notepad"})]
+        assert again("type_text", {**act, "text": "hi"}, chrome) == [("paste_text", {**act, "text": "hi", **front})]
+        assert again("type_text", {"pid": 3, "x": 1, "y": 2, "text": "hi"}, chrome)[0][0] == "type_text", "a field named by its place, not an element"
+        assert again("click", act, chrome) == [("click", {**act, **front})] and again("click", {**act, **front}, chrome) is None, "once"
+        combo = {"pid": 3, "window_id": 26, "keys": ["ctrl", "n"]}
+        assert again("hotkey", combo, "could not find a UIA AcceleratorKey or …") == [(PRESS, combo)] and again("hotkey", combo, chrome)[0][1]["delivery_mode"] == "foreground"
+        pressed = []
+        fake = __import__("types").SimpleNamespace(activate=lambda w: True, press=pressed.append, windows=lambda: [])
+        assert own_press(combo, fake, lambda: 26)[0] and pressed == [["ctrl", "n"]]
+        assert not own_press(combo, fake, lambda: 27)[0] and len(pressed) == 1, "another window in front: no keys pressed"
+        assert [t for t, _ in again("click", act, "refused (window_minimized): Element [135] …")] == ["bring_to_front", "click"]
+        assert again("click", act, "stale snapshot s1") is None and again("click", {"pid": 3}, "refused (window_minimized)") is None
+        # launch_app of the owner's browser: their own window, never Monday's Chrome (2026-12-22); this very process stands in for Monday's, 71 is theirs
+        me, exe, W = os.getpid(), os.path.basename(sys.executable), __import__("collections").namedtuple("W", "hwnd pid title process")
+        desk, ran, mine = [W(1, me, "Research", exe), W(4, 71, "Chrome", exe), W(2, 71, "Their page - Chrome", exe), W(5, 9, "Notepad", "Notepad.exe")], [], (lambda pid: pid == me)
+
+        def run(cmd):
+            ran.append(cmd)
+            desk.append(W(3, 71, "New Tab - Chrome", exe))
+        h = __import__("types").SimpleNamespace(windows=lambda: list(desk), browser_named=lambda n: {"exe": sys.executable} if n == "Chrome" else None)
+        r = new_window({"name": "Chrome"}, h, mine, lambda e: "Profile 1", run)
+        assert ran == [[sys.executable, "--profile-directory=Profile 1", "--new-window"]] and "(new)" in r["content"][0]["text"], (ran, r)
+        assert [w["window_id"] for w in r["structuredContent"]["windows"]] == [3, 4, 2], r
+        assert new_window({"name": "Notepad"}, h, mine, lambda e: "x", run) is None and new_window({"urls": ["https://x"]}, h, mine, lambda e: "x", run) is None
+        assert new_window({"name": "Chrome"}, h, mine, lambda e: None, run) is None and len(ran) == 1, "no profile known: the driver's launch"
+        wrong = {"structuredContent": {"pid": me, "windows": [{"window_id": 1}]}}
+        assert owners_app({"structuredContent": {"pid": 71}}, set(), h, mine) is None and owners_app({}, set(), h, mine) is None, "a right answer stays"
+        r = owners_app(wrong, {1, 2, 4, 5}, h, mine)["structuredContent"]
+        assert (r["pid"], [w["window_id"] for w in r["windows"]]) == (71, [3, 4, 2]), r
+        del desk[1:]
+        assert owners_app(wrong, {1}, h, mine)["isError"] and new_window({"name": "Chrome"}, h, mine, lambda e: "x", run) is None and len(ran) == 1, \
+            "never Monday's own instead"
+        # the whole proxy over its pipes, a stand-in driver behind it: what is refused undone comes back to the agent done, once, under its own id
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "mcp"), "w", encoding="utf-8") as f:  # (run as `<python> mcp --direct`, in the driver's place)
+                f.write("""import json, sys
+up = False
+for line in sys.stdin:
+    m = json.loads(line); n, a = m["params"]["name"], m["params"]["arguments"]
+    r = {"content": [{"type": "text", "text": f"did {n} {json.dumps(a, sort_keys=True)}"}]}
+    if n == "get_window_state":
+        r["structuredContent"] = {"snapshot_id": "s1", "window_id": 26, "elements": [{"element_index": 5, "element_token": "s1:5"}]}
+    elif n == "bring_to_front":
+        up = True
+    elif n == "hotkey" and a.get("delivery_mode") != "foreground":
+        r = {"isError": True, "content": [{"type": "text", "text": "could not find a UIA AcceleratorKey"}]}
+    elif n == "click" and not a.get("snapshot_id"):
+        r = {"isError": True, "content": [{"type": "text", "text": "bare element_index is not accepted"}]}
+    elif n == "click" and not up:
+        r = {"isError": True, "content": [{"type": "text", "text": "refused (window_minimized): Element [5]"}]}
+    elif n == "scroll":
+        r = {"isError": True, "content": [{"type": "text", "text": "stale snapshot"}]}
+    print(json.dumps({"jsonrpc": "2.0", "id": m["id"], "result": r}), flush=True)
+""")
+            p = subprocess.Popen([sys.executable, os.path.abspath(__file__)], cwd=d, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+                                 encoding="utf-8", env={**os.environ, "MONDAY_CUA_DRIVER": sys.executable})
+            say = []
+            for i, (tool, a) in enumerate([("get_window_state", {}), ("click", {"element_index": 5}), ("hotkey", {"keys": ["ctrl", "n"]}), ("scroll", {})]):
+                p.stdin.write(json.dumps({"jsonrpc": "2.0", "id": i, "method": "tools/call",
+                                          "params": {"name": tool, "arguments": {"pid": 999999, "window_id": 26, **a}}}) + "\n")
+                p.stdin.flush()
+                m = json.loads(p.stdout.readline())
+                say.append((m["id"], bool(m["result"].get("isError")), " ".join(c["text"] for c in m["result"]["content"])))
+            p.stdin.close()
+            assert p.wait(20) == 0 and [s[0] for s in say] == [0, 1, 2, 3], say
+            assert not say[1][1] and "brought the window to the front" in say[1][2] and '"snapshot_id": "s1"' in say[1][2], say[1]
+            assert say[2][1] and "ctrl+n was not pressed" in say[2][2] and "failed too" in say[2][2] and "did it there" not in say[2][2], say[2]  # (Monday's own keys; there is no such window here)
+            assert say[3][1] and say[3][2] == "stale snapshot", "a refusal Monday can't put right reaches the agent as it is"
         h = hands()
         assert h.shows_secret("sk-" + "a" * 30) and not h.shows_secret(prompt) and h.PASTE_SETTLE_S > 0, "the real helpers load beside it"
         print("cua_proxy self-check: OK,", len(ALLOWED), "tools allowed, none of them on Monday's own window; its cursor shows where it acts;"

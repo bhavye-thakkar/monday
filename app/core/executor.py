@@ -23,7 +23,7 @@ from pathlib import Path
 
 import urllib.parse
 
-from . import files, google, learn, locate, media, memory, notes, office, pictures, power, research, router, terminal, webfacts
+from . import cua_proxy, files, google, learn, locate, media, memory, notes, office, pictures, power, research, router, terminal, webfacts
 from .chrome import AD_DISMISS, ManualControl, coverage_words, on_topic
 from .chrome import short as chrome_short
 from .computer import LOCKED, PASTE_MIN_CHARS, SEARCH, SITES, URL_WAIT_S, ComputerError, done, failed, locked, looks_secret, site_word, url_for
@@ -2062,9 +2062,9 @@ async def _write_web(core, run, query, web, sources):
     run.action("Writing the answer from what I read")
     text, who = await core.write_answer(WEB_ANSWER.format(name=core.name), f"The owner asked: {run.prompt}\nSearched for: {query}\n\n"
                                         f"What the pages say:\n{web[:WEB_ANSWER_MAX]}", "strong", progress=run.action)
-    if not text:
-        return failed("I read the pages, but no AI could write the answer: " + "; ".join(who or [])[:300])
     listed = "".join(f"\n[{x['n']}] {x['title']}: {x['url']}" for x in sources)
+    if not text:
+        return failed("I read the pages, but no AI could write the answer: " + "; ".join(who or [])[:300] + (f"\n\nWhat I read:{listed}" if listed else ""))
     run.written = text
     return {"ok": True, "verified": None, "text": f"{text}\n\nSources:{listed}" if listed else text, "by": who, "sources": sources}
 
@@ -2123,7 +2123,12 @@ async def _answer(core, run, a, previous):
         run.log("read: " + " | ".join(research.coverage_lines(found)))
         text, sources, who = await core.site_answer(request, found, kind if kind != "research" else "strong", progress=run.action)
         if not text:
-            return {"ok": False, "text": "No AI could write that: " + "; ".join(who), "verified": False}
+            own = research.own_words(found)
+            if not own:
+                return {"ok": False, "text": "No AI could write that: " + "; ".join(who), "verified": False}
+            run.log("no AI could write it: " + "; ".join(who))  # (2026-12-22: the pages were read, so what they say is the answer; it was thrown away)
+            return {"ok": True, "verified": None, "by": "the page's own words", "sources": sources,
+                    "text": f"No AI could write this up just now, so here is what {research.short_url(sources[0]['url'])} itself says:\n\n{own}\n\n{research.site_footer(found)}"}
         run.written = text
         return {"ok": True, "text": text, "verified": None, "by": f"jev: {kind} → {who}", "sources": sources}
     facts, host = None, None
@@ -2451,15 +2456,40 @@ def loop_questions(cands, last_failed):
     return q
 
 
-async def achieved(core, goal):
+def worked_in(steps):
+    """The windows a screen agent acted in, the last first, by its own steps ("input": {"window_id": …}); a window it only read isn't one."""
+    out = []
+    for s in reversed(steps or ()):
+        if s and s.get("status") == "done" and str(s.get("label") or "").rsplit("__", 1)[-1] in cua_proxy.ACTS:
+            wid = str(((s.get("details") or {}).get("input") or {}).get("window_id") or "")
+            out += [int(wid)] if wid.isdigit() and int(wid) not in out else []
+    return out
+
+
+def fields_first(text):
+    """A window's reading with what its fields hold on top and no other windows' titles: on the same finished windows Jev's answer went from
+    0.66-0.85 to 0.81-0.90, and with the wrong Chrome window from 0.45 to 0.41 at most (2026-12-22, eight looks)."""
+    head, _, rows = text.partition("Targets:\n")
+    return re.sub(r"(?m)^Other windows: .*\n", "", head) + "Targets:\n" + "\n".join(sorted(rows.splitlines(), key=lambda r: not re.match(r"E\d+ (?:Edit|Document) ", r)))
+
+
+async def achieved(core, goal, steps=()):
     """One look at the screen after a worker that acts unseen (Hermes) said it was done: Jev's 0..1 that the screen shows `goal`
     achieved, and the title of the window it read. (None, None) when the goal names no app, or the screen or Jev can't be read:
     then nothing is claimed either way.
     With Jev's pictures on (its image pack) it looks at the window's picture, with what Monday read there beside it: the controls'
-    text misses what is drawn (Paint, a photo, a chart). The text alone when there's no picture to send, or it would show a secret."""
-    c, img, apps = core.computer, None, goal_apps(goal)  # ("my browser" is the default browser: goal_apps)
+    text misses what is drawn (Paint, a photo, a chart). The text alone when there's no picture to send, or it would show a secret.
+    A goal that names more apps ("open chrome and write X and same thing to the notepad too") is judged on all their windows: with Chrome's
+    alone, Jev said 0.01 of that goal with both parts done (2026-12-22), and a finished task would have been stored FAILED.
+    steps: the agent's own. Of an app's windows the one it acted in is looked at: another window of the owner's lay on top of the one it had
+    written in, and that done task was stored FAILED (TASK-2026-0730)."""
+    c, apps = core.computer, goal_apps(goal)  # ("my browser" is the default browser: goal_apps)
     if not apps:  # no app named: where Hermes worked can't be told, and the window in front is no evidence either way
         return None, None  # (2026-10-20: "i mean notepad" was judged on the Claude window and failed, with Notepad open)
+    async def look(w):
+        obs = await c.observe(w=w)
+        shown = w and obs.get("window") and core.jev.images_on() and not any(map(looks_secret, re.findall(r"'([^']*)'", obs["text"])))
+        return obs, (await c.capture(obs["window"]))[0] if shown else None
     try:
         async with c.hands:
             # The window of the app the goal names, when it is open: Hermes works without bringing it forward, and the owner may
@@ -2469,15 +2499,25 @@ async def achieved(core, goal):
                 w = (await c.target_window(app))[0]
                 if w:
                     break
-            obs = await c.observe(w=w)
+            worked = worked_in(steps)
+            named = c.windows_named(goal, worked) if w else []
+            w = next((x for x in named if x.hwnd in worked and x.process.lower() == w.process.lower()), w)
+            obs, img = await look(w)
             if not w:  # said, not left to be guessed from another app's window (and that window's picture isn't sent)
                 obs["note"] = f"No window of {' or '.join(apps)} is open."
-            elif obs.get("window") and core.jev.images_on() and not any(map(looks_secret, re.findall(r"'([^']*)'", obs["text"]))):
-                img = (await c.capture(obs["window"]))[0]
+            more = [x for x in named if x.process.lower() != w.process.lower()][:3]
+            looks = [(obs, img)] + [await look(x) for x in more]
     except Exception:  # the driver is down, the PC locked mid-look…
         return None, None
-    title = getattr(obs.get("window"), "title", None)
-    seen = await core.jev.sees(goal, img, context=obs["text"][:1500]) if img is not None else None
+    looks = [x for x in looks if x[0].get("window")] or looks[:1]  # (one that closed in between shows nothing)
+    obs, img = looks[0]
+    title = " and ".join(x[0]["window"].title for x in looks if x[0].get("window")) or None
+    if len(looks) > 1:
+        seen = await core.jev.sees_all(goal, [(i, fields_first(o["text"])[:1500]) for o, i in looks]) if all(i is not None for _, i in looks) else None
+        obs = {**obs, "text": "Targets:\n" + "\n".join("\n".join([f"In the window {o['window'].title!r}:"] + fields_first(o["text"]).split("Targets:\n", 1)[-1]
+                                                                     .splitlines()[:40 // len(looks) - 1]) for o, _ in looks)}  # (loop_state shows 40 rows)
+    else:
+        seen = await core.jev.sees(goal, img, context=obs["text"][:1500]) if img is not None else None
     if seen is not None:
         return seen, title
     j = await core.jev.ask(loop_state(goal, obs, [], None), {"achieved": loop_questions([], False)["achieved"]})
@@ -2714,6 +2754,9 @@ if __name__ == "__main__":  # python -m core.executor  -> offline check of the p
         def browser_windows(self, name=None):
             return []
 
+        def windows_named(self, words, worked=()):
+            return []
+
         async def open(self, target, app=None, cwd=None):
             return {"ok": target != "Missing", "text": f"Opened {target}." if target != "Missing" else "Missing isn't installed.",
                     "verified": target != "Ghost"}
@@ -2736,6 +2779,9 @@ if __name__ == "__main__":  # python -m core.executor  -> offline check of the p
         async def sees(self, goal, img, context=None):
             self.calls.append(({"goal": goal, "picture": img, "context": context}, ["achieved"]))
             return self.seen.pop(0) if self.seen else None
+
+        async def sees_all(self, goal, shots):
+            return await self.sees(goal, [i for i, _ in shots], [t for _, t in shots])
 
     class FakeRun:
         def __init__(self, answer=True, jev=()):
@@ -2964,6 +3010,29 @@ if __name__ == "__main__":  # python -m core.executor  -> offline check of the p
         r.core.computer.observe = lambda w=None: asyncio.sleep(0, {"window": calc, "text": "Targets:\nE1 Edit 'sk-proj-abcdefghijklmnopqrstuv'", "targets": {}, "others": []})
         assert await achieved(r.core, "open Calculator and calculate 12 times 12") == (0.4, "Calculator") and "picture" not in r.core.jev.calls[-1][0], \
             "a window showing a key is never sent as a picture"
+        # 2026-12-22, TASK-2026-0706: a goal that names two apps is judged on both windows, not on the first one's alone
+        two, pad = "open Calculator and write 144 and same thing to the notepad too", types.SimpleNamespace(title="144 - Notepad", process="Notepad.exe", hwnd=2)
+        calc.hwnd = 1
+        r.core.computer.windows_named = lambda words, worked=(): [calc, pad]
+        r.core.computer.observe = lambda w=None: asyncio.sleep(0, {"window": w, "text": f"Targets:\nE1 Edit 'in {w.title}'", "targets": {}, "others": []})
+        r.core.jev.seen = [0.92]
+        assert await achieved(r.core, two) == (0.92, "Calculator and 144 - Notepad")
+        assert r.core.jev.calls[-1][0]["picture"] == ["pixels of Calculator", "pixels of 144 - Notepad"], "each app's window once, as its own picture"
+        assert fields_first("Front window: 'A'\nOther windows: ['B']\nTargets:\nE1 Button 'x'\nE2 Edit 'To' = 'hi'\nT1 text 'y'") == \
+            "Front window: 'A'\nTargets:\nE2 Edit 'To' = 'hi'\nE1 Button 'x'\nT1 text 'y'"
+        did = lambda tool, wid, st="done": {"label": f"mcp__computer__{tool}", "status": st, "details": {"input": {"window_id": wid}}}  # noqa: E731
+        assert worked_in([None, did("click", 5), did("set_value", "7"), did("get_window_state", 8), did("click", 9, "failed"), {"label": "x"}]) == [7, 5]
+        mine = types.SimpleNamespace(title="Calculator 2", process="calc", hwnd=7)
+        r.core.computer.windows_named, r.core.jev.seen = (lambda words, worked=(): [mine] if 7 in worked else [calc]), [0.9, 0.9]
+        assert (await achieved(r.core, "open Calculator and write 1", [did("click", 7)]))[1] == "Calculator 2", "the window the agent worked in"
+        assert (await achieved(r.core, "open Calculator and write 1"))[1] == "Calculator"
+        r.core.computer.windows_named = lambda words, worked=(): [calc, pad]
+        r.core.jev.images, r.core.jev.answers = False, [{"achieved": {"noul": 0.6}}]
+        assert (await achieved(r.core, two))[0] == 0.6 and all(x in str(r.core.jev.calls[-1]) for x in ("in Calculator", "in 144 - Notepad")), \
+            "without pictures, both windows' text"
+        r.core.computer.observe = lambda w=None: asyncio.sleep(0, {"window": None if w is calc else w, "text": "Targets:\nE1 Edit '144'", "targets": {}, "others": []})
+        r.core.jev.answers = [{"achieved": {"noul": 0.1}}]
+        assert await achieved(r.core, two) == (0.1, "144 - Notepad"), "a window that closed while Monday looked is left out"
         r = FakeRun()
         r.route = {"jev_risk": 0.95}
         await _gate(r, S("computer", "open", "Open WhatsApp", target="WhatsApp"))
@@ -3040,6 +3109,15 @@ if __name__ == "__main__":  # python -m core.executor  -> offline check of the p
             r.core.write_answer = lambda *a, **k: asyncio.sleep(0, (None, ["m1: timeout", "m2: 503"]))
             out = await _act(r.core, r, step, searched)
             assert not out["ok"] and "No AI could write that: m1: timeout; m2: 503" in out["text"], "no AI, no answer, said plainly"
+            # (2026-12-22) ...but a site whose pages were read answers in its own words; one that couldn't be read still fails
+            pages = [{"access": "ok", "url": "https://garbacircle.in/", "title": "Garba", "sections": [{"heading": "Tickets", "text": "On sale from Friday"}]}]
+            r.core.read_sites = lambda *a, **k: asyncio.sleep(0, {"pages": pages, "answers": {}, "questions": [], "stopped": "it was one page", "left": 0, "sites": ["garbacircle.in"]})
+            r.core.site_answer = lambda *a, **k: asyncio.sleep(0, (None, research.site_cited({"pages": pages}), ["m1: timeout"]))
+            out = await _act(r.core, r, step, searched)
+            assert out["ok"] and out["verified"] is None and "Tickets\nOn sale from Friday" in out["text"] and out["text"].startswith("No AI could write this up just now") \
+                and "garbacircle.in" in out["text"], out
+            pages[0] = {"access": "failed", "url": "https://garbacircle.in/", "title": ""}
+            assert not (await _act(r.core, r, step, searched))["ok"], "nothing read, nothing to say"
         finally:
             webfacts.gather = real_gather
 
@@ -3424,9 +3502,6 @@ if __name__ == "__main__":  # python -m core.executor  -> offline check of the p
 
         def register_found(self, path, name=None):  # a folder core/locate.py found or the owner picked
             return {"name": name or "P", "path": "."}
-
-        async def think_text(self, *a, **k):
-            return None
 
         async def delegate_code(self, prompt, project, run):
             return {"agent_name": "X", "id": "TASK-1"}

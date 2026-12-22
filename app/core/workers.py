@@ -933,7 +933,9 @@ class Acp(Worker):
                 "don't take effect (Electron or Store apps), call mcp__computer__bring_to_front and click again with delivery_mode: "
                 "foreground. To find something inside an app (a chat, a conversation, a project, a file in it), use that app's own search "
                 "box or sidebar on the screen, never a web search. To write something new in an editor (Notepad, Word…), start a new document or tab "
-                "first (ctrl+n) unless the owner names one that is open: never add it to what is already there. "
+                "first (ctrl+n) unless the owner names one that is open: never add it to what is already there. A browser likewise: to open it "
+                "and write or search there, call mcp__computer__launch_app {\"name\": \"Chrome\"} even when it is already open (that gives a new "
+                "window), and never type over a page the owner has open. Open apps by name, not by a file's path. "
                 "Use the owner's installed desktop apps, where they are already signed in "
                 "(e.g. WhatsApp Desktop, Calculator, Notepad). Websites too are the owner's own browser on this desktop: open a web "
                 "address with mcp__computer__launch_app {\"urls\": [\"https://…\"]} (Windows opens it in their default browser, signed in as "
@@ -1411,7 +1413,7 @@ class AcpEngine(Acp):
             row = next((m for m in reg.get("models") or [] if m.get("id") == sel), None)
             if row and sel != "auto":
                 prov, name = row.get("provider"), str(row.get("name") or sel)
-                want = (f"ollama:{sel}" if prov == "ollama" else f"kilo:{name.removeprefix('kilo/')}" if prov == "kilo"
+                want = (f"ollama:{sel}" if prov == "ollama" else f"kilo:{name.removeprefix('kilo/')}" if prov in ("kilo", "kilo_free")
                         else f"freellmapi:{name.removeprefix('freellmapi/')}" if prov == "freellmapi" else None)
                 why = ("isn't an Ollama, Kilo or FreeLLMAPI model" if not want else "doesn't call tools" if prov == "ollama" and not row.get("tools")
                        else "isn't one its patch lists" if want not in choices else None)
@@ -1806,7 +1808,7 @@ if __name__ == "__main__":  # python -m core.workers  -> JSON-lines adapters aga
     async def editor_agent():
         from . import agents
         global HANDOFF_POLL_S, HANDOFF_QUIET_S, HANDOFF_START_S, HANDOFF_TAKE_S
-        HANDOFF_POLL_S, HANDOFF_QUIET_S, HANDOFF_START_S, HANDOFF_TAKE_S = 0.1, 0.6, 1.5, 20
+        HANDOFF_POLL_S, HANDOFF_QUIET_S, HANDOFF_START_S, HANDOFF_TAKE_S = 0.1, 2.0, 15, 20
         with tempfile.TemporaryDirectory() as d:
             project, cli, got = Path(d) / "proj", Path(d) / "fake_editor.py", Path(d) / "prompt.txt"
             project.mkdir()
@@ -1841,6 +1843,7 @@ if __name__ == "__main__":  # python -m core.workers  -> JSON-lines adapters aga
                 head, _, prompt = got.read_text(encoding="utf-8").partition("\n")
                 assert head == "chat|--mode|agent" and prompt.endswith('Fix a fault: it says "x" & 100% of %PATH%\nsecond line') and prompt.startswith(WORKER_NOTE), (
                     "the prompt arrives whole: its quotes, percent signs and line break", head, prompt[-80:])
+                HANDOFF_START_S = 1.5
                 for mode, want in (("nothing", "Some IDE's agent changed nothing in 0.0 minutes. It may be waiting for you in its window"),  # (this check's own, shortened wait)
                                    ("refuse", "Some IDE didn't take the prompt: not signed in")):
                     os.environ["FAKE_EDITOR"] = mode
@@ -2382,6 +2385,7 @@ for line in sys.stdin:
             for net, have, sel, want, word, router in (("online", True, "gpt-oss:120b-cloud", "on ollama:gpt-oss:120b-cloud", None, "ready"),
                                                        ("online", True, "gemma4:31b-cloud", "on ollama:gemma4:31b-cloud", "you chose", "ready"),
                                                        ("online", True, "kilo/kilo/kilo-auto/free", "on kilo:kilo-auto/free", "you chose", "ready"),
+                                                       ("online", True, "kilo_free/kilo-auto/free", "on kilo:kilo-auto/free", "you chose", "ready"),
                                                        ("online", True, "freellmapi/auto", "on freellmapi:auto", "you chose", "ready"),
                                                        ("refused", True, "gemma4:31b-cloud", "on freellmapi:auto", "FreeLLMAPI's free models", "ready"),
                                                        ("refused", True, "auto", "on freellmapi:auto", "FreeLLMAPI's free models", "ready"),
@@ -2395,7 +2399,7 @@ for line in sys.stdin:
                                                        ("offline", False, "gpt-oss:120b-cloud", "on ollama:gpt-oss:120b-cloud", None, "ready")):
                 here = [{"name": ENGINE_OFFLINE_MODEL, "remote": False}] if have else []
                 reg = {"selected": sel, "models": [{"id": sel, "provider": sel.split("/")[0] if "/" in sel else "monday" if sel == "auto" else "ollama",
-                                                    "name": sel.removeprefix("kilo/").removeprefix("freellmapi/"), "tools": "smollm" not in sel}]}
+                                                    "name": sel.removeprefix("kilo/").removeprefix("kilo_free/").removeprefix("freellmapi/"), "tools": "smollm" not in sel}]}
                 health = types.SimpleNamespace(internet=lambda net=net: asyncio.sleep(0, {"status": "online" if net == "refused" else net}),
                                                ollama=lambda here=here: asyncio.sleep(0, {"status": "online", "models": here}))
                 if router:  # (None: a Core from before the router's check: Kilo's, as before)
@@ -2453,6 +2457,7 @@ for line in sys.stdin:
     for ok in ("mcp__computer__launch_app: chrome", "mcp__computer__get_window_state", "web_search: cats", "terminal: dir", "Thinking"):
         assert not HERMES_OWN_BROWSER.match(ok), ("the desktop tools and the web fetchers are not a browser of Hermes' own", ok)
     assert ScreenAgent.own_browser_blocked and not AcpEngine.own_browser_blocked and not KiloCode.own_browser_blocked, "a coding engine may browse docs"
+    assert "even when it is already open" in screen.note([{"name": "computer"}]), "the owner's own page is never typed over (TASK-2026-0733)"
     assert "launch_app {\"urls\"" in screen.note([{"name": "computer"}]) and "NEVER use browser_navigate" in screen.note([{"name": "computer"}])
     ai_note = screen.engine_note(types.SimpleNamespace(route={"rule": "ai-app", "ai_app": "chatgpt"}))  # (2026-11-29: work inside an AI app)
     assert "inside ChatGPT" in ai_note and "send them: the owner asked you to" in ai_note and "Copy button" in ai_note and "Claude Code" in ai_note, ai_note

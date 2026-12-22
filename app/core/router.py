@@ -295,6 +295,8 @@ _UI = [
                        r"^(?:close|hide|minimi[sz]e)\s+(?:monday|yourself|your\s+window)$|^(?:go\s+away|get\s+out(?:\s+of\s+here)?|get\s+lost|go\s+hide)$", re.I)),
     ("pet_hide", re.compile(r"^(?:hide|close|put\s+away|dismiss)\s+(?:your|the|my|monday'?s)\s+(?:pet|mascot|buddy|companion|pal|notch)$", re.I)),
 ]
+# Monday told to close itself, with a slip in "yourself" (2026-12-08: "close ypurself fully" was looked for as an app), or for good (`quit`: how is said)
+_SELF_AWAY = re.compile(r"^(?:close|quit|exit|hide|minimi[sz]e)\s+(?:down\s+)?(?P<x>\w{6,10})(?P<all>\s+(?:fully|completely|entirely))?$", re.I)
 _ROUTING = re.compile(r"^(?:use|switch\s+to)\s+(?P<mode>jev|(?:the\s+)?rules?(?:\s+only)?)\s+(?:for\s+)?routing$|^(?P<onoff>enable|disable|turn\s+on|turn\s+off)\s+jev$", re.I)
 def _browser_words():
     """The browsers Windows registers on this PC (computer.browsers, docs/adr/0035) as words for reading a sentence, longest first, read
@@ -358,7 +360,8 @@ _SAID = re.compile(r",\s|[.!?]$")  # a sentence's comma or its end: what the ear
 _BARE_CMD = re.compile(r"^(?:run\s+)?(?P<cmd>(?:npm|pnpm|yarn|npx|pip|pip3|python|py|node|git|cargo|dotnet|mvn|gradle|uv|poetry|pytest|docker|deno|bun|flutter)\s+\S.{0,300}|"
                        r"go\s+(?:build|test|run|mod|get|version|env|vet|fmt)\b.{0,300})$", re.I)
 # Monday's own Chrome (core/chrome.py): its tabs, going back, reading the page, its console
-_NEW_TAB = re.compile(r"^(?:open|create)\s+(?:a\s+)?new\s+tab(?:\s+(?:with|to|for|at|on)\s+(?P<url>.+))?$|^new\s+tab$", re.I)
+_NEW_TAB = re.compile(r"^(?:open|create)\s+(?:a\s+)?new\s+tab(?:\s+(?:with|to|for|at|on|in(?=\s+(?:(?:the|my|your)\s+)?(?:browser|" + _BROWSER_WORDS + r")\b))\s+(?P<url>.+))?$|^new\s+tab$", re.I)
+#                                      ("in" before a browser's name only: "a new tab in Notepad" is the computer agent's)
 _CLOSE_TAB = re.compile(r"^close\s+(?:this\s+|the\s+|current\s+|that\s+)?tab(?:\s+(?:number\s+)?(?P<n>\d{1,2}))?$", re.I)
 # A tab by position, next/previous or its title, in the browser in use or the app named ("go to first tab in brave", "switch to the
 # YouTube tab", "go to the second tab in notepad"): the tabs are what Windows' UI Automation lists (computer.select_tab, docs/adr/0035)
@@ -913,7 +916,11 @@ def parse_step(c, projects=(), first=True):
         b = re.match(rf"(?:(?:the|my)\s+)?(?P<b>{_BROWSER_WORDS})\b", (m["url"] or "").strip(" .!?"), re.I)
         if b and not SITE.search(m["url"]):  # (a browser's name, then words that are no address: "…which is on my screen", typed as "whoch")  # "open a new tab on Chrome which is on my screen right now" (2026-12-18: "CHROME WHOCH IS ON MY SCREEN" was opened as an address)
             return step("browser", "new_tab", f"Open a new tab in {b['b']}", browser=b["b"])
-        return step("browser", "new_tab", "Open a new tab" + (f" with {m['url']}" if m["url"] else ""), url=m["url"])
+        whose = _OPEN_WHOSE.match(f"a tab in {(m['url'] or '').strip(' .!?')}")  # "in my browser", "in your Chrome"
+        if whose:
+            return step("browser", "new_tab", "Open a new tab in " + ("your browser" if whose["owner"] else "my Chrome"), browser="owner" if whose["owner"] else "monday")
+        url = None if re.fullmatch(r"(?:the\s+)?browser", (m["url"] or "").strip(" .!?"), re.I) else m["url"]
+        return step("browser", "new_tab", "Open a new tab" + (f" with {url}" if url else ""), url=url)
     m = _CLOSE_TAB.match(c)
     if m:
         return step("browser", "close_tab", f"Close tab {m['n']}" if m["n"] else "Close this tab", tab=int(m["n"]) if m["n"] else None)
@@ -1319,7 +1326,7 @@ def transfer_step(text):
 # A web address and what to tell of it (2026-12-20, live: only "… and tell me the news" had the page read and answered. "give all the news", "top 10 summarized news
 # from that" lost their second half or went to an agent that clicks about the page: 20 of the owner's 43 news runs on one site failed)
 SITE = re.compile(r"(?<![\w@.])(?:https?://)?(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+(?:com|org|net|io|dev|ai|app|co|in|edu|gov|me|tv|gg|uk|us|news|info|xyz|site|online|blog)\b(?:/[^\s\"'<>]*)?", re.I)
-_TOLD = r"(?:news|headlines?|stories|articles?|updates|posts|summary|highlights|main\s+points|gist)"
+_TOLD = r"(?:news[a-z]?|headlines?|stories|articles?|updates|posts|summary|highlights|main\s+points|gist)"
 _TELL = re.compile(rf"\b(?:give|tell|show|get|fetch|bring|read|list|find)\b(?:\s+(?:me|us|out))?\s+(?:[\w'-]+\s+){{0,6}}?{_TOLD}\b|\b(?:summari[sz]e|sum\s+up)\b|"
                    rf"\bwhat(?:'s|\s+is|\s+are)\s+(?:[\w'-]+\s+){{0,4}}?(?:{_TOLD}|new|latest)\b|\bwhat\s+(?:does\s+)?(?:it|that|this|the\s+(?:page|site|website))\s+says?\b", re.I)
 _MORE_THAN_TELL = re.compile(r"\b(?:click|log\s*in|sign\s*(?:in|up)|fill|type|search|buy|order|book|download|upload|submit|post|e-?mail|mail|whatsapp|message|save|write|create|make|"
@@ -1361,7 +1368,8 @@ _NOT_DROPPED = re.compile(r"\b(?:40[0-3]|429)\b|rate.?limit|quota|usage|credit|s
 
 def dropped(error):
     """Did the task fail only because its AI's connection dropped (it may carry on where it was)?"""
-    e = str(error or "")
+    from .providers import plain_error  # (here, not at the top: providers reads .env and the network; the rules need neither)
+    e = plain_error(error)  # (the service's own message, not the advice after it: FreeLLMAPI's names "quotas" whatever failed, 2026-12-22)
     return bool(_DROPPED.search(e)) and not _NOT_DROPPED.search(e)
 
 
@@ -1384,6 +1392,14 @@ def page_ask(d, prev, text):
     return {**d, "intent": "TOOL", "agent": "computer", "rule": "fast-path", "steps": _site_steps(url, text), "tool": "plan", "page_of": prev.get("message_id")}
 
 
+# "… and same thing to the notepad too", "… and also write it in word": another place for the same words, which one step can't
+# hold. The rules took them for part of the text and typed them into the owner's page (TASK-2026-0729, 2026-12-22, with Jev not answering).
+_ELSEWHERE_TOO = re.compile(
+    r"[\s,](?:and|then|also)\s+(?:(?:then|also)\s+)?(?:"
+    r"(?:(?:write|type|put|paste|enter|do|add)\s+)?(?:the\s+)?same(?:\s+(?:thing|text|words?|message|one))?\s+(?:also\s+|too\s+)?(?:to|in|into|on|inside)\s+\w"
+    r"|(?:write|type|put|paste|enter|add)\s+(?:it|that|this)\s+(?:also\s+|too\s+)?(?:to|in|into|on|inside)\s+\w)", re.I)
+
+
 def parse_plan(text, projects=()):
     """Split 'open VS Code, open my Monday project and run the tests' into exact steps. None when any clause is not an
     exact command; a clause like 'check why my API is failing' after exact ones is handed to a coding agent."""
@@ -1402,7 +1418,8 @@ def parse_plan(text, projects=()):
         quoted.append(m.group(0))
         return f"\x00{len(quoted) - 1}\x00"
     unmask = lambda s: re.sub(r"\x00(\d+)\x00", lambda m: quoted[int(m[1])], s)  # noqa: E731
-    raw = [c for c in _SPLIT.split(_QUOTED.sub(keep, text.strip())) if c and c.strip(" ,.")]
+    masked = _QUOTED.sub(keep, text.strip())
+    raw = [c for c in _SPLIT.split(masked) if c and c.strip(" ,.")]
     if len(raw) > 1 and _LEAD.fullmatch(raw[0].strip(" ,.!?") + " "):  # "Okay | then open brave and …": the filler "then" split off (2026-11-13)
         raw = raw[1:]
     clauses = [unmask(x) for c in raw for x in _expand(c)]
@@ -1423,6 +1440,8 @@ def parse_plan(text, projects=()):
     if len(steps) > 1:  # "Open me and play any random song" (2026-10-09): the half-heard "open me" failed, and with it the song
         steps = [s for s in steps if not ((s["tool"], s["action"]) == ("computer", "open") and nothing_named(s["args"].get("target")))] or steps
     steps = _into(_merge(steps))
+    if any((s["tool"], s["action"]) == ("computer", "type") for s in steps) and _ELSEWHERE_TOO.search(masked):
+        return None  # (the computer agent's, whole)
     if payload is not None:
         for s in steps:
             if s["args"].get("text") == _LITERAL_MASK:  # the owner's exact words, typed as they are and read back as they are (computer.type)
@@ -1852,6 +1871,9 @@ def _fast(t, projects):
     m = _UI_PAGE.match(c)
     if m:  # one of Monday's own pages (its window comes forward on it)
         return {"intent": "UI", "rule": "ui:page", "page": _PAGE_WORDS[" ".join(m["page"].lower().split())], "focus": None}
+    m = _SELF_AWAY.match(c)
+    if m and difflib.SequenceMatcher(None, m["x"].lower(), "yourself").ratio() >= 0.8:
+        return {"intent": "UI", "rule": "ui:pet", "page": "pet", "focus": None, "quit": bool(m["all"]) or c.lower().startswith(("quit", "exit"))}
     for page, rx in _UI:
         m = rx.match(c)
         if m:
@@ -3766,6 +3788,12 @@ if __name__ == "__main__":  # python -m core.router  -> self-check of the routin
     assert r["rule"] != "jev:plan" and [(s["action"], s["args"]) for s in r["steps"]] == [("open", {"target": "brave"}), ("media", {"op": "play", "target": "brave"})], r
     assert policy(route("open notepad and type hello", P), unfit(0.2), P, computer_agent="hermes")["rule"] == "jev:plan", "only a transport control's plan is kept"
     # "Open Monday's chat in chatgpt" was cut to "Open ChatGPT" (Monday._installed): something inside an app goes whole to the computer agent
+    # 2026-12-22, TASK-2026-0729: the same words in a second app are the agent's, whole; words that only sound like it stay text to type
+    for x in ("open chrome and write hello I'm monday and same thing to the notepad too", "open notepad and type I like tea and also write it in word"):
+        assert parse_plan(x) is None and route(x, [])["rule"] == "computer-verb", (x, route(x, []))
+    for x, t in (("open notepad and write we want the same thing", "we want the same thing"), ("open notepad and write hello and goodbye", "hello and goodbye"),
+                 ('open notepad and write "milk and the same in blue"', "milk and the same in blue")):
+        assert parse_plan(x)[-1]["args"]["text"] == t, parse_plan(x)
     assert names_inside("Monday's chat in chatgpt", "ChatGPT") and names_inside("downloads in explorer", "File Explorer")
     assert not any(names_inside(t, a) for t, a in (("chatgpt", "ChatGPT"), ("microsoft word", "Word"), ("vs code", "Visual Studio Code"),
                                                     ("the app in", "ChatGPT"), ("my notes in the cloud", "ChatGPT")))
@@ -3911,6 +3939,7 @@ if __name__ == "__main__":  # python -m core.router  -> self-check of the routin
     assert tool("show me where the settings are") == [("computer", "point", {"target": "settings"})]
     # a site and what to tell of it (2026-12-20): the owner's own sentences, as they were said or typed
     for q, ask in (("Open a new tab and in that Open ResearchEngine.Netlify.App and give me top 10 summarized news from that.", "give me top 10 summarized news from that"),
+                   ("go to this webiste researchengine.netlify.app and tell me the newsn", "tell me the newsn"),  # (typed so, 2026-12-21: sent to the screen agent)
                    ("go to this website https://researchengine.netlify.app/ and give all the news", "give all the news"),
                    ("what are the latest headlines on bbc.com", "what are the latest headlines on"), ("summarize example.org for me", "summarize   for me")):
         got = tool(q)
@@ -3933,6 +3962,10 @@ if __name__ == "__main__":  # python -m core.router  -> self-check of the routin
     assert tool("OPEN A NEW TAB ON CHROME WHOCH IS ON MY SCREEN Right now") == [("browser", "new_tab", {"browser": "CHROME"})], "the owner's own words, 2026-12-18"
     assert tool("open a new tab on Chrome which is on my screen right now") == [("browser", "new_tab", {"browser": "Chrome"})] and tool("open a new tab on chrome.com")[0][2] == {"url": "chrome.com"}, \
         tool("open a new tab on Chrome which is on my screen right now")
+    assert tool("open a new tab in chrome right now") == [("browser", "new_tab", {"browser": "chrome"})] and \
+        tool("open a new tab in my chrome") == [("browser", "new_tab", {"browser": "chrome"})] and tool("open a new tab in the browser") == tool("open a new tab") and \
+        tool("open a new tab in my browser") == tool("open a new tab on my browser right now") == [("browser", "new_tab", {"browser": "owner"})] and \
+        tool("open a new tab in notepad") != [("browser", "new_tab", {"url": "notepad"})], "2026-12-22: looked for an app called “new tab”"
     assert tool("open a new tab") == [("browser", "new_tab", {})] and tool("open a new tab with github.com") == [("browser", "new_tab", {"url": "github.com"})]
     assert tool("close this tab") == [("browser", "close_tab", {})] and tool("close tab 2") == [("browser", "close_tab", {"tab": 2})]
     assert tool("switch to tab 3") == [("browser", "switch_tab", {"tab": 3})] and tool("go to the last tab") == [("browser", "switch_tab", {"tab": -1})]
@@ -4140,6 +4173,7 @@ if __name__ == "__main__":  # python -m core.router  -> self-check of the routin
             "show messages": ("UI", "messages"), "go home": ("UI", "home"), "system status": ("SYSTEM", None),
             "open your pet for me": ("UI", "pet"), "Monday, show the notch": ("UI", "pet"), "bring back your pet": ("UI", "pet"),
             "go back to the notch": ("UI", "pet"), "hide your pet": ("UI", "pet_hide"), "show yourself": ("UI", "home"),
+            "Close ypurself fully": ("UI", "pet"), "quit yourself": ("UI", "pet"), "close yourslef": ("UI", "pet"),
             "close monday": ("UI", "pet"), "Get out of here.": ("UI", "pet"), "hide yourself": ("UI", "pet"), "go away": ("UI", "pet"),
             "open your statistics page": ("UI", "stats"), "Monday, show Monday's active pills": ("UI", "pills"),
             "open your pets page": ("UI", "pets"), "show me your mini and pets": ("UI", "pets"), "open your pet": ("UI", "pet"),
@@ -4497,6 +4531,8 @@ if __name__ == "__main__":  # python -m core.router  -> self-check of the routin
     assert command_risk("frobnicate --all")[1] == "an unrecognised program"
     assert standing("auto", [], "Codex", "RUN_COMMAND", "MEDIUM", "frobnicate --all") is None, "auto mode still asks before an unrecognised program"
     assert dropped("DeepSeek Harness: Internal error: turn failed: Provider error (Qwen3.5 9B (OVH)): stream interrupted") and dropped("HTTP 503: overloaded")
+    assert dropped('Monday\'s agent: turn failed: 502: {"message":"All 2 routed attempt(s) failed with upstream provider errors (error x1) (stopped early: a retry time '
+                   'budget was exceeded). Most of these failures are provider-side (stale models, exhausted credits or quotas)","type":"provider_error"}'), "its boilerplate isn't a quota"
     assert not any(dropped(e) for e in ("HTTP 429: rate limited", "Gemini: This client is no longer supported", "Monday's agent ran out of room (max_tokens)",
                                         "HTTP 502 because your API key is invalid", "The tests still fail", "", None))
     assert asked_why("auto", "RUN_COMMAND", "MEDIUM", "frobnicate --all") == "Auto asks here: an unrecognised program." and asked_why("auto", "INSTALL", "MEDIUM") and \

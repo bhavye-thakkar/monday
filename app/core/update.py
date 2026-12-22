@@ -12,7 +12,6 @@ import json
 import os
 import re
 import shutil
-import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent

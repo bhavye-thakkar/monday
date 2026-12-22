@@ -548,8 +548,8 @@ def address(text, bots):
              or re.match(rf"^@{n}\b[\s,:]*(?P<r>.+)$", t, re.I)  # "@Scout find …" (the chat's @ list, 2026-12-18)
              or re.match(rf"^(?:please\s+)?(?:ask|tell|have|get|let)\s+{n}\s+(?:to\s+)?(?P<r>.+)$", t, re.I)
              or re.match(rf"^(?P<r>.+?)\s+(?:with|using|via)\s+{n}\s*[.!?]?$", t, re.I))
-        if m:
-            return b, m["r"].strip()
+        if m:  # (its own @name again, further on, isn't part of the request: "news, … tell me the news @news" opened the News app, 2026-12-22)
+            return b, re.sub(rf"\s*(?<![\w@])@{n}(?!\w)", "", m["r"], flags=re.I).strip() or m["r"].strip()
     return None
 
 
@@ -681,6 +681,7 @@ if __name__ == "__main__":  # python -m core.bots
         assert address("@Scout find a quiet laptop", bs)[1] == "find a quiet laptop" and address("@forge, fix it", bs)[0]["name"] == "Forge" \
             and address("email me@scout.dev", bs) is None, "@Name from the chat's @ list (2026-12-18)"
         assert address("Scouting is fun", bs) is None, "a word that starts with a bot's name is not the bot"
+        assert address("scout, find the news @scout", bs)[1] == "find the news" and address("Scout, ask @Forge, not me@scout.dev", bs)[1] == "ask @Forge, not me@scout.dev"
         assert persona(f).startswith("You are Forge, the owner's engineer") and "Build things." in persona(f)
         # OpenMausBot's per-bot model and computer access: kept when a save doesn't send them, changed when it does
         assert (s["model"], s["computer"]) == (None, True), "a new bot: Monday's own model choice, computer access on"

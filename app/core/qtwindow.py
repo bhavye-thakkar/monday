@@ -3406,6 +3406,10 @@ class SettingsScreen(Screen):
         self.jev_pics = K.Toggle("Jev sees the screen: on or off")
         self.jev_pics.toggled.connect(lambda on: self._set("jev_images", on, self.jev_pics))
         c.row("Jev sees the screen", self.jev_pics, "Jev reads a screenshot when it decides what a request needs.")
+        self.gemini_pics = K.Toggle("Gemini sees the screen: on or off")
+        self.gemini_pics.toggled.connect(lambda on: self._set("gemini_pictures", on, self.gemini_pics))
+        c.row("Gemini sees the screen", self.gemini_pics, "When Jev can't answer, Google's Gemini may look too (it needs your Gemini key). On Google's free "
+              "plan, people at Google may see what is sent; on a paid plan it isn't used.")
         self.restore = K.Toggle("Restore points: on or off")
         self.restore.toggled.connect(lambda on: self._set("restore_points", on, self.restore))
         c.row("Restore points", self.restore, "Before an agent changes a project, Monday keeps a way back (git).")
@@ -3558,6 +3562,7 @@ class SettingsScreen(Screen):
         if not self.owner_box.hasFocus():
             self.owner_box.setText(d.get("owner_name") or "")
         self.jev_pics.set_quiet(bool(d.get("jev_images")))
+        self.gemini_pics.set_quiet(bool(d.get("gemini_pictures")))
         self.restore.set_quiet(bool(d.get("restore_points")))
         ask_ = d.get("confirm_launch")
         self.plan_first.set_value("always" if ask_ is True else "never" if ask_ is False else "spoken")
@@ -9626,11 +9631,13 @@ class TestsScreen(Screen):
             self._rec_state(d)
         elif t == "RECORDINGS_CHANGED":
             self.load()
+        elif t == "TEST_PROGRESS" and d.get("name"):  # waiting for the screen, or a repair under way (Monday.replay_recording)
+            self.note.say(f"“{d['name']}”: {d.get('text') or 'replaying…'}", "amber")
         elif t == "TEST_RESULT" and d.get("name"):
-            from .native import VERDICT
+            from .native import VERDICT, repaired
             n = (d.get("passed") or 0) + (d.get("failed") or 0)
             ok = d.get("status") == "PASSED"
-            self.note.say(f"“{d['name']}”: {VERDICT.get(d.get('status'), 'N/A')}, {d.get('passed') or 0} of {n} checks passed.",
+            self.note.say(f"“{d['name']}”: {VERDICT.get(d.get('status'), 'N/A')}{repaired(d)}, {d.get('passed') or 0} of {n} checks passed.",
                           "green" if ok else "red")
             self.load()
 
@@ -9751,7 +9758,8 @@ class TestsScreen(Screen):
                                               "Delete", danger=True):
             return
         self.note.say("Working…", "amber")
-        done_words = {"run": "Replaying it on this computer; its result shows here when it's done.", "rename": "Renamed.",
+        done_words = {"run": "Replaying it on this computer. If its checks fail, my agent puts it right and they run again; the result "
+                             "shows here when it's done.", "rename": "Renamed.",
                       "delete": "Deleted.", "ticks": "Saved: an unticked step is left out of the replay and its checks."}
         method, path, body = reqs[0]
 
@@ -16307,6 +16315,12 @@ def _check():
         for c in core.calls))
     te.on_event({"type": "TEST_RESULT", "data": {"name": "Open Notepad", "status": "FAILED", "passed": 1, "failed": 1}})
     check("tests: a replay's verdict is said", "1 of 2 checks passed" in te.note.text_label.text())
+    te.on_event({"type": "TEST_PROGRESS", "data": {"name": "Open Notepad", "text": "1 of 2 checks failed; Monday's agent is putting it right (repair 1 of 2)."}})
+    waiting = te.note.text_label.text()
+    te.on_event({"type": "TEST_RESULT", "data": {"name": "Open Notepad", "status": "PASSED", "passed": 2, "failed": 0,
+                                                 "tries": [{"status": "FAILED"}, {"status": "PASSED"}]}})
+    check("tests: a repair under way is said, and a verdict reached by one says so (2026-12-21)",
+          "repair 1 of 2" in waiting and "passed after 1 repair, 2 of 2" in te.note.text_label.text(), f"{waiting} | {te.note.text_label.text()}")
     start = now - (now % 86400) - 2 * 86400
     core.answers["/api/routines"] = {
         "routines": [{"id": "T7", "name": "Morning brief", "bot": "Scout", "prompt": "Summarize my inbox", "enabled": True, "minutes": 30,

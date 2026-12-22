@@ -8,7 +8,6 @@ records it. A tool here is named <server>__<tool>; to the agent it reads mcp__in
 Like core/cua_proxy.py it runs as a script (any working folder), so it imports nothing of Monday's.
 Run directly for a self-check: python core/mcpgate.py --check
 """
-import json
 import os
 import sys
 

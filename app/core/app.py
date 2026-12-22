@@ -232,6 +232,7 @@ class SettingsIn(BaseModel):
     minutes_model: Literal["both", "local", "cloud"] | None = None  # who reads a meeting's words (Monday.meeting_think)
     minutes_reader: Literal["flow", "google", "pc"] | None = None  # who reads what a MOM hears: Wispr Flow over Google (the default, docs/adr/0043, 0044), Google alone, or this PC's Whisper
     stt_language: str | None = None  # the language the owner speaks to Monday in, as Google's recognizer names it (en-IN, hi-IN, gu-IN…)
+    gemini_pictures: bool | None = None  # Google's Decisions API may get those pictures too, when Jev can't answer
     jev_images: bool | None = None  # Jev may look at pictures of the screen (its image pack): checking work, finding icons
     can_act: bool | None = None   # "Monday can do things on my computer" (executor.switched_off; 2026-12-12): the owner's window only
     can_look: bool | None = None  # "Monday can look at my screen"
@@ -353,7 +354,7 @@ async def settings(body: SettingsIn, request: Request):
         from . import watch
         if body.agents_off is not None and not set(body.agents_off) <= set(watch.AGENTS):
             raise HTTPException(400, f"Monday watches only these agents: {', '.join(watch.AGENTS)}.")
-    for key in ("confirm_launch", "can_act", "can_look", "jev_images", "approval_mode", "restore_points", "vision_cloud", "test_repairs", "tests_double_check", "fix_loop", "guard_mode",
+    for key in ("confirm_launch", "can_act", "can_look", "jev_images", "gemini_pictures", "approval_mode", "restore_points", "vision_cloud", "test_repairs", "tests_double_check", "fix_loop", "guard_mode",
                 "guard_minutes", "share_agents", "agents_off"):
         if getattr(body, key) is not None:
             core.db.set_setting(key, getattr(body, key))
@@ -1793,7 +1794,7 @@ class RoomIn(BaseModel):
     coordinator: bool | None = None  # its lead is the team's Chief of Staff (D5, 2026-12-18): told the whole team each turn
 
 
-class SayIn(BaseModel):
+class RoomSayIn(BaseModel):
     text: str = ""
 
 
@@ -1854,7 +1855,7 @@ async def room_remove(rid: str, request: Request):
 
 
 @app.post("/api/rooms/{rid}/say")
-async def room_say(rid: str, body: SayIn, request: Request):
+async def room_say(rid: str, body: RoomSayIn, request: Request):
     """The owner's words in a room: the members it names (@Name, @everyone), else as the room says, answer one at a time."""
     if len(body.text) > 20000:
         raise HTTPException(413, "Message too long.")
@@ -2855,9 +2856,13 @@ async def recording(rid: str):
 
 @app.post("/api/recordings/{rid}/run")
 async def recording_run(rid: str, request: Request):
-    """Replay on this computer through the executor; the verdict arrives as TEST_RESULT and stays in the run's row."""
+    """Replay on this computer through the executor (and, while its checks fail, the screen agent's repairs); the verdict arrives as
+    TEST_RESULT and stays in the run's row. A recording already being replayed isn't queued again: 409 says so."""
     require_local(request)
     _recording_or_404(rid)
+    busy = core.replay_busy(rid)
+    if busy:
+        raise HTTPException(409, busy[:1].upper() + busy[1:])
     core.spawn(core.replay_recording(rid, source_of(request)))
     return {"ok": True}
 

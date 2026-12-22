@@ -12,7 +12,6 @@ One database: the `feedback` table (db migration 27).
 
 python -m core.feedback: self-check on a scratch database.
 """
-import json
 import re
 import time
 

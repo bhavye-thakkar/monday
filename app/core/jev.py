@@ -23,6 +23,7 @@ import re
 import time
 from collections import OrderedDict
 from pathlib import Path
+from types import SimpleNamespace
 
 from . import power
 from .tools import JEV_MCP, JEV_TOOLS
@@ -115,6 +116,14 @@ REPAIR_BUG_MIN = 0.70      # Jev's confidence that a failure WITHOUT an exceptio
 REPAIR_AGENT_MIN = 0.70    # ... and that another agent could do the same request, from which it is handed over. Measured 2026-10-05 on 18 failures
 #                            from Monday's own log, twice each: a failure that was the owner's never passed 0.47 for either; real bugs read
 #                            0.64-0.96 and stuck agents 0.55-0.97. A miss only means nothing extra happens ("fix yourself" still works).
+# Google's Gemini Decisions API beside Jev (the owner, 2026-12-22: "also use gemini's decision api too"): the same typed questions, answered with
+# probabilities. Jev stays first; Gemini is asked when Jev is later than GEMINI_AFTER_S (its warm p95) or fails, and the first good answer inside
+# the caller's own budget counts. That day Jev timed out right after a restart, and the rules typed the rest of the owner's sentence as text.
+# On Google's free tier what is sent may be used to improve its products and be read by people (ai.google.dev/gemini-api/terms), so pictures of
+# the screen go only with the owner's yes (setting `gemini_pictures`, off).
+GEMINI_MODEL = "gemini-decision-2"
+GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/decisions"
+GEMINI_AFTER_S = 1.2
 USD_PER_MTOK_IN = 0.042    # jev-1.13.0, per million input tokens; output is free (docs.typesafe.ai/models, 2026-09-30)
 # Replies with none of these words cannot claim an outside action, so the judge (and the speech hold) skips them. Wide on
 # purpose: a miss lets a false "done" through, a hit only costs one ~300 ms call.
@@ -338,6 +347,46 @@ def resolve_key():
         if v:
             return v, name
     return None, None
+
+
+def gemini_request(state, questions, pictures=False):
+    """A Jev request in the Gemini Decisions API's words, or None when Gemini can't be asked it: a Box question, a picture inside a question,
+    or a picture in the state without the owner's yes (`pictures`)."""
+    import base64
+
+    from typesafe_sdk import Image
+    shots = []
+
+    def plain(v):
+        if isinstance(v, Image):
+            shots.append(v)
+            return f"picture {len(shots)}"
+        return {k: plain(x) for k, x in v.items()} if isinstance(v, dict) else [plain(x) for x in v] if isinstance(v, (list, tuple)) else v
+    words = lambda v: v if isinstance(v, str) else json.dumps(plain(v), ensure_ascii=False)  # noqa: E731
+    out = {}
+    for k, q in questions.items():
+        if q.type not in ("noul", "choice", "score"):
+            return None
+        out[k], crit = {"type": q.type, "instructions": words(q.instructions)}, getattr(q, "criteria", None)
+        if q.type == "score":
+            out[k]["criteria"] = [words(c) for c in crit]
+        elif crit:
+            out[k]["criteria"] = {(f"{o}_description" if q.type == "noul" else o): words(c) for o, c in dict(crit).items()}
+    if shots:
+        return None
+    text = json.dumps(plain(state), ensure_ascii=False, default=str)
+    if shots and not pictures:
+        return None
+    blocks = [b for i, x in enumerate(shots, 1) for b in ({"type": "text", "text": f"\npicture {i}:"}, {
+        "type": "image", "mime_type": "image/png", "data": base64.b64encode(bytes(x.data)).decode()})]
+    return {"model": GEMINI_MODEL, "input": [{"type": "text", "text": text}, *blocks], "questions": out}
+
+
+def gemini_answer(body):
+    """The Gemini Decisions API's answer in the shape of Jev's own (choices, nouls, scores), so parse() and ask() read either one."""
+    of = lambda t: {k: SimpleNamespace(**a) for k, a in body["answers"].items() if a["type"] == t}  # noqa: E731
+    return SimpleNamespace(model=GEMINI_MODEL, choices=of("choice"), nouls=of("noul"), scores=of("score"), boxes={},
+                           usage=SimpleNamespace(input_tokens=(body.get("usage") or {}).get("total_input_tokens") or 0, output_tokens=0))
 
 
 # Shared by the routing decision (`destructive`) and the prepass (`stakes`): one wording, one meaning.
@@ -737,6 +786,8 @@ class JevService:
     def __init__(self):
         self._client = None
         self._http = None
+        self._gemini_http = None
+        self.gemini_only = False      # (python -m core.jev --live --gemini: the same labeled suite, answered by Gemini)
         self._client_key = None
         self._cache = OrderedDict()
         self._health = None
@@ -779,6 +830,54 @@ class JevService:
         if getattr(self, "_http", None) is not None:  # ours, not the SDK's: close it ourselves
             await self._http.aclose()
             self._http = None
+        if self._gemini_http is not None:
+            await self._gemini_http.aclose()
+            self._gemini_http = None
+
+    async def _gemini(self, req, budget):
+        """One request to the Gemini Decisions API. Raises on anything but an answer; the key goes in a header, never in the address or a log."""
+        import httpx
+        if self._gemini_http is None:
+            self._gemini_http = httpx.AsyncClient(limits=httpx.Limits(keepalive_expiry=KEEPALIVE_S))
+        r = await self._gemini_http.post(GEMINI_URL, json=req, headers={"x-goog-api-key": setting("GEMINI_API_KEY")}, timeout=budget)
+        r.raise_for_status()
+        return gemini_answer(r.json())
+
+    gemini_pictures = staticmethod(lambda: False)  # Monday sets this to its `gemini_pictures` setting
+
+    def _gemini_can(self):
+        return bool(setting("GEMINI_API_KEY"))
+
+    async def _first(self, client, state, questions, budget, away=False, **extra):
+        """Jev's answer, or Gemini's when Jev is late or fails (GEMINI_AFTER_S): the first good one within `budget`. With neither, what went
+        wrong with Jev is raised, as if Gemini weren't there. away: Jev was unreachable seconds ago, so only Gemini is asked."""
+        req = gemini_request(state, questions, self.gemini_pictures()) if self._gemini_can() else None
+        ask_jev = lambda: client.system_one(state, questions, timeout=budget, **extra)  # noqa: E731
+        if req is None:
+            return await asyncio.wait_for(ask_jev(), budget + 0.25)
+        loop = asyncio.get_running_loop()
+        end = loop.time() + budget + 0.25
+        jev = None if away or self.gemini_only else loop.create_task(ask_jev())
+        gem = None
+        try:
+            if jev:
+                await asyncio.wait({jev}, timeout=min(GEMINI_AFTER_S, budget / 2))
+                if jev.done() and not jev.exception():
+                    return jev.result()
+            gem = loop.create_task(self._gemini(req, budget))
+            left = {t for t in (jev, gem) if t and not t.done()}
+            while left and end > loop.time():
+                done, left = await asyncio.wait(left, timeout=end - loop.time(), return_when=asyncio.FIRST_COMPLETED)
+                good = next((t for t in (jev, gem) if t in done and not t.exception()), None)
+                if good:
+                    return good.result()
+            if (jev or gem).done():
+                return (jev or gem).result()  # (raises what went wrong)
+            raise asyncio.TimeoutError
+        finally:
+            for t in (jev, gem):
+                if t and not t.done():
+                    t.cancel()
 
     # -- decisions ----------------------------------------------------------------------------
     def _cache_key(self, text, projects, previous=None, attached=None, context=None):
@@ -811,7 +910,8 @@ class JevService:
         if client is None:
             return self._finish({**base, "status": "not_configured", "error": "No TYPESAFE_API_KEY configured."})
         h = self._health
-        if h and h["status"] == "offline" and time.monotonic() - self._health_at < OFFLINE_SKIP_S:
+        away = bool(h and h["status"] == "offline" and time.monotonic() - self._health_at < OFFLINE_SKIP_S)
+        if away and not self._gemini_can():
             # Unreachable or key rejected seconds ago: answer from the rules instead of waiting out a timeout on
             # every command. Slow checks never land here (they are "degraded"), and this lapses after OFFLINE_SKIP_S.
             return self._finish({**base, "status": "offline", "error": h.get("detail"), "latency_ms": 0.0})
@@ -825,7 +925,7 @@ class JevService:
             state["attached"] = list(attached)
         state |= live_state(context)
         try:
-            resp = await asyncio.wait_for(client.system_one(state, questions, timeout=budget), budget + 0.25)
+            resp = await self._first(client, state, questions, budget, away)
             answers = parse(resp, projects)
         except (asyncio.TimeoutError, TypeSafeAPITimeoutError):
             return self._finish({**base, "status": "timeout", "error": f"Jev did not answer within {budget:.1f}s.",
@@ -865,14 +965,15 @@ class JevService:
         if client is None:
             return {"status": "not_configured", "answers": {}, "error": "No TYPESAFE_API_KEY configured."}
         h = self._health
-        if h and h["status"] == "offline" and time.monotonic() - self._health_at < OFFLINE_SKIP_S:
+        away = bool(h and h["status"] == "offline" and time.monotonic() - self._health_at < OFFLINE_SKIP_S)
+        if away and not self._gemini_can():
             return {"status": "offline", "answers": {}, "error": h.get("detail")}
         from typesafe_sdk import TypeSafeAPIError, TypeSafeAPITimeoutError
         budget = budget or JEV_TIMEOUT_S
         ms = lambda: round((time.perf_counter() - t0) * 1000, 1)  # noqa: E731
         extra = {**({"model": model} if model else {}), **({"extra_headers": headers} if headers else {})}
         try:
-            resp = await asyncio.wait_for(client.system_one(state, questions, timeout=budget, **extra), budget + 0.25)
+            resp = await self._first(client, state, questions, budget, away, **extra)
         except (asyncio.TimeoutError, TypeSafeAPITimeoutError):
             self._recent = (self._recent + [False])[-RECENT_WINDOW:]
             return {"status": "timeout", "answers": {}, "error": f"Jev did not answer within {budget:.1f}s.", "latency_ms": ms()}
@@ -888,7 +989,7 @@ class JevService:
         answers |= {k: {"score": round(v.score, 3), "confidence": round(v.confidence, 4)} for k, v in (resp.scores or {}).items()}
         answers |= {k: {"box": {e: round(getattr(v.box, e), 4) for e in ("left", "top", "right", "bottom")},
                         "confidence": round(v.confidence or 0.0, 4)} for k, v in (getattr(resp, "boxes", None) or {}).items()}
-        self._recent = (self._recent + [True])[-RECENT_WINDOW:]
+        self._recent = (self._recent + [resp.model != GEMINI_MODEL])[-RECENT_WINDOW:]  # (Jev's own health: Gemini's answer means Jev gave none)
         return {"status": "ok", "answers": answers, "latency_ms": ms(), "model": resp.model,
                 "input_tokens": resp.usage.input_tokens, "output_tokens": resp.usage.output_tokens}
 
@@ -911,6 +1012,16 @@ class JevService:
         r = await self.look({"goal": goal, "screen": picture(img), **({"what_monday_read": context} if context else {})},
                             {"achieved": Noul(instructions="Does the picture `screen` show that `goal` has been fully achieved (not just started)? "
                                                            "`what_monday_read` is the text Monday read from the same window.")})
+        return ((r.get("answers") or {}).get("achieved") or {}).get("noul") if r["status"] == "ok" else None
+
+    async def sees_all(self, goal, shots):
+        """sees() for a goal that names several apps: `shots` is each one's window as (picture, the text read there). One picture per window:
+        two in one picture scored 0.65-0.72 with both parts done, apart 0.75-0.92; a part left undone 0.01-0.02 (2026-12-22)."""
+        from typesafe_sdk import Noul
+        r = await self.look({"goal": goal, "windows": [{"picture": picture(img), "what_monday_read": text} for img, text in shots]},
+                            {"achieved": Noul(instructions="`windows` holds a picture of each open app window that `goal` names, with the text Monday "
+                                                           "read there. Taken together, do they show that everything `goal` asks for has been done, "
+                                                           "each part in its own app's window?")})
         return ((r.get("answers") or {}).get("achieved") or {}).get("noul") if r["status"] == "ok" else None
 
     async def locate(self, target, img):
@@ -1038,8 +1149,8 @@ class JevService:
 
     def _finish(self, d):
         if d["status"] in ("ok", "timeout", "error"):
-            self._recent = (self._recent + [d["status"] == "ok"])[-RECENT_WINDOW:]
-        if d["status"] == "ok" and self._health and self._health["status"] != "online":
+            self._recent = (self._recent + [d["status"] == "ok" and d.get("model") != GEMINI_MODEL])[-RECENT_WINDOW:]
+        if d["status"] == "ok" and d.get("model") != GEMINI_MODEL and self._health and self._health["status"] != "online":
             # A live answer is the best health check there is: show Jev online now, not at the next probe.
             self._health = {**self._health, "status": "online", "detail": "Answered a routing decision just now.",
                             "checked_at": time.time()}
@@ -1195,6 +1306,7 @@ async def _live():
 
     from . import router  # (here, not at the top: the policy is what the live answers are measured through; it never asks Jev)
     svc = JevService()
+    svc.gemini_only = "--gemini" in __import__("sys").argv  # (the same suite, answered by Gemini)
     health = await svc.health(force=True)
     print(f"jev health: {health['status']} ({health.get('detail')}) model={health.get('model')}")
     if health["status"] not in ("online", "degraded"):
@@ -1625,6 +1737,44 @@ if __name__ == "__main__":
     assert box_point({"left": 0, "top": 0, "right": .2, "bottom": .2}, small.size, 1.0, sz2) == (28, 28)
     assert box_rect({"left": .4, "top": .4, "right": .6, "bottom": .6}, big.size, sc) == (1600, 400, 2400, 600), "the whole box, for a mark"
     assert bytes(picture(PImage.new("RGB", (640, 480))).data[:8]) == b"\x89PNG\r\n\x1a\n", "screens go as PNG"
+    # Gemini beside Jev: the same questions in Google's words, asked only when Jev is late or fails, and Jev's own error when neither answers
+    from typesafe_sdk import Box, Choice, Noul, NoulCriteria, Score
+    asked = {"a": Noul(instructions="q?", criteria=NoulCriteria(true="t", false="f")), "b": Choice(instructions="w?", criteria={"x": "X", "y": ""}),
+             "c": Score(instructions="s?", criteria=["low", "high"])}
+    req = gemini_request({"request": "hi"}, asked)
+    assert req["questions"]["a"]["criteria"] == {"true_description": "t", "false_description": "f"} and req["questions"]["c"]["criteria"] == ["low", "high"]
+    assert req["questions"]["b"] == {"type": "choice", "instructions": "w?", "criteria": {"x": "X", "y": ""}} and json.loads(req["input"][0]["text"]) == {"request": "hi"}
+    shot = picture(PImage.new("RGB", (300, 300)))
+    assert gemini_request({"screen": shot}, asked) is None, "no picture goes to Google without the owner's yes"
+    seen = gemini_request({"screen": shot, "goal": "g"}, asked, pictures=True)["input"]
+    assert "picture 1" in seen[0]["text"] and seen[2]["type"] == "image" and seen[2]["mime_type"] == "image/png"
+    assert gemini_request({}, {"w": Box(instructions="where")}, True) is None and gemini_request({}, {"w": Choice(instructions="w", criteria={"x": {"looks": shot}})}, True) is None
+    routing = gemini_request({"request": "hi"}, q)["questions"]
+    assert set(routing) == set(q) and all(re.fullmatch(r"[A-Za-z0-9_-]{1,64}", k) for k in routing), "every routing question can be asked of Gemini"
+    said = gemini_answer({"answers": {"a": {"type": "noul", "noul": 0.9, "confidence": 0.9}, "b": {"type": "choice", "choice": "x", "probabilities": {"x": 1.0, "y": 0.0},
+                                      "confidence": 1.0}, "c": {"type": "score", "score": 0.4, "probabilities": {}, "confidence": 0.7}}, "usage": {"total_input_tokens": 7}})
+    ours = SimpleNamespace(model="jev", usage=said.usage, choices={}, nouls={"a": SimpleNamespace(noul=0.1)}, scores={}, boxes={})
+
+    async def race(jev_s, gem_s, key=True, budget=0.4, jev_ok=True, gem_ok=True):
+        k, n = JevService(), []
+
+        async def one(name, wait, ok, answer):
+            n.append(name)
+            await asyncio.sleep(wait)
+            if not ok:
+                raise OSError(name)
+            return answer
+        k._get_client = lambda: SimpleNamespace(system_one=lambda *a, **kw: one("jev", jev_s, jev_ok, ours))
+        k._gemini, k._gemini_can = (lambda req, b: one("gemini", gem_s, gem_ok, said)), (lambda: key)
+        r = await k.ask({"request": "hi"}, asked, budget=budget)
+        return r["status"], r.get("model"), n, r.get("error"), k._recent
+    r = asyncio.run(race(0.01, 0.01))
+    assert r[:3] == ("ok", "jev", ["jev"]) and r[4] == [True], "Jev in time: Gemini isn't asked at all"
+    r = asyncio.run(race(9, 0.01))
+    assert r[:3] == ("ok", GEMINI_MODEL, ["jev", "gemini"]) and r[4] == [False], "Jev late: Gemini answers, and Jev's health says it didn't"
+    assert asyncio.run(race(0.01, 0.01, jev_ok=False))[:2] == ("ok", GEMINI_MODEL) and asyncio.run(race(0.3, 0.01, gem_ok=False))[:2] == ("ok", "jev")
+    assert asyncio.run(race(9, 9))[0] == "timeout" and "jev" in asyncio.run(race(0.01, 0.01, jev_ok=False, gem_ok=False))[3], "neither: Jev's own error"
+    assert asyncio.run(race(9, 0.01, key=False))[:3] == ("timeout", None, ["jev"]), "no key: as before"
     j.wants_images = lambda: False
     assert not j.images_on() and asyncio.run(j.look({}, {}))["status"] == "not_configured", "the owner's switch turns pictures off"
     print(f"jev self-check: OK ({QUESTION_SET}, {len(q)} questions + live ones; {PREPASS_SET}, {JUDGE_SET})")

@@ -403,6 +403,7 @@ MODELS_TTL_S = 600               # a provider's model list (Grok's `grok models`
 WARM_TIMEOUT_S = 30.0
 WARM_EVERY_S = 120.0             # the chat AI is woken (warm) at most this often: when Monday hears its name, or the talk key opens the ear
 CHAT_HEDGE_S = 5.0               # the owner's pick has this long to say its first word before a free AI is asked beside it (chat, _hedge_pair)
+REPLAY_MAX_S = 2700              # a recording's replay, or one repair of it, is stopped after this long (an agent's own turn ends at 30 min: workers.ACP_MAX_S)
 THINK_HEDGE_S = 10.0             # a quick job's AI (think_text) not done in this long: a free AI over the web is asked beside it (_turns short)
 HEDGE_S = 12.0                   # a written answer not done in this long: another AI is asked beside it, the first good one is the answer (write_answer)
 # how long an AI takes to write one, until Monday has seen it here (setting write_s:…): measured 2026-12-20, ten news items from one 22,000-character page
@@ -484,6 +485,7 @@ DEFAULTS = {  # the owner's defaults (settings table); spec names -> stored keys
     # "play X" with no player named or opened (2026-10-15: every play was Spotify's): music in this app, videos in this one
     "default_music_app": ("default_music_app", "spotify"), "default_video_app": ("default_video_app", "youtube"),
     "jev_images": ("jev_images", True),  # Jev's pictures (its image pack): checking work and finding icons by looking (core/jev.py)
+    "gemini_pictures": ("gemini_pictures", False),  # ... and Google's Decisions API too, when Jev can't answer (core/jev.py _first; 2026-12-22)
     "approval_mode": ("approval_mode", "ask"),  # Settings → Approvals (router.standing): ask | always | auto
     "confirm_launch": ("confirm_launch", "spoken"),  # Settings → Approvals: the plan read back before coding work starts (Monday.execute; 2026-12-20)
     "restore_points": ("restore_points", False),  # Settings → Restore points (core/restore.py): off until the owner turns them on
@@ -934,6 +936,7 @@ class Monday:
         self.learn = learn.Learn(self.db.setting, self.db.set_setting)  # what Monday learns from its own outcomes (core/learn.py)
         self.computer.learn = self.learn
         self.jev.wants_images = lambda: self.db.setting("jev_images", True) is not False  # Jev's pictures, the owner's switch (Settings)
+        self.jev.gemini_pictures = lambda: self.db.setting("gemini_pictures", False) is True  # ... and Gemini's, off until they turn it on
         self.computer.saves = self.saves  # (screenshots go in the owner's .monday folder: Monday.saves)
         self.computer.look = self.jev.locate  # an icon or unnamed control a click can't find otherwise (computer.find)
         # Monday's own Chrome, started on the first browser step. Test instances: headless, with a profile of their own.
@@ -973,6 +976,7 @@ class Monday:
         # The workflow recorder (core/recorder.py): the owner performs a workflow, Monday records it, replays it through the
         # executor, and reports an evidence-based PASSED/FAILED. The capture loop only reads the screen.
         self.recorder = recorder.Recorder(self.computer, on_event=lambda ev: self.emit("RECORDING_STEP", ev, persist=False))
+        self.replaying = {}  # recording id -> the task replaying or repairing it now (None before its first): one replay of a recording at a time
         # Asleep ("go to sleep"): the dictation is off and core/wake.py listens on the PC for two claps, a snap or a whistle
         self.asleep = bool(self.db.setting("asleep", False))
         self.waker = wake.Listener(self._heard)
@@ -1282,12 +1286,15 @@ class Monday:
                 print("start-up warm-up failed:", repr(e))
         else:
             self.health.invalidate()  # every answer asked again now, not from a minute ago
-            for what, r in zip(("Ollama start", "app discovery"), await asyncio.gather(self.ensure_ollama(), self.computer.apps.all(),
-                                                                                        return_exceptions=True)):
+            for what, r in zip(("Ollama start", "app discovery", "FreeLLMAPI start"),
+                               await asyncio.gather(self.ensure_ollama(), self.computer.apps.all(), self.ensure_freellmapi(), return_exceptions=True)):
                 if isinstance(r, Exception):
                     print(f"start-up check: {what} failed:", repr(r))
             await self.refresh_tools()
             await self._warm_hermes()
+        if (self.components.get("ollama") or {}).get("status") == "offline":  # asked again before it is said: its check gives up after 2 s, and on a
+            await self.ensure_ollama()  # busy PC (2026-12-20 18:41) one slow answer was "1 problem. Ollama offline" beside its 11 models
+            self.components = {**self.components, "ollama": await self.health.ollama()}
         w = startup_words(self.components)
         if await self._boot_network_wait(w):
             w = startup_words(self.components)
@@ -3054,6 +3061,8 @@ class Monday:
         if source != TEST:
             self.day_chat()
         msg = self.message("user", "text", text, source=source, client_id=client_id, meta=meta or None)
+        if self.recorder.active and source != TEST and text:  # what the owner asks while recording: the workflow's goal (recorder.goal_of)
+            self.recorder.said.append(text)
         self.db.mark(msg["id"], source, received=received, **client)
         if not text:  # attachments alone are stored, not sent anywhere
             self.reply(f"Got {len(files)} file(s). They're saved on this computer; tell me what to do with them.")
@@ -3373,7 +3382,8 @@ class Monday:
                     d["apps_named"] = [ctx["apps"][int(c[1:])]]
             clauses = (ctx or {}).get("clauses") or []  # an open-ended request of several clauses (2026-10-27): Jev says which stand alone
             if len(clauses) > 1 and d["intent"] == "TASK" and d.get("rule") in ("jev:computer", "computer-verb") and not d.get("then") \
-                    and not d.get("bot"):
+                    and not d.get("bot") and not router._ELSEWHERE_TOO.search(text):  # ("open chrome and write X and same thing to the notepad"
+                # is one piece of work: Jev read its second half as standing alone, 0.21-0.24 each time, and that half no longer said where; 2026-12-22)
                 live = (j or {}).get("live") or {}  # depends_i: does clauses[i] need an earlier clause's result (no answer = yes, the safe side)
                 parts = [{"text": c, "depends": i == 0 or ((live.get(f"depends_{i}") or {}).get("noul", 1.0) >= 0.5)} for i, c in enumerate(clauses)]
                 if any(not p["depends"] for p in parts[1:]):  # a part that stands alone: one task each, side by side (the leases keep the screen tasks apart)
@@ -4106,6 +4116,8 @@ class Monday:
         self.message("monday", "task", task["title"], task_id=tid)
         run = Run(self, self.db.task(tid))
         self.runs[tid] = run
+        if self.recorder.active and not str((route or {}).get("rule") or "").startswith("replay"):  # started while recording: Stop waits for it
+            self.recorder.tasks.append(tid)
         self.refresh_state()
         run.exec_task = self.spawn(self.execute(run))
         return task
@@ -4197,11 +4209,13 @@ class Monday:
             return {"text": f" I couldn't check it myself: {why}.", "speak": "My agent says it's done; I couldn't check it myself.",
                     "verified": None, "p": None, "why": why}
         route = task.get("route") or {}
-        if (route.get("jev") or {}).get("intent") not in ("computer", "browser") and route.get("rule") not in ("computer-verb", "then-power", "in-app"):
+        if (route.get("jev") or {}).get("intent") not in ("computer", "browser") and route.get("rule") not in ("computer-verb", "then-power", "in-app") \
+                and not str(route.get("rule") or "").startswith("replay-repair:"):  # (a recording's repair is screen work: recorder.verify judges it after)
             return unchecked("what it did leaves nothing on screen to look at")  # (a web task is a screen task too since 2026-10-20)
         if computer.locked():
             return unchecked("the PC is locked, so the screen shows nothing of it")
-        p, where = await executor.achieved(self, own_ask(task["prompt"]))
+        p, where = await executor.achieved(self, own_ask(route["request"] if route.get("carried_on") else task["prompt"]),  # (Monday.carries_on)
+                                          task.get("steps") or ())  # (which windows it worked in)
         if p is None:
             return unchecked("Jev couldn't read the screen")
         if p >= executor.ACHIEVED_P:
@@ -4645,18 +4659,22 @@ class Monday:
         elif outcome == "FAILED" and self.carries_on(run, task, error):  # its AI dropped mid-answer: the same session goes on, once, by itself
             self.reply(f"{name}'s AI dropped mid-answer ({speech.brief(str(error), 90)}), so it carries on in the same session.", kind="system", task_id=tid,
                        meta={"speak": f"{name}'s connection dropped. It carries on."})
-            self.spawn(self.resume_task(tid, "monday", CARRY_ON_WORDS, extra={"carried_on": True}))
+            r = task.get("route") or {}  # (still the owner's request: its to-do and the look at the screen are judged by that, never by CARRY_ON_WORDS)
+            self.spawn(self.resume_task(tid, "monday", CARRY_ON_WORDS, extra={"carried_on": True, "request": r.get("request") or task["prompt"]}))
+        elif outcome == "FAILED" and str((task.get("route") or {}).get("rule") or "").startswith("replay-repair:") and router.dropped(error):
+            pass  # a recording's repair whose AI dropped: the same checks run now and say how it went (_replay), never "I couldn't do that" first
         elif outcome == "FAILED":
             r = task.get("route") or {}  # the owner's words it was read with, learned or just taught, are forgotten (ADR-0013)
             self.learn.forget_words(list(r.get("learned") or []) + list(r.get("taught") or []))
             who = "I" if run.agent in router.COMPUTER_AGENTS else name
             fix = agents.setup_help(error, name) if run.agent not in router.COMPUTER_AGENTS else None  # (2026-12-08) its sign-in, plan, region or
-            self.reply((f"{name} failed {tid}: {error}" if run.agent not in router.COMPUTER_AGENTS else f"I couldn't do that: {error}")  # service:
+            told = providers.plain_error(error)  # (never a service's raw JSON, 2026-12-22)
+            self.reply((f"{name} failed {tid}: {told}" if run.agent not in router.COMPUTER_AGENTS else f"I couldn't do that: {told}")  # service:
                        + (f"\n\n{fix['words']}" if fix else ""), kind="error", task_id=tid, meta={**meta, **({"fix": fix} if fix else {}),  # said
                        "speak": f"{who} couldn't finish that. " + (
                            "Something broke inside Monday; the details are on screen." if getattr(run, "crashed", False) else
                            # a plan's error lists what worked, then "Then: " what failed: say the failure
-                           speech.brief(str(error or '').split('Then: ')[-1], 110))})
+                           speech.brief(told.split('Then: ')[-1], 110))})
             # A question to the owner ("which one?", core/locate.py) is theirs to answer, not a fault; tests a coding agent's change broke were
             # already given back to that agent (check_code): handing them on to another one would be a competing agent, never asked for
             if not str(error or "").rstrip().endswith("?") and not run.tests_failed:
@@ -4719,8 +4737,10 @@ class Monday:
         """May this failed task go on by itself in its agent's kept session? Only when its AI dropped (router.dropped), its session was kept, it wasn't
         stopped, and it isn't already a carry-on: once, never in a loop (2026-12-21; TASK-2026-0694, a site's QA lost 272 s in to "stream interrupted")."""
         r = task.get("route") or {}
+        # (any agent that kept its session, as executor.recovery has it: a list of engines here left out "hermes", Monday's own screen agent, the same
+        # program, and TASK-2026-0706 ended at its last sentence, 2026-12-21. Not a recording's repair: that loop checks and tries again itself.)
         return (router.dropped(error) and bool(r.get("acp_session")) and not r.get("carried_on") and not getattr(run, "stopping", False)
-                and (run.agent in self.engines or run.agent in router.KEEPS_SESSION))
+                and run.agent != "computer" and not str(r.get("rule") or "").startswith("replay-repair:"))
 
     async def resume_task(self, tid, source="desktop", words=None, extra=None):
         """POST /api/tasks/{id}/resume (Monday's window): an INTERRUPTED plan's safe rest (executor.recovery) as a new task that names the
@@ -6251,59 +6271,165 @@ class Monday:
                           "as <name>” when you're done. I won't record passwords.", meta={"recording": True})
 
     async def stop_recording(self, name=None):
-        if not self.recorder.active:
+        """Stop and save. A screen task Monday started while recording is still doing the workflow (2026-12-21: the owner asked Monday in
+        chat and pressed Stop before its agent began; the recording kept only "Open claude"): the recording goes on until that task ends,
+        then saves (_stop_when_done); a second Stop saves at once."""
+        rec = self.recorder
+        if not rec.active:
             return self.reply("I'm not recording right now. Say “start recording” first.")
-        wf = await self.recorder.stop()
+        busy = {t: self.runs[t].exec_task for t in rec.tasks if t in self.runs and self.runs[t].exec_task and not self.runs[t].exec_task.done()
+                and workers.resource_of(self.runs[t].agent, None, self.engines) == "screen"}
+        if busy and not rec.waiting:
+            rec.waiting = list(busy)
+            self.emit("RECORDING_STATE", rec.state())
+            self.spawn(self._stop_when_done(rec.started_at, list(busy.values()), name))
+            return self.reply(f"I'm still doing what you asked ({', '.join(busy)}), so I keep recording and save it when that ends. "
+                              "Press Stop again to save now.", meta={"recording": True})
+        wf = await rec.stop()
         if name:
             wf["name"] = name
-        self.emit("RECORDING_STATE", self.recorder.state())
+        self.emit("RECORDING_STATE", rec.state())
+        heard = f" I heard you ask: “{wf['goal'][:160]}”." if wf.get("goal") else ""
         if not wf["steps"]:
-            return self.reply("I didn't capture any steps (nothing changed in the foreground window). Nothing was saved.")
+            return self.reply(f"I didn't capture any steps (nothing changed in the foreground window).{heard} Nothing was saved.")
         rid = "W" + uuid.uuid4().hex[:10]
         self.db.insert("recordings", id=rid, name=wf["name"], target_app=wf.get("target_app"), created_at=time.time(),
                        updated_at=time.time(), workflow=wf)
         self.emit("RECORDINGS_CHANGED", {"id": rid})
-        self.receipt(None, "recorder.save", "success", {"id": rid, "name": wf["name"], "steps": len(wf["steps"])})
+        self.receipt(None, "recorder.save", "success", {"id": rid, "name": wf["name"], "steps": len(wf["steps"]), "goal": wf.get("goal")})
         desc = "; ".join(s["plan"]["label"] for s in wf["steps"])
-        return self.reply(f"Saved “{wf['name']}” — {len(wf['steps'])} steps: {desc[:200]}. Say “run the {wf['name']} workflow” to replay "
-                          "and test it, and I'll tell you if it passes.")
+        fronts = "" if any(s["kind"] != "open" for s in wf["steps"]) else \
+            " I only saw windows come to the front and nothing typed: if that isn't the workflow, delete it and record again."
+        fix = f"{heard} If a replay fails its checks, I give my agent that and what failed to put it right." if heard else ""
+        return self.reply(f"Saved “{wf['name']}” — {len(wf['steps'])} steps: {desc[:200]}.{fronts}{fix} Say “run the {wf['name']} workflow” "
+                          "to replay and test it, and I'll tell you if it passes.")
+
+    async def _stop_when_done(self, started_at, waits, name):
+        """Stop's wait: the screen tasks it waits for have ended (at most LEASE_WAIT_S), the screen is looked at once more, and the recording
+        is saved, unless the owner saved it already (a second Stop) or another recording began."""
+        await asyncio.wait(waits, timeout=LEASE_WAIT_S)
+        await asyncio.sleep(recorder.CAPTURE_EVERY_S * 2)  # (the last change on screen is seen)
+        if self.recorder.active and self.recorder.started_at == started_at and self.recorder.waiting:
+            await self.stop_recording(name)
+
+    def replay_busy(self, rec_id):
+        """The words for a recording already being replayed or put right (2026-12-21: Run pressed five times while the screen was taken,
+        five queued replays of one recording), else None."""
+        if rec_id not in self.replaying:
+            return None
+        tid, holder = self.replaying[rec_id], self.holders.get("screen")
+        return (f"it's already being replayed{f' ({tid})' if tid else ''}" +
+                (f"; it waits for the screen, which {holder} is using" if holder and holder != tid else "") + ". Its result shows when it's done.")
 
     async def replay_recording(self, rec_id, source="desktop"):
         """Replay a saved workflow on the real laptop through the EXISTING executor (run_plan), then verify every step's assertion
-        against the real state and record an evidence-based test run (PASSED/FAILED/BLOCKED/CANCELLED)."""
+        against the real state. While checks fail, the screen agent is re-prompted with the goal and what failed (recorder.repair_prompt)
+        and the SAME checks run again, at most `test_repairs` times (2026-12-21, the owner: "reprompt it and fix it until the desired
+        output"). One replay of a recording at a time. Records an evidence-based test run (PASSED/FAILED/BLOCKED/CANCELLED) with each try."""
         rec = self.db.one("SELECT * FROM recordings WHERE id=?", rec_id)
         if not rec:
             return self.reply(f"I don't have a recording with id {rec_id}.", kind="error")
+        busy = self.replay_busy(rec_id)
+        if busy:
+            return self.reply(f"“{rec['name']}”: {busy}")
         wf = rec["workflow"]
         plan = recorder.plan_of(wf)
         if not plan:
             return self.reply(f"“{rec['name']}” has no steps to replay.", kind="error")
+        self.replaying[rec_id] = None
+        try:
+            return await self._replay(rec, wf, plan, source)
+        finally:
+            self.replaying.pop(rec_id, None)
+            self.db.end_runs(rec_id)  # (one that broke or was stopped on its way never stays "running")
+
+    async def _ran(self, rec_id, tid):
+        """A replay's task (or a repair's) run to its end. -> True when it was stopped."""
+        self.replaying[rec_id] = tid
+        run = self.runs.get(tid)
+        if run and run.exec_task:  # (never raises: a task stopped while it waited for the screen is cancelled)
+            done, _ = await asyncio.wait({run.exec_task}, timeout=REPLAY_MAX_S)
+            if not done:
+                await self.stop_task(tid, "the replay's time limit")
+        return (self.db.task(tid) or {}).get("status") == "CANCELLED"
+
+    def _test_progress(self, rec, text):
+        self.emit("TEST_PROGRESS", {"recording_id": rec["id"], "name": rec["name"], "text": text}, persist=False)
+
+    async def _replay(self, rec, wf, plan, source):
+        rec_id = rec["id"]
         run_id = self.db.insert("test_runs", recording_id=rec_id, started_at=time.time(), status="RUNNING")
         route = {"source": "jev", "intent": "TOOL", "agent": "computer", "rule": f"replay:{rec_id}", "tool": "plan",
                  "steps": plan, "prompt": f"Replay “{rec['name']}”", "request": f"run the {rec['name']} workflow", "confidence": 1.0}
-        t0 = time.time()
-        task = await self.create_task("computer", route["prompt"], None, source, route)
-        tid = task["id"]
-        self.db.update("test_runs", "id", run_id, task_id=tid)
-        try:
-            run = self.runs.get(tid)
-            if run and run.exec_task:
-                await run.exec_task  # the plan runs the same way a spoken command's plan does
-        except Exception:
-            pass
-        cancelled = (self.db.task(tid) or {}).get("status") == "CANCELLED"
-        results = await recorder.verify(wf, self.computer, files, media)
-        out = recorder.summarize(results, round((time.time() - t0) * 1000), cancelled=cancelled)
+        t0, tid, results, tries = time.time(), None, [], []
+        # A locked PC: nothing can be seen or used, so the run is BLOCKED and no agent is sent to repair it (2026-12-21, the live test:
+        # the typing was refused as it should be, and the replay would have FAILED and called repairs that couldn't work either)
+        locked = "Your PC is locked, so I can't see or use its apps. Unlock it and run it again."
+        if computer.locked():
+            out = recorder.summarize([], 0, blocked_reason=locked)
+        else:
+            if self.holders.get("screen"):
+                self._test_progress(rec, f"Waiting for the screen: {self.holders['screen']} is using it. The replay starts when it's done.")
+            task = await self.create_task("computer", route["prompt"], None, source, route)
+            tid = task["id"]
+            self.db.update("test_runs", "id", run_id, task_id=tid)
+            cancelled = await self._ran(rec_id, tid)  # the plan runs the same way a spoken command's plan does
+            results = await recorder.verify(wf, self.computer, files, media)
+            out = recorder.summarize(results, round((time.time() - t0) * 1000), cancelled=cancelled)
+            tries = [{"try": 1, "by": "replay", "task_id": tid, "status": out["status"], "passed": out["passed"], "failed": out["failed"]}]
+        failed = {r["index"] for r in results if r["status"] == "failed"}  # what the plain replay got wrong (recorder.adopt)
+        repairs = max(0, int(self.db.setting("test_repairs", TEST_REPAIRS) or 0))
+        captured = None
+        while out["status"] == "FAILED" and len(tries) <= repairs and self.db.one("SELECT id FROM recordings WHERE id=?", rec_id):
+            if computer.locked():
+                out = recorder.summarize(results, round((time.time() - t0) * 1000), blocked_reason=locked)
+                break
+            n = len(tries)
+            prompt = recorder.repair_prompt(wf, results, n, repairs)
+            agent, why = await self.choose_computer(self.setting("default_computer_agent", "hermes") or "hermes", {"prompt": prompt})
+            self._test_progress(rec, f"{out['failed']} of {out['passed'] + out['failed']} checks failed; {NAMES[agent]} is putting it right "
+                                     f"(repair {n} of {repairs}). The same checks run again after.")
+            # what the repair does in the failed step's app, in front or not: the steps a passing repair may leave (recorder.adopt)
+            app = next(((s.get("expect") or {}).get("app") for s in wf["steps"] if s["index"] in failed), None)  # ponytail: one app watched
+            cap = recorder.Recorder(recorder.Watch(self.computer, app) if app else self.computer)
+            cap.start(f"Repair of {rec['name']}", loop=self.loop)
+            task = await self.create_task(agent, prompt, None, source,
+                                          {"source": "recorder", "intent": "TASK", "agent": agent, "agent_reason": why, "prompt": prompt,
+                                           "rule": f"replay-repair:{rec_id}", "request": f"put the {rec['name']} workflow right", "confidence": 1.0})
+            if not (task or {}).get("id"):
+                await cap.stop()
+                break
+            tid = task["id"]
+            cancelled = await self._ran(rec_id, tid)
+            captured = await cap.stop()
+            results = await recorder.verify(wf, self.computer, files, media)
+            out = recorder.summarize(results, round((time.time() - t0) * 1000), cancelled=cancelled)
+            tries.append({"try": n + 1, "by": agent, "task_id": tid, "status": out["status"], "passed": out["passed"], "failed": out["failed"]})
+            t = self.db.task(tid) or {}
+            if out["status"] == "PASSED" and t.get("status") == "FAILED" and router.dropped(t.get("error")):  # (2026-12-21, TASK-2026-0718: its AI
+                # dropped at its last sentence, the work done and seen, and the task stayed FAILED)
+                self.db.update("tasks", "id", tid, status="COMPLETED", error=None, result="Its AI dropped before its last words; every check passes on the screen.")
+                self.emit("TASK_COMPLETED", {"task": self.task_view(tid)}, tid)
+        out["tries"] = tries
+        fixed = max(0, len(tries) - 1)  # (no tries at all: blocked before the replay)
+        if out["status"] == "PASSED" and fixed and captured:
+            steps = recorder.adopt(wf, captured["steps"], failed)
+            if steps:  # the next replay takes the way that worked
+                self.db.update("recordings", "id", rec_id, updated_at=time.time(), workflow={**wf, "steps": steps})
+                self.emit("RECORDINGS_CHANGED", {"id": rec_id})
+                out["adopted"] = len(steps)
         self.db.update("test_runs", "id", run_id, finished_at=time.time(), status=out["status"], passed=out["passed"],
                        failed=out["failed"], skipped=out["skipped"], duration_ms=out["duration_ms"], result=out, task_id=tid)
         self.emit("TEST_RESULT", {"recording_id": rec_id, "run_id": run_id, "name": rec["name"], "task_id": tid, **out})
         self.receipt(tid, "recorder.replay", "success" if out["status"] == "PASSED" else "failed",
-                     {"recording": rec["name"], "status": out["status"], "passed": out["passed"], "failed": out["failed"]})
+                     {"recording": rec["name"], "status": out["status"], "passed": out["passed"], "failed": out["failed"], "repairs": fixed})
         verdict = {"PASSED": "passed", "FAILED": "FAILED", "BLOCKED": "blocked", "CANCELLED": "cancelled"}[out["status"]]
+        after = f" after {fixed} repair{'s' if fixed != 1 else ''} by my agent" if fixed else ""
+        kept = " Its steps now take the way that worked." if out.get("adopted") else ""
         detail = "; ".join(f"{r['label']} — {r['status']}" + (f" (saw: {r['actual'][:40]})" if r["status"] == "failed" and r.get("actual") else "")
                            for r in results)
-        self.reply(f"Replay of “{rec['name']}”: {verdict} — {out['passed']}/{out['passed'] + out['failed']} checks passed "
-                   f"in {round(out['duration_ms'] / 1000, 1)}s. {detail}"[:600],
+        self.reply(f"Replay of “{rec['name']}”: {verdict}{after} — {out['passed']}/{out['passed'] + out['failed']} checks passed "
+                   f"in {round(out['duration_ms'] / 1000, 1)}s.{kept}{' ' + out['reason'] if out.get('reason') else ''} {detail}"[:600],
                    kind="text" if out["status"] == "PASSED" else "error")
         return out
 
@@ -6320,6 +6446,9 @@ class Monday:
         return self.db.all("SELECT * FROM test_runs WHERE recording_id=? ORDER BY id DESC LIMIT ?", rec_id, limit)
 
     def delete_recording(self, rec_id):
+        for tid, run in list(self.runs.items()):  # its replays and repairs, queued or running, stop with it (2026-12-21: five were left queued)
+            if (run.route or {}).get("rule") in (f"replay:{rec_id}", f"replay-repair:{rec_id}"):
+                self.spawn(self.stop_task(tid, "owner"))
         self.db.c.execute("DELETE FROM test_runs WHERE recording_id=?", (rec_id,))
         self.db.c.execute("DELETE FROM recordings WHERE id=?", (rec_id,))
         self.emit("RECORDINGS_CHANGED", {"deleted": rec_id})
@@ -6421,6 +6550,8 @@ class Monday:
                               meta={"ui": "marks_keep", "quiet": True})
         if d["page"] in ("pet", "pet_hide"):  # the pet lives in the notch, Monday's window closed (core/notch.py navigate)
             self.emit("UI_NAVIGATE", {"page": d["page"], "source": source}, persist=False)
+            if d.get("quit"):
+                return self.reply("I've gone into the notch. To quit me fully, right-click my icon by the clock and choose Quit Monday.", meta={"ui": d["page"]})
             return self.reply("Showing my pet in the notch." if d["page"] == "pet" else "Hiding my pet.", meta={"ui": d["page"], "quiet": True})
         return self.reply({"brain": "The brain page was removed when Monday became a desktop app only. What I remember is in the workspace's "
                                     "Library, and you can ask me “what do you know about " + (d.get("focus") or "…") + "?”.",
@@ -6790,11 +6921,9 @@ class Monday:
                 errors.append(f"{m['name']}: it answered with " + ("a safety classifier's verdict" if _GUARD_VERDICT.match(text or "") else "a tool call") + ", not words")
             except Exception as e:
                 self._said(m, e)
-                errors.append(f"{m['name']}: {str(e)[:120] or type(e).__name__}")
+                errors.append(f"{m['name']}: {providers.plain_error(e)[:120] or type(e).__name__}")
                 self.emit("MODEL_FALLBACK", {"model": m["name"], "error": str(e)[:300]})
-                if m.get("research") and _SIGNED_OUT.search(str(e)):  # as in chat(): skipped a while, its words kept
-                    label, said = providers.PROVIDERS[m["provider"]]["label"], str(e).strip().rstrip(".")
-                    self._lead_down[m["provider"]] = (time.time() + LEAD_DOWN_S, said if said.startswith(label) else f"{label}: {said}")
+                Monday._stand_down(self, m, e)  # as in chat(): skipped a while, its words kept
         return None, errors
 
     async def _turns(self, models, ask, progress=None, ordered=False, short=False):
@@ -7130,6 +7259,14 @@ class Monday:
         if lasting or was[2]:  # one that failed for good, or that is back: known at the next start too
             self.db.set_setting("ai_gone", {a: [self._last_said[a][1], g] for a, g in self._gone.items()})
 
+    def _stand_down(self, m, e):
+        """An AI that would say the same next time (signed out, retired), or is rate-limited, is skipped a while, its words kept (_lead_down)."""
+        lasting = _SIGNED_OUT.search(str(e)) or "no longer supported" in str(e)
+        busy = re.search(r"\b429\b|rate[\s-]?limit", str(e), re.I)  # (a free model's upstream limit: 9 s a question to fail, 2026-11-10)
+        if (lasting or busy) and (m.get("research") or m.get("provider") in OTHER_AIS + AUTO_FALLBACK):
+            label, said = providers.PROVIDERS[m["provider"]]["label"], str(e).strip().rstrip(".")
+            self._lead_down[m["provider"]] = (time.time() + (LEAD_DOWN_S if lasting else RATE_DOWN_S), said if said.startswith(label) else f"{label}: {said}")
+
     def _last_failed(self, m):
         """Did this AI fail the last time it was asked (for good, or within SHORT_FAIL_S)? It goes behind the ones that didn't: a dead one
         stops costing every message 5-20 s and is asked again only when all before it fail (2026-11-20: replies took 22-95 s, each trying
@@ -7145,10 +7282,10 @@ class Monday:
         if now - getattr(self, "_warmed", 0.0) < WARM_EVERY_S:
             return False
         self._warmed = now
-        self.spawn(self._warm())
+        self.spawn(self._wake_ai())
         return True
 
-    async def _warm(self):
+    async def _wake_ai(self):  # (never `_warm`: that name is the start-up's, and from 2026-12-21 to 12-22 this one took it: no start-up, no _watch)
         try:
             models = [m for m in await self.chat_candidates(wait=False) if Monday._raceable(m)][:1]
             models += [m for m in [*(Monday._hedge_pair(models + await self._free_fallbacks(wait=False)) or [])[1:]] if m not in models]
@@ -7803,7 +7940,7 @@ class Monday:
                             text += f"\n\n_(No document this time: {meta['no_document'].rstrip('. ')}.)_"
                     return self.reply(text or "(no answer)", meta=meta)
                 except Exception as e:
-                    errors.append(f"{m['name']}: {e}")
+                    errors.append(f"{m['name']}: {providers.plain_error(e)}")
                     self._said(m, e)
                     self.emit("MODEL_FALLBACK", {"model": m["name"], "error": str(e)[:300]})
                     if m.get("remote"):  # a cloud model failing may be the internet gone: asked again, not taken from the last half minute
@@ -7818,11 +7955,7 @@ class Monday:
                                         models.append(fallback)
                                         tried.add(key)
                                         has_local_fallback = True
-                    lasting = _SIGNED_OUT.search(str(e)) or "no longer supported" in str(e)  # (it would say the same next time)
-                    busy = re.search(r"\b429\b|rate[\s-]?limit", str(e), re.I)  # (a free model's upstream limit: 9 s a question to fail, 2026-11-10)
-                    if (lasting or busy) and (m.get("research") or m.get("provider") in OTHER_AIS + AUTO_FALLBACK):  # skipped a while, its words kept
-                        label, said = providers.PROVIDERS[m["provider"]]["label"], str(e).strip().rstrip(".")
-                        self._lead_down[m["provider"]] = (time.time() + (LEAD_DOWN_S if lasting else RATE_DOWN_S), said if said.startswith(label) else f"{label}: {said}")
+                    Monday._stand_down(self, m, e)
             if only:  # one AI was asked for by name: its own reason is the answer
                 return self.reply(errors[0].split(": ", 1)[-1][:600], kind="error", meta={"stream_id": stream_id})
             paid = [providers.PROVIDERS[p]["label"] for p in ("xai", "anthropic", "openai") if providers.ready(p)[0]]  # never used unasked
@@ -9104,6 +9237,122 @@ if __name__ == "__main__":  # python -m core.monday: the pure rules here (the re
                 stops == [("T-S", "bot deleted")], (gone, stops)
             tdb.c.close()
     asyncio.run(team_check())
+
+    async def replay_check():  # (2026-12-21) a recording: Stop waits for Monday's own screen task; a failed replay is re-prompted and checked again
+        made, said, stopped, settings = [], [], [], {}
+        wf = recorder.build_workflow([{"kind": "open", "app": "notepad", "name": "notepad", "title": "Notepad", "at": 1},
+                                      {"kind": "type", "app": "notepad", "name": "notepad", "field": "Text editor", "value": "hello", "before": "", "at": 2}],
+                                     "Hello", goal="type hello in notepad")
+        rows = {"W1": {"id": "W1", "name": "Hello", "workflow": wf}}
+
+        class Db:
+            c = types.SimpleNamespace(execute=lambda *a: None)
+            one = staticmethod(lambda sql, *a: rows.get(a[0]) if "recordings" in sql else None)
+            insert = staticmethod(lambda table, **k: 7)
+            update = staticmethod(lambda *a, **k: updates.append((a, k)))
+            task = staticmethod(lambda tid: {"status": "COMPLETED"})
+            setting = staticmethod(lambda k, d=None: settings.get(k, d))
+            end_runs = staticmethod(lambda rec_id=None: ended.append(rec_id))
+
+        class Blank:  # a desktop with nothing in front (the capture during a repair sees nothing)
+            front = staticmethod(lambda: None)
+            windows_for = staticmethod(lambda *a: [])
+        m = types.SimpleNamespace(db=Db(), replaying={}, holders={}, runs={}, computer=Blank(), loop=asyncio.get_running_loop(), engines={},
+                                  emit=lambda *a, **k: None, receipt=lambda *a, **k: None, setting=lambda k, d=None: d, recordings_list=lambda: [],
+                                  reply=lambda text, **k: said.append(text) or {"text": text}, spawn=asyncio.ensure_future)
+        for fn in ("replay_recording", "replay_busy", "_replay", "_ran", "_test_progress", "stop_recording", "_stop_when_done", "delete_recording"):
+            setattr(m, fn, types.MethodType(getattr(Monday, fn), m))
+
+        async def choose(pref, d):
+            return "hermes", "your default for screen tasks"
+
+        async def create_task(agent, prompt, project, source, route):
+            tid = f"T{len(made) + 1}"
+            made.append((agent, prompt, route["rule"]))
+            m.runs[tid] = types.SimpleNamespace(exec_task=asyncio.ensure_future(asyncio.sleep(0)), agent=agent, route=route)
+            return {"id": tid}
+
+        async def stop(tid, by):
+            stopped.append(tid)
+        m.choose_computer, m.create_task, m.stop_task = choose, create_task, stop
+        seen = iter([False, True])  # the replay leaves the text out; after the repair it is there
+
+        async def verify(w, c, files=None, media=None):
+            ok = next(seen, True)
+            return [{"index": 1, "label": "Open notepad", "expected": "notepad is open", "status": "passed", "actual": "Notepad", "evidence": {}},
+                    {"index": 2, "label": "Type “hello”", "expected": "the text “hello” appears in notepad", "status": "passed" if ok else "failed",
+                     "actual": "hello" if ok else "the text isn't there", "evidence": {}}]
+        updates, ended = [], []
+        real_verify, recorder.verify = recorder.verify, verify
+        real_adopt, recorder.adopt = recorder.adopt, lambda w, c, f: [dict(w["steps"][0], index=1)] if f == {2} else None
+        real_locked, computer.locked = computer.locked, lambda: False
+        try:
+            out = await m.replay_recording("W1")
+            assert out["status"] == "PASSED" and [t["status"] for t in out["tries"]] == ["FAILED", "PASSED"], out
+            assert [(a, r) for a, _p, r in made] == [("computer", "replay:W1"), ("hermes", "replay-repair:W1")], made
+            assert "the text isn't there" in made[1][1] and "in their words: type hello in notepad" in made[1][1], ("the re-prompt", made[1][1])
+            assert "passed after 1 repair by my agent" in said[-1] and m.replaying == {}, said[-1]
+            assert "Its steps now take the way that worked" in said[-1] and out["adopted"] == 1 and any(
+                a[0] == "recordings" and len(k["workflow"]["steps"]) == 1 for a, k in updates), ("a passing repair's steps kept (recorder.adopt)", updates)
+            assert ended == ["W1"], "a replay always ends its run"
+            # (2026-12-22) the repair's AI dropped at its last words and the checks pass: the task is done, not failed; any other failure stays one
+            for err, done in (("turn failed: HTTP 502: bad gateway", True), ("I couldn't find Notepad", False)):
+                m.db.task, m.task_view, seen = (lambda tid, err=err: {"id": tid, "status": "FAILED", "error": err}), (lambda tid: {"id": tid}), iter([False, True])
+                updates.clear()
+                assert (await m.replay_recording("W1"))["status"] == "PASSED"
+                assert any(a[0] == "tasks" and k.get("status") == "COMPLETED" for a, k in updates) is done, (err, updates)
+            del m.db.task
+            m.replaying["W1"] = "T9"  # Run again while it runs: said, never queued (2026-12-21: five queued replays of one)
+            n = len(made)
+            assert (await m.replay_recording("W1"))["text"] == said[-1] and "already being replayed (T9)" in said[-1] and len(made) == n, said[-1]
+            m.replaying.clear()
+            settings["test_repairs"], seen = 0, iter([False])  # no repairs allowed: the failure stands
+            out = await m.replay_recording("W1")
+            assert out["status"] == "FAILED" and len(out["tries"]) == 1 and made[-1][2] == "replay:W1", out
+            settings.pop("test_repairs")  # a locked PC (2026-12-21, live): BLOCKED, nothing run, no agent sent to repair
+            computer.locked, n = (lambda: True), len(made)
+            out = await m.replay_recording("W1")
+            assert out["status"] == "BLOCKED" and out["tries"] == [] and len(made) == n and "Your PC is locked" in said[-1] \
+                and "-1" not in said[-1], said[-1]
+            locks = iter([False, True])  # unlocked for the replay, locked when its repair would begin
+            computer.locked, seen = (lambda: next(locks, True)), iter([False])
+            out = await m.replay_recording("W1")
+            assert out["status"] == "BLOCKED" and len(out["tries"]) == 1 and len(made) == n + 1 and made[-1][2] == "replay:W1", (out, made)
+        finally:
+            recorder.verify, recorder.adopt, computer.locked = real_verify, real_adopt, real_locked
+        m.runs = {"T1": types.SimpleNamespace(route={"rule": "replay:W1"}), "T2": types.SimpleNamespace(route={"rule": "replay-repair:W1"}),
+                  "T3": types.SimpleNamespace(route={"rule": "replay:W2"})}
+        m.delete_recording("W1")  # its replays stop with it, another's don't
+        await asyncio.sleep(0.05)
+        assert sorted(stopped) == ["T1", "T2"], stopped
+
+        # the owner's 2026-12-21 test: asked Monday in chat, pressed Stop while its agent was still at it, the recording saw only Claude come to the front
+        m.recorder = recorder.Recorder(Blank())
+        m.recorder.start("Recording", loop=m.loop)
+        m.recorder.said.append("open chrome and write hello im monday")
+        m.recorder.events.append({"kind": "open", "app": "claude", "name": "claude", "title": "Claude", "at": 1})
+        gate = m.loop.create_future()
+        m.runs = {"T5": types.SimpleNamespace(exec_task=gate, agent="hermes", route={})}
+        m.recorder.tasks.append("T5")
+        await m.stop_recording()
+        assert "still doing what you asked (T5)" in said[-1] and m.recorder.active and m.recorder.waiting == ["T5"], said[-1]
+        await m.stop_recording()  # a second Stop saves at once, and says what it is
+        assert not m.recorder.active and "Open claude" in said[-1] and "only saw windows come to the front" in said[-1] \
+            and "I heard you ask: “open chrome and write hello im monday”" in said[-1], said[-1]
+        n = len(said)
+        gate.set_result(None)
+        await asyncio.sleep(recorder.CAPTURE_EVERY_S * 2 + 0.2)
+        assert len(said) == n, "saved once: the wait found it saved"
+        m.recorder.start("Recording", loop=m.loop)  # ...and without a second Stop, it saves by itself when the task ends
+        gate = m.loop.create_future()
+        m.runs = {"T6": types.SimpleNamespace(exec_task=gate, agent="hermes", route={})}
+        m.recorder.tasks.append("T6")
+        await m.stop_recording()
+        assert m.recorder.active
+        gate.set_result(None)
+        await asyncio.sleep(recorder.CAPTURE_EVERY_S * 2 + 0.3)
+        assert not m.recorder.active and "Nothing was saved" in said[-1], said[-1]
+    asyncio.run(replay_check())
     TEST_CALC = ("import unittest\nfrom calc import add\n\n\nclass T(unittest.TestCase):\n    def test_add(self):\n"
                  "        self.assertEqual(add(1, 2), 3)\n")
 
@@ -9919,7 +10168,7 @@ if __name__ == "__main__":  # python -m core.monday: the pure rules here (the re
         w = _ty.SimpleNamespace(chat_candidates=cands, _free_fallbacks=free, _complete=complete, spawn=asyncio.ensure_future,
                                 voice_settings=lambda: {"tts_provider": "natural", "enabled": True, "interaction_mode": mode[0], "voice_id": "af_heart"},
                                 speech=_ty.SimpleNamespace(natural=_ty.SimpleNamespace(synthesize=synth)))
-        w._warm = lambda: Monday._warm(w)
+        w._wake_ai = lambda: Monday._wake_ai(w)
         assert Monday.warm(w) is True and Monday.warm(w) is False, "once, then not again for WARM_EVERY_S"
         await asyncio.sleep(0.05)
         assert asked == [("kilo-auto/free", 2), ("auto", 2)] and said == [("Okay.", "af_heart")], (asked, said)
@@ -10197,7 +10446,7 @@ if __name__ == "__main__":  # python -m core.monday: the pure rules here (the re
         _st.components = {"ollama": {"status": "online"}}
     _st = _ty.SimpleNamespace(_warming=None, _startup=None, components=None, refresh_tools=_refresh, spawn=asyncio.ensure_future,
                               health=_ty.SimpleNamespace(invalidate=lambda key=None: _calls.append("invalidate")),
-                              ensure_ollama=lambda: _rec("ollama", False), _warm_hermes=lambda: _rec("hermes"),
+                              ensure_ollama=lambda: _rec("ollama", False), ensure_freellmapi=lambda: _rec("freellmapi", False), _warm_hermes=lambda: _rec("hermes"),
                               computer=_ty.SimpleNamespace(apps=_ty.SimpleNamespace(all=lambda: _rec("apps", []))))
     _st._startup_run = lambda: Monday._startup_run(_st)
     _st._boot_network_wait = lambda w: Monday._boot_network_wait(_st, w)  # (all fine: nothing waited for)
@@ -10205,7 +10454,7 @@ if __name__ == "__main__":  # python -m core.monday: the pure rules here (the re
     async def _two_clicks():
         return await asyncio.gather(Monday.startup_check(_st), Monday.startup_check(_st))
     _a, _b = asyncio.run(_two_clicks())
-    assert _a == _b and _a["title"] == "Monday is ready" and _calls == ["invalidate", "ollama", "apps", "refresh", "hermes"], \
+    assert _a == _b and _a["title"] == "Monday is ready" and _calls == ["invalidate", "ollama", "apps", "freellmapi", "refresh", "hermes"], \
         ("started, checked afresh, Hermes warmed; two clicks at once share one check", _calls)
 
     async def _just_started():
@@ -10217,6 +10466,9 @@ if __name__ == "__main__":  # python -m core.monday: the pure rules here (the re
         _st._warming.set_result(None)
         return await t
     assert asyncio.run(_just_started())["ok"] and _calls == [], "Core just started: its own warm-up is the check, nothing run twice"
+    # (2026-12-22) one slow answer isn't "Ollama offline": it is asked again before it is said
+    _st.components, _st.health.ollama = {"ollama": {"status": "offline"}}, lambda: _rec("asked", {"status": "online"})
+    assert asyncio.run(_just_started())["title"] == "Monday is ready" and _calls == ["ollama", "asked"], _calls
     # just after Windows started (2026-10-28 at sign-in: "Monday started: 1 problem. Jev offline.", the network not up yet): the internet
     # is waited for, then what needs it is checked again; long after boot the verdict is said as it is
     import psutil as _ps
@@ -10381,8 +10633,8 @@ if __name__ == "__main__":  # python -m core.monday: the pure rules here (the re
     assert Monday.today_since(_d, _nine) == 55, "today's own chat: from its start"
     _ach, _lk = executor.achieved, computer.locked
     try:  # ...and its outcome is looked at on the screen, whatever Jev said or didn't (the agent's word isn't evidence)
-        executor.achieved, computer.locked = (lambda core, prompt: asyncio.sleep(0, (0.05, "ChatGPT"))), (lambda: False)
-        _s = asyncio.run(Monday.seen_on_screen(None, {"prompt": "Open Monday's chat in chatgpt", "route": {"rule": "in-app"}}))
+        executor.achieved, computer.locked = (lambda core, prompt, steps=(): asyncio.sleep(0, (0.05, "ChatGPT") if steps else (0.9, "?"))), (lambda: False)
+        _s = asyncio.run(Monday.seen_on_screen(None, {"prompt": "Open Monday's chat in chatgpt", "route": {"rule": "in-app"}, "steps": [{"label": "x"}]}))
         assert _s and not _s["verified"] and _s["p"] < NOT_SEEN_P, ("an in-app hand-over is a screen task: looked at", _s)
         # 2026-11-12: what can't be looked at is said as unchecked, with why: never "finished" on the agent's word alone
         computer.locked = lambda: True
@@ -10391,7 +10643,7 @@ if __name__ == "__main__":  # python -m core.monday: the pure rules here (the re
         computer.locked = lambda: False
         _s = asyncio.run(Monday.seen_on_screen(None, {"prompt": "write a file", "route": {"rule": "coding-verb", "jev": {"intent": "code"}}}))
         assert _s["verified"] is None and "nothing on screen" in _s["text"], _s
-        executor.achieved = lambda core, prompt: asyncio.sleep(0, (None, None))
+        executor.achieved = lambda core, prompt, steps=(): asyncio.sleep(0, (None, None))
         _s = asyncio.run(Monday.seen_on_screen(None, {"prompt": "open spotify", "route": {"rule": "in-app"}}))
         assert _s["verified"] is None and "couldn't read the screen" in _s["text"], _s
         # 2026-11-12: a verified self-repair waits for the owner's yes; never from the room, never over newer work (apply_fix)
@@ -10437,7 +10689,12 @@ if __name__ == "__main__":  # python -m core.monday: the pure rules here (the re
                    route={"steps": _plan}, steps=[{"index": 1, "status": "done"}, {"index": 2, "status": "running"}])
         _db.insert("permissions", task_id="T2", agent="computer", kind="WRITE", title="Type hi", risk="MEDIUM", status="PENDING", created_at=1.0)
         _db.insert("tasks", id="T3", title="t", prompt="p", agent="computer", status="COMPLETED", created_at=1.0)
+        for _rid, _rst in (("W1", "RUNNING"), ("W2", "RUNNING"), ("W1", "PASSED")):
+            _db.insert("test_runs", recording_id=_rid, started_at=1.0, status=_rst)
+        _db.end_runs("W1")
+        assert [r["status"] for r in _db.all("SELECT status FROM test_runs ORDER BY id")] == ["INTERRUPTED", "RUNNING", "PASSED"], "this recording's only"
         assert sorted(_db.interrupt_orphans()) == ["T1", "T2"] and _db.task("T3")["status"] == "COMPLETED"
+        assert [r["status"] for r in _db.all("SELECT status FROM test_runs ORDER BY id")] == ["INTERRUPTED", "INTERRUPTED", "PASSED"], "a start ends every one"
         _t1, _t2 = _db.task("T1"), _db.task("T2")
         assert _t1["status"] == "INTERRUPTED" and _t1["steps"][1] == {"index": 2, "status": "interrupted", "verified": None, "asked": False}
         assert _t2["steps"][1]["asked"] and _db.one("SELECT status FROM permissions")["status"] == "EXPIRED", "its yes was still waiting"
@@ -10451,6 +10708,9 @@ if __name__ == "__main__":  # python -m core.monday: the pure rules here (the re
         assert Monday.carries_on(_eng, _run, _cut, _cut["error"]) and not Monday.carries_on(_eng, _run, {**_cut, "route": {**_cut["route"], "carried_on": True}}, _cut["error"]) \
             and not Monday.carries_on(_eng, _run, {**_cut, "route": {}}, _cut["error"]) and not Monday.carries_on(_eng, types.SimpleNamespace(agent="deepseek_harness", stopping=True), _cut, _cut["error"]) \
             and not Monday.carries_on(_eng, types.SimpleNamespace(agent="computer", stopping=False), _cut, _cut["error"]), "once, with a kept session, not stopped, an agent that keeps sessions"
+        _hands = types.SimpleNamespace(agent="hermes", stopping=False)
+        assert Monday.carries_on(_eng, _hands, _cut, "Monday's agent: Internal error: turn failed: Provider error (Kilo Auto Free): stream interrupted"), "the screen agent too"
+        assert not Monday.carries_on(_eng, _hands, {**_cut, "route": {**_cut["route"], "rule": "replay-repair:W1"}}, _cut["error"]), "a recording's repair loop tries again itself"
         assert Monday.recovery_of(types.SimpleNamespace(engines={}, db=_w2.db), _done)["session"] == "s-1", "a finished Claude Code session goes on"
         assert not Monday.recovery_of(types.SimpleNamespace(engines={}, db=_w2.db), {**_done, "route": {}, "started_at": 1.0})["resumable"], "no session was kept"
         assert Monday.recovery_of(_w2, _t2)["from"] == 2

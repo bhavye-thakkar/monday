@@ -676,6 +676,34 @@ EDIT_CONTROLS = ("ControlType.Edit", "ControlType.Document")
 _UIA = []  # (AutomationElement, ValuePattern), once loaded
 
 
+def _focused():
+    """UI Automation's focused element (its library loaded once), None when Windows names none."""
+    if not _UIA:
+        pylib = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "pylib")
+        if os.path.isdir(pylib) and pylib not in sys.path:
+            sys.path.append(pylib)
+        import clr
+        for asm in ("UIAutomationClient", "UIAutomationTypes"):  # (.NET Framework: the GAC's full names, as native.windows_speech)
+            clr.AddReference(f"{asm}, Version=4.0.0.0, Culture=neutral, PublicKeyToken=31bf3856ad364e35")
+        from System.Windows.Automation import AutomationElement, ValuePattern
+        _UIA[:] = [AutomationElement, ValuePattern]
+    return _UIA[0].FocusedElement
+
+
+def focus_text():
+    """The text in the edit box that has the keyboard, so what was just put there can be checked (cua_proxy.paste, 2026-12-22). None when it can't be
+    told: no edit box (a page's document gives its address, not its words), a password's, or an app that doesn't answer. Blocking, a few ms."""
+    if not WIN:
+        return None
+    try:
+        el = _focused()
+        if el is None or el.Current.ControlType.ProgrammaticName != "ControlType.Edit" or el.Current.IsPassword:
+            return None
+        return str(el.GetCurrentPattern(_UIA[1].Pattern).Current.Value)
+    except Exception:
+        return None
+
+
 def focus_editable():
     """Does the keyboard focus sit where typing writes: an edit box, a document, a page's text field? -> True / False; None when Windows
     can't say (no UI Automation, or the app didn't answer). Blocking: call it through asyncio.to_thread."""
@@ -695,16 +723,7 @@ def focus_editable():
             return False  # (a licence text or a Properties field shows a caret too: nothing to type into; review 2026-11-30)
         return True
     try:
-        if not _UIA:
-            pylib = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "pylib")
-            if os.path.isdir(pylib) and pylib not in sys.path:
-                sys.path.append(pylib)
-            import clr
-            for asm in ("UIAutomationClient", "UIAutomationTypes"):  # (.NET Framework: the GAC's full names, as native.windows_speech)
-                clr.AddReference(f"{asm}, Version=4.0.0.0, Culture=neutral, PublicKeyToken=31bf3856ad364e35")
-            from System.Windows.Automation import AutomationElement, ValuePattern
-            _UIA[:] = [AutomationElement, ValuePattern]
-        el = _UIA[0].FocusedElement
+        el = _focused()
         if el is None:
             return None
         if el.Current.ControlType.ProgrammaticName not in EDIT_CONTROLS:
@@ -1421,6 +1440,17 @@ class Computer:
                 out.append(w)
         return out
 
+    def windows_named(self, words, worked=()):
+        """The open windows whose app the words name anywhere ("open chrome and write … to the notepad too"): one per app, one of `worked` (window
+        ids, the last first) before the one used last. By the program's own name or the app's name at the end of its title, so no list of apps is needed."""
+        out = {}
+        for w in sorted(windows(), key=lambda w: worked.index(w.hwnd) if w.hwnd in worked else len(worked)):
+            names = (Path(w.process or "").stem.lower(), re.split(r"\s[-–—]\s", w.title)[-1].strip().lower())
+            name = next((n for n in names if len(n) > 2 and re.search(rf"(?<!\w){re.escape(n)}(?!\w)", words.lower())), None)
+            if name and not self.is_own(w):
+                out.setdefault(name, w)
+        return list(out.values())
+
     def browser_windows(self, name=None):
         """Open browser windows, the one used last first (Windows' z-order): any registered browser's, or only the named one's; never
         Monday's own Chrome (docs/adr/0035)."""
@@ -1704,7 +1734,9 @@ class Computer:
         wins = self.windows_for(target, app) if target else [w for w in (self.front(),) if w]
         name = (app or {}).get("name") or target or (wins[0].title if wins else "a window")
         if not wins:
-            return failed(f"{name} isn't open.") if app else failed(f"I can't find an open window for {target}." if target else "No app window is open.")
+            near = await self.apps.near(target) if target and not app else None  # (a mistyped name is asked about, as `open` does: "close ypurself fully", 2026-12-08)
+            return failed(f"{name} isn't open.") if app else failed((f"I can't find an open window for {target}." + (f" Did you mean {near}?" if near else ""))
+                                                                    if target else "No app window is open.")
         for w in wins:
             user32.PostMessageW(w.hwnd, WM_CLOSE, 0, 0)  # the app's own close: it can still ask to save
         end = time.monotonic() + CLOSE_WAIT_S
@@ -2780,6 +2812,14 @@ if __name__ == "__main__":  # python -m core.computer [--live]
     assert _a.run(_pc.point("save", kind="highlight"))["marks"] == [{"kind": "highlight", "rect": [100, 50, 60, 24], "label": ""}]
     assert not _a.run(_pc.point("nothing"))["ok"] and _a.run(Computer.point(type("C", (), {"front": lambda self: None})(), "x"))["ok"] is False
     _pc.own_name = lambda: "Monday"
+    _real_windows, windows = windows, lambda: [Win(1, 1, "Monday", "Monday.exe"), Win(2, 2, "New Tab - Google Chrome", "chrome.exe"),  # noqa: E731
+                                               Win(3, 3, "GitHub - Google Chrome", "chrome.exe"), Win(4, 4, "Claude", "claude.exe"),
+                                               Win(5, 5, "hello I'm monday - Notepad", "Notepad.exe"), Win(6, 6, "Book1 - Excel", "EXCEL.EXE")]
+    assert [w.hwnd for w in _pc.windows_named("open chrome and write hello I'm monday and same thing to the notepad too")] == [2, 5], \
+        "every app the words name, its window used last; never Monday's own (2026-12-22)"
+    assert [w.hwnd for w in _pc.windows_named("open chrome and write hi", [9, 3])] == [3], "the window worked in, not the owner's on top of it"
+    assert [w.hwnd for w in _pc.windows_named("put it in Excel.")] == [6] and not _pc.windows_named("excellent notes on chromecast")
+    windows = _real_windows
     assert all(_pc.is_own(Win(1, 2, "Monday", p)) for p in ("pythonw.exe", "Monday.exe")) and not _pc.is_own(Win(1, 2, "Monday", "notepad.exe")), \
         "the desktop app's own window, as Python's pythonw or as Monday.exe (2026-10-21), is never the one a command is about"
     if WIN:

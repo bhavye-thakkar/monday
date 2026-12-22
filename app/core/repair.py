@@ -109,6 +109,22 @@ def cause(ev):
     return "owner" if _OWNERS.search(str(ev.get("error") or "")) else None
 
 
+def twice_defined(root=ROOT):
+    """["core/x.py:12 Class.name"] of each function, method or class core/ defines twice in one place: Python keeps the last and says nothing (2026-12-20
+    to 22: a second Monday._warm ended the start-up warm-up and the watchdog, with every self-check passing). A decorated one (a property's setter) isn't."""
+    out = []
+    for p in sorted((root / "core").glob("*.py")):
+        tree = ast.parse(p.read_text(encoding="utf-8"))
+        for home in [tree] + [n for n in ast.walk(tree) if isinstance(n, ast.ClassDef)]:
+            seen = set()
+            for n in home.body:
+                if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and not n.decorator_list:
+                    if n.name in seen:
+                        out.append(f"core/{p.name}:{n.lineno} {getattr(home, 'name', '')}{'.' if home is not tree else ''}{n.name}")
+                    seen.add(n.name)
+    return out
+
+
 def write_up(ev, name="Monday", root=ROOT):
     """The prompt Monday writes for the coding agent: what was asked, what broke and where, and the rules of the fix. Only facts
     Monday has; the agent finds the cause. Words from outside (a page's title in a step's result) are marked as evidence."""
@@ -482,6 +498,9 @@ if __name__ == "__main__":  # python -m core.repair: offline. (python <copy>/cor
         (root / "core").mkdir(parents=True)
         (root / "data").mkdir()
         (root / "core" / "a.py").write_text("A = 1\nif __name__ == '__main__':\n    assert A == 1, 'A must stay 1'\n", encoding="utf-8")
+        (root / "core" / "b.py").write_text("class B:\n    def a(self): pass\n    @property\n    def b(self): pass\n    @b.setter\n    def b(self, v): pass\n"
+                                            "    def a(self): pass\n", encoding="utf-8")
+        assert twice_defined(root) == ["core/b.py:7 B.a"] and twice_defined() == [], ("Python keeps the last of two and says nothing", twice_defined(root), twice_defined())
         (root / "core" / "b.py").write_text("B = 2\n", encoding="utf-8")
         (root / "notes.md").write_text("keep me", encoding="utf-8")
         (root / "Monday").mkdir()

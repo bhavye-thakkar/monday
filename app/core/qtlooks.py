@@ -22,7 +22,7 @@ from datetime import datetime
 from . import island as I
 from . import qtkit as K
 from . import usage as U
-from .notch import CARD_R, OPEN_W, PAD, STATES
+from .notch import CARD_R, OPEN_W, PAD
 from .qtkit import TEXT, TEXT_2, TEXT_3, IconButton, font, mix
 from PySide6.QtCore import QEasingCurve, QPoint, QPointF, QRectF, Qt, QTimer, QVariantAnimation, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetricsF, QLinearGradient, QPainter, QPainterPath, QPen, QRadialGradient

@@ -376,8 +376,17 @@ def recording_line(st):
     if not (st or {}).get("active"):
         return "Not recording."
     n = st.get("steps") or 0
+    if st.get("waiting"):  # Stop pressed while Monday still did what the owner asked (Monday.stop_recording)
+        return (f"Recording “{st.get('name')}”: {n} step{'' if n == 1 else 's'} so far. Saving when {', '.join(st['waiting'])} ends; "
+                "Stop again saves now.")
     return (f"Recording “{st.get('name')}”: {n} step{'' if n == 1 else 's'} so far" + (" (paused)" if st.get("paused") else "") +
             ". Do the workflow, then Stop and save.")
+
+
+def repaired(result):
+    """A replay's result (its `tries`, Monday.replay_recording) -> ' after N repair(s)' when the screen agent put it right, else ''."""
+    n = len((result or {}).get("tries") or []) - 1
+    return f" after {n} repair{'' if n == 1 else 's'}" if n > 0 else ""
 
 
 def step_rows(rec):
@@ -393,7 +402,7 @@ def run_rows(rec):
         at, n, skipped = r.get("started_at"), (r.get("passed") or 0) + (r.get("failed") or 0), r.get("skipped") or 0
         out.append((r.get("id"), time.strftime("%Y-%m-%d %H:%M", time.localtime(at)) if isinstance(at, (int, float)) else "N/A",
                     VERDICT.get(r.get("status"), str(r.get("status") or "N/A").lower()),
-                    f"{r.get('passed') or 0} of {n} passed" + (f", {skipped} left out" if skipped else ""),
+                    f"{r.get('passed') or 0} of {n} passed" + (f", {skipped} left out" if skipped else "") + repaired(r.get("result")),
                     f"{round(r['duration_ms'] / 1000, 1)} s" if isinstance(r.get("duration_ms"), (int, float)) else "N/A"))
     return out
 
@@ -1576,7 +1585,7 @@ if __name__ == "__main__":
         # the pages' words, from Core's answers as the window reads them (core/qtwindow.py shows these)
         import http.server
         SAMPLE = {
-            "/api/settings": {"assistant_name": "Monday", "routing": "jev", "jev_images": True, "approval_mode": "always"},
+            "/api/settings": {"assistant_name": "Monday", "routing": "jev", "jev_images": True, "gemini_pictures": False, "approval_mode": "always"},
             "/api/approvals": {"mode": "always", "grants": [{"who": "Codex", "kind": "RUN_COMMAND", "key": "npm test", "words": "Codex may run “npm test”"}]},
             "/api/rooms": {"rooms": [{"id": "r1", "name": "Desk", "members": ["Scout", "Old"], "responder": "lead", "lead": "Scout",
                                       "bulletin": "Be brief.", "at": 1.0, "line": "Scout: Ship the roster."}],
@@ -1649,6 +1658,9 @@ if __name__ == "__main__":
         assert recording_line({"active": True, "name": "Login", "steps": 1}) == "Recording “Login”: 1 step so far. Do the workflow, then Stop and save."
         assert recording_line({"active": False}) == "Not recording." and recording_line(None) == "Not recording."
         assert run_rows(SAMPLE["/api/recordings/Wabc"])[0][2:] == ("failed", "1 of 2 passed", "4.2 s")
+        assert repaired({"tries": [{}, {}]}) == " after 1 repair" and repaired({"tries": [{}]}) == repaired(None) == "", "a repair is said"
+        assert recording_line({"active": True, "name": "R", "steps": 1, "waiting": ["TASK-9"]}) == \
+            "Recording “R”: 1 step so far. Saving when TASK-9 ends; Stop again saves now.", "Stop waiting for Monday's own task is said"
         assert check_rows(SAMPLE["/api/recordings/Wabc"]["runs"][0])[1] == ("Type hello", "failed", "the document says hello", "hel"), "what was seen"
         assert check_rows({"result": {"reason": "Notepad isn't installed", "results": []}}) == [("Why it was blocked", "blocked", "", "Notepad isn't installed")]
         SAMPLE["/api/bots"] = {  # in the roster's order, as Core sends it: pinned first, hidden last

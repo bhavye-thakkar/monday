@@ -189,7 +189,9 @@ def choose(provider, items, prefer=None, free=False):
     bigger general ones first; then the newest."""
     c = PROVIDERS[provider]
     skip = _NOT_CHAT_OR if provider in ("openrouter", "groq", "cerebras") else _NOT_CHAT  # (theirs are named "…-instruct" too)
-    items = [m for m in items if re.search(c["pick"], m.get("id", "")) and not skip.search(m["id"])]
+    items = [m for m in items if re.search(c["pick"], m.get("id", "")) and not skip.search(m["id"])
+             and "max_tokens" in (m.get("supported_parameters") or ["max_tokens"])]  # (no max_tokens: a model that only calls tools, HTTP 400 to every
+    #                          chat; 2026-12-21/22 it was the newest of the 5 free ones the owner's OpenRouter account allows, so OpenRouter never answered)
     if free:  # its free models: ":free" ones, or any it prices at nothing (2026-10-15 it listed only "openrouter/free", a router to them)
         items = [m for m in items if m["id"].endswith(":free") or _zero(m.get("pricing"))]
     prefer = prefer or c.get("prefer")
@@ -563,6 +565,27 @@ async def _cli_run(provider, argv, stdin_text, timeout, info):
         raise RuntimeError(cli_error(c["label"], "".join(err)[-CLI_ERR_KEEP:], failure))
 
 
+_JSON_AT = re.compile(r'\{\s*"')
+_JSON_SAYS = re.compile(r'"(?:message|error)"\s*:\s*"((?:[^"\\]|\\.)*)')  # (its closing quote may be cut off: an error is kept to its first characters)
+
+
+def plain_error(error, most=160):
+    """`error` with a service's raw JSON told by its own `message` alone (2026-12-22: the owner was shown 700 characters of FreeLLMAPI's). Its words
+    past `most` go at the first bracket or sentence end: FreeLLMAPI's advice names "quotas" whatever failed, and router.dropped read it as one."""
+    e, out, at = str(error or ""), "", 0
+    while m := _JSON_AT.search(e, at):
+        try:
+            end = m.start() + json.JSONDecoder().raw_decode(e[m.start():])[1]
+        except ValueError:  # (cut short)
+            end = len(e)
+        said = _JSON_SAYS.search(e, m.start(), end)
+        words = " ".join(re.sub(r"\\[nrt]", " ", said[1]).replace('\\"', '"').split()) if said else ""
+        if len(words) > most:
+            words = re.split(r"\s\(|(?<=\w)\.\s", words)[0][:most]
+        out, at = out + e[at:m.start()] + words, end
+    return (out + e[at:]).strip().rstrip(":")
+
+
 async def stream(provider, model, messages, timeout=180, info=None, research=False, json_mode=False):
     """Yield text pieces of one streamed reply. `messages` are Ollama-style dicts (system/user/assistant). `info`, when
     given, receives what the provider reports about the reply (a CLI: its model, token usage and cost). `research`: a
@@ -585,13 +608,15 @@ async def stream(provider, model, messages, timeout=180, info=None, research=Fal
         url = f"{c['base']}/messages"
     else:
         body = {"model": model, "stream": True, "messages": messages}
+        if provider == "openrouter" and model.endswith(":free"):  # busy or gone: OpenRouter goes on to its router over the free ones by itself
+            body["models"] = [model, "openrouter/free"]
         if json_mode:
             body.update(json_parameters(provider))
         url = f"{c['base']}/chat/completions"
     async with httpx.AsyncClient(timeout=httpx.Timeout(timeout, connect=10), verify=tls()) as h:
         async with h.stream("POST", url, json=body, headers={**_headers(provider, key), "Content-Type": "application/json"}) as r:
             if r.status_code != 200:
-                detail = (await r.aread())[:200].decode(errors="replace")
+                detail = plain_error((await r.aread())[:4000].decode(errors="replace"))[:200]
                 raise RuntimeError(f"{c['label']} HTTP {r.status_code}: {detail}")
             said = time.monotonic()
             async for line in r.aiter_lines():
@@ -609,7 +634,7 @@ async def stream(provider, model, messages, timeout=180, info=None, research=Fal
                 except ValueError:
                     continue
                 if j.get("type") == "error" or j.get("error"):
-                    raise RuntimeError(f"{c['label']}: {(j.get('error') or {}).get('message') or j}")
+                    raise RuntimeError(f"{c['label']}: {plain_error(data)[:200]}")
                 piece = ((j.get("delta") or {}).get("text") if c["style"] == "anthropic"
                          else ((j.get("choices") or [{}])[0].get("delta") or {}).get("content"))
                 if piece:
@@ -629,6 +654,12 @@ if __name__ == "__main__":  # python -m core.providers  -> offline self-check
     assert json_parameters("deepseek") == {"response_format": {"type": "json_object"}}
     assert ALIASES["x"] == ("xai", None) and ALIASES["claude"][0] == "anthropic"
     assert not _NOT_CHAT.search("claude-sonnet-5") and _NOT_CHAT.search("text-embedding-3-large")
+    # (2026-12-22) a service's raw JSON is told by its own message; cut short, twice in one line, or with none
+    _far = ('turn failed: 502: {"message":"All 2 routed attempt(s) failed with upstream provider errors (error x1) (stopped early: retry time budget 45s '
+            'exceeded). Most of these failures are provider-side (stale models, exhausted credits or quotas), but some providers also rejected the request","type":"provider_error"}')
+    assert plain_error(_far) == "turn failed: 502: All 2 routed attempt(s) failed with upstream provider errors" == plain_error(_far[:200]), plain_error(_far)
+    assert plain_error('A: {"error":{"message":"busy","code":429}}; B: {"error":"no \\"credits\\"\\n"}.') == 'A: busy; B: no "credits".', "each told, the rest kept"
+    assert plain_error('X HTTP 500: {"code":5}') == "X HTTP 500" and plain_error("Kilo didn't answer within 30s.") == "Kilo didn't answer within 30s." and plain_error(None) == ""
     # (2026-12-20) a key asked of its own service before it is kept: yes, no, or not known; sent to that service alone, in a header
     _real_client, _asked = httpx.AsyncClient, []
 
@@ -668,6 +699,10 @@ if __name__ == "__main__":  # python -m core.providers  -> offline self-check
     assert choose("openrouter", [{"id": "openrouter/free", "pricing": {"prompt": "0", "completion": "0"}},
                                  {"id": "openai/gpt-6", "pricing": {"prompt": "0.000002", "completion": "0.00001"}}], free=True)["id"] == "openrouter/free", \
         "a free-tier key: a model priced at nothing counts as free (2026-10-15: no ':free' ids were listed)"
+    _zero_priced = {"prompt": "0", "completion": "0"}
+    assert choose("openrouter", [{"id": "scaledown/toolcall-fast:free", "created": 9, "pricing": _zero_priced, "supported_parameters": ["tool_choice", "tools"]},
+                                 {"id": "z-ai/glm-5.3:free", "created": 1, "pricing": _zero_priced, "supported_parameters": ["max_tokens", "tools"]}],
+                  free=True)["id"] == "z-ai/glm-5.3:free", "a model that only calls tools is never the one that writes (2026-12-22)"
     assert cli_error("Gemini", "Warning: True color (24-bit) support not detected.\nSomething broke") == "Gemini: Something broke"
     assert cli_error("Gemini", "at async GeminiChat.streamWithRetries {\n  status: 503\n}") == \
         "Gemini's service is overloaded right now (HTTP 503); try again in a minute."

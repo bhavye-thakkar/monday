@@ -8809,12 +8809,13 @@ def _check_ai_view(check, n, bridge, core):
           closed and opened and still, f"{closed} {opened} {still}")
     head = FoldHead()
     head.resize(320, 20)
+    from PySide6.QtGui import QRegion
     inks = []
     for words in ("Edited billing.ts", "Edited billing.ts  +3 −1"):
         head.set(words, False)
         im = QImage(head.size(), QImage.Format.Format_ARGB32_Premultiplied)  # (clear behind: on the screen Windows smooths words with red and blue edges)
         im.fill(Qt.GlobalColor.transparent)
-        head.render(im)
+        head.render(im, QPoint(), QRegion(), QWidget.RenderFlag.DrawChildren)  # (the words alone: with the widget's own background behind them, a red that wasn't theirs was found, 2026-12-22)
         px = {im.pixelColor(x, y).name() for x in range(im.width()) for y in range(im.height())}
         near = lambda want: any(abs(QColor(c).hue() - QColor(want).hue()) < 12 and QColor(c).saturation() > 90 for c in px)  # noqa: B023, E731
         inks.append((near(K.GREEN_TEXT), near(K.RED_TEXT)))
@@ -10889,7 +10890,6 @@ def _check_new_widgets(check, n, bridge, core):
     check("…drawn on its head (the crown's gold above its face), in place of Blu's own beret", gold > 10, str(gold))
     n.outfits["auto"].click()
     app.processEvents()
-    import datetime as _dt
     season = wear_now("auto")
     check("Auto: the season's outfit, said by name", n.p["wear"] == "auto" and n.outfit_name.text().startswith("Auto · ")
           and (season == "none" or WEAR[season] in n.outfit_name.text()), n.outfit_name.text())
@@ -11591,7 +11591,6 @@ def _check_looks(check, n, bridge, core, win):
     place. Switching keeps the chat, the running task and the approval waiting (no Core call stops anything), each look keeps its own
     layout and place, a reset puts back one look only, the look comes back after a restart, and the limits look shows every AI's cards
     (stand-in readings: never the network) with its closed bar, the owner's order and hidden cards, the nudges and each source's wait."""
-    from PySide6.QtCore import QRect
     n.media.read = lambda: None  # (never the owner's own media sessions in a check)
     keep_read = n._read_source
     n._read_source = lambda name, ctx=None: None  # (the stand-in readings below are the only ones: no read of this PC's sources races them)
@@ -13105,7 +13104,7 @@ def shots(folder, base=None):
         grab(f"island_{k}")
     n.grid.set_layout(mine)
     if not n.clips:  # (a picture of the clipboard with copies of each kind on it: samples, never the owner's clipboard)
-        from PySide6.QtCore import QBuffer, QIODevice, QMimeData, QByteArray
+        from PySide6.QtCore import QMimeData
         from PySide6.QtGui import QImage
         n._watch_clip(False)
         for kind, val in (("text", "npm run build"), ("link", "https://example.com/invoice"), ("html", "<p>Hello <b>bold</b> world</p>")):
