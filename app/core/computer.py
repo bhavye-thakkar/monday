@@ -12,6 +12,7 @@ Self-check: python -m core.computer   (offline parts only; add --live to open an
 """
 import asyncio
 import difflib
+import functools
 import json
 import os
 import re
@@ -158,7 +159,7 @@ PASTE_SETTLE_S = 0.4     # the app takes the paste a moment after Ctrl+V; the cl
 MOUSE_MOVE, LEFT_DOWN, LEFT_UP, RIGHT_DOWN, RIGHT_UP, WHEEL, HWHEEL = 0x1, 0x2, 0x4, 0x8, 0x10, 0x800, 0x1000
 SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOWNOACTIVATE, SW_SHOWMINNOACTIVE = 3, 6, 9, 4, 7
 WM_CLOSE = 0x0010
-WM_SETTEXT, WM_GETTEXT, BM_CLICK = 0x000C, 0x000D, 0x00F5
+WM_SETTEXT, WM_GETTEXT, WM_GETTEXTLENGTH, EM_REPLACESEL, BM_CLICK = 0x000C, 0x000D, 0x000E, 0x00C2, 0x00F5
 SAVE_NAME_IDS = (1001, 0x47C, 0x480)  # the file name's Edit in Windows' Save boxes: today's, and the older ones'
 NUDGE_PX, SIZE_STEP, MIN_SIZE = 80, 1.25, (320, 240)  # a window nudged this far; made bigger / smaller by this; never smaller (physical px)
 PLACES = ("left", "right", "center", "smaller", "bigger", "up", "down", "nudge_left", "nudge_right")  # (2026-12-12, Phase 5: Blu's windowRect)
@@ -269,6 +270,54 @@ def type_unicode(text):
             _send([INPUT(type=1, u=_INPUTUNION(ki=KEYBDINPUT(wVk=0, wScan=code, dwFlags=KEYEVENTF_UNICODE | up, time=0, dwExtraInfo=0)))
                    for up in (0, KEYEVENTF_KEYUP)])
             time.sleep(TYPE_KEY_DELAY_S)
+
+
+def _notepad_box(hwnd):
+    """The text box showing in a Notepad window (one per tab, one shows). 0: none shows yet: Notepad is still bringing its tabs back, 0.7-0.9 s
+    after its window (it fills the box first and shows it after: 4 starts of 4, 2026-12-22). None: no such box, another app or an older Notepad."""
+    boxes = []
+
+    def look(h, _):
+        cls = ctypes.create_unicode_buffer(32)
+        user32.GetClassNameW(h, cls, 32)
+        if cls.value == "RichEditD2DPT":
+            boxes.append(h)
+        return True
+    user32.EnumChildWindows(wintypes.HWND(hwnd), ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)(look), 0)
+    showing = [h for h in boxes if user32.IsWindowVisible(h)]
+    return None if not boxes else showing[0] if len(showing) == 1 else 0
+
+
+def _ask(h, msg, wp=0, lp=None, ms=200):
+    """A window message's answer, or None when the window didn't take it in `ms` (never waits on an app that hangs)."""
+    send, n = ctypes.WinDLL("user32").SendMessageTimeoutW, ctypes.c_size_t()  # (its own prototype: text pointers)
+    send.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, ctypes.c_void_p, wintypes.UINT, wintypes.UINT, ctypes.POINTER(ctypes.c_size_t)]
+    return n.value if send(h, msg, wp, lp, 2, ms, ctypes.byref(n)) else None  # 2: SMTO_ABORTIFHUNG
+
+
+def notepad_text(hwnd):
+    """How many characters the document showing in a Notepad window holds, asked of its text box (0.3 ms; a UI Automation read takes 0.2-0.4 s).
+    -1: not ready yet. None: not a Notepad."""
+    h = _notepad_box(hwnd)
+    n = _ask(h, WM_GETTEXTLENGTH) if h else None
+    return None if h is None else -1 if n is None else n
+
+
+def notepad_put(hwnd, text):
+    """`text` put where the cursor is in a Notepad window, handed to its text box in one go (Ctrl+Z takes it back): keystrokes sent to a Notepad
+    that had just opened came out as "ssst" for "test" (2026-12-22), and its autocorrect changes them. -> True: read back, exactly there. False:
+    it isn't. None: not a Notepad, or its box doesn't show; nothing was sent."""
+    h = _notepad_box(hwnd)
+    if not h:
+        return None
+
+    def lines(t):
+        return t.replace("\r\n", "\n").replace("\r", "\n")
+    _ask(h, EM_REPLACESEL, 1, ctypes.cast(ctypes.c_wchar_p(lines(text).replace("\n", "\r\n")), ctypes.c_void_p), 5000)
+    n = _ask(h, WM_GETTEXTLENGTH, ms=2000)
+    held = ctypes.create_unicode_buffer((n or 0) + 2)
+    _ask(h, WM_GETTEXT, len(held), ctypes.cast(held, ctypes.c_void_p), 5000)
+    return lines(text) in lines(held.value)
 
 
 def fill_save_box(dlg, path):
@@ -439,17 +488,17 @@ CRITICAL_PROCESSES = {"system", "idle", "registry", "smss.exe", "csrss.exe", "wi
                       "runtimebroker.exe", "startmenuexperiencehost.exe", "shellexperiencehost.exe", "searchhost.exe"}
 
 
-def process_matches(query, procs, titles):
-    """Processes whose name (with or without .exe) or window title matches what the owner called them."""
+def process_matches(query, procs, titles, loose=False):
+    """Processes called what the owner called them: by their name (with or without .exe), else by a window whose title names that app
+    (names_app; `loose` only to say what runs, never to end it)."""
     q = _norm(query).replace(" ", "")
     exe = PROCESS_HINTS.get(_norm(query)) or ALIASES.get(_norm(query))
     out = []
     for pr in procs:
         name = (pr["name"] or "").lower()
         stem = name.removesuffix(".exe")
-        title = titles.get(pr["pid"], "").lower()
         if q and (q == stem.replace(" ", "") or (exe and name == str(exe).lower()) or (len(q) > 3 and q in stem.replace(" ", ""))
-                  or (len(q) > 3 and q in title.replace(" ", ""))):
+                  or names_app(titles.get(pr["pid"], ""), query, loose)):
             out.append(pr)
     return out
 
@@ -543,6 +592,28 @@ def family(pid):
             m = None
         fam = _families[pid] = f"{m[1]}_{m[2]}".lower() if m else ""
     return fam
+
+
+@functools.lru_cache(maxsize=4096)
+def _program(pid, hwnd):
+    """The full path of the program a window belongs to, lower case ("" when Windows won't say). By window too: see _proc."""
+    try:
+        return psutil.Process(pid).exe().lower()
+    except (psutil.Error, ValueError, OSError):
+        return ""
+
+
+def app_words(name):
+    return [w for w in _norm(name).split() if len(w) > 2 and w not in ("windows", "microsoft") and re.search(r"[^\W\d]", w)]
+
+
+def names_app(title, name, loose=False):
+    """Does a window's title say it IS `name`, not just mention it: its last part is that name and nothing more ("notes - Notepad"). `loose`:
+    any part, up to two words more ("Lofi - YouTube - Google Chrome" is YouTube). 2026-12-22: a Claude window called "Fix … typing into Chrome
+    and Notepad" was taken for Notepad, so typing, "close notepad" and "force close notepad" could have hit it."""
+    want = app_words(name)
+    parts = [app_words(p) for p in re.split(r"^administrator:\s+|\s+[-–—|·]\s+|\\", title, flags=re.I)]
+    return bool(want) and any(set(want) <= set(p) and len(p) <= len(want) + (2 if loose else 0) for p in (parts if loose else parts[-1:]))
 
 
 def _cloaked(hwnd):
@@ -1450,18 +1521,27 @@ class Computer:
         return next((w for w in windows() if not self.is_own(w)), None)
 
     def windows_for(self, target, app=None):
-        """Top-level windows of an app: by its .exe, else by its name in the title (Store apps run under a host)."""
-        exe = (Path(exe_of(app)).name.lower() if exe_of(app) else PROCESS_HINTS.get(_norm((app or {}).get("name") or target)))
-        words = [w for w in _norm((app or {}).get("name") or target).split() if len(w) > 2 and w not in ("windows", "microsoft")]
+        """Top-level windows of an app: by its program (.exe or Store package), else by a title that names the app, not one that mentions it
+        (names_app). A title that mentions it is enough only where the program can't tell: a Store app's window run by Windows' own host, or a
+        program from the app's own folder (Discord's shortcut starts Update.exe)."""
+        name = (app or {}).get("name") or target
+        path = (exe_of(app) or "").lower()
+        exe = Path(path).name if path else PROCESS_HINTS.get(_norm(name))
+        words = [w for w in _norm(name).split() if len(w) > 2 and w not in ("windows", "microsoft")]
         fam = ((app or {}).get("bundle_id") or "").lower() if (app or {}).get("kind") == "uwp" else ""
-        out = []
-        for w in windows():
-            if self.is_own(w):
-                continue
-            title = w.title.lower()
-            if (exe and w.process.lower() == exe) or (fam and family(w.pid) == fam) or (words and all(x in title for x in words)):
-                out.append(w)
-        return out
+
+        def its(w):
+            if (exe and w.process.lower() == exe) or (fam and family(w.pid) == fam):
+                return True
+            if not words or not all(x in w.title.lower() for x in words):
+                return False
+            if not (exe or fam):  # (no program known: a web app, Control Panel, a name with no entry)
+                return names_app(w.title, name, loose=True)
+            if w.process.lower() == "applicationframehost.exe" or (path and _program(w.pid, w.hwnd).startswith(os.path.dirname(path) + "\\")):
+                return True
+            another = bool(family(w.pid)) if fam else not path  # (another Store app's window; or a program known by name: Notepad's is notepad.exe)
+            return not another and names_app(w.title, name)
+        return [w for w in windows() if not self.is_own(w) and its(w)]
 
     def windows_named(self, words, worked=()):
         """The open windows whose app the words name anywhere ("open chrome and write … to the notepad too"): one per app, one of `worked` (window
@@ -2050,33 +2130,40 @@ class Computer:
         return done(f"Pressed the Camera's shutter, but no new picture appeared in the Camera Roll within {PHOTO_WAIT_S}s.", verified=False, window=w.view())
 
     async def typing_target(self, target, fresh=True):
-        """The window "open X and write …" types into: X's, once it is ready (its title settled after loading), and in an editor
-        (NEW_DOCUMENT) whose open document already holds text, a new document first. -> (window, None), or (None, a failed result)
-        when X isn't open: the words are never typed anywhere else."""
+        """The window "open X and write …" types into: X's, once it is ready (Notepad: its text box shows; others: the title settled after
+        loading), and in an editor (NEW_DOCUMENT) whose open document already holds text, a new document first. -> (window, None), or
+        (None, a failed result) when X isn't open: the words are never typed anywhere else."""
         app = await self.apps.find(target)
         name = (app or {}).get("name") or target
         end, w, title, since = time.monotonic() + READY_WAIT_S, None, None, time.monotonic()
         while time.monotonic() < end:
             w = next(iter(self.windows_for(target, app)), None)
-            if w and w.title != title:
+            n = notepad_text(w.hwnd) if w else None
+            if n is not None:  # Notepad: a settled title isn't enough (it says just "Notepad" until the tabs are back)
+                if n >= 0:
+                    break
+            elif w and w.title != title:
                 title, since = w.title, time.monotonic()
             elif w and time.monotonic() - since >= READY_STABLE_S:
                 break
-            await asyncio.sleep(0.05)
+            await asyncio.sleep(0.02)
         if not w:
             return None, failed(f"{name} isn't open, so I didn't type anything.")
-        def holds_text(els):
-            return any((e.get("value") or "").strip() for e in els if e.get("role") == "Document")
+        async def holds_text(w):
+            n = notepad_text(w.hwnd)
+            if n is not None and n >= 0:
+                return n > 0
+            return any((e.get("value") or "").strip() for e in await self.elements(w, limit=150) if e.get("role") == "Document")
         if fresh and any(k in _norm(name).split() or k == _norm(name) for k in NEW_DOCUMENT) and \
-                (not UNTITLED.match(w.title or "") or holds_text(await self.elements(w, limit=150))):
+                (not UNTITLED.match(w.title or "") or await holds_text(w)):
             if not activate(w.hwnd):
                 return None, failed(f"Windows didn't let me focus {w.title}, so I didn't type anything.")
             press(["ctrl", "n"])
             end = time.monotonic() + READY_WAIT_S
             while time.monotonic() < end:  # the new document: an empty, untitled one in front
-                await asyncio.sleep(0.15)
+                await asyncio.sleep(0.05)
                 w = next(iter(self.windows_for(target, app)), w)
-                if UNTITLED.match(w.title or "") and not holds_text(await self.elements(w, limit=150)):
+                if UNTITLED.match(w.title or "") and not await holds_text(w):
                     return w, None
             return None, failed(f"{name}'s open document already holds text and no new one appeared, so I didn't type into it.")
         return w, None
@@ -2108,7 +2195,8 @@ class Computer:
                 await self.driver.call("click", {"pid": w.pid, "element_token": hit["element"]["element_token"], "delivery_mode": "foreground"})
         elif not activate(w.hwnd):
             return failed(f"Windows didn't let me focus {w.title}, so I didn't type anything.")
-        how = await self.insert(text)
+        there = None if field else await asyncio.to_thread(notepad_put, w.hwnd, text)  # (None: not a Notepad)
+        how = "Typed" if there is not None else await self.insert(text)
         if enter:  # after Enter the text may rightly be gone (sent, searched): nothing to read back
             tap(VK["enter"])
             return done(f"{how} {len(text)} characters into {w.title} and pressed Enter.", verified=None, window=w.view())
@@ -2116,7 +2204,7 @@ class Computer:
             ok, why = await self.saw_exact(w, text)
             said = {True: " I read it back: it matches exactly.", False: f" I read it back and it doesn't match: {why}.", None: f" {why}."}[ok]
             return done(f"{how} {len(text)} characters into {w.title}." + said, verified=ok, window=w.view())
-        ok = await self.saw_text(w, text)
+        ok = there if there is not None else await self.saw_text(w, text)
         said = {True: " I can see it there.", False: " but I can't see it there, so it may have gone elsewhere.", None: ""}[ok]
         return done(f"Typed {len(text)} characters into {w.title}." + said if ok is not False
                     else f"Typed {len(text)} characters into {w.title}," + said, verified=ok, window=w.view())
@@ -2351,7 +2439,7 @@ class Computer:
         """What's running: the top processes by memory or CPU, or whether a given app is running."""
         titles = {x.pid: x.title for x in windows()}
         if query:  # names first (~10 ms), then memory for the matches alone
-            hits = process_matches(query, process_table(memory=False), titles)
+            hits = process_matches(query, process_table(memory=False), titles, loose=True)
             if not hits:
                 return done(f"No, {query} isn't running.", verified=True, running=False, processes=[])
             for x in hits:
@@ -2716,6 +2804,55 @@ if __name__ == "__main__":  # python -m core.computer [--live]
     assert all(UNTITLED.match(t) for t in ("Untitled - Notepad", "*Untitled - Notepad", "Untitled-1 - Visual Studio Code", "Document2 - Word"))
     assert not any(UNTITLED.match(t) for t in (".env - Notepad", "*hii - Notepad", "notes.txt - Notepad", "Welcome - Visual Studio Code")), \
         "an open file, or a tab Notepad named after its text, is never typed into by “open … and write”: a new document is"
+    # "open Notepad and write …" (2026-12-22, a stand-in Notepad: (title, what notepad_text says) one look after the other): nothing is
+    # pressed while its tabs come back, an empty document is typed into as it is, and one that holds text never is: a new one, once
+    _real_ready = activate, press, notepad_text
+
+    def _ready(before, after=(), app="Windows Notepad", value=""):
+        """-> (the title typed into, the keys pressed, the UI Automation reads)."""
+        global notepad_text, press, activate
+        looks, keys, reads = list(before), [], []
+
+        def step():
+            return looks.pop(0) if len(looks) > 1 else looks[0]
+        now = [step()]
+
+        def pressed(k):
+            keys.append("+".join(k))
+            looks[:] = after
+
+        def seen_now(t, a=None):
+            now[0] = step()
+            return [Win(5, 6, now[0][0], "x.exe")]
+        c = Computer()
+        c.apps.find, c.windows_for = (lambda q: asyncio.sleep(0, {"name": app})), seen_now
+        c.elements = lambda w, query=None, limit=None: (reads.append(1), asyncio.sleep(0, [{"role": "Document", "value": value}]))[1]
+        activate, press, notepad_text = (lambda h: True), pressed, (lambda h: now[0][1])
+        w, bad = asyncio.run(c.typing_target(app))
+        assert not bad, bad
+        return w.title, keys, len(reads)
+    try:
+        _slow = [("Notepad", None)] * 2 + [("Notepad", -1)] * 25  # (bare for longer than READY_STABLE_S, as on screen)
+        assert _ready(_slow + [("Untitled - Notepad", 0)]) == ("Untitled - Notepad", [], 0)
+        assert _ready(_slow + [("*the owner's words - Notepad", 28)], [("*the owner's words - Notepad", 28), ("Untitled - Notepad", 28),
+                                                                       ("Untitled - Notepad", 0)]) == ("Untitled - Notepad", ["ctrl+n"], 0)
+        assert _ready([("Untitled - Notepad", 28)], [("Untitled - Notepad", 28), ("Untitled - Notepad", 0)])[1] == ["ctrl+n"], "text under an Untitled title"
+        assert _ready([("Untitled-1 - Visual Studio Code", None)], app="Visual Studio Code") == ("Untitled-1 - Visual Studio Code", [], 1)
+        # into a Notepad the words are handed over, read back, and never typed as well, there or not; any other app gets the keystrokes
+        _real_put, _sent = notepad_put, []
+        activate = lambda h: True  # noqa: E731
+        try:
+            for _there, _want in ((True, (True, [])), (False, (False, [])), (None, (None, ["hi there"]))):
+                _c, _sent[:] = Computer(), []
+                _c.insert = lambda t: (_sent.append(t), asyncio.sleep(0, "Typed"))[1]
+                _c.saw_text = lambda w, t: asyncio.sleep(0, None)
+                notepad_put = lambda h, t: _there  # noqa: E731
+                r = asyncio.run(_c.type("hi there", w=Win(5, 6, "Untitled - Notepad", "x.exe")))
+                assert (r["verified"], _sent) == _want, (r, _sent)
+        finally:
+            notepad_put = _real_put
+    finally:
+        activate, press, notepad_text = _real_ready
     assert sound_key("chatgpt") == sound_key("chatgbd") == sound_key("jetgbt") == "23213", sound_key("chatgpt")
     # copy from one app into another (2026-10-24, stand-ins for the screen and the clipboard): the selection, else the app's own Copy
     # button under its newest answer (the bottom-most), pasted where asked; nothing guessed, the owner's clipboard back when nothing came
@@ -2842,7 +2979,29 @@ if __name__ == "__main__":  # python -m core.computer [--live]
         "every app the words name, its window used last; never Monday's own (2026-12-22)"
     assert [w.hwnd for w in _pc.windows_named("open chrome and write hi", [9, 3])] == [3], "the window worked in, not the owner's on top of it"
     assert [w.hwnd for w in _pc.windows_named("put it in Excel.")] == [6] and not _pc.windows_named("excellent notes on chromecast")
-    windows = _real_windows
+    # an app's windows by its program, never by a title that only mentions it (2026-12-22: a Claude window named after Notepad)
+    _real_fam, _real_prog = family, _program
+    _open = [Win(1, 1, "Fix Monday's agent typing into Chrome and Notepad", "claude.exe"), Win(2, 2, "How to use Notepad - Google Chrome", "chrome.exe"),
+             Win(3, 3, "notes - Notepad", "Notepad.exe"), Win(4, 4, "#general | Friends - Discord", "Discord.exe"), Win(5, 5, "Calculator", "ApplicationFrameHost.exe"),
+             Win(6, 6, "Lofi - YouTube - Google Chrome", "chrome.exe"), Win(7, 7, "Administrator: Command Prompt", "WindowsTerminal.exe"),
+             Win(8, 8, "Sign in to Steam", "steamwebhelper.exe"), Win(9, 9, "word list - Excel", "EXCEL.EXE"), Win(10, 10, "Notepad", "claude.exe")]
+    windows, family = (lambda: _open), (lambda pid: {1: "claude_x", 10: "claude_x", 3: "microsoft.windowsnotepad_y"}.get(pid, ""))
+    _program = lambda pid, hwnd: {8: r"c:\steam\bin\cef\steamwebhelper.exe", 4: r"c:\u\discord\app-1\discord.exe"}.get(pid, "")  # noqa: E731
+    try:
+        def _of(name, path=None, **k):
+            return [w.hwnd for w in _pc.windows_for(name, {"name": name, "launch_path": path, **k} if path or k else None)]
+        assert _of("Windows Notepad", kind="uwp", bundle_id="Microsoft.WindowsNotepad_y") == _of("notepad") == [3], \
+            "neither a chat nor a web page about it, however named"
+        assert _of("Discord", r"C:\u\Discord\Update.exe --processStart Discord.exe") == [4] and _of("Steam", r"C:\Steam\steam.exe") == [8]
+        assert _of("Calculator", kind="uwp", bundle_id="Microsoft.WindowsCalculator_y") == [5] and _of("Command Prompt", r"C:\w\cmd.exe") == [7]
+        assert _of("Google Chrome", r"C:\g\chrome.exe") == _of("chrome") == [2, 6] and _of("YouTube") == [6] and _of("Word", r"C:\o\WINWORD.EXE") == []
+        _pr = [{"pid": w.pid, "name": w.process} for w in _open]
+        assert [p["pid"] for p in process_matches("notepad", _pr[:9], {w.pid: w.title for w in _open})] == [3], "force close: never the chat or the browser"
+        assert process_matches("youtube", _pr, {6: "Lofi - YouTube - Google Chrome"}) == [], "the browser isn't ended for a tab"
+        assert [p["pid"] for p in process_matches("youtube", _pr, {6: "Lofi - YouTube - Google Chrome"}, loose=True)] == [6]
+        assert [p["pid"] for p in process_matches("minecraft", [{"pid": 1, "name": "javaw.exe"}], {1: "Minecraft 1.20.1"})] == [1]
+    finally:
+        windows, family, _program = _real_windows, _real_fam, _real_prog
     assert all(_pc.is_own(Win(1, 2, "Monday", p)) for p in ("pythonw.exe", "Monday.exe")) and not _pc.is_own(Win(1, 2, "Monday", "notepad.exe")), \
         "the desktop app's own window, as Python's pythonw or as Monday.exe (2026-10-21), is never the one a command is about"
     if WIN:
