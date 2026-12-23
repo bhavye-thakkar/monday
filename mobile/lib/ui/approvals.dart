@@ -13,6 +13,7 @@ import '../core/models.dart';
 import '../core/prefs.dart';
 import '../core/session.dart';
 import '../theme.dart';
+import 'ask_parts.dart';
 import 'pet.dart';
 
 const guardMs = 600;
@@ -50,6 +51,7 @@ class _ApprovalBannerState extends State<ApprovalBanner> {
   final _guard = AnswerGuard();
   final _early = <int>{}; // the presses under way that began while the guard was up: they stay nothing, however late they end
   bool _top = true; // no page or sheet over the card
+  final _drafts = <String, AskDraft>{}; // what the owner picked and wrote for an agent's ask, by its id: a redraw never clears it
   late final AppLifecycleListener _life;
 
   @override
@@ -62,6 +64,9 @@ class _ApprovalBannerState extends State<ApprovalBanner> {
   void dispose() {
     _life.dispose();
     _done?.cancel();
+    for (final d in _drafts.values) {
+      d.dispose();
+    }
     super.dispose();
   }
 
@@ -79,8 +84,11 @@ class _ApprovalBannerState extends State<ApprovalBanner> {
       if (no.isNotEmpty) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(no)));
       return; // (nothing was sent)
     }
-    final err = await widget.session.decide(a, allow);
+    final d = _drafts[a.id];
+    final err = await widget.session.decide(a, allow, answers: allow && a.questions.isNotEmpty ? askAnswers(a.questions, d) : null, note: d?.note.text.trim() ?? '');
     if (!mounted) return;
+    final why = widget.session.noteWhy;
+    if (err == null && why != null) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Answered, but your note did not go: $why')));
     if (identical(_sending, a)) {
       // (the owner may be answering the next one by now)
       setState(() {
@@ -117,6 +125,11 @@ class _ApprovalBannerState extends State<ApprovalBanner> {
     // another request never waits for the one just answered: it shows at once, and the check only when nothing else asks
     final a = waiting.isEmpty ? _sending : waiting.first;
     final took = waiting.isEmpty ? _took : null;
+    _drafts.removeWhere((id, d) {
+      final gone = id != a?.id && !waiting.any((x) => x.id == id);
+      if (gone) WidgetsBinding.instance.addPostFrameCallback((_) => d.dispose()); // (its fields are still on the screen in this frame)
+      return gone;
+    });
     if (took == null && a != null) {
       _last = a.id;
       _guard.show(a.id);
@@ -152,6 +165,10 @@ class _ApprovalBannerState extends State<ApprovalBanner> {
   Widget _ask(BuildContext context, Approval a, int more, double left) {
     final t = Theme.of(context).textTheme;
     final can = widget.session.hello?.canApprove ?? false;
+    final draft = a.ask ? _drafts.putIfAbsent(a.id, AskDraft.new) : null;
+    final ready = a.questions.isEmpty || askAnswers(a.questions, draft) != null;
+    // a note goes with a yes only where the PC can pass it on; else the owner clears it or says no
+    final noteStops = a.ask && !a.canNote && draft!.note.text.trim().isNotEmpty;
     final at = a.what.indexOf(': '); // "Run a command: command: npm test": what it is, then exactly what (core/remote.py _approval)
     final title = at < 0 ? a.what : a.what.substring(0, at);
     // what the keyboard leaves (the Scaffold hides it from its body's MediaQuery; the Shell rebuilds this when it comes and goes), and what
@@ -166,7 +183,7 @@ class _ApprovalBannerState extends State<ApprovalBanner> {
       Expanded(
         child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
           Wrap(spacing: 8, runSpacing: 4, crossAxisAlignment: WrapCrossAlignment.center, children: [
-            Text('Monday asks', style: t.bodySmall?.copyWith(color: Tokens.amber, fontWeight: FontWeight.w600)),
+            Text(a.ask ? '${a.agent ?? 'An agent'} asks' : 'Monday asks', style: t.bodySmall?.copyWith(color: Tokens.amber, fontWeight: FontWeight.w600)),
             _RiskChip(a.risk),
             if (more > 0) Text('+$more more', style: t.labelSmall?.copyWith(color: Tokens.amber)),
           ]),
@@ -184,6 +201,16 @@ class _ApprovalBannerState extends State<ApprovalBanner> {
           decoration: BoxDecoration(color: Tokens.veil, borderRadius: BorderRadius.circular(12)),
           child: Text(a.what.substring(at + 2), style: Tokens.mono),
         ),
+      if (a.flags.isNotEmpty) ...[
+        const SizedBox(height: 8),
+        Text('Worth a second look: ${a.flags.join(', ')}', style: t.bodySmall?.copyWith(color: Tokens.amber)),
+      ],
+      if (a.place.isNotEmpty) ...[
+        const SizedBox(height: 8),
+        Text(a.place, style: t.bodySmall?.copyWith(color: Tokens.textNav)),
+      ],
+      if (a.questions.isNotEmpty) AskQuestions(questions: a.questions, draft: draft!, onChanged: () => setState(() {})),
+      if (a.ask && a.questions.isEmpty) AskNote(draft: draft!, canNote: a.canNote, onChanged: () => setState(() {})),
       if (a.taskId != null) ...[
         const SizedBox(height: 8),
         Text('Task ${a.taskId}${a.agent != null ? ' · ${a.agent}' : ''}', style: t.bodySmall?.copyWith(color: Tokens.textNav)),
@@ -224,17 +251,17 @@ class _ApprovalBannerState extends State<ApprovalBanner> {
                         return Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
                           Row(
                             children: [
-                              Expanded(child: Pressable(child: OutlinedButton(onPressed: () => _decide(a, false), child: const FittedBox(fit: BoxFit.scaleDown, child: Text('Deny'))))),
+                              Expanded(child: Pressable(child: OutlinedButton(onPressed: () => _decide(a, false), child: FittedBox(fit: BoxFit.scaleDown, child: Text(a.plan ? 'Change plan' : 'Deny'))))),
                               const SizedBox(width: 10),
                               Expanded(
                                 child: Pressable(
                                   child: FilledButton(
-                                    onPressed: () => _decide(a, true),
+                                    onPressed: ready && !noteStops ? () => _decide(a, true) : null,
                                     child: FittedBox(
                                       fit: BoxFit.scaleDown, // (one line at any text size)
                                       child: Row(mainAxisSize: MainAxisSize.min, children: [
                                         if (lock) ...[const Icon(Icons.lock_outline_rounded, size: 18), const SizedBox(width: 8)],
-                                        const Text('Allow'),
+                                        Text(a.questions.isNotEmpty ? 'Send' : 'Allow'),
                                       ]),
                                     ),
                                   ),

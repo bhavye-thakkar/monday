@@ -102,6 +102,8 @@ void main() {
     await tester.pumpWidget(ChangeNotifierProvider.value(value: session, child: const MaterialApp(home: Scaffold(body: SettingsPage()))));
     await tester.pumpAndSettle();
     await tester.scrollUntilVisible(find.text('Check the PC'), 300);
+    await tester.ensureVisible(find.text('Check the PC')); // (built isn't in reach: the list has grown past the screen)
+    await tester.pumpAndSettle();
     await tester.tap(find.text('Check the PC'));
     await tester.pumpAndSettle();
     final update = find.text('Update to 0.3.7 (${kAppBuild + 1})'); // the build too: 0.3.6 (6015) over 0.3.6 (6014) read as no change
@@ -126,6 +128,8 @@ void main() {
     await tester.pumpWidget(ChangeNotifierProvider.value(value: session, child: const MaterialApp(home: Scaffold(body: SettingsPage()))));
     await tester.pumpAndSettle();
     await tester.scrollUntilVisible(find.text('Check the PC'), 300);
+    await tester.ensureVisible(find.text('Check the PC')); // (built isn't in reach: the list has grown past the screen)
+    await tester.pumpAndSettle();
     await tester.tap(find.text('Check the PC'));
     await tester.pumpAndSettle();
     final update = find.text('Update to 0.3.7 (${kAppBuild + 1})');

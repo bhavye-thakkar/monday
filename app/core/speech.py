@@ -31,14 +31,14 @@ from pathlib import Path
 
 import httpx
 
-from . import voice as voices
+from . import BUNDLED, PLACE, parts, voice as voices
 from .jev import setting
 
 ROOT = Path(__file__).resolve().parent.parent
 PRICES_CHECKED = "2026-09-27"
 HTTP_TIMEOUT_S = 15.0      # one synthesis or one voice list
 VOICE_PORT = 8768          # core/clone_voice.py, the owner's voice engine, on this computer only
-VOICE_PYTHON = r"E:\monday\voice\env\python.exe"  # its own Python (F5-TTS needs 3.10-3.12 and its own torch); MONDAY_VOICE_PYTHON overrides
+VOICE_PYTHON = os.path.join(PLACE, "voice", "env", "python.exe")  # its own Python (F5-TTS needs 3.10-3.12 and its own torch); MONDAY_VOICE_PYTHON overrides
 VOICE_START_S = 120.0      # the engine loads its model when it starts (measured 2026-10-13: see ARCHITECTURE.md › Your voice); a synthesis
 #                            asked for meanwhile waits for it this long at most
 VOICE_SYNTH_S = 90.0       # one synthesis on the CPU may take longer than a cloud call
@@ -331,9 +331,12 @@ def tts_chunks(text, n=TTS_CHUNK):
 def mp3_to_wav(mp3, python=None):
     """MP3 -> WAV (24 kHz mono) through the voice environment's PyAV: Monday's window plays WAV only (core/native.py play: this PC's
     Windows player can't open MP3, MCI 266), and Core's own Python has no decoder."""
-    py = python or setting("MONDAY_VOICE_PYTHON") or VOICE_PYTHON
+    from . import stt
+    py, code = python or stt.VOICE_PYTHON, MP3_TO_PCM
+    if BUNDLED and not python:  # (-I keeps the packages of an installed Monday off the path: put there by name)
+        code = f"import sys\nsys.path[:0] = [{os.path.join(PLACE, 'parts')!r}, {os.path.join(PLACE, 'lib')!r}]\n{MP3_TO_PCM}"
     try:
-        p = subprocess.run([py, "-I", "-c", MP3_TO_PCM], input=mp3, capture_output=True, timeout=30,
+        p = subprocess.run([py, "-I", "-c", code], input=mp3, capture_output=True, timeout=30,
                            creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0)
     except (OSError, subprocess.TimeoutExpired) as e:
         raise SpeechError(f"The voice environment couldn't turn Google's MP3 into WAV ({type(e).__name__}).") from e
@@ -501,7 +504,7 @@ class Custom:
         raise SpeechError(why)
 
 
-NATURAL_DIR = Path(os.environ.get("MONDAY_KOKORO_DIR", r"E:\monday\voice\kokoro"))
+NATURAL_DIR = Path(os.environ.get("MONDAY_KOKORO_DIR") or os.path.join(PLACE, "voice", "kokoro"))
 NATURAL_START_S = 40.0     # the engine's start: its model and a first sentence (~3 s here; a cold disk more)
 NATURAL_SYNTH_S = 30.0     # one sentence (about a third of the time it plays, on this PC's CPU)
 
@@ -524,8 +527,9 @@ class Natural:
 
     def missing(self):
         """What keeps it from running here, in words; None when all is there."""
-        if not Path(setting("MONDAY_VOICE_PYTHON") or VOICE_PYTHON).exists():
-            return f"The voice environment isn't installed ({setting('MONDAY_VOICE_PYTHON') or VOICE_PYTHON})."
+        why = parts.missing("natural")
+        if why:
+            return why
         for f in ("kokoro-v1.0.fp16.onnx", "voices-v1.0.bin", "config.json"):
             if not (NATURAL_DIR / f).exists():
                 return f"The natural voice's file {f} isn't in {NATURAL_DIR}."
@@ -554,8 +558,9 @@ class Natural:
         env = {k: v for k, v in os.environ.items() if not k.startswith("CLAUDE_CODE_")}
         env.update(PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1", OPENBLAS_NUM_THREADS="1")
         from .desktop import named_python
+        from . import stt
         from .stt import ENGINE_FLAGS  # (no window, below-normal priority: the owner's own apps first)
-        proc = await asyncio.create_subprocess_exec(named_python(setting("MONDAY_VOICE_PYTHON") or VOICE_PYTHON), "-m", "core.say", cwd=str(ROOT), env=env, stdin=asyncio.subprocess.PIPE,
+        proc = await asyncio.create_subprocess_exec(named_python(stt.VOICE_PYTHON), "-m", "core.say", cwd=str(ROOT), env=env, stdin=asyncio.subprocess.PIPE,
                                                     stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL, limit=2 ** 25,
                                                     creationflags=ENGINE_FLAGS)
         try:

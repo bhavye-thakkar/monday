@@ -14,8 +14,10 @@ import re
 import shutil
 from pathlib import Path
 
+from . import PLACE
+
 ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_CHANNEL = Path(os.environ.get("MONDAY_UPDATE_CHANNEL") or r"E:\monday\releases")  # this PC's, where build.py --publish puts them
+DEFAULT_CHANNEL = Path(os.environ.get("MONDAY_UPDATE_CHANNEL") or os.path.join(PLACE, "releases"))  # this PC's, where build.py --publish puts them
 CHANNEL_FILE = ROOT / "update-channel.txt"  # in a package published with --channel: that folder is its default
 STAGE = ROOT / "data" / "tmp" / "updates"   # the package's copy, checked, before the wizard opens it
 MANIFEST, SIGNATURE = "latest.json", "latest.json.sig"

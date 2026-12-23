@@ -24,17 +24,17 @@ from pathlib import Path
 from typing import Literal
 from urllib.parse import unquote, urlsplit
 
-from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
-from . import bots, chrome, google, memory, notes, probes, providers, router, side, speech, tools, webhooks
+from . import apps, bots, chats, chrome, google, memory, notes, parts as partsmod, probes, providers, reviews, router, side, speech, teamfile, tools, webhooks
 from . import files as files_mod
 from .db import ACTIVE as TASK_ACTIVE
 from .db import copy_db, damaged
 from .voice import person_name
 from . import jev as jevmod  # app.py has an endpoint named jev
-from .monday import GUARD_MINUTES_MAX, GUARD_MINUTES_MIN, ROOT, TEST, TEST_REPAIRS_MAX, VERSION, Monday
+from .monday import GUARD_MINUTES_MAX, GUARD_MINUTES_MIN, RESTART_LINE, ROOT, TEST, TEST_REPAIRS_MAX, VERSION, Monday
 
 PORT = int(os.environ.get("MONDAY_PORT", "8765"))
 HOST = "127.0.0.1"  # this computer only (2026-10-15: no phone, no LAN, no tunnel)
@@ -202,7 +202,7 @@ async def hello():
     since it started (`stale`: core/desktop.py restarts it once it is idle, when the owner launches Monday), whether it is busy (a task, a
     chat or a plan running), and how ready it is from its own checks (Monday.readiness: starting, ready or degraded; the internet apart)."""
     return {"name": core.name, "version": VERSION, "auth": "local", "pid": os.getpid(), "root": str(ROOT), "stale": stale(),
-            "busy": core.busy(), **core.readiness()}
+            "busy": core.busy(), "busy_with": core.busy_with(), **core.readiness()}
 
 
 @app.post("/api/startup")
@@ -465,6 +465,12 @@ async def verdict(body: VerdictIn, request: Request):
     return {"ok": True, "id": feedback.verdict(core.db, t, body.verdict, body.note, by="window")}
 
 
+@app.get("/api/agents/office")
+async def agents_office():
+    """Everyone at work now, for the office (core/crew.py): the owner's agents and their helpers, Monday's tasks, the bots, what waits for the owner."""
+    return await core.office()
+
+
 @app.get("/api/agents/watch")
 async def agents_watch():
     """The coding agents the owner runs themselves, as the notch shows them (core/watch.py; read from their own logs, never stored)."""
@@ -478,11 +484,13 @@ class AskIn(BaseModel):
     session_id: str = ""
     agent: str = "Claude Code"
     wait_s: float = 0.0  # how long the hook waits for the owner (its WAIT_S): the notch counts it down
+    place: str = Field("", max_length=40)  # where it runs, in words: "a terminal"
+    transcript_path: str = Field("", max_length=1000)  # its session's own log: only one under the agents' folders is read (core/asks.py)
 
 
 @app.post("/api/agents/ask")
 async def agents_ask(body: AskIn):
-    """One of the owner's agents asking permission (Claude Code's PermissionRequest hook, core/approve_hook.py) -> {"id"} to wait on.
+    """One of the owner's agents asking permission (Claude Code's or Codex's PermissionRequest hook, core/approve_hook.py) -> {"id"} to wait on.
     The notch shows it; only the owner answers it."""
     return {"id": core.ask_open(body.model_dump())}
 
@@ -490,9 +498,13 @@ async def agents_ask(body: AskIn):
 @app.get("/api/agents/ask/{aid}")
 async def agents_ask_wait(aid: str, wait: float = 25.0):
     """The hook waiting for the owner's answer, at most `wait` seconds a call: {"decision": "allow" | "deny" | "gone" | null,
-    "answers": the owner's picks for Claude Code's questions, or null}."""
-    d = await core.ask_wait(aid, max(0.0, min(wait, 30.0)))
-    return {"decision": d, "answers": (core.asks.get(aid) or {}).get("answers") if d == "allow" else None}
+    "answers": the owner's picks for Claude Code's questions, or null, "note": their words with a no, or ""}."""
+    wait, a = max(0.0, min(wait, 30.0)), core.asks.get(aid)
+    if a:
+        a["polled"] = time.time() + wait  # (its next wait is due by then, else the hook has ended: asks.over)
+    d = await core.ask_wait(aid, wait)
+    a = a or {}
+    return {"decision": d, "answers": a.get("answers") if d == "allow" else None, "note": a.get("note") or "" if d == "deny" else ""}
 
 
 class HookEventIn(BaseModel):  # what core/agent_hooks.py passes on from Claude Code's hook event
@@ -586,12 +598,14 @@ async def agents_mcp(body: McpIn):
 class AskAnswerIn(BaseModel):
     decision: Literal["allow", "deny", "always", "gone"]
     answers: dict[str, str] | None = None  # Claude Code's questions: each question → the owner's pick (a multi-select's joined)
+    note: str = Field("", max_length=500)  # the owner's own words with it, for the agent
 
 
 @app.post("/api/agents/ask/{aid}")
 async def agents_ask_answer(aid: str, body: AskAnswerIn, request: Request):
     """The owner's answer (Allow / Deny in the notch or the window, Ctrl+Alt+Y / Ctrl+Alt+N; a pick for each of Claude Code's
-    questions), or "gone": the hook stopped waiting (or the owner chose to answer in Claude Code itself)."""
+    questions), or "gone": the hook stopped waiting (or the owner chose to answer in the agent's own window). "note" in the answer: how their
+    words with a yes went, or null."""
     from . import watch
     if body.decision != "gone":  # the hook itself only ever says "gone"
         owner_only(request, "answer an agent's request")
@@ -599,10 +613,13 @@ async def agents_ask_answer(aid: str, body: AskAnswerIn, request: Request):
         raise HTTPException(409, "This request can't be always allowed: allow or deny it.")
     a = core.asks.get(aid) or {}
     if a.get("questions") and body.decision == "allow" and not watch.answers_cover(a["questions"], body.answers):
-        raise HTTPException(400, "Pick an answer to each of its questions (or answer in Claude Code).")
-    if not core.ask_answer(aid, body.decision, body.answers):
+        raise HTTPException(400, "Pick an answer to each of its questions (or answer in its own window).")
+    if body.note.strip() and body.decision in ("allow", "always") and a and not a.get("can_note"):  # (nothing is decided, so nothing is lost)
+        raise HTTPException(409, "A note can only go with Deny here. Clear it to allow.")
+    ok, note = await core.ask_reply(aid, body.decision, body.answers, body.note)
+    if not ok:
         raise HTTPException(404, "That request isn't waiting any more.")
-    return {"ok": True}
+    return {"ok": True, "note": note}
 
 
 @app.get("/api/agents/chat")
@@ -658,7 +675,9 @@ async def agents_hooks():
     """Which of Monday's hooks the owner's Claude Code has (core/agent_hooks.py installed: approvals from the notch, the Stop fix loop,
     the commit gate, the MCP check), read only, for the notch's Home card and Settings."""
     from . import agent_hooks, watch
+    codex = await asyncio.to_thread(agent_hooks.codex_approvals)  # (asked_at: when it last really asked here, the only proof that its hook runs)
     return {**await asyncio.to_thread(agent_hooks.installed), "agents": list(watch.AGENTS), "off": sorted(watch.OFF),
+            "codex": codex and {**codex, "asked_at": core.setting("codex_ask_at")},
             "places": [{"key": k, "name": agent_hooks.PLACES[k][0], "on": v} for k, v in (await asyncio.to_thread(agent_hooks.places)).items()],
             "ingest": f"http://127.0.0.1:{PORT}/api/agents/ingest",  # (where an agent Monday has no reader for reports its own activity)
             "server": {"command": agent_hooks.PYTHONW, "args": [agent_hooks.SCRIPT, "mcp"]}}  # (Settings → Agents' snippets for any agent)
@@ -695,7 +714,7 @@ async def agents_places_set(body: PlaceIn, request: Request):
 
 
 class HooksIn(BaseModel):
-    which: list[str]   # keys of agent_hooks.HOOKS, or "statusline"
+    which: list[str]   # keys of agent_hooks.HOOKS, "statusline" or "codex_approvals" (Codex's own hooks.json)
     on: bool = True
 
 
@@ -704,10 +723,10 @@ async def agents_hooks_set(body: HooksIn, request: Request):
     """Connect / Disconnect Monday's hooks in the owner's Claude Code (Settings → Agents, 2026-12-05, Dotpals'): their click each time, a
     dated copy of the file kept first, merged with their own entries; taken out, only Monday's go. This computer and Monday's window only."""
     if not is_local(request):
-        raise HTTPException(403, "Claude Code's hooks are changed on this computer only.")
-    owner_only(request, "change Claude Code's hooks")
+        raise HTTPException(403, "An agent's hooks are changed on this computer only.")
+    owner_only(request, "change your agents' hooks")
     from . import agent_hooks
-    which = [w for w in body.which if w in agent_hooks.HOOKS or w == "statusline"]
+    which = [w for w in body.which if w in agent_hooks.HOOKS or w in ("statusline", "codex_approvals")]
     if not which:
         raise HTTPException(400, "Name a hook Monday knows.")
     hooks = [w for w in which if w in agent_hooks.HOOKS]
@@ -716,10 +735,13 @@ async def agents_hooks_set(body: HooksIn, request: Request):
         if "statusline" in which:
             await asyncio.to_thread(agent_hooks.statusline_set, body.on)
             done.append("statusline")
+        if "codex_approvals" in which and await asyncio.to_thread(agent_hooks.codex_approvals_set, body.on):
+            done.append("codex_approvals")
+            core.db.set_setting("codex_ask_at", None)  # (connected again, it has to ask once before it is called working)
     except (ValueError, OSError) as e:
-        raise HTTPException(409, f"Claude Code's settings weren't changed: {e}")
+        raise HTTPException(409, f"The settings weren't changed: {e}")
     core.receipt(None, "agent.hooks", "success", {"on": body.on, "which": which, "changed": done})
-    return {**await asyncio.to_thread(agent_hooks.installed), "changed": done}
+    return {**await agents_hooks(), "changed": done}  # (all of it, as the page draws every row from what comes back)
 
 
 @app.get("/api/agents/checks")
@@ -901,14 +923,16 @@ async def agents_handoff_note(key: str):
 class HandoffIn(BaseModel):
     key: str
     agent: str
+    fresh: bool = False  # a new session in that folder, without the note
 
 
 @app.post("/api/agents/handoff")
 async def agents_handoff(body: HandoffIn, request: Request):
-    """Continue in: the note saved and the agent started in the session's own folder, in a console of its own. Monday's window only."""
+    """Continue in: the note saved and the agent started in the session's own folder, in a console of its own (fresh: without the note). Monday's
+    window only."""
     owner_only(request, "start an agent")
     try:
-        return await core.handoff(body.key, body.agent)
+        return await core.handoff(body.key, body.agent, body.fresh)
     except ValueError as e:
         raise HTTPException(400, str(e))
 
@@ -1188,12 +1212,30 @@ def _mcp_err(e):
     raise e
 
 
-def _gateway_holder(request: Request):
+def _gateway_holder(request: Request, hand=False):
+    """Whose token this is. `hand`: the screen agent's own (core/cua_proxy.py), which opens its one route and no other; nor does another open that one."""
     tok = (request.headers.get("authorization") or "").removeprefix("Bearer ").strip()
     h = core.mcp.who_holds(tok)
     if not h:
         raise HTTPException(401, "This session has no gateway token Monday knows (or its task has ended).")
+    if bool(h.get("hand")) != hand:
+        raise HTTPException(403, "This token isn't for that.")
     return h
+
+
+class McpHandIn(BaseModel):
+    op: Literal["read", "act"]  # a window it read | what it is about to do in one
+    title: str = Field("", max_length=500)
+    process: str = Field("", max_length=300)
+    dialog: str = Field("", max_length=1500)
+    seen: list[dict] = Field([], max_length=20)
+    acts: list[dict] = Field([], max_length=60)
+
+
+@app.post("/api/mcp/gateway/hand")
+async def mcp_gateway_hand(body: McpHandIn, request: Request):
+    """The screen agent before it acts (docs/adr/0056): ruled on as Monday's own steps are; the owner's yes through its task when it asks."""
+    return await core.hand(_gateway_holder(request, hand=True), body.model_dump())
 
 
 @app.get("/api/mcp/gateway/tools")
@@ -1503,6 +1545,31 @@ async def mcp_custom(body: McpCustomIn, request: Request):
     return {**out, "server": core.mcp.view(out["added"]) if out["added"] else None}
 
 
+@app.get("/api/mcp/apps")
+async def mcp_apps(q: str = ""):
+    """The apps Composio connects (its public list, core/apps.py) that match q, and the owner's Composio connector with its state."""
+    await core.mcp.apps.read()
+    rows, total = core.mcp.apps.search(q)
+    sid, state = apps.connector(core.mcp)
+    return {"apps": rows, "total": total, "all": len(core.mcp.apps.rows), "read_at": core.mcp.apps.read_at, "error": core.mcp.apps.error, "connector": sid, "state": state}
+
+
+class McpAppIn(BaseModel):
+    slug: str = Field(max_length=80)
+
+
+@app.post("/api/mcp/apps/connect")
+async def mcp_app_connect(body: McpAppIn, request: Request):
+    """The page where the owner signs in to one app of Composio's list: the window opens it in their own browser."""
+    owner_only(request, "connect an app")
+    if body.slug not in {r["slug"] for r in core.mcp.apps.rows}:
+        raise HTTPException(404, "That app isn't in Composio's list.")
+    try:
+        return await apps.connect(core.mcp, body.slug)
+    except ValueError as e:
+        raise HTTPException(502, str(e))
+
+
 @app.get("/api/mcp/icon")
 async def mcp_icon(source: str | None = None, name: str | None = None, id: str | None = None):
     """A connector's logo as {"media", "data" (base64)}: from the address in Core's own copy of its entry, never one a caller names.
@@ -1748,7 +1815,8 @@ async def bot_list():
     def now(b):
         st = bots.status(core.db, b)
         return {**st, "state": "working"} if st["state"] == "idle" and core.bot_replying(b["name"]) else st  # (answering in words is work too)
-    return {"bots": [{**b, "status": now(b), "unread": bots.unread(core.db, b)} for b in bots.roster(bots.all_(core.db))],
+    helping = reviews.by_bot(core.db)  # a GitHub helper's drafts ready, and one being written (its face)
+    return {"bots": [{**b, "status": now(b), "unread": bots.unread(core.db, b), **helping.get(b["name"].lower(), {})} for b in bots.roster(bots.all_(core.db))],
             "templates": bots.TEMPLATES, "kinds": list(bots.PET_KINDS), "suggested": bots.pick_name([b["name"] for b in bots.all_(core.db)]),
             "agents": {"auto": f"{core.name} decides", **{k: v for k, v in router.AGENT_NAMES.items() if k != "chat"}}}
 
@@ -1916,26 +1984,251 @@ async def team_export(name: str = "", names: str = ""):
     return bots.team_file(chosen, name)
 
 
-@app.post("/api/teams/import")
-async def team_import(request: Request):
-    """A team file's members as new bots (all or none), without computer access until the owner turns it on; the window's token."""
-    owner_only(request, "import a team")
-    raw = await request.body()
-    if len(raw) > bots.TEAM_BYTES:
-        raise HTTPException(413, "A team file is at most 1 MB.")
+def _my_connectors():
+    from .mcphub import BUILTIN
+    return [c.get("name") or sid for sid, c in core.mcp.servers_cfg.items() if sid != BUILTIN]
+
+
+class RecallIn(BaseModel):
+    on: bool | None = None
+    off: list[str] | None = Field(None, max_length=20)
+    agents: bool | None = None
+
+
+class RecallUpdate(BaseModel):
+    again: bool = False
+    path: str | None = Field(None, max_length=1000)
+
+
+def _recall(request, need=True):
+    """The AI chats (core/chats.py) are the owner's window's alone, reading too: an agent's own curl must not get round “Let my coding agents search them”."""
+    owner_only(request, "read or change your AI chats")
+    if need and not core.aichats.on:
+        raise HTTPException(409, "Turn on search on the AI chats page first.")
+
+
+@app.get("/api/recall")
+async def recall_state(request: Request):
+    _recall(request, False)
+    return await asyncio.to_thread(core.aichats.status)
+
+
+@app.post("/api/recall")
+async def recall_set(body: RecallIn, request: Request):
+    """On or off, the AIs left out, and whether the owner's coding agents may search it."""
+    _recall(request, False)
+    if body.off and not set(body.off) <= set(chats.SOURCES):
+        raise HTTPException(400, "That isn't one of the AIs.")
+    core.receipt(None, "chats.set", "success", body.model_dump(exclude_none=True))
+    return await core.aichats.set(body.on, body.off, body.agents)
+
+
+@app.delete("/api/recall")
+async def recall_wipe(request: Request):
+    """The whole copy deleted and the switch off. The AIs' own logs stay."""
+    _recall(request, False)
+    await core.aichats.set(on=False)
+    await asyncio.to_thread(chats.wipe, core.aichats.path)
+    core.receipt(None, "chats.wipe", "success", {})
+    return await asyncio.to_thread(core.aichats.status)
+
+
+@app.post("/api/recall/update")
+async def recall_update(body: RecallUpdate, request: Request):
+    """Read what is new now; again: everything anew; path: a ChatGPT or Claude export."""
+    _recall(request)
+    if body.path and (Path(body.path).suffix.lower() not in (".zip", ".json") or not Path(body.path).is_file()):
+        raise HTTPException(400, "Pick the .zip or .json that ChatGPT or Claude sent you.")
+    if body.path and core.aichats.proc:
+        raise HTTPException(409, "It is still reading. Add the export when it is done.")
+    why = await core.aichats.update(body.again, body.path)
+    if why:
+        raise HTTPException(409, why)
+    return core.aichats.status(full=False)
+
+
+@app.post("/api/recall/stop")
+async def recall_stop(request: Request):
+    _recall(request)
+    await core.aichats.stop()
+    return await asyncio.to_thread(core.aichats.status)
+
+
+@app.get("/api/recall/search")
+async def recall_search(request: Request, q: str = "", source: str = "", project: str = "", days: int = 0, sort: str = "best", limit: int = 30, offset: int = 0):
+    _recall(request)
+    return await asyncio.to_thread(core.aichats.search, q[:300], source=source or None, project=project or None, after=time.time() - days * 86400 if 0 < days <= 3650 else None,
+                                   sort=sort, limit=min(50, max(1, limit)), offset=min(1000, max(0, offset)))
+
+
+@app.get("/api/recall/galaxy")
+async def recall_galaxy(request: Request):
+    _recall(request)
+    got = await asyncio.to_thread(core.aichats._read, lambda c: c.execute("SELECT v FROM meta WHERE k='galaxy'").fetchone())
+    return Response(got[0] if got else '{"stars": [], "clusters": [], "links": [], "sources": []}', media_type="application/json")
+
+
+@app.get("/api/recall/chats/{cid}")
+async def recall_chat(cid: int, request: Request, around: int = 0, before: int = 0, after: int = 0):
+    _recall(request)
+    got = await asyncio.to_thread(core.aichats._read, chats.chat, cid, around or None, before or None, after or None)
+    if not got:
+        raise HTTPException(404, "That chat isn't here any more.")
+    return got
+
+
+@app.delete("/api/recall/chats/{cid}")
+async def recall_forget(cid: int, request: Request):
+    """Out of Monday's copy, never read in again. The AI's own log stays where it is."""
+    _recall(request)
+    if core.aichats.proc:
+        raise HTTPException(409, "It is still reading. Forget it when that is done.")
+    if not await asyncio.to_thread(chats.forget, core.aichats.path, cid):
+        raise HTTPException(404, "That chat isn't here any more.")
+    core.receipt(None, "chats.forget", "success", {})
+    return {"forgotten": True}
+
+
+class ReviewsIn(BaseModel):
+    on: bool | None = None
+    add: str | None = Field(None, max_length=250)
+    kinds: list[str] = Field(default_factory=list, max_length=4)
+    consent: bool = False
+    drop: str | None = Field(None, max_length=250)
+
+
+class ReviewWant(BaseModel):
+    kind: str = Field(max_length=10)
+    repo: str = Field(max_length=250)
+    number: int = Field(0, ge=0, lt=2 ** 53)
+
+
+class ReviewDraft(BaseModel):
+    draft: str | None = Field(None, max_length=reviews.DRAFT_MAX)
+    sha: str = Field("", max_length=64)
+
+
+@app.get("/api/reviews")
+async def reviews_get(check: bool = False):
+    """The GitHub helpers (core/reviews.py): on or off, the repositories watched, the newest drafts. check: ask the GitHub CLI if it is signed in."""
+    exe, run = core.gh()
+    s = reviews.settings(core.db)
+    ready = await asyncio.to_thread(reviews.ready, exe, run) if check else None
+    return {**s, "ready": ready, "looked_at": core.reviews_seen["at"], "why": core.reviews_seen["why"], "rows": reviews.rows(core.db),
+            "helpers": [{"kind": k, "name": h["name"], "about": h["about"]} for k, h in reviews.HELPERS.items()]}
+
+
+async def _reviews_do(f, *a, **k):
     try:
-        d = json.loads(raw or b"{}")
-    except ValueError:  # not JSON, or not text at all
-        raise HTTPException(400, "That file isn't JSON.")
+        return await asyncio.to_thread(f, core.db, *a, **k)
+    except (ValueError, RuntimeError) as e:
+        raise HTTPException(400, str(e))
+
+
+@app.post("/api/reviews/settings")
+async def reviews_set(body: ReviewsIn, request: Request):
+    """On or off, a repository added (a private one: only with the owner's yes to sending its changes to the AI) or no longer watched."""
+    owner_only(request, "change the GitHub helpers")
+    _, run = core.gh()
+    if body.drop:
+        await _reviews_do(reviews.drop_repo, body.drop)
+    if body.add:
+        r = await _reviews_do(reviews.add_repo, run, body.add, body.kinds, body.consent)
+        if r.get("ask"):
+            return r
+        for k in body.kinds:
+            if k in reviews.HELPERS:
+                core.review_bot(k)
+    if body.on is not None:
+        await _reviews_do(reviews.turn, run, body.on)
+    core.reviews_new.set()
+    return await reviews_get()
+
+
+@app.post("/api/reviews/run")
+async def reviews_run(body: ReviewWant, request: Request):
+    owner_only(request, "ask for a draft")
     try:
-        t, made, room = bots.team_import(core.db, d, core.name)
+        return {"id": await core.review_want(body.kind, body.repo.strip().removeprefix("https://github.com/").strip("/"), body.number)}
+    except (ValueError, RuntimeError, KeyError) as e:
+        raise HTTPException(400, str(e))
+
+
+@app.post("/api/reviews/{rid}/{act}")
+async def reviews_act(rid: int, act: str, body: ReviewDraft, request: Request):
+    """A draft edited (draft), posted as a comment under the owner's GitHub name (post), written again (again) or put away (dismiss)."""
+    owner_only(request, "change or post a draft")
+    row = core.db.one("SELECT * FROM pr_reviews WHERE id=?", rid)
+    if not row or act not in ("draft", "post", "again", "dismiss"):
+        raise HTTPException(404, "There is no such draft.")
+    if act == "post":
+        try:
+            row = await asyncio.to_thread(reviews.post, core.gh()[1], core.db, rid, body.sha)
+        except ValueError as e:
+            core._review_changed(rid)
+            raise HTTPException(409, str(e))
+        core.receipt(None, "reviews.post", "success", {"repo": row["repo"], "number": row["number"], "url": row["posted_url"]})
+        core.reply(f"Posted on {row['repo']}#{row['number']}: {row['posted_url']}")
+    elif row["status"] not in ("ready", "failed", "queued"):
+        raise HTTPException(409, "It is posted already." if row["status"] == "posted" else "Wait until it is written.")
+    elif act == "draft":
+        core.db.update("pr_reviews", "id", rid, draft=body.draft or "", **({"status": "ready"} if body.draft and row["status"] == "failed" and row["draft"] else {}))
+    elif act == "dismiss":
+        core.db.update("pr_reviews", "id", rid, status="dismissed")
+    else:
+        core.db.update("pr_reviews", "id", rid, status="queued", tries=0, error=None)
+        core.reviews_new.set()
+    core._review_changed(rid)
+    return core.db.one("SELECT * FROM pr_reviews WHERE id=?", rid)
+
+
+@app.get("/api/teams/file")
+async def team_out(name: str = "", bots_: str = Query("", alias="bots"), rooms: str = "", routines: str = "", connectors: bool = False):
+    """The team file (core/teamfile.py): these bots (names), rooms and routines (ids), and the names of the owner's connectors if asked."""
+    want = lambda s: {x.strip().lower() for x in s.split(",") if x.strip()}  # noqa: E731
+    chosen = [b for b in bots.roster(bots.all_(core.db)) if b["name"].lower() in want(bots_)]
+    if not chosen:
+        raise HTTPException(404, "No bots to put in a team file.")
+    try:
+        text = teamfile.write(name, chosen, [r for r in bots.rooms(core.db) if r["id"].lower() in want(rooms)],
+                              [r for r in core.routines.routines if r["id"].lower() in want(routines)], _my_connectors() if connectors else ())
     except ValueError as e:
         raise HTTPException(400, str(e))
-    core.receipt(None, "bots.team_import", "success", {"team": t["name"], "bots": [b["name"] for b in made], "room": room["id"]})
+    return {"text": text}
+
+
+class TeamIn(BaseModel):
+    text: str = Field(max_length=teamfile.BYTES)
+    bots: list[str] | None = None  # the parts the owner ticked, by the file's keys (none given: all of them)
+    rooms: list[str] = []
+    routines: list[str] = []
+
+
+@app.post("/api/teams/review")
+async def team_review(body: TeamIn, request: Request):
+    """What a team file would make here, each instruction in full and what looks wrong with it. Makes nothing."""
+    owner_only(request, "open a team file")
+    try:
+        return teamfile.review(core.db, teamfile.read(body.text), _my_connectors(), core.name)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+@app.post("/api/teams/import")
+async def team_import(body: TeamIn, request: Request):
+    """The ticked parts of a team file made, all or none: bots without computer access, routines switched off; the window's token."""
+    owner_only(request, "import a team")
+    try:
+        made = teamfile.make(core.db, core.routines, teamfile.read(body.text), None if body.bots is None else body.model_dump(include={"bots", "rooms", "routines"}), core.name)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    core.receipt(None, "bots.team_import", "success", {"team": made["team"], "bots": [b["name"] for b in made["bots"]], "rooms": [r["name"] for r in made["rooms"]],
+                                                       "routines": [r["name"] for r in made["routines"]]})
     core.emit("BOTS_CHANGED", {"bots": bots.all_(core.db)}, persist=False)
     core.emit("ROOMS_CHANGED", {"rooms": bots.rooms(core.db)}, persist=False)
+    core.emit("ROUTINES_CHANGED", {}, persist=False)
     core.emit("SIDE_CHANGED", side.state(core.db), persist=False)
-    return {"team": t["name"], "room": room, "bots": made}
+    return made
 
 
 @app.delete("/api/bots/{name}")
@@ -2211,6 +2504,7 @@ async def messages(request: Request, before: int | None = None, limit: int = 50,
     limit = max(1, min(limit, 200))
     cut = "" if source_of(request) == TEST else f" AND source IS NOT '{TEST}'"  # TEST is a constant, never a request's words
     cut += " AND json_extract(meta, '$.chatroom') IS NULL"  # a room's conversation is its own (GET /api/rooms/{id}/messages)
+    cut += f" AND NOT ({RESTART_LINE} AND id < (SELECT COALESCE(MAX(id), 0) FROM messages WHERE {RESTART_LINE}))"  # of Monday's own restarts the newest alone is shown
     if after is not None:
         rows = core.db.all(f"SELECT * FROM messages WHERE id > ? AND id < ?{cut} ORDER BY id LIMIT ?", after, before or 2**62, limit)
         return {"messages": [core.enrich(m) for m in rows], "has_more": len(rows) == limit}
@@ -2238,9 +2532,7 @@ async def search(q: str, limit: int = 30):
     like = f"%{q}%"
     return {
         "messages": core.db.all("SELECT * FROM messages WHERE text LIKE ? AND source IS NOT ? ORDER BY id DESC LIMIT ?", like, TEST, limit),
-        "tasks": core.db.all("SELECT t.*, p.name AS project FROM tasks t LEFT JOIN projects p ON p.id=t.project_id "
-                             "WHERE t.id LIKE ? OR t.title LIKE ? OR t.prompt LIKE ? OR t.agent LIKE ? OR p.name LIKE ? "
-                             "ORDER BY t.created_at DESC LIMIT ?", like, like, like, like, like, limit),
+        "tasks": core.db.tasks(limit=limit, like=like),
         "projects": core.db.all("SELECT * FROM projects WHERE name LIKE ? OR path LIKE ? OR aliases LIKE ?", like, like, like),
     }
 
@@ -2252,7 +2544,7 @@ async def tasks(status: str | None = None, limit: int = 100):
     rows = core.db.tasks(statuses, max(1, min(limit, 500)))
     for t in rows:
         kept = bool((t.get("route") or {}).get("acp_session"))  # an engine's kept session (DeepSeek Harness): Pause while it runs, Resume after
-        if t["status"] == "INTERRUPTED" or (kept and t["status"] in ("COMPLETED", "CANCELLED") and t["agent"] in core.engines):
+        if t["status"] == "INTERRUPTED" or (kept and t["status"] in ("COMPLETED", "CANCELLED", "FAILED") and t["agent"] in core.engines):
             t["recovery"] = core.recovery_of(t)  # whether it can resume, and why (executor.recovery / Monday.recovery_of: code decides)
         t["pausable"] = kept and t["status"] in TASK_ACTIVE
     return {"tasks": rows}
@@ -3093,6 +3385,14 @@ async def todo_done(tid: int, body: DoneIn):
     return _side(side.todo_done, tid, body.done)
 
 
+@app.delete("/api/reminders/{rid}")
+async def reminder_cancel(rid: int):
+    """Cancel on the Tasks page's row (core/remind.py); in words it is "cancel the reminder to …"."""
+    s = _side(remind.drop, rid)
+    core.remind_new.set()
+    return s
+
+
 # -- Monday's Chrome, shared: the workspace's browser panel ---------------------------------------------------------
 class BrowserControlIn(BaseModel):
     action: Literal["take", "resume", "stop"]
@@ -3554,7 +3854,7 @@ async def webhook_delete(hid: str, request: Request):
 
 # -- the phone companion (core/remote.py, docs/adr/0009): pairing and devices are the window's; the phone itself never reaches :8765 -----
 class RemoteCapabilityIn(BaseModel):
-    key: Literal["approve", "control"]
+    key: Literal["approve", "control", "personal"]
     value: bool
 
 
@@ -3602,10 +3902,28 @@ async def update_channel(body: ChannelIn, request: Request):
     return await core.check_update()
 
 
+# -- the optional parts (core/parts.py): the ear, meeting notes, the natural voice, the camera ---------------------------------------------
+@app.get("/api/parts")
+async def parts_state():
+    return {"parts": await asyncio.to_thread(core.parts.state), "also": await asyncio.to_thread(partsmod.also)}
+
+
+@app.post("/api/parts/{key}/{what}")
+async def parts_do(key: str, what: Literal["get", "stop"], request: Request):
+    owner_only(request, "fetch a part of Monday" if what == "get" else "stop fetching a part of Monday")
+    try:
+        await core.parts.get(key) if what == "get" else core.parts.stop(key)
+    except KeyError:
+        raise HTTPException(404, "No such part.")
+    except ValueError as e:
+        raise HTTPException(409, str(e))
+    return {"ok": True}
+
+
 @app.post("/api/remote/pairing")
 async def remote_pairing(request: Request):
     """A pairing code (12 digits: the secret and its certificate check, docs/adr/0033; 120 s, once), shown in the window with its
-    countdown: never an agent's call. 409 while Phone access is off (there is no certificate to bind the code to)."""
+    countdown, and as a QR code from its `link` (docs/adr/0058): never an agent's call. 409 while Phone access is off (there is no certificate to bind the code to)."""
     owner_only(request, "pair a phone")
     try:
         return core.remote.start_pairing()
@@ -3624,6 +3942,29 @@ async def remote_revoke(did: int, request: Request):
     if not core.remote.revoke(did, by=source_of(request)):
         raise HTTPException(404, "No such device.")
     return {"ok": True}
+
+
+class PhoneWatchIn(BaseModel):
+    on: bool                   # false: stop, and keep it out for a while; true: it may watch again
+    device: str | None = None  # none, with on false: every phone watching
+
+
+@app.get("/api/remote/watching")
+async def remote_watching():
+    """Which phones see this PC's screen now, and which the owner stopped (docs/adr/0057)."""
+    return core.remote.watching()
+
+
+@app.post("/api/remote/watching")
+async def remote_watch(body: PhoneWatchIn, request: Request):
+    owner_only(request, "stop or allow a phone watching your screen")
+    if body.device is not None and not body.device.isdigit() or body.on and body.device is None:
+        raise HTTPException(400, "Which phone?")
+    if body.on:
+        core.remote.watch_again(body.device)
+    else:
+        core.remote.watch_stop(body.device, by=source_of(request))
+    return core.remote.watching()
 
 
 @app.post("/api/remote/devices/{did}/capability")
@@ -3689,6 +4030,7 @@ async def voice(body: VoiceIn, request: Request):
                 EARS[body.page[:64]] = now
         else:
             EARS.pop(body.page[:64], None)
+        core.mic(bool(EARS))
     core.emit("VOICE_STARTED" if body.state in ("listening", "speaking") else "VOICE_STOPPED",
               {"state": body.state, "source": source_of(request)}, persist=False)
     speaking = getattr(core.ear, "speaking", None)

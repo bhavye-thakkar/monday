@@ -2,9 +2,9 @@
 <!-- Monday's Windows setup (2026-10-17, the owner: "this type of setup", Coucou's installer): the standard Windows Installer wizard
      (Welcome, where, Install, Finish with "Launch Monday"), for this Windows user, no admin: Monday keeps its data beside its app, as it
      does in E:\monday\app. Built by installer/build.py with WiX 5, which stages what goes in: the app (never data\ or Monday\.env),
-     pythonnet (pylib) and the Python packages Monday imports (lib). Python 3.14 from python.org is the one thing it needs on the PC. -->
+     pythonnet (pylib), the Python packages Monday imports (lib) and Python itself (python): nothing has to be on the PC first (docs/adr/0063). -->
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs" xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
-  <Package Name="Monday" Manufacturer="Monday" Version="$(Version)" UpgradeCode="F00BE406-18F5-4A5B-A30B-1541E4891B38"
+  <Package Name="$(Product)" Manufacturer="Monday" Version="$(Version)" UpgradeCode="$(UpgradeCode)"
            Scope="perUser" Compressed="yes" Language="1033">
     <SummaryInformation Description="Monday: your computer, by voice" />
     <MajorUpgrade DowngradeErrorMessage="A newer Monday is already installed." />
@@ -13,40 +13,39 @@
     <Icon Id="MondayIcon" SourceFile="$(Stage)\app\static\monday.ico" />
     <Property Id="ARPPRODUCTICON" Value="MondayIcon" />
 
-    <!-- Python 3.14, 64-bit, from python.org (for everyone or for this user): Monday runs on it -->
-    <Property Id="PYTHONW">
-      <RegistrySearch Root="HKLM" Key="SOFTWARE\Python\PythonCore\3.14\InstallPath" Name="WindowedExecutablePath" Type="raw" Bitness="always64" />
-      <RegistrySearch Root="HKCU" Key="SOFTWARE\Python\PythonCore\3.14\InstallPath" Name="WindowedExecutablePath" Type="raw" />
+    <!-- where this Monday was put last time: an update goes to the same folder, beside the owner's data -->
+    <Property Id="INSTALLFOLDER" Secure="yes">
+      <RegistrySearch Id="WhereItWas" Root="HKCU" Key="Software\$(Product)" Name="folder" Type="raw" />
     </Property>
-    <Launch Condition="Installed OR PYTHONW"
-            Message="Monday needs Python 3.14 (64-bit) from python.org. Install it, then run this setup again." />
 
     <StandardDirectory Id="LocalAppDataFolder">
       <Directory Id="ProgramsFolder" Name="Programs">
-        <Directory Id="INSTALLFOLDER" Name="Monday">
+        <Directory Id="INSTALLFOLDER" Name="$(Product)">
           <Directory Id="APPDIR" Name="app" />
           <Directory Id="PYLIBDIR" Name="pylib" />
           <Directory Id="LIBDIR" Name="lib" />
+          <Directory Id="PYTHONDIR" Name="python" />
         </Directory>
       </Directory>
     </StandardDirectory>
 
     <StandardDirectory Id="ProgramMenuFolder">
       <Component Id="MenuShortcut">
-        <Shortcut Id="MondayMenu" Name="Monday" Description="Monday: your computer, by voice" Target="[PYTHONW]"
-                  Arguments="-m core.desktop" WorkingDirectory="APPDIR" Icon="MondayIcon">
+        <Shortcut Id="MondayMenu" Name="$(Product)" Description="Monday: your computer, by voice" Target="[PYTHONDIR]pythonw.exe"
+                  Arguments="-s -m core.desktop" WorkingDirectory="APPDIR" Icon="MondayIcon">
           <ShortcutProperty Key="System.AppUserModel.ID" Value="Monday.Desktop" />
         </Shortcut>
-        <RegistryValue Root="HKCU" Key="Software\Monday" Name="menu" Type="integer" Value="1" KeyPath="yes" />
+        <RegistryValue Root="HKCU" Key="Software\$(Product)" Name="menu" Type="integer" Value="1" KeyPath="yes" />
+        <RegistryValue Root="HKCU" Key="Software\$(Product)" Name="folder" Type="string" Value="[INSTALLFOLDER]" />
       </Component>
     </StandardDirectory>
     <StandardDirectory Id="DesktopFolder">
       <Component Id="DesktopShortcut">
-        <Shortcut Id="MondayDesktop" Name="Monday" Description="Monday: your computer, by voice" Target="[PYTHONW]"
-                  Arguments="-m core.desktop" WorkingDirectory="APPDIR" Icon="MondayIcon">
+        <Shortcut Id="MondayDesktop" Name="$(Product)" Description="Monday: your computer, by voice" Target="[PYTHONDIR]pythonw.exe"
+                  Arguments="-s -m core.desktop" WorkingDirectory="APPDIR" Icon="MondayIcon">
           <ShortcutProperty Key="System.AppUserModel.ID" Value="Monday.Desktop" />
         </Shortcut>
-        <RegistryValue Root="HKCU" Key="Software\Monday" Name="desktop" Type="integer" Value="1" KeyPath="yes" />
+        <RegistryValue Root="HKCU" Key="Software\$(Product)" Name="desktop" Type="integer" Value="1" KeyPath="yes" />
       </Component>
     </StandardDirectory>
 
@@ -54,12 +53,19 @@
       <ComponentGroupRef Id="App" />
       <ComponentGroupRef Id="Pylib" />
       <ComponentGroupRef Id="Lib" />
+      <ComponentGroupRef Id="Python" />
       <ComponentRef Id="MenuShortcut" />
       <ComponentRef Id="DesktopShortcut" />
     </Feature>
 
     <!-- Finish: "Launch Monday", ticked (Coucou's wizard ends the same way) -->
-    <CustomAction Id="LaunchMonday" Directory="APPDIR" ExeCommand="&quot;[PYTHONW]&quot; -m core.desktop" Return="asyncNoWait" />
+    <CustomAction Id="LaunchMonday" Directory="APPDIR" ExeCommand="&quot;[PYTHONDIR]pythonw.exe&quot; -s -m core.desktop" Return="asyncNoWait" />
+    <!-- A real removal, never an update: Monday closes, what it put outside its folder goes, and what can be fetched again; the owner's data stays
+         (core/desktop.py uninstall). Before InstallValidate, so Windows finds none of Monday's files in use. -->
+    <CustomAction Id="CleanUp" Directory="APPDIR" ExeCommand="&quot;[PYTHONDIR]pythonw.exe&quot; -B -s -m core.desktop --uninstall [UILevel]" Execute="immediate" Return="ignore" />
+    <InstallExecuteSequence>
+      <Custom Action="CleanUp" Before="InstallValidate" Condition="REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+    </InstallExecuteSequence>
     <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT" Value="Launch Monday" />
     <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOX" Value="1" />
 
@@ -84,6 +90,9 @@
     </ComponentGroup>
     <ComponentGroup Id="Lib" Directory="LIBDIR">
       <Files Include="$(Stage)\lib\**" />
+    </ComponentGroup>
+    <ComponentGroup Id="Python" Directory="PYTHONDIR">
+      <Files Include="$(Stage)\python\**" />
     </ComponentGroup>
   </Fragment>
 </Wix>

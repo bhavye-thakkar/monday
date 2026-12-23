@@ -18,6 +18,8 @@ from urllib.parse import urlsplit
 import httpx
 import psutil
 
+from . import BUNDLED
+
 HOME = Path.home()
 LOCAL = Path(os.environ.get("LOCALAPPDATA", HOME / "AppData" / "Local"))
 ROAMING = Path(os.environ.get("APPDATA", HOME / "AppData" / "Roaming"))
@@ -257,6 +259,9 @@ def tls():
     return _tls
 
 
+OLLAMA_SLOW_S = 120  # a late answer this soon after a real one is a busy PC; silent for longer, it is offline
+
+
 def ollama_listening():
     """Something holds Ollama's port: a server that may still be starting (its first start after a reboot spends ~55 s
     discovering GPUs before it answers) or is busy. Starting a second one then would only fail to bind."""
@@ -460,19 +465,29 @@ class Health:
                                                    "apps; web research and the cloud models wait until it's back."}
         return await self._cached("internet", INTERNET_TTL_S, check)
 
-    async def ollama(self):
+    _ollama_seen = (0.0, None)  # (when, and what, Ollama last really answered)
+
+    async def ollama(self, limit=2):
+        """limit: how long its answer may take. Short for whoever waits for a reply; Monday's own check behind the scenes gives it 10 s
+        (Monday.ensure_ollama), so a slow answer is known, not guessed (2-9 s each on a full PC, 2026-12-23)."""
         async def check():
             try:
-                async with httpx.AsyncClient(timeout=2, verify=tls()) as c:
+                async with httpx.AsyncClient(timeout=limit, verify=tls()) as c:
                     r = await c.get(f"{OLLAMA}/api/tags")
                     r.raise_for_status()  # a 500 while it finishes starting isn't "online with no models"
                     tags = r.json().get("models", [])
                 listed = [{"name": m["name"], "remote": bool(m.get("remote_host")), "size": m.get("size")} for m in tags]
                 # the owner's cloud models first and in their order (chat tries them so: gpt-oss first), listed by Ollama or not; then the rest
                 lost = None if any(not m["remote"] for m in listed) else await asyncio.to_thread(ollama_lost)
-                return {"status": "online", "url": OLLAMA, **({"detail": lost} if lost else {}), "models": [{"name": n, "remote": True} for n in OLLAMA_CLOUD]
-                        + [m for m in listed if m["name"] not in OLLAMA_CLOUD]}
+                now = {"status": "online", "url": OLLAMA, **({"detail": lost} if lost else {}), "models": [{"name": n, "remote": True} for n in OLLAMA_CLOUD]
+                       + [m for m in listed if m["name"] not in OLLAMA_CLOUD]}
+                self._ollama_seen = (time.monotonic(), now)
+                return now
             except Exception as e:
+                at, seen = self._ollama_seen
+                ago = time.monotonic() - at
+                if isinstance(e, httpx.ReadTimeout) and seen and ago < OLLAMA_SLOW_S:  # it holds the line and is only slow (3.4 s on a full PC,
+                    return {**seen, "detail": f"its last answer was {ago:.0f} s ago, the newest one is late"}  # 2026-12-23: "starting", "after a reboot")
                 return {"status": "offline", "url": OLLAMA, "models": [], "detail": type(e).__name__}
         return await self._cached("ollama", 10, check)
 
@@ -744,7 +759,10 @@ NEEDED_DIRS = ("data", "data/logs", "data/tmp", "data/tmp/scratch")
 
 def _startup_link_here(root, fix):
     """Windows' start-with-Windows shortcut, when the owner has one (General's switch): it must start this folder's Monday. -> None when it
-    does or there is none; else what was done ("made: …") or what is wrong."""
+    does or there is none; else what was done ("made: …") or what is wrong. A test Core (MONDAY_DB) leaves it alone: 2026-12-23, a copy under test had made
+    itself what Windows starts, and put right by the next start of the real one only."""
+    if os.environ.get("MONDAY_DB"):
+        return None
     try:
         import pythoncom
         import win32com.client
@@ -754,11 +772,14 @@ def _startup_link_here(root, fix):
             return None
         pythoncom.CoInitialize()
         try:
-            wd = win32com.client.Dispatch("WScript.Shell").CreateShortcut(str(p)).WorkingDirectory
+            link = win32com.client.Dispatch("WScript.Shell").CreateShortcut(str(p))
+            wd, runs = link.WorkingDirectory, link.TargetPath
         finally:
             pythoncom.CoUninitialize()
         if wd and os.path.normcase(os.path.realpath(wd)) == os.path.normcase(os.path.realpath(root)):
-            return None
+            if os.path.normcase(runs) == os.path.normcase(str(Path(sys.base_exec_prefix) / "pythonw.exe")):
+                return None
+            wd = f"it with {runs or 'nothing'}"  # (an update brought Monday its own Python: the shortcut still names the PC's)
         if not fix:
             return f"the start-with-Windows shortcut starts {wd or 'nothing'}, not this Monday ({root})"
         startup(True)
@@ -792,7 +813,7 @@ def mandatory(root=ROOT, fix=False, needed=None, link=None):
         except (ImportError, ValueError):
             found = False
         if not (found or (pylib / name).is_dir()):
-            missing.append(f"{dist} ({why}): pip install {dist}")
+            missing.append(f"{dist} ({why}): " + ("run Monday's setup again" if BUNDLED else f"pip install {dist}"))
     said = link if link is not None else (_startup_link_here(root, fix) if sys.platform == "win32" else None)
     if said:
         (made if said.startswith("made: ") else missing).append(said.removeprefix("made: "))
@@ -926,13 +947,50 @@ if __name__ == "__main__":  # python -m core.probes: the checks that need no ser
         assert not r["ok"] and r["missing"][:1] == ["the folder data"] and not r["made"], r
         r = mandatory(Path(d) / "app", fix=True, needed=(("json", "json", "x"), ("no_such_pkg_xyz", "no-such-pkg", "a test")), link="")
         assert r["made"] == [f"the folder {x}" for x in NEEDED_DIRS] and (Path(d) / "app" / "data" / "tmp" / "scratch").is_dir(), r
-        assert r["missing"] == ["no-such-pkg (a test): pip install no-such-pkg"] and r["detail"].startswith("Missing: no-such-pkg"), r
+        assert r["missing"] == ["no-such-pkg (a test): " + ("run Monday's setup again" if BUNDLED else "pip install no-such-pkg")] and r["detail"].startswith("Missing: no-such-pkg"), r
         r = mandatory(Path(d) / "app", needed=(), link="made: the start-with-Windows shortcut again (it started D:/old)")
         assert r["ok"] and r["made"] == ["the start-with-Windows shortcut again (it started D:/old)"], r
         r = mandatory(Path(d) / "app", needed=(), link="the start-with-Windows shortcut starts D:/old, not this Monday")
         assert not r["ok"] and "starts D:/old" in r["detail"], r
         assert mandatory(Path(d) / "app", needed=(), link="") == {"ok": True, "made": [], "missing": [],
                                                                     "detail": "Every part Monday needs is here."}
+
+    import types
+
+    async def slow_ollama():  # one late answer isn't an outage; no answer for OLLAMA_SLOW_S, or a closed port, is
+        h, was, err = Health(), httpx.AsyncClient, httpx.ReadTimeout("slow")
+
+        class Client:
+            def __init__(self, timeout, **k): self.limit = timeout
+            async def __aenter__(self): return self
+            async def __aexit__(self, *a): pass
+            async def get(self, url):
+                if self.limit < 5:
+                    raise err
+                return types.SimpleNamespace(raise_for_status=lambda: None, json=lambda: {"models": [{"name": "m"}]})
+        httpx.AsyncClient = Client
+        try:
+            got = [(await h.ollama()).get("status")]  # (never answered yet: it may well be starting)
+            for ago, err in ((5, httpx.ReadTimeout("slow")), (OLLAMA_SLOW_S + 1, httpx.ReadTimeout("slow")), (5, httpx.ConnectError("closed"))):
+                h.invalidate("ollama")
+                h._ollama_seen = (time.monotonic() - ago, {"status": "online", "models": [{"name": "m"}]})
+                now = await h.ollama()
+                got.append(now["status"])
+                assert now["status"] == "offline" or "last answer was 5 s ago" in now["detail"], "a kept answer says that it is one"
+            err = httpx.ReadTimeout("slow")
+            for limit in (10, 2):  # (asked patiently once: the quick checks after it know it is there)
+                h.invalidate("ollama")
+                got.append((await h.ollama(limit))["status"])
+        finally:
+            httpx.AsyncClient = was
+        return got
+    assert (got := asyncio.run(slow_ollama())) == ["offline", "online", "offline", "offline", "online", "online"], got
+    _db = os.environ.get("MONDAY_DB")
+    try:
+        os.environ["MONDAY_DB"] = "test.db"
+        assert _startup_link_here("D:/a copy under test", False) is None, "a test Core has no say in what Windows starts"
+    finally:
+        os.environ.pop("MONDAY_DB") if _db is None else os.environ.__setitem__("MONDAY_DB", _db)
     here = mandatory()
     assert here["ok"], f"this PC is missing something Monday needs: {here['detail']}"
     print("probes self-check: OK")

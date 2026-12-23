@@ -54,5 +54,6 @@ void main() {
     expect(m.reactions, ['👍', '🎉']);
     expect(m.editOf, 3);
     expect(Message.fromJson({'id': 1, 'role': 'user', 'text': 'x', 'ts': 1}).reactions, isEmpty);
+    expect(Message.fromJson({'id': 2, 'role': 'assistant', 'text': 'x', 'ts': 1, 'bot': 'Scout'}).bot, 'Scout');
   });
 }

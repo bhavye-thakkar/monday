@@ -19,6 +19,13 @@ import faulthandler  # noqa: E402
 
 faulthandler.enable()  # a native crash (an access violation in a Windows API call) prints its Python stack instead of vanishing
 
+from . import repair  # noqa: E402  (standard library only: a repair cut short may have left the rest of Monday broken)
+
+try:
+    repair.CUT_SHORT = repair.undo_unfinished()
+except Exception as e:  # never what keeps Monday from starting
+    print("repair: what was cut short couldn't be put back:", repr(e)[:200])
+
 from .app import HOST, PORT, app  # noqa: E402
 
 def open_hud():

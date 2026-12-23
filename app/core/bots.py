@@ -74,7 +74,7 @@ def pick_name(taken, rng=None):
 # face here: that is a failed task's)
 EXPRESSIONS = {"cheerful": ("Cheerful", None), "calm": ("Calm", "calm"), "dozing": ("Dozing", "sleepy"), "deadpan": ("Deadpan", "flat"),
                "delighted": ("Delighted", "happy"), "curious": ("Curious", "hearing"), "wide-eyed": ("Wide-eyed", "listening"),
-               "dazed": ("Dazed", "dizzy"), "shy": ("Shy", "shy"), "thoughtful": ("Thoughtful", "thinking")}
+               "dazed": ("Dazed", "dizzy"), "shy": ("Shy", "shy"), "thoughtful": ("Thoughtful", "thinking"), "proud": ("Proud", "proud"), "focused": ("Focused", "reviewing")}
 SPEAKS = {"": "As Monday does", "always": "Always, typed questions too", "never": "Never"}  # whether a bot's replies are read aloud (native.to_say)
 _VOICE = re.compile(r"^[a-z][a-z_]{1,19}:\S.{0,199}$")  # a bot's own voice: "<provider>:<voice id>"
 
@@ -365,36 +365,18 @@ def team_file(bots, name):
                       "room": {"name": name, "bulletin": "", "defaultResponder": {"kind": "everyone"}}}})
 
 
-def team_import(db, d, assistant="Monday"):
-    """A team file's members as new bots and its room, all of it or none. A taken name gets the next free number; each starts with Monday's
-    own choice of agent and model and WITHOUT computer access (a shared file is untrusted: the owner turns that on), as a Maus in its colour.
-    The room keeps its name, its instructions and who answers (a member lead, everyone, or mentions only). -> (the team, the bots, the room)."""
-    t = team_read(d)["team"]
-    before, rooms_before, groups, made = db.setting(KEY), db.setting(ROOMS), {g["id"] for g in db.all("SELECT id FROM groups")}, []
+def free_name(db, name, assistant="Monday", also=()):
+    """A name from a team file as a bot can have it here: letters first, never Monday's or an agent's, and a taken one gets the next free
+    number on its stem, as Duplicate does ("Scout 2" -> "Scout 5"). also: names about to be taken."""
     taken = {assistant.lower(), *(v.lower() for v in router.AGENT_NAMES.values()), *router.AGENT_NAMES}
-    try:
-        for m in t["members"]:
-            base = re.sub(r"\s+", " ", m["name"]).strip()[:NAME_MAX - 3]
-            base = base if re.fullmatch(r"[A-Za-z][\w' -]*", base) and base.lower() not in taken else f"Bot {re.sub(r'[^\w -]', '', base)}".strip()[:NAME_MAX - 3]
-            names, name = {x["name"].lower() for x in all_(db)}, base
-            if name.lower() in names:  # taken: the next free number on its stem, as Duplicate does ("Scout 2" -> "Scout 5")
-                stem, n = re.sub(r"\s+\d+$", "", base) or base, 2
-                while (name := f"{stem} {n}").lower() in names:
-                    n += 1
-            made.append(save(db, name, m["title"][:ROLE_MAX], m["description"][:TEXT_MAX], "auto", None, assistant, "", False,
-                             {"kind": "maus", "body": MAUS_COLOURS[m["appearance"]["color"]], "accent": "#FFFFFF"}, False, False))
-        by_key = {m["key"]: b["name"] for m, b in zip(t["members"], made)}
-        who = t["room"]["defaultResponder"]
-        room = room_save(db, t["room"]["name"], [b["name"] for b in made], "lead" if who["kind"] == "member" else who["kind"],
-                         by_key.get(who.get("member")), t["room"]["bulletin"])
-    except ValueError:
-        db.set_setting(KEY, before)  # a team comes in whole or not at all
-        db.set_setting(ROOMS, rooms_before)
-        for g in db.all("SELECT id FROM groups"):
-            if g["id"] not in groups:
-                side.group_delete(db, g["id"])
-        raise
-    return t, made, room
+    base = re.sub(r"\s+", " ", name).strip()[:NAME_MAX - 3]
+    base = base if re.fullmatch(r"[A-Za-z][\w' -]*", base) and base.lower() not in taken else f"Bot {re.sub(r'[^\w -]', '', base)}".strip()[:NAME_MAX - 3]
+    names, name = {x["name"].lower() for x in all_(db)} | {str(x).lower() for x in also}, base
+    if name.lower() in names:
+        stem, n = re.sub(r"\s+\d+$", "", base) or base, 2
+        while (name := f"{stem} {n}").lower() in names:
+            n += 1
+    return name
 
 
 # -- rooms: several bots in one conversation, after OpenMausBot's (2026-10-17). Not the open microphone's "room" (Monday.room_talk). ---------
@@ -566,13 +548,13 @@ def asks_other(text, others):
 def status(db, b):
     """What a bot is doing now, from its own tasks (its sidebar group): {"state": waiting (an approval of one of its tasks waits for the
     owner) | working | idle, "tasks", "last": its newest task}. Read from the tasks each time; nothing kept."""
-    rows = db.all("SELECT t.id, t.title, t.status, t.created_at, t.finished_at, t.tests FROM tasks t JOIN side s ON s.kind='task' AND s.ref=t.id "
+    rows = db.all("SELECT t.id, t.title, t.agent, t.status, t.created_at, t.finished_at, t.tests FROM tasks t JOIN side s ON s.kind='task' AND s.ref=t.id "
                   "WHERE s.group_id=? AND s.deleted_at IS NULL ORDER BY t.created_at DESC LIMIT 50", b.get("group_id"))
     active = [r["id"] for r in rows if r["status"] in ACTIVE]
     waiting = active and db.one(f"SELECT 1 AS x FROM permissions WHERE status='PENDING' AND task_id IN ({','.join('?' * len(active))})", *active)
     last = rows[0] if rows else None
     return {"state": "waiting" if waiting else "working" if active else "idle", "tasks": len(rows),
-            "last": {"id": last["id"], "title": last["title"], "status": last["status"], "at": last["finished_at"] or last["created_at"],
+            "last": {"id": last["id"], "title": last["title"], "agent": last["agent"], "status": last["status"], "at": last["finished_at"] or last["created_at"],
                      "tests": (last["tests"] or {}).get("line") if isinstance(last["tests"], dict) else None} if last else None}
 
 
@@ -737,30 +719,9 @@ if __name__ == "__main__":  # python -m core.bots
                 raise AssertionError(f"must be refused: {why}")
             except ValueError as e:
                 assert why in str(e), (why, str(e))
-        n0, g0 = len(all_(db)), db.one("SELECT count(*) AS n FROM groups")["n"]
-        t, made, room = team_import(db, {**f, "team": {**f["team"], "members": f["team"]["members"] + [{**m0, "key": "monday", "name": "Monday"},
-                                                                                                          {**m0, "key": "x", "name": "42"}],
-                                                       "room": {"name": "Desk", "bulletin": "Be brief.", "defaultResponder": {"kind": "member", "member": "forge"}}}})
-        assert (room["name"], room["members"], room["responder"], room["lead"], room["bulletin"]) == \
-            ("Desk", [b["name"] for b in made], "lead", "Forge 2", "Be brief."), room
-        assert [b["name"] for b in made] == ["Scout 4", "Forge 2", "Scout 5", "Bot Monday", "Bot 42"], [b["name"] for b in made]
-        assert all(b["computer"] is False and b["agent"] == "auto" and b["model"] is None and b["look"]["kind"] == "maus" for b in made), \
-            "imported bots start without computer access, on Monday's own agent and model"
-        assert made[0]["look"]["body"] == MAUS_COLOURS[m0["appearance"]["color"]] and len(all_(db)) == n0 + 5
-        before, real, calls = len(all_(db)), save, []
-
-        def save(*a, **k):  # the second member can't be made (as a full disk would): none of them is
-            calls.append(a[1])
-            if len(calls) == 2:
-                raise ValueError("disk full")
-            return real(*a, **k)
-        try:
-            team_import(db, {**f, "team": {**f["team"], "members": [m0, {**m0, "key": "y"}]}})
-            raise AssertionError("a failed import must say so")
-        except ValueError as e:
-            assert str(e) == "disk full"
-        save = real
-        assert len(all_(db)) == before and db.one("SELECT count(*) AS n FROM groups")["n"] == g0 + 5, "undone: bots and their groups"
+        assert [free_name(db, n) for n in ("Scout", "Forge", "Monday", "42", "Claude Code")] == ["Scout 4", "Forge 2", "Bot Monday", "Bot 42", "Bot Claude Code"] and \
+            free_name(db, "Scout", also=["Scout 4"]) == "Scout 5", "a team file's names (it comes in through core/teamfile.py)"
+        room = room_save(db, "Desk", ["Scout"], "lead")
         # rooms: members, who answers, @mentions (the longest name first), the bulletin, a bot that leaves
         r = room_save(db, "", ["scout", "Forge", "Scout 2", "scout"], "lead", None, "  Answer in one paragraph. ")
         assert (r["name"], r["members"], r["lead"], r["bulletin"]) == ("Scout & co.", ["Scout", "Forge", "Scout 2"], "Scout", "Answer in one paragraph.")

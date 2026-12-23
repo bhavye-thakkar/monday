@@ -23,10 +23,10 @@ from pathlib import Path
 
 import urllib.parse
 
-from . import cua_proxy, files, google, learn, locate, media, memory, notes, office, pictures, power, research, router, terminal, webfacts
+from . import caution, cua_proxy, files, google, learn, locate, media, memory, notes, office, pictures, power, remind, research, router, terminal, webfacts
 from .chrome import AD_DISMISS, ManualControl, coverage_words, on_topic
 from .chrome import short as chrome_short
-from .computer import LOCKED, PASTE_MIN_CHARS, SEARCH, SITES, URL_WAIT_S, ComputerError, done, failed, locked, looks_secret, site_word, url_for
+from .computer import LOCKED, LOOK_OFF, PASTE_MIN_CHARS, SEARCH, SITES, URL_WAIT_S, ComputerError, done, failed, locked, looks_secret, site_word, url_for
 from .computer import activate as computer_activate
 from .computer import WIN as COMPUTER_WIN, popups as computer_popups, still_there as computer_still_there, top_hwnds as computer_top_hwnds
 from .computer import ocr as computer_ocr
@@ -104,7 +104,6 @@ READS = {("computer", a) for a in ("windows", "processes", "now_playing", "wait"
          ("filesystem", "read"), ("power", "status"), ("power", "cancel_shutdown"), ("browser", "search"), ("browser", "read_page"), ("browser", "console"),
          ("browser", "page_screenshot")}
 ACT_OFF = "You turned off “Monday can do things on my computer” (Settings → Approvals), so it didn't. Turn it on there to let it."
-LOOK_OFF = "You turned off “Monday can look at my screen” (Settings → Approvals), so it didn't look. Turn it on there to let it."
 
 
 def switched_off(core, s):
@@ -121,21 +120,53 @@ def switched_off(core, s):
     return None
 
 
+DIALOG_JS = """() => [...document.querySelectorAll('dialog[open],[role=dialog],[role=alertdialog]')].filter((e) => e.getClientRects().length).map((e) => e.innerText).join('\\n').slice(0, 1500)"""
+
+
+async def _dialog(core, s, w=None, field=None, web=False):
+    """What a plain Yes / OK / Continue answers, for router.permit: the words that stand before it in its window, or a page's open dialog. None for any
+    other step; "" when it can't be read (ruled on by its label, as before)."""
+    target = str(s["args"].get("target") or field or "")
+    if s["action"] not in ("click", "click_element", "double_click") or not caution.PLAIN_YES.match(target):
+        return None
+    try:
+        if web or s["tool"] == "browser" or s["args"].get("in_page"):
+            return str(await core.chrome.page.evaluate(DIALOG_JS) or "")
+        w = w or core.computer.front()
+        return caution.dialog_of(w.title, await core.computer.lines(w), target)
+    except Exception:  # (no window, no page, a driver that is down)
+        return ""
+
+
 async def _gate(run, s, ctx=None):
-    """router.permit on one step: SAFE goes, ASK waits for the owner, BLOCK stops. Returns the ruling. The owner's master switches first."""
+    """router.permit on one step: SAFE goes, ASK waits for the owner, BLOCK stops. Returns the ruling. The owner's master switches first.
+    Once the request read text from outside (Run.outside), permit also asks before what isn't in the owner's words (core/caution.py); a yes to typing into
+    an app covers that app, and those words, for the rest of the request (Run.passed)."""
     off = switched_off(run.core, s)
     if off:
         raise WorkerError(off)
     jev_risk = None if getattr(run, "request_approved", False) else run.route.get("jev_risk")
-    ruling = router.permit(s, ctx, jev_risk=jev_risk)
+    outside, passed = list(getattr(run, "outside", None) or ()), getattr(run, "passed", None)
+    passed = set() if passed is None else passed
+    if outside:
+        ctx = {**(ctx or {}), "read": outside, "passed": passed, "words": run.core.owner_words(run) if hasattr(run.core, "owner_words") else {}}
+        ctx["plan"] = bool(ctx.get("plan")) and getattr(run, "by_owner", True)  # (read out of a webhook's or another bot's words: not the owner's)
+    ruling, covers = router.permit(s, ctx, jev_risk=jev_risk), caution.key(s, ctx or {})
+    if ruling["kind"] == "OUTSIDE" and covers in passed:
+        ruling = {**ruling, "decision": "SAFE", "tier": router.SAFE, "reason": "you allowed typing there earlier in this request"}
     s["risk"] = ruling["tier"]  # kept on the step: the task's plan shows what each step was rated
     run.log(f"permission: {ruling['tier']} ({ruling['decision'].lower()}) · {ruling['reason']}")
     if ruling["decision"] == "BLOCK":
         raise WorkerError(ruling["reason"])
     if ruling["decision"] == "ASK":
-        detail = s.get("brief") or s["args"].get("command") or s["args"].get("text") or s["args"].get("target") or s["label"]
-        if not await run.ask(ruling["kind"], f"Monday wants to {s['label'][:1].lower() + s['label'][1:]}", f"{detail}\n\nWhy: {ruling['reason']}"):
+        detail = s.get("brief") or s["args"].get("command") or s["args"].get("text") or s["args"].get("url") or s["args"].get("target") or s["label"]
+        about = [detail, f"File: {s['args']['path']}" if s["args"].get("path") else "", f"In: {ctx['window']}" if (ctx or {}).get("window") else ""]
+        if not await run.ask(ruling["kind"], f"Monday wants to {s['label'][:1].lower() + s['label'][1:]}",
+                             caution.noted("\n\n".join(str(x) for x in about if x), outside) + f"\n\nWhy: {ruling['reason']}",
+                             risk=None if s["tool"] == "terminal" else ruling["risk"]):  # (a command's risk is read from the command again: router.command_risk)
             raise Denied(f"You denied: {s['label']}.")
+        if ruling["kind"] == "OUTSIDE":
+            passed |= {x for x in (covers, caution.plain(s["args"].get("text"))) if x}
     return ruling
 
 
@@ -167,13 +198,15 @@ async def run_plan(run, steps):
         result already when that preparation itself failed."""
         try:
             seen = getattr(core, "worked_in", None) if (s["tool"], s["action"]) == ("computer", "save") else None
-            mine = c.window_of(seen) if seen else None
+            mine, here = c.window_of(seen) if seen else None, None
             if s["args"].get("into"):  # typing into the app the plan opened: the permission engine rules on that app, not on what's in front now
                 ctx = {"app": s["args"]["into"]}
             elif mine:  # "save it": the window Monday just wrote in (_act), so that is what the permission engine rules on
                 ctx = {"app": f"{mine.title} {mine.process}"}
-            elif s["tool"] == "computer" and s["action"] in ("click", "type", "key", "drag", "save") and c.front() and not s["args"].get("in_page"):
-                ctx = {"app": f"{c.front().title} {c.front().process}"}
+            elif s["tool"] == "computer" and s["action"] == "click" and s["args"].get("app"):  # "click Send in WhatsApp": judged there, where it is pressed
+                ctx = {"app": s["args"]["app"]}
+            elif s["tool"] == "computer" and s["action"] in ("click", "type", "key", "drag", "save") and not s["args"].get("in_page") and (here := c.front()):
+                ctx = {"app": f"{here.title} {here.process}", "window": here.title}
             elif s["tool"] == "filesystem":
                 ctx = {"roots": [p["path"] for p in core.db.all("SELECT path FROM projects")]}
             elif (s["tool"] == "browser" or s["args"].get("in_page")) and core.chrome.page:
@@ -196,8 +229,16 @@ async def run_plan(run, steps):
                                                        running=len([t for t in core.runs if t != run.task_id]), after=s.get("after"))}
                     except ValueError:
                         pass  # a bad delay: _power fails the step with check()'s reason, after the gate
+            if (s["tool"], s["action"]) == ("computer", "kill"):  # the card names the programs it ends
+                s = {**s, "brief": c.kill_brief(s["args"]["target"])}
+                if not s["brief"]:
+                    return s, {"ok": False, "text": f"{s['args']['target']} isn't running.", "verified": False}
             if s["tool"] != "coding_agents":
-                await _gate(run, s, ctx)
+                ruling = await _gate(run, s, {**(ctx or {}), "plan": True, "dialog": await _dialog(core, s)})  # ("plan": read by code out of the owner's own words)
+                if ruling["decision"] == "ASK" and here:  # the yes was for that window; the owner may have gone to another before they gave it (2026-12-23)
+                    now = c.front()
+                    if (now is None or now.hwnd != here.hwnd) and not await asyncio.to_thread(c.bring_back, here.hwnd):
+                        return s, {"ok": False, "text": f"You allowed that for {here.title}, which I can't bring to the front any more, so I did nothing.", "verified": False}
             return s, None
         except (Denied, WorkerError):
             run.step(i, total, s, "failed", {"ok": False, "text": "stopped", "verified": False}, time.perf_counter() - t0)
@@ -269,6 +310,9 @@ async def run_plan(run, steps):
             raise WorkerError(f"{said}{now} I stopped there instead of continuing blindly.")
         i += n
     text = "\n".join(r["text"] for r in results if r.get("text")) or "Done."
+    last = results[-1] if results else {}
+    if last.get("verified") is False and not re.search(r"n't\b|\bnot\b|\bstill\b|\bno\b", last.get("text") or "", re.I):  # (most say it themselves)
+        text += " I checked, and it doesn't look done."
     if missed:  # every requested part was tried; what didn't work is said, and the task isn't "done"
         raise WorkerError(f"{total - len(missed)} of {total} done. {text}")
     server = results[-1].get("background") if results else None
@@ -341,7 +385,7 @@ async def _recover(run, s, r, results):
         for own in s["args"]["instead"]:
             own = {**own, "args": dict(own.get("args") or {})}
             page = getattr(getattr(core, "chrome", None), "page", None)
-            await _gate(run, own, {"app": page.url} if own["tool"] == "browser" and page else None)
+            await _gate(run, own, {"plan": True, **({"app": page.url} if own["tool"] == "browser" and page else {})})
             try:  # a web search the connector couldn't make is answered as research is (2026-10-31, TASK-2026-0438: Bing in Monday's
                 # Chrome timed out after 20 s): the pages read and an answer written from them, with its sources, not a results page
                 out = await _web_answer(core, run, own["args"]["query"]) if (own["tool"], own["action"]) == ("browser", "search") \
@@ -396,8 +440,8 @@ async def _recover(run, s, r, results):
                 seen = await c.saw_text(w, a["text"]) if w else None
                 return {**r, "verified": seen, "text": r["text"] + (" I looked again: it's there." if seen else " I looked again and still can't see it.")}
             if key == ("computer", "save"):
-                p = Path(a.get("path") or "")
-                ok = bool(a.get("path")) and (p.exists() or Path(str(p) + ".txt").exists())
+                p, since = Path(a.get("path") or ""), r.get("since") or time.time()  # (written since the step began: the old file under that name is no proof)
+                ok = bool(a.get("path")) and any(f.exists() and f.stat().st_mtime >= since - 1 for f in (p, Path(str(p) + ".txt")))
                 return {**r, "ok": r["ok"] or ok, "verified": ok, "text": f"Saved {p}." if ok else r["text"]}
             wins = [x for x in computer_windows() if url_word(a) and url_word(a) in x.title.lower()]
             return {**r, "verified": bool(wins), "text": r["text"] + (f" It loaded after all: {wins[0].title}." if wins else "")}
@@ -1021,7 +1065,7 @@ async def _act(core, run, s, previous):
         if action == "window":
             return await c.window(a["op"], a.get("target"))
         if action == "windows":
-            return c.list_windows()
+            return await c.list_tabs(a.get("app")) if a.get("tabs") else c.list_windows()
         if action == "screenshot":
             r = await c.screenshot()
             fid = uuid.uuid4().hex[:12]
@@ -1064,8 +1108,9 @@ async def _act(core, run, s, previous):
                 if a["app"] == "Monday":
                     return failed("That's my own window: it's yours to click, not mine (only your click answers my approvals). Ask me to "
                                   "open one of its pages instead, like “open your Statistics page”.")
-                ws = c.windows_for(a["app"])
-                if not ws:
+                # (ready: the plan has only just opened it, and Notepad brings its tabs back first)
+                ws = [(await c.typing_target(a["app"], fresh=False))[0]] if a.get("ready") else c.windows_for(a["app"])
+                if not any(ws):
                     return failed(f"{a['app']} isn't open, so I didn't click anything.")
                 return await c.click(a["target"], a.get("button", "left"), a.get("count", 1), w=ws[0])
             return await c.click(a["target"], a.get("button", "left"), a.get("count", 1))
@@ -1091,6 +1136,10 @@ async def _act(core, run, s, previous):
             return await c.keys(a["keys"])
         if action == "scroll":
             return await c.scroll(a["direction"], a.get("amount", 4))
+        if action == "theme":
+            return await c.theme(a["mode"])
+        if action == "brightness":
+            return await c.brightness(a["op"], a.get("level"))
         if action == "volume":
             return await c.volume(a["op"], a.get("level"))
         if action in ("media", "now_playing"):  # Windows' media sessions: works while the PC is locked, and says what it did
@@ -1105,6 +1154,8 @@ async def _act(core, run, s, previous):
                 if a["op"] == "seek":
                     return {"ok": False, "text": "I can't read Windows' media sessions on this PC, so I can't move within the track."}
                 return await c.media(a["op"])
+            if a.get("play") and r["ok"] and (r.get("media") or {}).get("status") != "playing":  # ("play it again": back at its start, and it had ended or was paused)
+                r = await media.control("play", app) or r
             if not r["ok"] and a["op"] == "play" and not locked():  # nothing loaded there yet: the player's own Play (named, in front, open, else the default)
                 r = await media.resume(c, app, say=run.action, fallback=core.setting("default_music_app", media.SPOTIFY))
             if r.get("verified") and r.get("media"):  # a bare "resume" later means this one (Monday.cmd_voice)
@@ -1237,7 +1288,7 @@ async def _act(core, run, s, previous):
         if action == "move":
             return files.move(path, a["dest"], roots=roots)
         if action == "delete":
-            return files.delete(path, roots=roots)
+            return await asyncio.to_thread(files.delete, path, roots=roots)  # (Windows may ask about what doesn't fit in the Recycle Bin)
         if action == "write":
             return files.write(path, a.get("text", ""), roots=roots)
     if tool == "applications" and action == "open_project":
@@ -1799,6 +1850,8 @@ async def _mcp_goal(core, run, a, who="monday", read_only=False):
         run.action(f"{label}")
         await _gate(run, s, ctx)  # (a Deny ends the request here: Denied)
         r = await hub.call(sid, name, args, who, task_id=getattr(run, "task_id", None))
+        if hasattr(run, "saw"):
+            run.saw(caution.of_step(s, {"url": (ctx or {}).get("app")}))
         done_calls.add(key)
         history.append({"tool": label, "arguments": args, "ok": r["ok"], "result": str(r.get("text") or "")[:MCP_RESULT_CHARS]})
         if r["ok"] and t.get("idempotent"):
@@ -1996,17 +2049,12 @@ async def _google(core, run, s):
             return await g.agenda(*sp)
         if act == "calendar_create":
             import datetime as dt
-            req = a.get("request") or run.prompt
-            sp, hm = google.span(req), google.clock(req)
-            title = google.event_title(req) or "Event"
-            if not hm:
-                return {"ok": False, "verified": False, "text": f"What time should “{title}” be? Say it with a day and a time, "
-                        "for example “add a meeting with Sam tomorrow at 3pm”. Nothing was added."}
-            day = sp[0] if sp else google._day(dt.datetime.now().astimezone())
-            start = day.replace(hour=hm[0], minute=hm[1])
-            if start < dt.datetime.now().astimezone() and not sp:
-                start += dt.timedelta(days=1)  # "at 9am" said in the evening: the next one
-            return await g.event_create(title, start, start + dt.timedelta(minutes=google.minutes(req)))
+            try:
+                title, start, mins, repeats = event_of(a.get("request") or run.prompt, time.time())
+            except ValueError as e:
+                return {"ok": False, "verified": False, "text": f"{e} Nothing was added."}
+            r = await g.event_create(title, start, start + dt.timedelta(minutes=mins))
+            return {**r, "text": f"{r['text']} Only this one: I can't make a repeating event yet."} if repeats and r["ok"] else r
         if act == "tasks_list":
             return await g.tasks_open()
         if act == "task_create":
@@ -2354,7 +2402,9 @@ def browser_obs(state):
         rows.append(f"{tid} {e['role']} {e['name']!r}" + (f" = {e['value']!r}" if e.get("value") else ""))
     title = f"{state['title'] or 'untitled page'} ({state['url'][:100]})"
     text = (f"Monday's Chrome: {title}\nTabs: {[t['title'] for t in state['tabs']]}\nPage text (start): {state['text'][:500]!r}\n"
-            + (f"{media_words(state['media'])}\n" if state.get("media") else "") + "Targets:\n" + "\n".join(rows))
+            + (f"{media_words(state['media'])}\n" if state.get("media") else "")
+            + (f"The page's own box said {state['box']['text']!r}; it was answered {'OK' if state['box']['type'] == 'alert' else 'Cancel'}.\n" if state.get("box") else "")
+            + "Targets:\n" + "\n".join(rows))
     return {"window": types.SimpleNamespace(title=title, process="Monday's Chrome"), "text": text, "targets": targets,
             "others": [], "browser": state}
 
@@ -2501,7 +2551,7 @@ async def achieved(core, goal, steps=()):
         return None, None  # (2026-10-20: "i mean notepad" was judged on the Claude window and failed, with Notepad open)
     async def look(w):
         obs = await c.observe(w=w)
-        shown = w and obs.get("window") and core.jev.images_on() and not any(map(looks_secret, re.findall(r"'([^']*)'", obs["text"])))
+        shown = w and obs.get("window") and core.jev.images_on() and not switched_off(core, {"tool": "computer", "action": "screenshot"}) and not any(map(looks_secret, re.findall(r"'([^']*)'", obs["text"])))
         return obs, (await c.capture(obs["window"]))[0] if shown else None
     try:
         async with c.hands:
@@ -2599,6 +2649,8 @@ async def run_goal(run, goal):
             if not web:  # on the desktop, what Windows' media session says plays (docs/adr/0019): the player's own state, not its buttons
                 obs = await _with_sessions(obs)
             w = obs["window"]
+            if w and hasattr(run, "saw"):  # (what stands in it is text from outside)
+                run.saw(caution.window(w.title, w.process))
             if not web and getattr(w, "hwnd", None) is not None and w.hwnd not in mine:
                 # The owner uses this desktop too. A window that came to the front by itself (they clicked elsewhere) is theirs:
                 # the loop acts only where it began, where it went itself (open, switch), or in a new window of an app it is in.
@@ -2693,7 +2745,8 @@ async def run_goal(run, goal):
             run.step(n, None, s, "running")
             t0 = time.perf_counter()
             field = ((choice.get("target") or {}).get("element") or {}).get("name") or (choice.get("target") or {}).get("text")
-            await _gate(run, s, {"app": f"{w.title} {w.process}" if w else "", "field": field})
+            await _gate(run, s, {"app": f"{w.title} {w.process}" if w else "", "field": field,
+                                 "dialog": await _dialog(core, s, w, field, web)})
             try:
                 r = await _in_browser(ch, s, choice.get("target")) if web else None
                 if r is None and choice.get("target") and s["action"] in ("click", "type") and not web:
@@ -2752,7 +2805,42 @@ def _proposal(d, obs):
     raise WorkerError(f"The model proposed an action Monday doesn't have: {act}.")
 
 
+def event_of(request, now):
+    """An event asked for in words -> (its title, its start, its minutes, asked to repeat). ValueError with the words to say when it has no time, or one
+    that can't be. The times are read as a reminder's are (remind.when): "tomorrow at 4" is the afternoon, "5 January" a date (2026-12-23: 4 in the
+    morning, and today)."""
+    import datetime as dt
+    said = remind._said(request)
+    title = google.event_title(said) or "Event"
+    phrase = re.sub(rf"\bfor\s+(?:half\s+)?(?:an?\s+)?(?:hours?|{remind._DUR})\b", " ", said, flags=re.I)
+    if not re.search(remind._CLOCK, phrase, re.I) and not re.search(rf"\bin\s+{remind._DUR}", phrase, re.I):
+        raise ValueError(f"What time should “{title}” be? Say it with a day and a time, for example “add a meeting with Sam tomorrow at 3pm”.")
+    at, every = remind.when(phrase, now)
+    return title, dt.datetime.fromtimestamp(at).astimezone(), google.minutes(request), bool(every)
+
+
+def _event_check():
+    """When an event asked for in words is (2026-12-23: "tomorrow at 4" was made at 4 in the morning, "5 January" today)."""
+    import datetime as dt
+    now = dt.datetime(2026, 12, 23, 14).timestamp()  # a Wednesday
+    for said, title, when, mins in (
+            ("schedule a call with Raj tomorrow at 4", "Call with Raj", (2026, 12, 24, 16), 60), ("add dinner tonight at 8", "Dinner", (2026, 12, 23, 20), 60),
+            ("add a dentist appointment on 5 January at 3 pm", "Dentist appointment", (2027, 1, 5, 15), 60), ("add a dentist appointment on January 5th at 3 pm", "Dentist appointment", (2027, 1, 5, 15), 60),
+            ("add a meeting with Sam tomorrow at 3pm for 2 hours", "Meeting with Sam", (2026, 12, 24, 15), 120), ("add a meeting with Sam for 2 hours tomorrow at 3pm", "Meeting with Sam", (2026, 12, 24, 15), 120),
+            ("add a review to my calendar at 9am", "Review", (2026, 12, 24, 9), 60), ("add lunch with Neha on Friday at 1", "Lunch with Neha", (2026, 12, 25, 13), 60),
+            ("add a meeting with Sam the day after tomorrow at half past five", "Meeting with Sam", (2026, 12, 25, 17, 30), 60)):
+        got = event_of(said, now)
+        assert (got[0], got[1], got[2]) == (title, dt.datetime(*when).astimezone(), mins) and not got[3], (said, got)
+    assert event_of("schedule a meeting with the team every Monday at 10 am", now)[1:] == (dt.datetime(2026, 12, 28, 10).astimezone(), 60, True)
+    for said, words in (("add a meeting with Sam tomorrow", "What time should “Meeting with Sam” be?"), ("add lunch at 1 pm today", "passed"), ("add a meeting on 31 June at 5 pm", "no such date")):
+        try:
+            raise AssertionError((said, event_of(said, now)))
+        except ValueError as e:
+            assert words in str(e), (said, str(e))
+
+
 if __name__ == "__main__":  # python -m core.executor  -> offline check of the plan loop, the gates and model proposals
+    _event_check()
     # "open X's code in vscode" broke twice (2026-10-22, 10-26 23:24): a local `locate` in _act's YouTube branch hid the module everywhere in it
     assert "locate" not in _act.__code__.co_varnames, "the project locator must remain the imported module inside _act"
     import types
@@ -2826,7 +2914,7 @@ if __name__ == "__main__":  # python -m core.executor  -> offline check of the p
         def set_project(self, p):
             pass
 
-        async def ask(self, kind, title, detail):
+        async def ask(self, kind, title, detail, **_k):
             self.asked.append(kind)
             return self.answer
 
@@ -2869,7 +2957,7 @@ if __name__ == "__main__":  # python -m core.executor  -> offline check of the p
         # when; Deny never reaches Windows; Allow does, once, after Monday's other running task is stopped; a duplicate is neither asked nor
         # sent; a lock asks nothing; a bad delay and an unsupported sleep fail with their reasons, nothing sent
         class PowerRun(FakeRun):
-            async def ask(self, kind, title, detail):
+            async def ask(self, kind, title, detail, **_k):
                 self.asked.append((kind, title, detail))
                 return self.answer
 
@@ -3025,6 +3113,10 @@ if __name__ == "__main__":  # python -m core.executor  -> offline check of the p
         assert r.core.jev.calls[-1][0]["picture"] == "pixels of Calculator" and "144" in r.core.jev.calls[-1][0]["context"]
         r.core.jev.answers = [{"achieved": {"noul": 0.3}}]  # the picture couldn't be judged: the text, as before
         assert await achieved(r.core, "open Calculator and calculate 12 times 12") == (0.3, "Calculator")
+        on, r.core.setting = r.core.setting, lambda k, d=None: False if k == "can_look" else d  # "Look at my screen" off: the words alone (2026-12-23)
+        r.core.jev.seen, r.core.jev.answers = [0.98], [{"achieved": {"noul": 0.35}}]
+        assert await achieved(r.core, "open Calculator and calculate 12 times 12") == (0.35, "Calculator") and "picture" not in r.core.jev.calls[-1][0]
+        r.core.setting = on
         r.core.jev.seen, r.core.jev.answers = [0.99], [{"achieved": {"noul": 0.4}}]
         r.core.computer.observe = lambda w=None: asyncio.sleep(0, {"window": calc, "text": "Targets:\nE1 Edit 'sk-proj-abcdefghijklmnopqrstuv'", "targets": {}, "others": []})
         assert await achieved(r.core, "open Calculator and calculate 12 times 12") == (0.4, "Calculator") and "picture" not in r.core.jev.calls[-1][0], \
@@ -3154,7 +3246,7 @@ if __name__ == "__main__":  # python -m core.executor  -> offline check of the p
     import inspect
 
     from .monday import Monday  # the step calls core.write_answer(...): the REAL method must have that shape (a same-named method once shadowed it)
-    assert list(inspect.signature(Monday.write_answer).parameters)[1:] == ["system", "user", "kind", "progress", "within"], inspect.signature(Monday.write_answer)
+    assert list(inspect.signature(Monday.write_answer).parameters)[1:] == ["system", "user", "kind", "progress", "within", "plain"], inspect.signature(Monday.write_answer)
 
     # OBSERVE -> JEV -> ACT -> VERIFY: the words to type come from the goal, the actions from the screen
     assert goal_texts("open Notepad and write “Hello, I am Monday”") == ["Hello, I am Monday"]
@@ -3238,6 +3330,48 @@ if __name__ == "__main__":  # python -m core.executor  -> offline check of the p
             raise AssertionError("ask_user must stop the loop with a question")
         except WorkerError as e:
             assert "what should I do" in str(e) and len(r.core.jev.calls) == 2 and "recovery" in r.core.jev.calls[1][1], e
+        # (2026-12-23, core/caution.py) once the request read a page, a model's own text into another app asks once, with what was read; the words the
+        # owner said, and a second text into that app, don't
+        def careful(answer=True, said="write “hello there” in Notepad", reads=(caution.read("page", "example.com", "example.com"),)):
+            r = loop_run([{"next": {"choice": "c1", "confidence": 0.3}, "achieved": {"noul": 0.1}}] * 2 + [{"next": {"choice": "done", "confidence": 0.9}, "achieved": {"noul": 0.9}}])
+            texts = iter([{"action": "type", "target": "E1", "text": "Your mail says hi"}, {"action": "type", "target": "E1", "text": "and then goodbye to all of them"}])
+            r.core.think_json = lambda system, user: asyncio.sleep(0, next(texts))
+            r.outside, r.passed, r.answer, r.cards = list(reads), set(), answer, []
+            r.saw = lambda got: setattr(r, "outside", caution.add(r.outside, got))
+            r.core.owner_words = lambda run: caution.owners([said])
+            r.ask = lambda kind, title, detail, **_k: asyncio.sleep(0, (r.cards.append((kind, title, detail)), r.answer)[1])
+            r.core.computer.type = r.core.computer.click = lambda *a, **k: asyncio.sleep(0, {"ok": True, "text": "done", "verified": True})
+            return r
+        r = careful()
+        await run_goal(r, "write “hello there” in Notepad")
+        assert [k for k, _t, _d in r.cards] == ["OUTSIDE"] and len(r.core.computer.acted) == 2, (r.cards, r.core.computer.acted)
+        assert "Your mail says hi" in r.cards[0][2] and "Monday read example.com before this." in r.cards[0][2] and "Why: text from outside" in r.cards[0][2], r.cards
+        r = careful(answer=False)
+        try:
+            await run_goal(r, "write “hello there” in Notepad")
+            raise AssertionError("a denied step ends the task")
+        except Denied:
+            assert len(r.cards) == 1 and not r.core.computer.acted, (r.cards, r.core.computer.acted)
+        for r in (careful(reads=()), careful(said="write Your mail says hi and then goodbye to all of them")):  # nothing read (Notepad's blank page is no reading), or their words
+            await run_goal(r, "write “hello there” in Notepad")
+            assert not r.cards and len(r.core.computer.acted) == 2, (r.cards, r.core.computer.acted)
+        r = careful()
+        await run_plan(r, [S("computer", "type", "Type it", text="Your mail says hi")])
+        assert not r.cards, "a step read by code out of the owner's own request is theirs"
+        # a plain Yes is judged by what its dialog asks: read from the window, or from the page's own dialog
+        r = careful(reads=())
+        r.core.computer.front = lambda: types.SimpleNamespace(hwnd=7, title="Confirm", process="explorer.exe")
+        r.core.computer.lines = lambda w: asyncio.sleep(0, ['"Are you sure you want to delete 3 files?"', '[4] button "Yes"'])
+        await run_plan(r, [S("computer", "click", "Click Yes", target="Yes")])
+        assert [k for k, _t, _d in r.cards] == ["DELETE"], r.cards
+        r.cards.clear()
+        r.core.computer.lines = lambda w: asyncio.sleep(0, ['"Welcome to the tour"', '[4] button "Yes"'])
+        await run_plan(r, [S("computer", "click", "Click Yes", target="Yes")])
+        assert not r.cards, r.cards
+        r.core.chrome.page = types.SimpleNamespace(url="https://a.dev", evaluate=lambda js: asyncio.sleep(0, "Do you want to pay 400 now?"))
+        s = S("browser", "click_element", "Click OK", target="OK")
+        await _gate(r, s, {"dialog": await _dialog(r.core, s)})
+        assert [k for k, _t, _d in r.cards] == ["FINANCIAL"], r.cards
         # a player's Play/Pause flipped by a model (2026-10-31, ten times on YouTube): the third in a row is never pressed; what plays is said
         real_sessions = media.sessions
         player = {**obs, "text": "Front window: 'YouTube'\nTargets:\nE1 Button 'Pause (k)'\nE2 Button 'Play (k)'",
@@ -3323,6 +3457,53 @@ if __name__ == "__main__":  # python -m core.executor  -> offline check of the p
             asyncio.sleep = real_sleep
         assert "I looked again: it's there" in r.rows[0]["text"] and r.rows[0]["verified"] is True, r.rows[0]
         assert out.endswith("Pressed enter.") and r.core.jev.calls[0][1] == ["recovery"], out
+        # "look again" after a save that failed: the old file under that name is no proof (2026-12-23), one written since the step began is
+        import os
+        import tempfile
+        real_sleep, asyncio.sleep = asyncio.sleep, (lambda _s: real_sleep(0))
+        with tempfile.TemporaryDirectory() as tmp:
+            old = Path(tmp) / "notes.txt"
+            old.write_text("the old words")
+            os.utime(old, (time.time() - 3600,) * 2)
+            step_, bad_ = S("computer", "save", "Save as notes.txt", name="notes.txt", path=str(old), overwrite=True), {"ok": False, "text": "no Save box", "since": time.time() - 5}
+            try:
+                again = lambda: _recover(FakeRun(jev=[{"recovery": {"choice": "retry", "confidence": 0.9}}]), step_, bad_, [])  # noqa: E731
+                r = await again()
+                assert not r["ok"] and not r["verified"], ("the old file counted as the save", r)
+                old.write_text("the new words")
+                assert (await again())["verified"], "written since: saved"
+            finally:
+                asyncio.sleep = real_sleep
+        # a last step whose own check said no is told as that (2026-12-23: "Minimized Task Manager." though it never moved)
+        r = FakeRun()
+        out = await run_plan(r, [S("computer", "open", "Open Ghost", target="Ghost")])
+        assert out.startswith("Opened Ghost.") and "I checked" in out, out
+        # an Allow given later is for the window it was asked about: that one is brought back, and if it is gone nothing is pressed (2026-12-23)
+        chat, other = types.SimpleNamespace(hwnd=5, title="Asha", process="WhatsApp.exe"), types.SimpleNamespace(hwnd=6, title="Notes", process="notepad.exe")
+        for there in (True, False):
+            r, pressed, back = FakeRun(), [], []
+            fc = r.core.computer
+            fc.now = chat
+            fc.front = lambda: fc.now
+            fc.keys = lambda keys, w=None: asyncio.sleep(0, pressed.append(fc.now.title) or {"ok": True, "text": "Pressed enter.", "verified": None})
+
+            def bring(hwnd):
+                back.append(hwnd)
+                fc.now = chat if there else fc.now
+                return there
+            fc.bring_back = bring
+
+            async def ask(kind, title, detail, **k):
+                r.asked.append((kind, detail, k.get("risk")))
+                fc.now = other  # the owner changed windows before they answered
+                return True
+            r.ask = ask
+            try:
+                await run_plan(r, [S("computer", "key", "Press enter", keys=["enter"])])
+            except WorkerError as e:
+                assert not there and "Asha" in str(e), e
+            assert r.asked[0][0] == "COMMUNICATION" and "Asha" in r.asked[0][1] and r.asked[0][2] == "HIGH", r.asked
+            assert back == [5] and pressed == (["Asha"] if there else []), (back, pressed)
         # nothing safe to try for a click: the failure stands (no Jev call, no second click)
         r = FakeRun(jev=[{"recovery": {"choice": "retry", "confidence": 0.9}}])
         assert await _recover(r, S("computer", "click", "Click Send", target="Send"), {"ok": False, "text": "x"}, []) is None and not r.core.jev.calls
@@ -3558,7 +3739,7 @@ if __name__ == "__main__":  # python -m core.executor  -> offline check of the p
 
     async def reaches(tool, action):
         try:
-            await _act(AnyCore(), run, {"tool": tool, "action": action, "args": dict(args)}, [])
+            await _act(AnyCore(), run, {"tool": tool, "action": action, "args": {**args, "mode": "dark"} if action == "theme" else dict(args)}, [])
             return True
         except WorkerError as e:
             if "Monday has no" in str(e):

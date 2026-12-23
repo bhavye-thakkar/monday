@@ -86,6 +86,41 @@ class Device {
     }
   }
 
+  // The camera for the PC's pairing picture and the microphone for talking (2026-12-23, docs/adr/0058; ScanActivity.kt, Recorder.kt)
+  /// A QR code's text, or why there is none: cancelled | denied | failed | none (this phone can't).
+  static Future<({String? text, String why})> scan() async {
+    try {
+      final m = await _ch.invokeMapMethod<String, dynamic>('scan');
+      return (text: m?['text'] as String?, why: m?['why'] as String? ?? 'failed');
+    } on MissingPluginException {
+      return (text: null, why: 'none');
+    } catch (_) {
+      return (text: null, why: 'failed');
+    }
+  }
+
+  /// The microphone on, into the app's own cache file -> recording | denied | none, or Android's words for why not.
+  static Future<String> recordStart() async {
+    try {
+      return await _ch.invokeMethod<String>('recordStart') ?? 'none';
+    } on MissingPluginException {
+      return 'none';
+    } on PlatformException catch (e) {
+      return e.message ?? 'The microphone didn\'t start.';
+    }
+  }
+
+  /// How loud it is now, 0..32767.
+  static Future<int> recordLevel() async => await _ch.invokeMethod<int>('recordLevel') ?? 0;
+
+  /// The recording's file, or null: nothing was recorded.
+  static Future<String?> recordStop() => _ch.invokeMethod<String>('recordStop');
+  static Future<void> recordCancel() async {
+    try {
+      await _ch.invokeMethod('recordCancel');
+    } catch (_) {}
+  }
+
   /// The app's own cache folder: where a download lands before it is kept.
   static Future<String> cacheDir() async => (await _ch.invokeMethod<String>('cacheDir'))!;
 

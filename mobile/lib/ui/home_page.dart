@@ -10,9 +10,13 @@ import '../core/session.dart';
 import '../theme.dart';
 import 'agents_page.dart';
 import 'chat_page.dart' show plainWords, whenWords;
+import 'clips_page.dart';
 import 'decisions_page.dart';
+import 'files_page.dart';
 import 'mcp_page.dart';
+import 'media_card.dart';
 import 'new_task_sheet.dart';
+import 'notes_page.dart';
 import 'pet.dart';
 import 'screen_page.dart';
 import 'tasks_page.dart' show TaskScreen;
@@ -55,6 +59,7 @@ class HomePage extends StatefulWidget {
 
 class _HomePageState extends State<HomePage> {
   String? _picked; // the agent tapped (until it is gone)
+  final _sound = GlobalKey<MediaCardState>();
 
   @override
   Widget build(BuildContext context) {
@@ -65,7 +70,7 @@ class _HomePageState extends State<HomePage> {
     final can = s.hello?.canControl ?? false;
     return RefreshIndicator(
       color: Tokens.orange,
-      onRefresh: () => Future.wait([s.refreshAgents(), s.refreshHome()]),
+      onRefresh: () => Future.wait([s.refreshAgents(), s.refreshHome(), if (_sound.currentState case final m?) m.load()]),
       child: ListView(
         padding: EdgeInsets.only(bottom: 16 + MediaQuery.paddingOf(context).bottom),
         children: [
@@ -100,8 +105,15 @@ class _HomePageState extends State<HomePage> {
               _go('Agents', s.agents.isEmpty ? 'None at work now' : 'All ${s.agents.length}, with their steps and tools', Icons.smart_toy_outlined, () => _push(const AgentsPage())),
               const Divider(),
               _go('Services', 'What Monday is connected to, and its tools', Icons.extension_outlined, s.online ? () => _push(const McpPage.services()) : null),
+              const Divider(),
+              _go('Clipboard', 'What you copied on the PC, and text for it', Icons.content_paste_rounded, s.online ? () => _push(const ClipsPage()) : null),
+              const Divider(),
+              _go('Notes', 'Read them, change them, write a new one', Icons.sticky_note_2_outlined, s.online ? () => _push(const NotesPage()) : null),
+              const Divider(),
+              _go('Files on the PC', 'What Monday made, and your folders', Icons.folder_outlined, s.online ? () => _push(const FilesPage()) : null),
             ]),
           )),
+          if (s.online && can) _in(MediaCard(key: _sound)),
           if (h != null && h.usage.isNotEmpty) ...[
             _in(homeHead(context, 'Plan limits')),
             _in(Card(

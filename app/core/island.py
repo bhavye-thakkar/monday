@@ -442,7 +442,8 @@ def block_words(b):
 # -- the clipboard ----------------------------------------------------------------------------------------------------------------------
 CLIP_KEEP = 1000        # every copy since the PC started (the owner, 2026-10-26: "all the things that ever copied until shutdown");
 #                         ponytail: a ceiling so a long day's copying can't grow without end, not a window of the last few
-CLIP_CHARS = 4000       # a copy longer than this is kept cut
+CLIPS_TOTAL = 4_000_000  # characters all the copies' words hold together: past it the oldest leave first, never a pinned one or the newest.
+#                          ponytail: the whole list is one JSON file written at every copy (~40 ms at this size); a file per long copy if that is ever too few
 BOOT_SLACK_S = 120      # the same boot: its start time read again within this (the clock can be set meanwhile)
 PRIVATE = ("ExcludeClipboardContentFromMonitorProcessing", "Clipboard Viewer Ignore")  # set by password managers: never read or kept
 HISTORY_FLAG = "CanIncludeInClipboardHistory"   # ...and this one with a 0 in it (Windows' clipboard history leaves those out too)
@@ -464,7 +465,7 @@ def clip_entry(x, at=None):
     """A copy as an entry (core/clips.py's shape): words given as a string become a text entry (the shape until 2026-11-03); an entry
     is given an id, a kind, a hash and its time when it lacks them. None for blank or secret words."""
     if isinstance(x, str):
-        x = C.text_entry(x[:CLIP_CHARS], at=at)
+        x = C.text_entry(x, at=at)
         return x
     if not isinstance(x, dict):
         return None
@@ -474,7 +475,7 @@ def clip_entry(x, at=None):
     e.setdefault("id", C.new_id())
     e.setdefault("pinned", False)
     if e["kind"] in ("text", "link", "html"):
-        e["text"] = str(e.get("text") or "")[:CLIP_CHARS]
+        e["text"] = str(e.get("text") or "")[:C.TEXT_CHARS]
         if not e["text"].strip():
             return None
     e.setdefault("hash", C.content_hash(e["kind"], e.get("text"), None, [f["path"] for f in e.get("files") or []]))
@@ -496,8 +497,12 @@ def clip_add(items, x, at=None):
     if same is not None:
         e = {**same, **{k: v for k, v in e.items() if k not in ("id", "pinned", "image", "thumb")}, "pinned": same.get("pinned") or e.get("pinned", False)}
     rest = [c for c in items if c.get("hash") != e["hash"]]
-    out = [e] + rest
-    return out[:CLIP_KEEP] + [c for c in out[CLIP_KEEP:] if c.get("pinned")]
+    out, room = [e], CLIPS_TOTAL - len(e.get("text") or "")
+    for i, c in enumerate(rest, 1):
+        room -= 0 if c.get("pinned") else len(c.get("text") or "") + len(c.get("html") or "")
+        if c.get("pinned") or (i < CLIP_KEEP and room >= 0):
+            out.append(c)
+    return out
 
 
 def clip_remove(items, cid):
@@ -929,6 +934,14 @@ def _check():
     c = clip_add(c, "one", 3)
     check("the same text moves up (one entry, its kind text, an id and a hash)", [x["text"] for x in c] == ["one", "two"] and clip_add(c, "  ", 4) == c
           and c[0]["kind"] == "text" and c[0]["id"] and c[0]["hash"] and c[0]["at"] == 3)
+    long1, long2 = "a contract " * 2000 + "end one", "a contract " * 2000 + "end two"  # (22,000 characters, alike to the last word; 2026-12-23)
+    two = clip_add(clip_add([], long1, 1), long2, 2)
+    check("a long copy is kept whole, and two that only end differently are two", [x["text"] for x in two] == [long2, long1])
+    big = [clip_entry(ch * 900_000, i) for i, ch in enumerate("abcdefgh")]
+    big[7]["pinned"] = True  # (the oldest one here)
+    kept_ = clip_add(big, "newest", 9)
+    check("past the room for them all the oldest long copies go first, never a pinned one", kept_[0]["text"] == "newest" and kept_[-1]["pinned"]
+          and sum(len(x["text"]) for x in kept_ if not x["pinned"]) <= CLIPS_TOTAL and 3 < len(kept_) < 9)
     check("a secret is never kept", clip_add(c, "sk-abcdefghijklmnopqrstuvwxyz", 5) == c)
     many = []
     for i in range(CLIP_KEEP + 5):

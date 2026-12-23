@@ -4,6 +4,7 @@
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
+import '../core/api.dart';
 import '../core/models.dart';
 import '../core/session.dart';
 import '../theme.dart';
@@ -52,6 +53,33 @@ Widget noAgent(Session s) {
 (String, Color) agentWord(AgentRow a) =>
     a.waitingForApproval ? ('Waiting for you', Tokens.amber) : (a.state.isEmpty ? 'N/A' : said(a.state), stateColor(a.state));
 
+/// The owner's words for one of their own sessions (2026-12-23, docs/adr/0058): the notch's "Write to", from here -> what became of them.
+Future<void> writeToAgent(BuildContext context, AgentRow a) async {
+  final say = ScaffoldMessenger.of(context), api = context.read<Session>().api, words = TextEditingController();
+  final text = await showDialog<String>(
+    context: context,
+    builder: (c) => AlertDialog(
+      title: Text('Write to ${a.name.isEmpty ? 'it' : a.name}'),
+      content: TextField(controller: words, autofocus: true, minLines: 1, maxLines: 5, maxLength: 4000, textCapitalization: TextCapitalization.sentences, decoration: const InputDecoration(hintText: 'What it should know or do', counterText: '')),
+      actions: [
+        TextButton(onPressed: () => Navigator.pop(c), child: const Text('Cancel')),
+        FilledButton(onPressed: () => Navigator.pop(c, words.text.trim()), child: const Text('Send')),
+      ],
+    ),
+  );
+  if (text == null || text.isEmpty || api == null) return;
+  String told;
+  try {
+    final r = await api.sayToAgent(a.id, text);
+    told = r['queued'] == true
+        ? switch (r['how']) { 'step' => 'It reads your words at its next step.', 'wake' => 'Your words wake it.', _ => 'It reads your words at its next turn.' }
+        : 'Not sent: ${r['why'] ?? 'the PC gave no reason'}';
+  } on ApiException catch (e) {
+    told = 'Not sent: ${e.reason}';
+  }
+  say.showSnackBar(SnackBar(content: Text(told)));
+}
+
 class _AgentRow extends StatelessWidget {
   const _AgentRow(this.a);
   final AgentRow a;
@@ -61,6 +89,7 @@ class _AgentRow extends StatelessWidget {
     final t = Theme.of(context).textTheme;
     final (word, c) = agentWord(a);
     final total = a.progressTotal ?? 0;
+    final canWrite = context.select<Session, bool>((s) => s.online && (s.hello?.canControl ?? false)) && a.id.startsWith('watched:');
     return Padding(
       padding: const EdgeInsets.all(16),
       child: Column(
@@ -102,6 +131,10 @@ class _AgentRow extends StatelessWidget {
           ],
           if (a.result != null && a.result!.isNotEmpty) ...[const SizedBox(height: 10), Text(a.result!, style: t.bodyMedium, maxLines: 4, overflow: TextOverflow.ellipsis)],
           if (a.error != null && a.error!.isNotEmpty) ...[const SizedBox(height: 10), Text(a.error!, style: t.bodySmall?.copyWith(color: Tokens.redText))],
+          if (canWrite) ...[
+            const SizedBox(height: 10),
+            OutlinedButton.icon(onPressed: () => writeToAgent(context, a), icon: const Icon(Icons.edit_outlined, size: 18), label: const Text('Write to it')),
+          ],
         ],
       ),
     );

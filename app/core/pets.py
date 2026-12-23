@@ -30,7 +30,8 @@ MS_MIN, MS_MAX = 40, 600000              # a frame's time on show
 # the states a pet may draw; what it hasn't is drawn as the next one down (idle always exists)
 FALLBACK = {"hover": "idle", "click": "happy", "working": "idle", "waiting": "idle", "happy": "idle", "sad": "flat", "flat": "idle",
             "sleepy": "idle", "dizzy": "click", "eating": "happy", "hearing": "waiting", "speaking": "happy", "listening": "idle",
-            "offline": "sad", "notify": "waiting", "thinking": "working", "surprised": "waiting", "shy": "happy"}
+            "offline": "sad", "notify": "waiting", "thinking": "working", "surprised": "waiting", "shy": "happy",
+            "proud": "happy", "curious": "thinking", "focused": "working", "grooving": "happy", "annoyed": "flat", "yawn": "sleepy"}
 STATES = ("idle",) + tuple(FALLBACK)
 _ID = re.compile(r"^[a-z][a-z0-9_]{0,23}$")
 _HEX = re.compile(r"^#[0-9a-fA-F]{6}(?:[0-9a-fA-F]{2})?$")

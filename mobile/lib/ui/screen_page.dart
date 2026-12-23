@@ -65,19 +65,19 @@ class _ScreenLiveState extends State<ScreenLive> {
         });
       }, onError: (Object e) => _dropped('$e'), onDone: () => _dropped('The PC closed the picture.'));
     } on ApiException catch (e) {
-      _dropped(e.reason);
+      _dropped(e.reason, held: e.status == 423); // the owner pressed Stop on the PC: it says until when
     } catch (e) {
       _dropped('$e');
     }
   }
 
-  void _dropped(String why) {
+  void _dropped(String why, {bool held = false}) {
     if (!mounted || _gone) return;
     setState(() => _error = why);
     _cancel?.call();
     _cancel = null;
     _again?.cancel();
-    _again = Timer(const Duration(seconds: 3), _open);
+    _again = Timer(Duration(seconds: held ? 30 : 3), _open);
   }
 
   @override

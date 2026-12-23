@@ -33,6 +33,7 @@ A name only ever comes from the owner. Two people at once come out as one line o
 import asyncio
 import contextlib
 import glob
+import hashlib
 import json
 import os
 import re
@@ -64,6 +65,7 @@ RESPAWN_S = (2, 5, 10, 20)          # an engine that died while recording is sta
 SUMMARY_TIMEOUT_S = 120.0           # the document written by a model at the end (per model tried)
 NOTES_TIMEOUT_S = 90.0              # one extraction (per model tried)
 EXTRACT_EVERY_S = 30.0              # the notes are brought up to date this often while the meeting runs
+SILENT_SAY_S, SILENT_STOP_S = 600.0, 1800.0  # nobody has spoken for this long, on the recording's own clock: said, then stopped (a MOM the owner forgot, 2026-12-23)
 NOTES_FAILS = 3                     # a window no model could read is passed over after this many tries (its lines stay in the transcript; the final document retries)
 CALL_WAIT_S = 100                   # a button's call waits this long: the engine's start
 PROBE_S = 30                        # opening a file to see what it holds (a cold start of the voice environment's Python)
@@ -222,6 +224,10 @@ def md_line(row, lang=None):
     tag = f" ({lang})" if lang else ""
     unsure = " (unclear)" if (row.get("confidence") if row.get("confidence") is not None else 1.0) < UNSURE else ""
     return f"- **{clock(row.get('t0') or 0)}** {row.get('speaker') or UNKNOWN}{tag}{unsure}: {str(row.get('text') or '').strip()}"
+
+
+def note_hash(body):
+    return hashlib.sha1(str(body or "").encode("utf-8")).hexdigest()
 
 
 def head(title, every_language=True, expected=None):
@@ -1320,8 +1326,11 @@ def serve():
 def _voice_python(python=None):
     """The voice environment's Python (the engine's: faster-whisper, PyAV) -> (its path, None), or (None, why it can't run)."""
     if python is None:
-        from . import stt
+        from . import parts, stt
         from .desktop import named_python
+        why = parts.missing("ear")  # (its model alone reads a meeting; the meetings' part adds every language and who spoke)
+        if why:
+            return None, why
         python = named_python(stt.VOICE_PYTHON)
     if not os.path.exists(python):
         return None, f"The ear's Python isn't installed ({python}): its environment holds faster-whisper."
@@ -1456,7 +1465,8 @@ class Minutes:
         self.model, self.speaker_model = None, False
         self.every_language, self.langs, self.expected = True, {}, []
         self.ended_ev, self.last_voice, self.seconds, self.wavs = None, {}, 0.0, None
-        self.respawns, self.notes_fails, self.notes_state, self.silent_since, self.cancel_start = 0, 0, None, None, False
+        self.respawns, self.notes_fails, self.notes_state, self.cancel_start = 0, 0, None, False
+        self.silent_since, self.silent_said = 0.0, False  # the recording's second when something was last said; its silence told already (_silence)
         self.devices = {}
         self.clock_at, self.flow_pending, self.flow_open, self.flow_closed = None, [], False, None  # Wispr Flow reading the microphone (docs/adr/0043)
         self.wanted, self.opened, self.drops = [], set(), 0  # this recording's sources, the ones that opened, the turns that weren't words: why a MOM came out empty
@@ -1584,10 +1594,12 @@ class Minutes:
             t = " ".join(str(title or "").split())[:M.TITLE_MAX] or when_title()
             self.note = notes.create(db, title=t, body=head(t, True, self.expected), tags=(NOTE_TAG,), source="monday")
             mid = M.create(db, t, wanted, note=self.note["id"], devices=self.devices)["id"]
+            M.touch(db, mid, note_hash=note_hash(self.note["body"]))
             self.seconds = 0.0
         self.meeting, self.started, self.last_voice, self.respawns, self.notes_fails = mid, time.time(), {}, 0, 0
         self.clock_at, self.flow_pending, self.flow_open, self.flow_closed = None, [], False, asyncio.Event()
         self.wanted = list(wanted)
+        self.silent_since, self.silent_said = self.seconds, False
         self._protect(mid)
         self._clear_stored(mid)
         self.ended_ev = asyncio.Event()
@@ -1701,6 +1713,8 @@ class Minutes:
 
     def _on(self, ev, mid):
         t = ev.get("type")
+        if t in ("line", "partial"):
+            self.silent_since, self.silent_said = self.seconds, False
         if t == "line":
             self._line(ev, mid)
         elif t == "partial":
@@ -1784,7 +1798,10 @@ class Minutes:
             self.langs[lang] = self.langs.get(lang, 0) + 1
         if self.note:
             try:
+                mine = self._note_mine(mid)
                 self.note = notes.append(db, self.note["id"], md_line(full, lang_name(lang) if lang and prev and prev != lang else None), source="monday")
+                if mine:
+                    M.touch(db, mid, note_hash=note_hash(self.note["body"]))
             except Exception as e:
                 print(time.strftime("%H:%M:%S"), f"minutes: the note wasn't written: {e!r}"[:200], flush=True)
         self._emit(line={k: full.get(k) for k in ("id", "seq", "t0", "t1", "text", "speaker", "source", "lang", "confidence")})
@@ -1901,6 +1918,7 @@ class Minutes:
         """The notes, kept up while the meeting runs: only the new lines each time (the owner: "do not repeatedly summarize the entire meeting from scratch"), never two at once."""
         while self.meeting == mid and self.state in ("recording", "paused"):
             await asyncio.sleep(EXTRACT_EVERY_S)
+            await self._silence()
             free = free_commit_gb()
             if free is not None and free < NOTES_MIN_FREE_GB:  # (the transcript first: the notes catch up when the recording ends, _write_up)
                 self.notes_state = f"The notes wait for the end of the meeting: only {free:.1f} GB of memory is free."
@@ -1912,6 +1930,21 @@ class Minutes:
                 raise
             except Exception as e:
                 print(time.strftime("%H:%M:%S"), f"minutes: the notes failed: {e!r}"[:200], flush=True)
+
+    async def _silence(self):
+        """A recording nobody speaks in (2026-12-23: one the owner forgot to stop heard the room for hours, and Monday stayed deaf to its name): said after
+        SILENT_SAY_S, stopped and written up after SILENT_STOP_S. A paused one doesn't count on, and turns still being read are no silence."""
+        if self.tick.get("queue"):
+            self.silent_since = self.seconds
+        quiet = self.seconds - self.silent_since
+        if quiet < SILENT_SAY_S or self.state != "recording" or (self.silent_said and quiet < SILENT_STOP_S):
+            return
+        stop, self.silent_said = quiet >= SILENT_STOP_S, True
+        self.core.reply(f"Nobody has spoken for {int(SILENT_STOP_S // 60)} minutes, so I stopped the MOM and I'm writing it up. Record more of it from its page if it wasn't over."
+                        if stop else f"The MOM is still recording, and nobody has spoken for {int(SILENT_SAY_S // 60)} minutes. Stop it if the meeting is over; "
+                                     f"after {int(SILENT_STOP_S // 60)} minutes of silence I stop it myself.", meta={"followup": True})
+        if stop:
+            await self.stop("silence")
 
     async def _extract(self, mid, stage="notes"):
         """One round of notes from the lines not yet read. -> True when it read some (there may be more). A model whose answer can't be grounded at all (a window with something in it, nothing
@@ -1958,8 +1991,10 @@ class Minutes:
             why = None if done else (f"{len(left)} turn(s) couldn't be read yet." if left else "No model answered to write the summary; the notes and the transcript are complete.")
             if done and not rows:
                 why = self._nothing_heard()
-            M.touch(db, mid, status=status, mom=doc, mom_by=by, head=head_, mom_edited=0, ended_at=time.time(), seconds=self.seconds, error=why)
-            self._write_note(mid, doc, rows)
+            m = M.get(db, mid)
+            doc_cols = {} if m.get("mom_edited") else {"mom": doc, "mom_by": by, "mom_edited": 0}  # (minutes the owner corrected stay theirs: "Write it again" replaces them)
+            M.touch(db, mid, status=status, head=head_, ended_at=time.time(), seconds=self.seconds, error=why, **doc_cols)
+            self._write_note(mid, doc if doc_cols else m["mom"], rows)
             if done:
                 self._drop_folder(mid)
             self.error = why
@@ -2016,20 +2051,27 @@ class Minutes:
         heard = "No words were heard." if not n else f"No words were heard: {n} sound{'s weren’t' if n != 1 else ' wasn’t'} clear enough to write down."
         return f"{' and '.join(never)} never opened. {heard}" if never else heard
 
+    def _note_mine(self, mid):
+        """Is the meeting's note exactly as Monday last wrote it? note_hash says so, across a Resume or a crash too; else the owner's words are in it."""
+        from . import notes
+        m = M.get(self.core.db, mid)
+        return m.get("note_hash") == note_hash(notes.get(self.core.db, m["note_id"])["body"])
+
     def _write_note(self, mid, doc, rows):
         """The meeting's note holds the document and the transcript; a note the owner changed since Monday last wrote it isn't overwritten."""
         from . import notes
         db = self.core.db
         if not self.note:
             return
-        body = doc.rstrip("\n") + "\n\n## Transcript\n\n" + M.transcript_md(rows) + "\n"
+        doc, said = doc.strip("\n"), "## Transcript\n\n" + M.transcript_md(rows)
+        own = body = f"{doc}\n\n{said}\n"
         try:
-            now = notes.get(db, self.note["id"])
-            if now and now.get("body") != self.note.get("body"):  # the owner wrote in it while it recorded: their words stay, the document goes under them
-                body = str(now["body"]).rstrip("\n") + "\n\n" + doc.rstrip("\n") + "\n"
+            if not self._note_mine(mid):  # the owner wrote in it: all of it stays, and what it doesn't hold yet goes under it
+                now = notes.get(db, self.note["id"])["body"]
+                under = ([] if doc in now else [doc]) + ([] if all(str(r["text"] or "").strip() in now for r in rows) else [said])
+                body = "\n\n".join([now.rstrip("\n"), *under]) + "\n"
             self.note = notes.update(db, self.note["id"], {"body": body})
-            import hashlib
-            M.touch(db, mid, note_hash=hashlib.sha1(body.encode("utf-8")).hexdigest())
+            M.touch(db, mid, note_hash=note_hash(own))  # (Monday's own version: with the owner's words in it the note never matches, so nothing writes over them later)
             self.core.emit("NOTE_CHANGED", {"id": self.note["id"], "op": "update", "updated_at": self.note["updated_at"], "by": "monday"})
         except Exception as e:
             print(time.strftime("%H:%M:%S"), f"minutes: the note wasn't finished: {e!r}"[:200], flush=True)
@@ -2037,7 +2079,6 @@ class Minutes:
     def refresh_document(self, mid):
         """The owner changed an item or a name: the document follows; their own edits to the note stand (it says so through note_hash)."""
         from . import notes
-        import hashlib
         db = self.core.db
         m = M.get(db, mid)
         if not m or not m.get("mom") or m.get("mom_edited"):  # (a document the owner rewrote is theirs: the record under it still follows, the page offers to write it again)
@@ -2057,10 +2098,10 @@ class Minutes:
             except OSError:
                 pass  # (the MOM itself is kept either way)
         n = notes.get(db, m["note_id"]) if m.get("note_id") else None
-        if n and not n.get("deleted_at") and hashlib.sha1(str(n["body"]).encode("utf-8")).hexdigest() == m.get("note_hash"):
+        if n and not n.get("deleted_at") and self._note_mine(mid):
             body = doc.rstrip("\n") + "\n\n## Transcript\n\n" + M.transcript_md(rows) + "\n"
             n = notes.update(db, n["id"], {"body": body})
-            M.touch(db, mid, note_hash=hashlib.sha1(body.encode("utf-8")).hexdigest())
+            M.touch(db, mid, note_hash=note_hash(body))
             self.core.emit("NOTE_CHANGED", {"id": n["id"], "op": "update", "updated_at": n["updated_at"], "by": "monday"})
 
     def _drop_folder(self, mid):
@@ -2314,6 +2355,26 @@ for line in sys.stdin:
             assert (await m.resume_())["ok"] and m.state == "recording" and not (await m.resume_())["ok"]
             assert (await m.pause())["ok"] and not (await m.pause())["ok"]
             assert (await m.resume_())["ok"]
+            # forgotten (2026-12-23): silence is counted on the recording's own clock: said once, then stopped; a word, or turns still being read, start it over
+            told, ends, keep = [], [], (m.stop, m.seconds, m.tick)
+            core.reply = lambda text, **k: told.append(text)
+
+            async def end(source="desktop"):
+                ends.append(source)
+            m.stop, m.silent_since, m.silent_said, m.tick = end, 100.0, False, {}
+            for at in (100.0 + SILENT_SAY_S - 1, 100.0 + SILENT_SAY_S, 100.0 + SILENT_SAY_S + 30):
+                m.seconds = at
+                await m._silence()
+            assert len(told) == 1 and "10 minutes" in told[0] and not ends, (told, ends)
+            m._on({"type": "partial", "source": "mic", "seq": 99, "t0": 1.0, "text": "so"}, mid)
+            assert m.silent_since == m.seconds and not m.silent_said, "someone speaks: it starts over"
+            m.seconds, m.tick = m.seconds + SILENT_STOP_S, {"queue": 3}
+            await m._silence()
+            assert not ends, "what was said is still being read: that isn't silence"
+            m.seconds, m.tick = m.seconds + SILENT_STOP_S, {}
+            await m._silence()
+            assert ends == ["silence"] and len(told) == 2 and "30 minutes" in told[1], (ends, told)
+            m.partial, (m.stop, m.seconds, m.tick) = {}, keep
             assert await m._extract(mid), "the notes read the new lines"
             assert not await m._extract(mid), "only the new ones: nothing left, no model asked"
             its = M.items(db, mid)
@@ -2349,11 +2410,16 @@ for line in sys.stdin:
             assert r["ok"]
             await asyncio.wait_for(m.finish_task, 20)
             assert M.get(db, mid2)["status"] == "complete" and "Plan the launch." in M.get(db, mid2)["mom"]
+            from . import notes
+            words = lambda x: notes.get(db, M.get(db, x)["note_id"])["body"]  # noqa: E731
+            assert words(mid2).count("## Executive summary") == 1 and "Not written" not in words(mid2) and "is written here when it stops" not in words(mid2), \
+                ("a note nobody touched is Monday's to write again", words(mid2))
             # Monday closes during a meeting: kept, interrupted, nothing starts by itself; its spool is read when the owner says Finish
             os.environ["FAKE_MODE"] = ""
             r = await m.start(sources="mic")
             mid3 = r["meeting"]
             await asyncio.sleep(0.4)
+            notes.update(db, r["note"], {"body": words(mid3) + "\nMine: ask about the rent\n"})  # the owner writes in the note while it records; more is said after (2026-12-23)
             m.proc.kill()
             m.state, m.meeting = "idle", None
             n = Minutes(core, python=sys.executable)
@@ -2368,6 +2434,22 @@ for line in sys.stdin:
             await n.stop()
             await asyncio.wait_for(n.finish_task, 20)
             assert M.get(db, mid3)["status"] == "complete"
+            assert "Mine: ask about the rent" in words(mid3) and "## Executive summary" in words(mid3), ("the owner's words in a live note stay, the document goes under them", words(mid3))
+            n.refresh_document(mid3)
+            assert "Mine: ask about the rent" in words(mid3), "a name changed later doesn't take them away either"
+            for again in ("resume", "finish"):  # minutes the owner corrected stay theirs through Resume and Finish (2026-12-23), as a recording's do (uploads.py)
+                M.touch(db, mid3, mom="My own minutes.", mom_edited=1)
+                if again == "resume":
+                    assert (await n.start(resume=mid3))["ok"]
+                    await asyncio.sleep(0.4)
+                    await n.resume_()
+                    await n.stop()
+                else:
+                    assert (await n.finish(mid3))["ok"]
+                await asyncio.wait_for(n.finish_task, 20)
+                now3 = M.get(db, mid3)
+                assert now3["status"] == "complete" and now3["mom"] == "My own minutes." and now3["mom_edited"], (again, now3["mom"][:200])
+                assert "Mine: ask about the rent" in words(mid3) and words(mid3).count("My own minutes.") == 1, (again, words(mid3))
             # the engine dies under a live meeting: it comes back, the same meeting
             global RESPAWN_S
             RESPAWN_S = (0.1, 0.1)
@@ -2375,7 +2457,7 @@ for line in sys.stdin:
             z = Minutes(core, python=sys.executable)
             r = await z.start(sources="mic")
             mid4 = r["meeting"]
-            for _ in range(100):
+            for _ in range(600):  # (two engine starts: a busy PC took more than 5 s, 2026-12-23)
                 await asyncio.sleep(0.05)
                 if z.rows:
                     break

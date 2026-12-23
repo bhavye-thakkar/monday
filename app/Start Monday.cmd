@@ -7,6 +7,8 @@ rem Quit Monday from the tray: right-click the Monday icon near the clock and ch
 rem Monday restarts Core itself if it stops, and to load a change (exit code 75); the tray
 rem keeps the log at data\logs\core.log.
 cd /d "%~dp0"
-set "PYW=pythonw"
-where pythonw >nul 2>&1 || set "PYW=C:\Program Files\Python314\pythonw.exe"
+rem The setup's own Python first; on the owner's PC the one from python.org.
+set "PYW=%~dp0..\python\pythonw.exe"
+if not exist "%PYW%" set "PYW=C:\Program Files\Python314\pythonw.exe"
+if not exist "%PYW%" set "PYW=pythonw"
 start "" "%PYW%" -m core.desktop

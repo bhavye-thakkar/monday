@@ -7,7 +7,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 
-import '../core/api.dart' show findPcs, splitPairingCode;
+import '../core/api.dart' show findPcs, parsePairLink, splitPairingCode;
+import '../core/device.dart';
 import '../core/session.dart';
 import '../theme.dart';
 
@@ -26,6 +27,7 @@ class _PairScreenState extends State<PairScreen> {
   List<String>? _found; // Monday PCs this Wi-Fi answered with (findPcs); null while looking (docs/adr/0023)
   bool _typing = false; // the address is the owner's to type: its field stays, whatever the search finds
   bool _naming = false;
+  bool _scanned = false; // which button was pressed last: what went wrong stands under it
 
   @override
   void initState() {
@@ -51,13 +53,32 @@ class _PairScreenState extends State<PairScreen> {
     super.dispose();
   }
 
-  Future<void> _pair() async {
+  String get _phone => _name.text.trim().isEmpty ? 'Phone' : _name.text.trim();
+
+  Future<void> _pair() => _run(false, (s) => s.pair(address: _address.text, code: _code.text, deviceName: _phone));
+
+  /// The PC's picture through the camera (2026-12-23, docs/adr/0058): the address, the code and the certificate in one, nothing to type.
+  Future<void> _scan() => _run(true, (s) async {
+        final got = await Device.scan(), text = got.text;
+        if (text == null) {
+          return switch (got.why) {
+            'cancelled' => null,
+            'denied' => "Allow the camera for Monday in the phone's settings, or type the code.",
+            _ => "The camera didn't open. Type the code instead.",
+          };
+        }
+        final link = parsePairLink(text);
+        return link == null ? "That isn't Monday's pairing code." : s.pairFromLink(link, _phone);
+      });
+
+  Future<void> _run(bool scanned, Future<String?> Function(Session s) pair) async {
     final s = context.read<Session>();
     setState(() {
+      _scanned = scanned;
       _busy = true;
       _error = null;
     });
-    final err = await s.pair(address: _address.text, code: _code.text, deviceName: _name.text.trim().isEmpty ? 'Phone' : _name.text.trim());
+    final err = await pair(s);
     if (!mounted) return;
     setState(() {
       _busy = false;
@@ -79,12 +100,24 @@ class _PairScreenState extends State<PairScreen> {
             Text('Pair with your PC', textAlign: TextAlign.center, style: t.headlineMedium),
             const SizedBox(height: 10),
             Text(
-              'On the PC, open Monday → Settings → Phone, turn Phone access on and press "Show a pairing code". It shows this PC\'s '
-              'address and a code that lasts two minutes. This phone has to be on the same Wi-Fi as the PC.',
+              'On the PC, open Monday → Settings → Phone, turn Phone access on and press "Show a pairing code". '
+              '${Device.android ? 'Scan the picture it shows, or type its code' : 'Type its code here'}: it lasts two minutes. '
+              'This phone has to be on the same Wi-Fi as the PC.',
               textAlign: TextAlign.center,
               style: t.bodyMedium?.copyWith(color: Tokens.textMuted),
             ),
             const SizedBox(height: 28),
+            if (Device.android) ...[
+              FilledButton.icon(
+                onPressed: _busy ? null : _scan,
+                icon: const Icon(Icons.qr_code_scanner_rounded, size: 20),
+                label: Text(_busy ? 'Pairing with your PC…' : 'Scan the code on the PC'),
+              ),
+              if (_error != null && _scanned) ...[const SizedBox(height: 12), _Problem(_error!)],
+              const SizedBox(height: 20),
+              Text('or type it', textAlign: TextAlign.center, style: t.bodySmall),
+              const SizedBox(height: 12),
+            ],
             if (!settled) ...[
               Text('PC address', style: t.labelSmall),
               const SizedBox(height: 8),
@@ -138,16 +171,19 @@ class _PairScreenState extends State<PairScreen> {
                 ),
               ),
             const SizedBox(height: 20),
-            if (_error != null) ...[
+            if (_error != null && !_scanned) ...[
               _Problem(_error!),
               const SizedBox(height: 16),
             ],
-            FilledButton(
-              onPressed: _busy || !codeOk || _address.text.trim().isEmpty ? null : _pair,
-              child: _busy
-                  ? SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2, color: Tokens.onPrimary))
-                  : const Text('Pair'),
-            ),
+            if (Device.android) // (one button leads: the scan's)
+              OutlinedButton(onPressed: _busy || !codeOk || _address.text.trim().isEmpty ? null : _pair, child: const Text('Pair'))
+            else
+              FilledButton(
+                onPressed: _busy || !codeOk || _address.text.trim().isEmpty ? null : _pair,
+                child: _busy
+                    ? SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2, color: Tokens.onPrimary))
+                    : const Text('Pair'),
+              ),
             const SizedBox(height: 24),
             Text(
               'The code is used once. Its last six digits prove the PC that answers is yours before anything is sent. Afterwards this phone '

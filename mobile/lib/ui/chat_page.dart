@@ -2,6 +2,7 @@
 // as the PC streams it; a task made by a prompt shows its card under that prompt; a send the PC never received says so and
 // goes when the PC is back.
 import 'dart:async';
+import 'dart:io' show File;
 import 'dart:math' as math;
 
 import 'package:flutter/gestures.dart' show TapGestureRecognizer;
@@ -10,12 +11,14 @@ import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 
+import '../core/api.dart' show ApiException;
 import '../core/device.dart';
 import '../core/models.dart';
 import '../core/session.dart';
 import '../theme.dart';
 import 'pet.dart';
 import 'quick_replies.dart';
+import 'talk.dart';
 import 'task_card.dart';
 
 class ChatPage extends StatefulWidget {
@@ -28,6 +31,8 @@ class _ChatPageState extends State<ChatPage> {
   final _text = TextEditingController();
   final _scroll = ScrollController();
   final _focus = FocusNode();
+  late final _talk = Talk(read: _readSound, onWords: _heard);
+  static bool _toldReader = false; // who reads the recordings is said once
   bool _loadingOlder = false;
   bool _noOlder = false;
   int _lastCount = 0;
@@ -75,6 +80,7 @@ class _ChatPageState extends State<ChatPage> {
   @override
   void dispose() {
     sharedDraft.removeListener(_takeDraft);
+    _talk.dispose();
     _focus.dispose();
     _text.dispose();
     _scroll.dispose();
@@ -109,6 +115,24 @@ class _ChatPageState extends State<ChatPage> {
         content: Text(m.id == context.read<Session>().lastOwnId
             ? 'Editing your last message: Send makes it a new version.'
             : 'Editing this message: Send makes it a new version, and what came after it goes with the old one.')));
+  }
+
+  Future<Heard> _readSound(File sound) async {
+    final api = context.read<Session>().api;
+    if (api == null) throw const ApiException(0, 'Not connected to the PC.');
+    return api.voice(sound.readAsBytesSync()); // (240 KB a minute)
+  }
+
+  /// What the PC heard: sent at once when the owner ended the recording with the box empty; else it waits in the box, after what is there.
+  void _heard(Heard h, {required bool byOwner}) {
+    if (!mounted) return;
+    final go = byOwner && _editing == null && _text.text.trim().isEmpty;
+    go ? _text.text = h.text : addWords(_text, h.text);
+    if (go) unawaited(_send());
+    final by = h.note ?? (_toldReader ? null : h.reader.contains('google') ? 'Read by Google\'s recognizer through your PC.' : 'Read on your PC.');
+    _toldReader = true;
+    final say = [if (!go) 'Your words are in the box. Nothing is sent yet.', if (by != null) by].join(' ');
+    if (say.isNotEmpty) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(say)));
   }
 
   Future<void> _send() async {
@@ -231,6 +255,12 @@ class _ChatPageState extends State<ChatPage> {
             focus: _focus,
             onSend: _send,
             enabled: s.paired,
+            talk: Device.android && _editing == null ? _talk : null, // (recording is written for Android only)
+            whyNot: !s.online
+                ? 'The PC isn\'t connected now.'
+                : s.hello?.canControl != true
+                    ? 'Sending prompts from this phone is switched off on the PC.'
+                    : null,
             lines: 1 + spare.floor().clamp(0, 4)),
       ],
     );
@@ -589,6 +619,11 @@ class _Row extends StatelessWidget {
               padding: const EdgeInsets.only(bottom: 2),
               child: Text('Monday · system', style: t.labelSmall),
             ),
+          if (!mine && m.bot != null)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 2),
+              child: Text(m.bot!, style: t.labelLarge),
+            ),
           if (m.text.isEmpty && m.streaming)
             const WaitingDots()
           else if (mine)
@@ -918,14 +953,22 @@ class _Composer extends StatelessWidget {
       required this.focus,
       required this.onSend,
       required this.enabled,
-      required this.lines});
+      required this.lines,
+      this.talk,
+      this.whyNot});
   final TextEditingController controller;
   final FocusNode focus;
   final VoidCallback onSend;
   final bool enabled;
   final int lines; // as high as it grows
+  final Talk? talk; // the microphone, in the arrow's place while the box is empty
+  final String? whyNot; // no talking now, and why
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => talk == null
+      ? _box(context, false)
+      : ListenableBuilder(listenable: talk!, builder: (context, _) => _box(context, talk!.state != TalkState.idle));
+
+  Widget _box(BuildContext context, bool talking) {
     OutlineInputBorder edge(Color c) => OutlineInputBorder(
         borderRadius: BorderRadius.circular(26),
         borderSide: BorderSide(color: c));
@@ -938,30 +981,39 @@ class _Composer extends StatelessWidget {
           crossAxisAlignment: CrossAxisAlignment.end,
           children: [
             Expanded(
-              child: TextField(
-                controller: controller,
-                focusNode: focus,
-                enabled: enabled,
-                minLines: 1,
-                maxLines: lines,
-                textInputAction: TextInputAction.send,
-                textCapitalization: TextCapitalization.sentences,
-                onSubmitted: (_) => onSend(),
-                decoration: InputDecoration(
-                    hintText:
-                        'Tell Monday what to do', // (one line at a large font, 2026-10-31)
-                    fillColor: Tokens.card,
-                    contentPadding: const EdgeInsets.symmetric(
-                        horizontal: 18, vertical: 17),
-                    border: edge(Tokens.edge),
-                    enabledBorder: edge(Tokens.edge),
-                    focusedBorder: edge(Tokens.textMuted)),
-              ),
+              child: Stack(children: [
+                // (kept under the strip: the keyboard stays, and nothing moves from under the finger that holds the button)
+                Visibility.maintain(
+                  visible: !talking,
+                  child: TextField(
+                    controller: controller,
+                    focusNode: focus,
+                    enabled: enabled,
+                    minLines: 1,
+                    maxLines: lines,
+                    textInputAction: TextInputAction.send,
+                    textCapitalization: TextCapitalization.sentences,
+                    onSubmitted: (_) => onSend(),
+                    decoration: InputDecoration(
+                        hintText:
+                            'Tell Monday what to do', // (one line at a large font, 2026-10-31)
+                        fillColor: Tokens.card,
+                        contentPadding: const EdgeInsets.symmetric(
+                            horizontal: 18, vertical: 17),
+                        border: edge(Tokens.edge),
+                        enabledBorder: edge(Tokens.edge),
+                        focusedBorder: edge(Tokens.textMuted)),
+                  ),
+                ),
+                if (talking) TalkStrip(talk!, lines: lines > 2 ? 4 : 2),
+              ]),
             ),
             const SizedBox(width: 8),
             ValueListenableBuilder(
               valueListenable: controller,
-              builder: (_, v, child) => Opacity(
+              builder: (_, v, child) => talk != null && (talking || v.text.trim().isEmpty)
+                  ? TalkButton(talk!, whyNot: talking ? null : whyNot)
+                  : Opacity(
                   opacity: v.text.trim().isEmpty ? 0.4 : 1, child: child),
               child: Pressable(
                 enabled: enabled,

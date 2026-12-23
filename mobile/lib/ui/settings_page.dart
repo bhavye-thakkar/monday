@@ -49,12 +49,14 @@ class SettingsPage extends StatelessWidget {
         Card(
           child: Column(children: [
             _row(context, 'Send prompts and stop tasks', h == null ? 'N/A' : (h.canControl ? 'yes' : 'no'), color: h == null ? null : (h.canControl ? Tokens.greenText : Tokens.redText)),
-            _row(context, 'Answer approvals', h == null ? 'N/A' : (h.canApprove ? 'yes' : 'no, the PC\'s window answers'), color: h == null ? null : (h.canApprove ? Tokens.greenText : Tokens.amber), last: !Device.android),
+            _row(context, 'Answer approvals', h == null ? 'N/A' : (h.canApprove ? 'yes' : 'no, the PC\'s window answers'), color: h == null ? null : (h.canApprove ? Tokens.greenText : Tokens.amber)),
+            _row(context, 'See the clipboard and notes', h == null ? 'N/A' : (h.personal == null ? 'update Monday on the PC' : (h.personal! ? 'yes' : 'no')),
+                color: h?.personal == null ? null : (h!.personal! ? Tokens.greenText : Tokens.amber), last: !Device.android),
             if (Device.android) const _LockAllow(),
           ]),
         ),
         const SizedBox(height: 6),
-        Text('The first two are set on the PC in Settings → Phone, per device.', style: t.bodySmall),
+        Text('The first three are set on the PC in Settings → Phone, per device.', style: t.bodySmall),
         const SizedBox(height: 20),
         _head(context, "This phone's look"),
         const _Look(),

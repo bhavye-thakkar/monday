@@ -294,7 +294,9 @@ class Listener:
 
     def start(self):
         if self.thread and self.thread.is_alive():
-            return
+            if not self.stop_ev.is_set():
+                return
+            self.thread.join(2)  # (just told to stop: it ends first, or this start would be lost)
         self.stop_ev.clear()
         self.error = None
         self.thread = threading.Thread(target=self._run, name="monday-wake", daemon=True)

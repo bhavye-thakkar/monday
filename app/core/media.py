@@ -561,6 +561,19 @@ async def _set_shuffle(c, w, say):
         await c.act_on({"element": btn}, w, "click")
 
 
+async def _playing():
+    """Spotify's session as it is now, or None."""
+    try:
+        return pick(await sessions(), SPOTIFY)
+    except OSError:
+        return None
+
+
+def _other(before):
+    """Is this another song than `before` the press? (The first reading after it is the old one: told as the new playlist until 2026-12-23.)"""
+    return lambda y: not before or before["status"] != "playing" or (y["title"], y["artist"]) != (before["title"], before["artist"])
+
+
 async def _play_collection(c, shuffle, say):
     """Fall back to the Liked Songs page itself when the sidebar didn't show its Play (collapsed or scrolled): navigate to the
     authenticated account's collection URL and press its Play."""
@@ -581,8 +594,11 @@ async def _play_collection(c, shuffle, say):
         return failed("I opened your Liked Songs, but couldn't find its Play button. Press Play to start them.", app="Spotify")
     if shuffle and w:
         await _set_shuffle(c, w, say)
+    new = _other(await _playing())
     await c.act_on({"element": btn}, w, "click")
-    now = await _until(SPOTIFY, lambda y: y["status"] == "playing", PLAY_WAIT_S)
+    now = await _until(SPOTIFY, lambda y: y["status"] == "playing" and new(y), PLAY_WAIT_S)
+    if now and now["status"] == "playing" and not new(now):
+        return failed(f"I pressed Play on your Liked Songs, but Spotify is still playing {describe(now)}.", media=view(now), app="Spotify")
     if now and now["status"] == "playing":
         return done(f"Playing {describe(now)} from your Liked Songs.", verified=True, media=view(now), app="Spotify")
     return failed("I opened your Liked Songs and pressed Play, but Windows doesn't show Spotify playing.", media=view(now), app="Spotify")
@@ -619,8 +635,11 @@ async def music(c, args, say=lambda _t: None, skip=0):
     if mode == "liked" and args.get("shuffle") and w:
         await _set_shuffle(c, w, say)
     say(f"Playing {label}")
+    new = _other(await _playing())
     await c.act_on({"element": btn}, w, "click")
-    now = await _until(SPOTIFY, lambda y: y["status"] == "playing" and _plain(y["title"]) not in NOT_PLAYING_AD, PLAY_WAIT_S)
+    now = await _until(SPOTIFY, lambda y: y["status"] == "playing" and _plain(y["title"]) not in NOT_PLAYING_AD and new(y), PLAY_WAIT_S)
+    if now and now["status"] == "playing" and not new(now):
+        return failed(f"I pressed Play on {label}, but Spotify is still playing {describe(now)}.", media=view(now), app="Spotify")
     if now and now["status"] == "playing" and _plain(now["title"]) not in NOT_PLAYING_AD:
         return done(f"Playing {describe(now)} from {label}.", verified=True, media=view(now), app="Spotify")
     if now and now["status"] == "playing":
@@ -667,10 +686,7 @@ async def spotify_play(c, query, say=lambda _t: None, skip=0, kind=None):
     check Windows' session for it."""
     if not available():
         return failed("Playing a named song needs Windows' media sessions to check it (pip install winrt-Windows.Media.Control).")
-    try:
-        cur = pick(await sessions(), SPOTIFY)
-    except OSError:
-        cur = None
+    cur = await _playing()
     if cur and not skip and not kind and matches(cur, query):  # already the loaded song: play it, don't search for it again
         return await control("play", SPOTIFY)
     w, rows = await spotify_search(c, query, say)
@@ -685,14 +701,15 @@ async def spotify_play(c, query, say=lambda _t: None, skip=0, kind=None):
     await c.act_on({"element": row["play"]}, w, "click")
     say("Checking that it plays")
     # An artist's Play plays their songs, and Windows names a song's first artist only (2026-10-20: Arijit Singh's Play gave "Gehra Hua
-    # by Shashwat Sachdev", said as a failure): a new song playing is that, said as from their page, not as seen to be theirs.
+    # by Shashwat Sachdev", said as a failure): a new song playing is that, said as from their page, not as seen to be theirs. An album's or a
+    # playlist's songs have names of their own too (2026-12-23).
     artist = (row["kind"] or "").lower().startswith("artist")
-    new = lambda y: not cur or cur["status"] != "playing" or (y["title"], y["artist"]) != (cur["title"], cur["artist"])  # noqa: E731
-    now = await _until(SPOTIFY, lambda y: y["status"] == "playing" and (matches(y, query, row) or (artist and new(y))), PLAY_WAIT_S)
+    many, new = artist or (row["kind"] or "").lower().startswith(("album", "playlist", "ep", "single")) or re.search(r"/(?:album|playlist|artist)/", row["url"] or ""), _other(cur)
+    now = await _until(SPOTIFY, lambda y: y["status"] == "playing" and (matches(y, query, row) or (many and new(y))), PLAY_WAIT_S)
     if now and now["status"] == "playing" and matches(now, query, row):
         return done(f"Playing {describe(now)}.", verified=True, media=view(now), app="Spotify", query=query)
-    if now and now["status"] == "playing" and artist and new(now) and _plain(now["title"]) not in NOT_PLAYING_AD:
-        return done(f"Playing {describe(now)}, from {row['title']}'s page on Spotify.", verified=None, media=view(now), app="Spotify", query=query)
+    if now and now["status"] == "playing" and many and new(now) and _plain(now["title"]) not in NOT_PLAYING_AD:
+        return done(f"Playing {describe(now)}, from {row['title']}{chr(39) + 's page' if artist else ''} on Spotify.", verified=None, media=view(now), app="Spotify", query=query)
     if now and now["status"] == "playing" and _plain(now["title"]) in NOT_PLAYING_AD:
         return done(f"Spotify started with an ad; {picked} is what I picked to follow it.", verified=None, media=view(now), app="Spotify", query=query)
     if now and now["status"] == "playing":  # the step's purpose failed: a recovery may try the next result (executor._recover)
@@ -1024,6 +1041,39 @@ if __name__ == "__main__":
         assert _keyboard_in_page(win) is True, "a window that isn't a browser's (or is gone): the keys are allowed, nothing else known"
         assert "address bar" in _not_sent("Chrome", "text")["text"] and "front" in _not_sent("Chrome", "front")["text"]
     asyncio.run(seeks())
+
+    async def collections():  # an album or a playlist plays a song of its own name (2026-12-23: the right album was told as a failure, the old song as the playlist)
+        from types import SimpleNamespace as NS
+        now, press = {"app": "Spotify.exe", "name": "Spotify", "status": "playing", "title": "Old Song", "artist": "Someone", "s": None}, []
+
+        async def act_on(target, w, how):
+            now.update(press[0] if press else {})
+        ok = lambda *a, **k: asyncio.sleep(0, {"ok": True})  # noqa: E731
+        c = NS(apps=NS(find=ok), open_app=ok, windows_for=lambda *a: [NS(title="Spotify")], elements=lambda w, limit=0: asyncio.sleep(0, []), act_on=act_on)
+        row = {"title": "Abbey Road", "kind": "Album", "by": "The Beatles", "url": "https://open.spotify.com/album/x", "play": {}}
+        fake = {"sessions": lambda: asyncio.sleep(0, [dict(now)]), "available": lambda: True, "PLAY_WAIT_S": 0.1, "playlist_play": lambda els, name: {"element_token": 1},
+                "liked_play": lambda els: {"element_token": 1}, "spotify_search": lambda c, q, say=None: asyncio.sleep(0, (NS(title="Spotify"), [row]))}
+        keep = {k: globals()[k] for k in fake}
+        globals().update(fake)
+        try:
+            press[:] = [{"title": "Come Together", "artist": "The Beatles"}]
+            r = await music(c, {"mode": "album", "query": "Abbey Road"})
+            assert r["ok"] and "Come Together" in r["text"] and "from Abbey Road" in r["text"], ("an album's own song", r)
+            now.update(title="Old Song", artist="Someone")
+            press.clear()
+            r = await music(c, {"mode": "album", "query": "Abbey Road"})
+            assert not r["ok"] and "Old Song" in r["text"], ("nothing changed: not the album", r)
+            for args in ({"mode": "playlist", "name": "Gym"}, {"mode": "liked"}):
+                now.update(title="Old Song", artist="Someone")
+                press.clear()
+                r = await music(c, args)
+                assert not r["ok"] and "still" in r["text"] and "Old Song" in r["text"], ("the old song goes on: not said as the playlist", r)
+                press[:] = [{"title": "New Song", "artist": "Her"}]
+                r = await music(c, args)
+                assert r["ok"] and r["verified"] and "New Song" in r["text"], r
+        finally:
+            globals().update(keep)
+    asyncio.run(collections())
     if "--live" in sys.argv:
         async def live():
             t0 = time.perf_counter()

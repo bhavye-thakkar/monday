@@ -30,8 +30,12 @@ SPRING = (0.5, 0.72)         # opening and growing: Coucou's spring (its anim.ts
 CLOSE_MS = 340               # closing and shrinking: its 340 ms curve, cubic-bezier(.45, 0, .2, 1), no overshoot
 CORNER = (14, 22)            # the outline's bottom corners, closed and open (its ROUNDED_CORNER, EXPANDED_CORNER)
 DASH_S = 1.1                 # the drop zone's dashes marching round it (its dash-march)
-HOVER_S = 0.5                # the mouse resting on the closed notch this long opens it to look (a peek: General's "Open on hover"); a click opens it
-#                              to stay (.6 until 2026-12-03: Coucou 0.9.1's numbers, MIT, with the two under it)
+HOVER_S = 1.0                # the mouse resting on the closed notch this long opens it to look (a peek: General's "Open on hover"); a click opens it
+#                              to stay (.5, from the moment it came, until 2026-12-23: the owner wants a full second of rest, theirs to choose)
+HOVER_WAITS = {0.3: "0.3 seconds", 0.5: "Half a second", 1.0: "1 second", 1.5: "1.5 seconds", 2.0: "2 seconds"}   # General's "Wait before it opens"
+HOVER_STILL_PX = 6           # moved further than this, it isn't resting: the wait starts over
+RING_S = 30.0                # a reminder, a timer or an alarm that rings stays on the closed notch this long
+WATCH_SAY_S = 8.0            # a phone that begins to watch the screen: said over whatever Monday is doing for this long, then beside it
 PEEK_CLOSE_MS, GRACE_PX = 600, 14   # a peek folds this long after the pointer leaves it; not while it is still this near
 CLICK_HOLD_S = 0.3           # a press let go sooner is a click, however its pointer drifted on the way (a touchpad's press moves it 10-30 px)...
 FLING_PX = 48                # ...unless it went this far at once (a quick drag that is meant: dragging)
@@ -117,27 +121,30 @@ TEMPER = {"cheerful": "Cheerful", "calm": "Calm", "sleepy": "Sleepy"}   # the fa
 # the wardrobe's order. "auto" is the season's (wear_now).
 WEAR = {"auto": "Auto (the season's)", "none": "Nothing", "party": "Party hat", "beanie": "Beanie", "crown": "Crown", "sunglasses": "Sunglasses",
         "glasses": "Round glasses", "beret": "A black beret", "scarf": "Scarf", "witch": "Witch hat", "pumpkin": "Pumpkin", "santa": "Santa hat",
-        "bunny": "Bunny ears"}
-HATS = {"party", "beanie", "crown", "beret", "witch", "santa", "bunny"}   # on its head: in place of a pal's own top; not on the witch's own hat
+        "bunny": "Bunny ears",
+        # Monday's own thirteen more (2026-12-23, core/qtoutfits.py draws them)
+        "earmuffs": "Earmuffs", "phones": "Headphones", "rainhat": "Rain hat", "sunhat": "Sun hat", "flowers": "Flower crown", "leaf": "Leaf cap",
+        "diya": "Diya", "colours": "Holi colours", "turban": "Turban", "chef": "Chef's hat", "bowtie": "Bow tie", "cape": "Cape", "space": "Space helmet"}
+HATS = {"party", "beanie", "crown", "beret", "witch", "santa", "bunny", "earmuffs", "phones", "rainhat", "sunhat", "flowers", "leaf", "diya", "turban",
+        "chef", "space"}   # on its head: in place of a pal's own top; not on the witch's own hat
+FESTIVALS = {(2026, 11, 8): "diya", (2027, 3, 22): "colours", (2027, 10, 29): "diya", (2028, 3, 11): "colours", (2028, 10, 17): "diya",
+             (2029, 3, 1): "colours", (2029, 11, 5): "diya", (2030, 3, 20): "colours", (2030, 10, 26): "diya"}   # Diwali and Holi, worn from the day
+# before to the day after. ponytail: dates by hand to 2030, sources differ by a day after 2028; two entries a year from then on
+SEASONS = (((1, 1), "party"), ((2, 14), "earmuffs"), ((3, 19), "flowers"), ((4, 20), "bunny"), ((6, 14), "sunhat"), ((9, 15), "rainhat"),
+           ((9, 30), "leaf"), ((11, 1), "witch"), ((11, 30), "scarf"), ((12, 30), "santa"), ((12, 31), "party"))   # (up to and with that day, India's year)
 
 
 def wear_now(wear, day=None):
-    """What the pet wears today: its choice, or for "auto" the season's (New Year's party hat, Easter's bunny ears, October's witch hat,
-    December's Santa hat; else nothing)."""
+    """What the pet wears today: its choice, or for "auto" the season's: Diwali's lamp, Holi's colours, else what SEASONS says (New Year's party hat,
+    winter's earmuffs, flowers, Easter's bunny ears, summer's sun hat, the monsoon's rain hat, October's witch hat, December's Santa hat)."""
     if wear != "auto":
         return wear if wear in WEAR else "none"
     import datetime as _d
     day = day or _d.date.today()
-    m, d = day.month, day.day
-    if (m, d) in ((12, 31), (1, 1)):
-        return "party"
-    if m == 12:
-        return "santa"
-    if m == 10 or (m == 11 and d == 1):
-        return "witch"
-    if (m == 3 and d >= 20) or (m == 4 and d <= 20):
-        return "bunny"
-    return "none"
+    return next((w for at, w in FESTIVALS.items() if abs((day - _d.date(*at)).days) <= 1), None) or \
+        next(w for end, w in SEASONS if (day.month, day.day) <= end)
+
+
 REST = {"pet": "Your pet", "time": "The time", "datetime": "Date and time", "usage": "AI use", "time_usage": "Time and AI use", "music": "What plays",
         "empty": "Nothing"}                  # what the closed notch shows at rest (2026-12-03, Coucou 0.9.1's choices); something happening always wins
 BAR = {"off": "Off", "left": "Left", "middle": "Middle", "right": "Right"}   # the pet bar at the bottom of the screen, and where it stands
@@ -152,8 +159,11 @@ PET_DEFAULTS = {"kind": "witch", "name": "Wisp", "body": "#F3F4F7", "accent": "#
                 "lined": False,  # the closed bar folded to its line (a swipe up), kept so Monday starts as the owner left it (2026-10-26)
                 # 2026-12-03, the owner's "all five and many more": what makes noise, hides, quiets or shows private words starts off
                 "hover_open": True,   # the mouse resting on the closed notch opens it to look; a click opens it to stay
+                "hover_s": HOVER_S,   # ...after resting this long (one of HOVER_WAITS)
+                "full_hide": True,    # the closed notch leaves a screen while a full-screen app has it (core/fullscreen.py; 2026-12-23)
                 "rest": "pet", "rest_small": False,   # what it shows at rest (REST), and smaller after a quiet minute
                 "taps": False,        # small sounds for opening, closing, sending (only with the notch's sounds on)
+                "pet_sounds": False,  # ...and the pet's own: a peek, a poke, a new hat (the same; core/chimes.py)
                 "hush": False,        # other apps quiet while the owner speaks to Monday (core/mixer.py gives back what it muted)
                 "captions": False,    # Monday's spoken words as a line at the bottom of the screen
                 "one_pet": False, "desk_thin": False,   # the closed notch empty while the desk pet is out; the desk pet's bar thin until the mouse nears
@@ -199,6 +209,8 @@ def prefs(d):
             pass
     if d.get("autoclose") in AUTOCLOSE and not isinstance(d.get("autoclose"), bool):
         out["autoclose"] = int(d["autoclose"])
+    if isinstance(d.get("hover_s"), (int, float)) and not isinstance(d["hover_s"], bool) and d["hover_s"] in HOVER_WAITS:
+        out["hover_s"] = float(d["hover_s"])
     for k, allowed in (("idle", IDLE), ("interact", INTERACT), ("temper", TEMPER), ("wear", WEAR), ("shape", DP_SHAPES), ("eyes", DP_EYES),
                        ("top", DP_TOPS)):
         if d.get(k) in allowed:
@@ -207,7 +219,7 @@ def prefs(d):
         if isinstance(d.get(k), str) and d[k] in allowed:
             out[k] = d[k]
     for k in ("sounds", "visible", "on_start", "desk", "fur", "notify", "lined", "hover_open", "rest_small", "taps", "hush", "captions", "one_pet",
-              "desk_thin", "greet_card", "recap"):
+              "desk_thin", "greet_card", "recap", "full_hide", "pet_sounds"):
         if isinstance(d.get(k), bool):
             out[k] = d[k]
     if isinstance(d.get("pills"), list):  # each key once, in the owner's order, at most PILLS_MAX
@@ -340,13 +352,15 @@ STATES = {  # state -> (pet mood, title, the dot's colour)
     "hearing": ("hearing", "Hearing you", ACCENT), "working": ("working", "Working", WARN), "asked": ("thinking", "Asked Monday", WARN),
     "speaking": ("speaking", "Speaking", ACCENT), "answer": ("happy", "Answer", GOOD), "done": ("happy", "Done", GOOD),
     # a coding task (2026-10-17, core/evidence.py): happy only when the tests passed after its change; done without that evidence is flat
-    "verified": ("happy", "Verified", GOOD), "unverified": ("flat", "Done, not verified", WARN),
+    "verified": ("proud", "Verified", GOOD), "unverified": ("flat", "Done, not verified", WARN),
     "failed": ("sad", "Failed", BAD), "cancelled": ("flat", "Stopped", MUTED), "dizzy": ("dizzy", "Dizzy", ACCENT),
     "asleep": ("sleepy", "Asleep", MUTED), "listening": ("listening", "Listening", ACCENT), "idle": ("idle", "All quiet", GOOD),
     # Dotpals' (2026-10-17): an alert worth a look (a request going in circles, two agents on one file), and the day's first brief
     "alert": ("surprised", "Worth a look", WARN), "brief": ("happy", "Good morning", ACCENT),
     # 2026-10-30: the owner's screen watched while they share it (core/screenshare.py): red, like a camera's light
     "sharing": ("listening", "Watching your screen", BAD),
+    # 2026-12-23: a phone of the owner's sees this screen (core/remote.py PHONE_WATCH): red too, with its Stop
+    "watched": ("shy", "A phone is watching your screen", BAD),
     # 2026-11-05: the room being recorded for its minutes (core/minutes.py): red too, shown while it lasts
     "meeting": ("listening", "Recording MOM", BAD),
 }
@@ -360,34 +374,12 @@ CTX_WARN, CTX_FULL = 0.8, 0.9   # a session's context this full: a line in the n
 CTX_FRESH = 0.3                # ...and fallen back by this much: compacted ("Fresh context")
 NOTIFY_WAIT_S = 20.0           # an approval still waiting this long is also a Windows notification (at once while the notch is hidden)
 LONG_TASK_S = 60.0             # a task that took this long says it finished in a notification too
-# Dotpals' sounds (its bridge/index.html tone()): (Hz, ms) in turn, 0 Hz a pause. Played on a thread: winsound.Beep blocks
-TONES = {"prompt": ((620, 60),), "saved": ((1320, 25),), "needs": ((880, 90), (0, 80), (880, 90)), "done": ((784, 90), (1047, 140)),
-         "error": ((230, 80), (185, 80), (140, 120)),
-         # the owner's own presses (General's "Sounds when I press", off at first; 2026-12-03): short, never over one of the five above
-         "open": ((523, 35), (784, 45)), "close": ((784, 35), (523, 45)), "blip": ((1175, 18),), "approve": ((659, 60), (988, 90)), "send": ((880, 30), (1175, 30))}
-
-
-TONE_RATE, TONE_PEAK = 22050, 0.5   # the tones' samples a second, and their loudest (of full scale) at volume 1
 
 
 def tone_wav(tone, volume):
-    """One of Dotpals' tones as a WAV in memory, at `volume` (0 to 1) of TONE_PEAK: sine notes faded in and out over a few ms (no
-    clicks), a 0 Hz note a pause."""
-    import io
-    import wave
-    from array import array
-    amp, fade, samples = TONE_PEAK * 32767 * min(1.0, max(0.0, float(volume))), max(1, int(TONE_RATE * 0.006)), array("h")
-    for hz, ms in TONES[tone]:
-        n = int(TONE_RATE * ms / 1000)
-        step = 2 * math.pi * hz / TONE_RATE
-        samples.extend(int(amp * min(1.0, i / fade, (n - 1 - i) / fade) * math.sin(step * i)) if hz else 0 for i in range(n))
-    buf = io.BytesIO()
-    with wave.open(buf, "wb") as w:
-        w.setnchannels(1)
-        w.setsampwidth(2)
-        w.setframerate(TONE_RATE)
-        w.writeframes(samples.tobytes())
-    return buf.getvalue()
+    """One of Monday's sounds as a WAV in memory, at `volume` (0 to 1): core/chimes.py's (Dotpals' five and the presses until 2026-12-23)."""
+    from .chimes import wav
+    return wav(tone, volume)
 
 
 def perm_words(p):
@@ -400,16 +392,19 @@ def perm_words(p):
 
 def ask_words(a, wall=None, keys=True):
     """One of the owner's agents asking (core/approve_hook.py), in words, with the time it stays here: the hook's wait, counted down
-    (Dotpals' "29s"); after it, only Claude Code's own prompt. keys: the allow and deny keys as Monday holds them on this keyboard, a
+    (Dotpals' "29s"); after it, only the agent's own prompt (Codex shows its own only then: waits). keys: the allow and deny keys as Monday holds them on this keyboard, a
     (allow, deny) pair of key names (True: the old Ctrl+Alt+Y / N); False or empty: not offered (2026-10-20: where they'd type a character)."""
     left = max(0, int((a.get("until") or 0) - (wall if wall is not None else time.time())))
     allow, deny = keys if isinstance(keys, (tuple, list)) else ("Ctrl+Alt+Y", "Ctrl+Alt+N")
+    agent, waits = a.get("agent") or "the agent", bool(a.get("waits"))
+    where = ", ".join(f"in {x}" for x in (a.get("project"), a.get("place")) if x)
+    own = f"{agent} asks in its own window after that." if waits else f"{agent}'s own prompt still works too."
     return f"{a.get('agent') or 'An agent'} wants to {a.get('what') or 'act'}:\n" + (f"{a['detail']}\n" if a.get("detail") else "") + \
         (f"Worth a second look: {' · '.join(a['flags'])}\n" if a.get("flags") else "") + \
-        (f"In {a['project']}. " if a.get("project") else "") + \
-        (f"{allow} allows, {deny} denies, from any app. Claude Code's own prompt still works too." if keys and allow and deny else
-         "Answer here, or in Claude Code's own prompt.") + \
-        (f"\n{left // 60}:{left % 60:02d} left here, then answer in Claude Code." if a.get("until") else "")
+        (f"{where[:1].upper()}{where[1:]}. " if where else "") + \
+        (f"{allow} allows, {deny} denies, from any app. {own}" if keys and allow and deny else
+         f"Answer here. {own}" if waits else f"Answer here, or in {agent}'s own prompt.") + \
+        (f"\n{left // 60}:{left % 60:02d} left here, then answer in {agent}." if a.get("until") else "")
 
 
 def breakable(text, every=24):
@@ -424,6 +419,10 @@ def folder_words(cwd):
     name in it too, so I'll know which folder we are working on"), "" without one."""
     parts = [p for p in re.split(r"[\\/]+", str(cwd or "").strip()) if p and not re.fullmatch(r"[A-Za-z]:", p)]
     return " › ".join(parts[-2:])
+
+
+def hhmm(at):
+    return time.strftime("%H:%M", time.localtime(at))
 
 
 def _line(text, n=220):
@@ -505,6 +504,8 @@ class State:
         self.agent = None           # the session Home's agent view shows (agent_view), apart from `watching` (the closed notch's)
         self.sharing = None         # the owner's screen, watched while they share it (SCREEN_SHARE, core/screenshare.py): what, since when
         self.meeting = None         # the room recorded for its minutes (MINUTES, core/minutes.py): GET /api/minutes' state while it is on
+        self.phones, self.held, self.phones_at = [], [], float("-inf")  # who watches this screen from a phone, whom the owner stopped, when it began
+        self.ring = None            # (reminder | timer | alarm, its words, at): what rang last (Notch.ring)
         self.reading = None         # (line, at, command): what Monday's Chrome reads for an answer on its way (WEB_READING), until it comes
         self.plans, self.talk, self.trail = {}, {}, {}  # each of Monday's own tasks: its agent's to-do (TASK_PLAN), its words and thinking (WORKER_LIVE), its steps by index (TASK_STEP)
         self.ended = None           # the last of them to end, as Core sent it: the AI view stays on it (`mine`), so only its rows are kept
@@ -584,12 +585,34 @@ class State:
             st = d.get("state")
             if isinstance(st, dict):
                 self.meeting = st if st.get("on") else None
+        elif k == "PHONE_WATCH":
+            self.phone_watch(d, now)
         elif k == "SCREEN_SHARE":  # on: shown while it lasts (and its dot drawn whatever else shows); off: why it ended, for a while
             if d.get("on"):
                 self.sharing = d
             elif self.sharing is not None:
                 self.sharing = None
                 self.result = ("done", "Stopped watching your screen", d.get("why") or "", now, RESULT_S)
+
+    def phone_watch(self, d, now):
+        """Who watches this screen from a phone now, as Core says it (core/remote.py watching): a new one is said for WATCH_SAY_S over the rest; the
+        last one gone, why."""
+        was, self.phones, self.held = self.phones, list(d.get("phones") or []), list(d.get("held") or [])
+        if {p["id"] for p in self.phones} - {p["id"] for p in was}:
+            self.phones_at = now
+        if was and not self.phones:
+            why = d.get("why")
+            back = f"It can watch again at {hhmm(max(h['until'] for h in self.held))}, or from the Phone page." if why == "stopped" and self.held else \
+                "It may not see your screen now." if why == "revoked" else ""
+            self.result = ("done", "The phone stopped watching" if len(was) == 1 else "The phones stopped watching", back, now, RESULT_S)
+
+    def _phone_words(self):
+        n = len(self.phones)
+        return "watched", f"{self.phones[0]['name']} is watching" if n == 1 else f"{n} phones are watching", \
+            f"Your screen, since {hhmm(min(p['since'] for p in self.phones))} · Stop is here"
+
+    def ringing(self, now=None):
+        return self.ring is not None and (now if now is not None else time.monotonic()) - self.ring[2] < RING_S
 
     def reading_line(self, now=None):
         """What Monday's Chrome is reading for an answer now ("Reading ollama.com/pricing in my Chrome (page 2)"), until the answer comes
@@ -648,6 +671,10 @@ class State:
             if f["phase"] == "copying":
                 return "file", STATES["file"][1], f"Copying {f['name']}… {f.get('pct', 0)}%"
             return "file", f["name"], f"{KIND_WORDS.get(f.get('kind'), 'file').capitalize()}, {size_words(f.get('size') or 0)}"
+        if not mine and self.ringing(now):  # (in Chat its message says it)
+            return "alert", self.ring[0].capitalize(), self.ring[1]
+        if not mine and self.phones and now - self.phones_at < WATCH_SAY_S:
+            return self._phone_words()
         lines = [x for x in (self.result, None if mine else self.agent_result) if x and now - x[3] < x[4]]
         r = max(lines, key=lambda x: x[3]) if lines else None  # the newest line still shown: Monday's own, or an agent's
         if r and r[0] == "dizzy":
@@ -657,7 +684,8 @@ class State:
         if self.tasks:
             tid, t = list(self.tasks.items())[-1]
             more = f" (+{len(self.tasks) - 1} more)" if len(self.tasks) > 1 else ""
-            return "working", _line(t.get("title") or STATES["working"][1], 48) + more, self._on_now(tid, t) or "Working…"
+            bot = (t.get("route") or {}).get("bot")  # one of the owner's bots does it: said by its name, its face in the pet's place (qtnotch.mascot)
+            return "working", _line((f"{bot} · " if bot else "") + (t.get("title") or STATES["working"][1]), 48) + more, self._on_now(tid, t) or "Working…"
         if self.reading_line(now):
             return "working", "Researching", self.reading_line(now)
         if self.asked_text and now - self.asked_text[1] < ASKED_S:
@@ -670,6 +698,8 @@ class State:
         if w:  # an agent the owner runs themselves (Dotpals): what it is on, what was asked, its last edit, the tests, its limits (a minute after it ends)
             self.watching = w[1]
             return self._session_words(w)
+        if self.phones and not mine:
+            return self._phone_words()
         if self.meeting:
             from .minutes import clock
             n = self.meeting.get("lines") or 0
@@ -960,7 +990,7 @@ def agent_actions(w, live, tasks=0):
         out.append(("steps", "Steps", f"What {who} did for this request, step by step: runs and edits, their tries and times"))
     if w.get("key"):  # Dotpals' Continue in ▾ (Core since 2026-10-17; its menu lost with the WinForms notch, back 2026-12-05)
         out.append(("handoff", "Continue in…", f"Hand {who}'s session to another agent here, with a note on what was done and what's left, "
-                                               "or copy the note"))
+                                               "copy the note, or start a new session in its folder"))
     return out
 
 
@@ -1040,14 +1070,17 @@ if __name__ == "__main__":
         assert prefs({})["desk"] is True and prefs({"desk": False})["desk"] is False, "the pet on the desktop: there unless put away"
         assert prefs({})["lined"] is False and prefs({"lined": True})["lined"] is True and prefs({"lined": "yes"})["lined"] is False, \
             "the folded line: kept as a bool, off unless the owner folded it"
-        assert [k for k in ("hover_open", "rest_small", "taps", "hush", "captions", "one_pet", "desk_thin", "greet_card", "recap") if prefs({})[k]] == ["hover_open"]             and prefs({"hush": True, "taps": 1, "rest": "usage", "bar": "left"}) == {**PET_DEFAULTS, "hush": True, "rest": "usage", "bar": "left"}             and (prefs({"rest": ["x"]})["rest"], prefs({"bar": "top"})["bar"]) == ("pet", "off"),             "what makes noise, hides, quiets or shows private words is off until the owner turns it on; every value checked"
+        assert [k for k in ("hover_open", "rest_small", "taps", "hush", "captions", "one_pet", "desk_thin", "greet_card", "recap", "full_hide", "pet_sounds")
+                if prefs({})[k]] == ["hover_open", "full_hide"]             and prefs({"hush": True, "taps": 1, "rest": "usage", "bar": "left"}) == {**PET_DEFAULTS, "hush": True, "rest": "usage", "bar": "left"}             and (prefs({"rest": ["x"]})["rest"], prefs({"bar": "top"})["bar"]) == ("pet", "off"),             "what makes noise, hides, quiets or shows private words is off until the owner turns it on; every value checked"
         assert (prefs({})["volume"], prefs({"volume": 3})["volume"], prefs({"volume": "x"})["volume"]) == (0.6, 1.0, 0.6) and \
             (prefs({})["autoclose"], prefs({"autoclose": 10})["autoclose"], prefs({"autoclose": 12})["autoclose"], prefs({"autoclose": True})["autoclose"]) \
             == (15, 10, 15, 15), "Settings' volume (0 to 1) and auto-close (only the reference's 10, 15 or 30 s), each checked"
+        assert [prefs({"hover_s": v})["hover_s"] for v in (0.3, 2, 2.0, True, "1", 0.4, None, [1.0])] == [0.3, 2.0, 2.0, 1.0, 1.0, 1.0, 1.0, 1.0] and HOVER_S in HOVER_WAITS, \
+            "the rest before a peek: one of General's five, a full second at first"
         import struct
         peak = lambda wav: max(abs(v) for v in struct.unpack(f"<{(len(wav) - 44) // 2}h", wav[44:]))  # noqa: E731 (a WAV's 44-byte header)
         assert abs(peak(tone_wav("done", 1.0)) / peak(tone_wav("done", 0.25)) - 4) < 0.1 and peak(tone_wav("done", 0.0)) == 0 and \
-            peak(tone_wav("done", 1.0)) <= TONE_PEAK * 32767 + 1, "the volume is the tones' real loudness"
+            peak(tone_wav("done", 1.0)) <= 0.5 * 32767 + 1, "the volume is the sounds' real loudness (each of the 28: core/chimes.py's own check)"
         s, top = Spring(0.0), 0.0
         s.target = 100.0
         for _ in range(90):  # 1.5 s of frames
@@ -1055,8 +1088,31 @@ if __name__ == "__main__":
             top = max(top, s.value)
         assert 102 < top < 112 and abs(s.value - 100) < 0.5 and s.settled(), ("Coucou's spring: a touch of overshoot, then still", top, s.value)
         assert CLOSE_CURVE(0) < 1e-3 and CLOSE_CURVE(1) > 0.999 and CLOSE_CURVE(0.25) < 0.25 < CLOSE_CURVE(0.6), "its close curve: slow in, settles"
-        assert len(tone_wav("needs", 1.0)) - 44 == 2 * sum(int(TONE_RATE * ms / 1000) for _, ms in TONES["needs"]), "each note as long as Dotpals'"
-        assert all(tone_wav(t, 0.5)[:4] == b"RIFF" and sum(ms for _, ms in v) < 360 for t, v in TONES.items()) and prefs({})["taps"] is False
+        assert prefs({})["taps"] is False
+        ph = State()  # a phone of the owner's sees this screen (docs/adr/0057): said for WATCH_SAY_S over a running task, then beside it, red all the while
+        ph.online, at = True, time.monotonic()
+        ph.tasks = {"t": {"id": "t", "title": "Write the report", "status": "RUNNING"}}
+        pix, tab = {"id": "3", "name": "Pixel 7", "since": time.time() - 60}, {"id": "4", "name": "Tab", "since": time.time()}
+        told = lambda phones, why, held=(), now=at: ph.feed({"type": "PHONE_WATCH", "data": {"on": bool(phones), "phones": phones, "held": list(held), "why": why}}, now=now)  # noqa: E731
+        told([pix], "started")
+        assert ph.view(at + 1) == ("watched", "Pixel 7 is watching", f"Your screen, since {hhmm(pix['since'])} · Stop is here") and STATES["watched"][2] == BAD, ph.view(at + 1)
+        assert ph.view(at + 1, mine=True)[0] == "working" and ph.view(at + WATCH_SAY_S + 1)[0] == "working" and ph.phones, "after that the task shows again; the phone is kept"
+        ph.perms = {1: {"id": 1, "title": "Delete it?"}}
+        assert ph.view(at + 1)[0] == "waiting", "what waits for the owner comes first"
+        ph.perms, ph.tasks = {}, {}
+        assert ph.view(at + 60)[0] == "watched", "with nothing else going on it stays said"
+        told([pix, tab], "started", now=at + 60)
+        assert ph.view(at + 61)[1] == "2 phones are watching" and ph.phones_at == at + 60
+        told([pix], "phone", now=at + 70)
+        assert ph.phones_at == at + 60 and ph.result is None, "one of two gone: nothing to say yet"
+        told([], "stopped", [{**pix, "until": 1_800_000_000}], now=at + 80)
+        assert ph.view(at + 81) == ("done", "The phone stopped watching", f"It can watch again at {hhmm(1_800_000_000)}, or from the Phone page."), ph.view(at + 81)
+        told([pix], "started", now=at + 90)
+        told([], "phone", now=at + 100)
+        assert ph.view(at + 101)[:2] == ("done", "The phone stopped watching") and ph.view(at + 101)[2] == "" and ph.view(at + 100 + RESULT_S + 1)[0] == "idle"
+        ph.ring = ("timer", "Tea", at)
+        assert ph.ringing(at + RING_S - 1) and not ph.ringing(at + RING_S + 1) and ph.view(at + 5) == ("alert", "Timer", "Tea") and ph.view(at + 5, mine=True)[0] != "alert", \
+            "what rings is on the closed notch for RING_S; in Chat its message says it"
         assert (prefs({})["desk_size"], prefs({"desk_size": 9})["desk_size"], prefs({"desk_size": 0.1})["desk_size"]) == (1.0, 2.5, 0.5), \
             "its size on the desktop: 50% to 250%"
         p = prefs({"kind": "cat", "name": "  Biscuit   the  cat ", "body": "#00ff00", "accent": "red", "size": 9, "intensity": -1,
@@ -1119,15 +1175,15 @@ if __name__ == "__main__":
         assert s.view(4.5) == ("hearing", "Hearing you", "open you") and s.view(4 + HEARD_S + 0.1)[0] == "working"
         s.feed({"type": "TASK_FAILED", "data": {"task": {"id": "T1", "title": "Open YouTube", "status": "FAILED", "error": "YouTube isn't installed."}}}, now=10)
         assert s.view(11) == ("failed", "Failed", "YouTube isn't installed.") and s.view(10 + RESULT_S + 1)[0] == "listening", s.view(11)
-        # a coding task: happy only when the tests passed after its change (core/evidence.py); its word alone is "not verified"
+        # a coding task: proud only when the tests passed after its change (core/evidence.py); its word alone is "not verified"
         passing = {"changed": True, "state": "passing", "line": "Tests passed · 3 passed (Monday ran them after the last change)"}
         s.feed({"type": "TASK_TESTS", "data": {"task": {"id": "T2", "title": "Fix the sum", "status": "RUNNING", "tests": {**passing, "state": "failing"}}}}, now=12)
         assert s.tasks["T2"]["tests"]["state"] == "failing" and s.view(12)[0] == "working", "the tests' news keeps the task's card current"
         s.feed({"type": "TASK_COMPLETED", "data": {"task": {"id": "T2", "title": "Fix the sum", "status": "COMPLETED", "result": "Fixed.", "tests": passing}}}, now=13)
-        assert s.view(13) == ("verified", "Verified", passing["line"] + "\nFixed.") and STATES["verified"][0] == "happy", s.view(13)
+        assert s.view(13) == ("verified", "Verified", passing["line"] + "\nFixed.") and STATES["verified"][0] == "proud", s.view(13)
         s.feed({"type": "TASK_COMPLETED", "data": {"task": {"id": "T3", "title": "Fix it", "status": "COMPLETED", "result": "Done!",
                                                             "tests": {"changed": True, "state": "untested", "line": "Not tested: no test command"}}}}, now=14)
-        assert s.view(14)[:2] == ("unverified", "Done, not verified") and STATES["unverified"][0] != "happy", "no test evidence: never a happy pet"
+        assert s.view(14)[:2] == ("unverified", "Done, not verified") and STATES["unverified"][0] not in ("happy", "proud"), "no test evidence: never a happy pet"
         s.feed({"type": "TASK_COMPLETED", "data": {"task": {"id": "T4", "title": "Explain it", "status": "COMPLETED", "result": "It sums.",
                                                             "tests": {"changed": False, "state": "passing"}}}}, now=15)
         assert s.view(15) == ("done", "Done", "It sums."), "no code changed: an ordinary done"
@@ -1253,6 +1309,10 @@ if __name__ == "__main__":
         assert ask_words({**a, "detail": "git push -f", "flags": ["Force-pushes to git (can overwrite others' work)"]}, wall=1000.0).startswith(
             "Claude Code wants to run a command:\ngit push -f\nWorth a second look: Force-pushes to git (can overwrite others' work)\nIn shop."), \
             "Dotpals' flags on the approval card"
+        cx = {**a, "agent": "Codex", "waits": True}  # (2026-12-23: Codex waits for the notch, and shows its own prompt only after it)
+        for keys_ in (True, False):
+            assert "asks in its own window after that" in ask_words(cx, 990.0, keys_) and not {"Claude", "still", "or in"} & set(ask_words(cx, 990.0, keys_).split()), ask_words(cx, 990.0, keys_)
+        assert ask_words(cx, 990.0).endswith("then answer in Codex.") and "\nIn shop, in a terminal. Ctrl+Alt+Y" in ask_words({**a, "place": "a terminal"}, 990.0)
         assert "Ctrl+Alt+Y" not in ask_words(a, wall=1000.0, keys=False), "keys that aren't Monday's on this keyboard are never offered in words"
         long_ = breakable("run C:/Users/" + "x/" * 40 + "gemini.exe once")
         assert max(map(len, long_.replace("\u200b", " ").split())) <= 24 and long_.replace("\u200b", "").startswith("run C:/Users/x/x/"), \
@@ -1346,8 +1406,13 @@ if __name__ == "__main__":
                               [{"who": "you", "text": "Fix the VAT rounding in billing please"}]) == "Plan 2/4 · Fix", "what the chat shows isn't said twice"
         # the wardrobe (2026-10-26): "auto" is the season's, a pick is kept as it is, anything else is nothing
         import datetime as _d
+        assert [wear_now("auto", _d.date(2027, 10, 29) + _d.timedelta(n)) for n in (-2, -1, 0, 1, 2)] == ["witch", "diya", "diya", "diya", "witch"] and \
+            all(wear_now("auto", _d.date(*at) + _d.timedelta(n)) == w for at, w in FESTIVALS.items() for n in (-1, 0, 1)), "Diwali and Holi: the day before to the day after"
+        assert all(wear_now("auto", _d.date(2031, 1, 1) + _d.timedelta(n)) in set(WEAR) - {"auto", "none"} for n in range(365)) and \
+            [wear_now("auto", _d.date(2031, m, d)) for m, d in ((1, 2), (2, 15), (3, 20), (4, 21), (6, 15), (9, 16), (11, 1), (11, 2), (12, 1), (12, 30))] == \
+            ["earmuffs", "flowers", "bunny", "sunhat", "rainhat", "leaf", "witch", "scarf", "santa", "santa"] and HATS < set(WEAR), "every day of a year has its own"
         assert [wear_now("auto", _d.date(2026, m, d)) for m, d in ((10, 26), (12, 10), (12, 31), (1, 1), (4, 5), (7, 4))] == \
-            ["witch", "santa", "party", "party", "bunny", "none"]
+            ["witch", "santa", "party", "party", "bunny", "rainhat"]
         assert wear_now("crown") == "crown" and wear_now("tophat") == "none" and prefs({"wear": "pumpkin"})["wear"] == "pumpkin" \
             and prefs({"wear": "tophat"})["wear"] == "none" and HATS <= set(WEAR)
         # a click is a click (the owner, 2026-10-29: "when im clicking on something it thinks like im draging it"; the log: the bar folded

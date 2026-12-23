@@ -149,6 +149,7 @@ class Session extends ChangeNotifier {
         _api!.tasks(),
         _api!.approvals(),
         _api!.agents(),
+        _api!.asks(),
       ]);
       _mergeMessages(loaded[0] as List<Message>);
       for (final t in loaded[1] as List<Task>) {
@@ -156,7 +157,8 @@ class Session extends ChangeNotifier {
       }
       approvals
         ..clear()
-        ..addAll(loaded[2] as List<Approval>);
+        ..addAll(loaded[2] as List<Approval>)
+        ..addAll(loaded[4] as List<Approval>);
       agents = loaded[3] as List<AgentRow>;
       _tries = 0;
       lastError = null;
@@ -385,6 +387,12 @@ class Session extends ChangeNotifier {
       case 'PERMISSION_EXPIRED':
         approvals.removeWhere((x) => x.id == d['id']?.toString());
         _homeChanged();
+      case 'ASK': // one of the owner's own agents (docs/adr/0055)
+        final a = Approval.fromAsk(d);
+        approvals.removeWhere((x) => x.id == a.id);
+        approvals.add(a);
+      case 'ASK_DONE':
+        approvals.removeWhere((x) => x.id == d['id']?.toString());
       case 'AGENTS':
         agents = ((d['agents'] as List?) ?? const [])
             .map((a) => AgentRow.fromJson(Map<String, dynamic>.from(a)))
@@ -395,15 +403,10 @@ class Session extends ChangeNotifier {
         return;
       case 'CORE_STATE':
         if (hello != null && d['state'] != null) {
-          hello = Hello(
-            pc: hello!.pc,
-            state: d['state'].toString(),
-            tasksRunning:
-                (d['tasks_running'] as num?)?.toInt() ?? hello!.tasksRunning,
-            canApprove: hello!.canApprove,
-            canControl: hello!.canControl,
-            serverTime: ev.ts,
-          );
+          hello = hello!.copyWith(
+              state: d['state'].toString(),
+              tasksRunning: (d['tasks_running'] as num?)?.toInt(),
+              serverTime: ev.ts);
         }
       case 'MCP_CHANGED':
         mcpVersion++;
@@ -417,12 +420,10 @@ class Session extends ChangeNotifier {
         final caps =
             Map<String, dynamic>.from(d['capabilities'] as Map? ?? const {});
         if (hello != null) {
-          hello = Hello(
-              pc: hello!.pc,
-              state: hello!.state,
-              tasksRunning: hello!.tasksRunning,
+          hello = hello!.copyWith(
               canApprove: caps['approve'] == true,
               canControl: caps['control'] == true,
+              personal: caps['personal'] as bool?,
               serverTime: ev.ts);
         }
       case 'DEVICE_REVOKED':
@@ -635,8 +636,14 @@ class Session extends ChangeNotifier {
         }
       });
 
-  Future<String?> decide(Approval a, bool allow) async {
-    final err = await _guard(() => _api!.decide(a.id, allow));
+  String? noteWhy; // the answer was taken but its note wasn't: why, in the PC's words
+
+  Future<String?> decide(Approval a, bool allow, {Map<String, String>? answers, String note = ''}) async {
+    noteWhy = null;
+    final err = await _guard(() async {
+      if (!a.ask) return _api!.decide(a.id, allow);
+      noteWhy = await _api!.answerAsk(a.id, allow, answers: answers, note: note);
+    });
     if (err == null) approvals.removeWhere((x) => x.id == a.id);
     notifyListeners();
     return err;
@@ -779,10 +786,11 @@ class Session extends ChangeNotifier {
   Future<String?> pair(
       {required String address,
       required String code,
-      required String deviceName}) async {
+      required String deviceName,
+      String? half}) async {
     try {
       final p = await PairingClient.pair(
-          address: address, code: code, deviceName: deviceName);
+          address: address, code: code, deviceName: deviceName, half: half);
       // The address the owner typed is the one that demonstrably reached the PC (on an emulator it is the host's loopback alias,
       // which the PC cannot know), so it stays the LAN address; the PC's public address (ngrok) is the fallback.
       creds = Credentials.fromPairing(p).withAddresses(lan: address.trim());
@@ -798,6 +806,14 @@ class Session extends ChangeNotifier {
       // anything else is said too, never left as a pairing that spins forever
       return 'Not paired: $e';
     }
+  }
+
+  /// The scanned code: the first of its addresses that answers with the certificate it names, then the pairing as typed (docs/adr/0058).
+  Future<String?> pairFromLink(PairLink link, String deviceName) async {
+    final address = await PairingClient.nearest(link);
+    return address == null
+        ? 'This phone can\'t reach the PC. Put both on the same Wi-Fi, then scan again.'
+        : pair(address: address, code: link.code, deviceName: deviceName, half: link.half);
   }
 
   /// Forget this PC: tell it (so the credential dies there too), then clear the secure storage either way.

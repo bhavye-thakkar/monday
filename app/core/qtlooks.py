@@ -33,7 +33,7 @@ EDGE = "#2A2B30"              # the island's edge when the owner dragged it off 
 EAR = 10                      # the recording's flared top corners where the island meets the screen's edge
 TINT = {"working": "#F2A24C", "asked": "#F2A24C", "waiting": "#F2C94C", "alert": "#F2C94C", "done": "#5FD38D", "verified": "#5FD38D",
         "answer": "#5FD38D", "brief": "#5FD38D", "unverified": "#F2C94C", "failed": "#E5484D", "offline": "#7A7F87", "meeting": "#FF453A",
-        "hearing": "#F97316", "speaking": "#F97316", "sharing": "#FF453A"}  # the dots by state (the last four colours: Coucou 0.9.1's, MIT)
+        "hearing": "#F97316", "speaking": "#F97316", "sharing": "#FF453A", "watched": "#FF453A"}  # the dots by state (the last four colours: Coucou 0.9.1's, MIT)
 HEAT = {"ok": "#E6E8EA", "high": "#F2A24C", "full": "#E5484D"}   # a limit's bar and %: white, then the recording's orange, then red
 TRACK = "#2A2D31"
 CARD_BG, BADGE_BG = "#141518", "#2A2C30"  # (the notch's cards', qtnotch.CARD_BG)
@@ -181,7 +181,7 @@ def paint_bars(n, p, x1, y):
 
 def paint_red(n, p, at, r=4):
     """The red light while the screen is watched or a MOM records, with its glow; dim and without one while the MOM is paused."""
-    on = bool(n.state.sharing or not (n.state.meeting or {}).get("paused"))
+    on = bool(n.state.sharing or n.state.phones or not (n.state.meeting or {}).get("paused"))
     p.setPen(Qt.PenStyle.NoPen)
     if on and r > 3:
         g = QRadialGradient(at, 7)
@@ -389,11 +389,37 @@ def closed_right(n, x1, h, end):
     return ctl, min(r.x() for r in ctl.values()) - (20 if n.light_beside() else 8) if ctl else end
 
 
+def paint_mini(n, p, w, h):
+    """The small strip (Notch.mini; 2026-12-23): the red light, who watches or what is recorded, and a phone's Stop; or what rings. Its shell is the
+    notch's own outline."""
+    from .minutes import clock
+    st, ctl, ear = n.state, n.controls(w, h), EAR if n.mode == "island" and n.hanging() else 0
+    at = QPointF(ear + 14, h / 2)
+    if n.watched_by():
+        paint_red(n, p, at)
+    else:
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(TINT["alert"]))
+        p.drawEllipse(at, 4, 4)
+    p.setPen(QColor(TEXT))
+    p.setFont(font(11.5, 600))
+    fm, x = p.fontMetrics(), at.x() + 12
+    room = (min(r.x() for r in ctl.values()) - 6 if ctl else w - ear - 12) - x
+    if st.ringing():
+        name, tail = f"{st.ring[0].capitalize()}: {st.ring[1]}", ""
+    elif st.phones:  # (the name is what gives way, never what it does)
+        name, tail = st.phones[0]["name"] if len(st.phones) == 1 else f"{len(st.phones)} phones", " watching"
+    else:
+        name, tail = "Screen shared" if st.sharing else f"MOM {clock((st.meeting or {}).get('seconds') or 0)}", ""
+    p.drawText(QRectF(x, 0, room, h), Qt.AlignmentFlag.AlignVCenter, fm.elidedText(name, Qt.TextElideMode.ElideRight, int(room) - fm.horizontalAdvance(tail)) + tail)
+    paint_controls(n, p, ctl)
+
+
 def paint_controls(n, p, ctl):
     for k, r in ctl.items():
         over, armed = n._ctl_over == k, k == "stop" and n.stop_armed()
         p.save()
-        if k == "stop" and n._minutes_busy:
+        if k == "stop" and n._minutes_busy and not n._stops_phone():
             p.setOpacity(p.opacity() * 0.4)
         if n._ctl == k and over and not K.reduced_motion():
             p.translate(r.center())
@@ -431,7 +457,7 @@ def island_face(n, p, w, h):
             p.scale(grow, grow)
             p.translate(-(a + b) / 2, -h / 2)
         slot(x0, mid - k / 2)
-        if st == "meeting":
+        if st in ("meeting", "watched"):
             paint_red(n, p, QPointF(x0 + 16, h / 2))
         else:
             p.setPen(Qt.PenStyle.NoPen)
@@ -440,8 +466,8 @@ def island_face(n, p, w, h):
         paint_words(n, p, QRectF(x0 + 26, 0, mid - k / 2 - 8 - (x0 + 26), h))
         p.restore()
         slot(mid + k / 2, x1)
-        ctl, end = closed_right(n, x1, h, x1 - (28 if n.watched_by() and st != "meeting" else 14))  # (left of the red light: share_light_x)
-        right = "Stop?" if n.stop_armed() else elapsed(n)
+        ctl, end = closed_right(n, x1, h, x1 - (28 if n.light_beside() else 14))  # (left of the red light: share_light_x)
+        right = "Stop?" if n.stop_armed() else "" if st == "watched" else elapsed(n)
         if right:
             f = font(12, 600) if st == "meeting" else font(13, 500)
             f.setFeature(QFont.Tag("tnum"), 1)  # (every digit as wide: the clock stands still)
@@ -528,7 +554,7 @@ def paint_limits(n, p, w, h):
         left = ring.right() + 12
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(QColor(K.Dot.COLORS.get({"waiting": "wait", "working": "wait", "asked": "wait", "failed": "bad", "offline": "off",
-                                            "alert": "wait"}.get(st, "ok"), K.GREEN)))
+                                            "alert": "wait", "watched": "bad"}.get(st, "ok"), K.GREEN)))
         p.drawEllipse(QPointF(left + 4, h / 2), 4, 4)
         if n.stop_armed():
             p.setPen(QColor(TEXT))

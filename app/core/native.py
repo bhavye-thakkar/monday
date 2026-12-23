@@ -40,6 +40,8 @@ SPEAK_MAX = 200              # characters spoken of a reply that isn't an answer
 ANSWER_MAX = 900             # ...of the answer to something asked out loud, said a sentence at a time (a new request drops the rest); longer, the rest stays on screen
 PIECE_MAX, PIECE_FIRST = 220, 120  # characters a voice is given at once; the first piece short, so the first word comes soon
 READY_MAX = 2                # pieces made ahead of what is playing
+ECHO_S = 1.5                 # the room still hears Monday this long after its voice ends
+ECHO_WORDS = 3               # ...and a sentence sent later than that is its own only when it is this long: "Brave" answers "Chrome or Brave?"
 ECHO_SHARE = 0.6             # a sentence heard while Monday talks is its own voice coming back when this share of its words were just said
 LASTING = ("service-not-allowed", "audio-capture", "not-allowed", "language-not-supported", "unavailable")  # the ear can't open until the owner changes something
 EARLY_TICK_S = 0.25          # the words so far go to Core's early execution this often while they change or hold still
@@ -190,6 +192,12 @@ def to_say(m, asked, mode, meeting=False, speak=""):
     speak (2026-12-19, bots.SPEAKS): the bot's own setting whose reply it is. "always": its answers to what was typed here too, in every
     mode; "never": none of them. The rest stands: a quiet one, a clarifying question, a meeting."""
     meta = m.get("meta") or {}
+    if meta.get("rings"):  # a reminder, timer or alarm of the owner's came due (core/remind.py): they asked for this moment, so in every mode; once, never over a MOM or late
+        key = ("rang", m.get("id"))
+        if m.get("role") != "monday" or meeting or key in asked or time.time() - (m.get("created_at") or 0) > 60:
+            return None
+        asked[key] = {"said": m.get("id")}
+        return meta.get("speak") or m.get("text") or None
     cmd = asked.get(meta.get("reply_to"))
     always = speak == "always" and m.get("kind") != "permission"
     if m.get("role") != "monday" or not cmd or cmd.get("said") == m.get("id") or speak == "never" or not (cmd.get("spoken") or always):
@@ -235,8 +243,9 @@ def model_choices(data):
 
 
 def provider_choices(data):
-    """GET /api/voice -> [(id, words)]: who can speak, each with the status Core measured."""
-    return [(p.get("id"), f"{p.get('label') or p.get('id')}: {str(p.get('status') or 'N/A').replace('_', ' ')}")
+    """GET /api/voice -> [(id, words)]: who can speak; the status Core measured where one can't (": available" cut the name itself, 2026-12-23)."""
+    return [(p.get("id"), (p.get("label") or p.get("id") or "") + ("" if p.get("status") in ("available", "ready") else
+                                                                 f": {str(p.get('status') or 'N/A').replace('_', ' ')}"))
             for p in (data or {}).get("providers") or []]
 
 
@@ -446,10 +455,13 @@ def bot_line(b):
 
 
 def bot_mood(b):
-    """Its face (core/notch.py Pet): working, waiting on the owner, sad after a failed last task, else at rest."""
+    """Its face, only from what Core says of it: waiting on the owner, reading a change (core/reviews.py), at work (looking all over while its task is on
+    the screen), a draft ready for the owner, sad after a failed last task, else at rest."""
     st = b.get("status") or {}
-    return ("working" if st.get("state") == "working" else "waiting" if st.get("state") == "waiting" else
-            "sad" if (st.get("last") or {}).get("status") == "FAILED" else "idle")
+    state, last = st.get("state"), st.get("last") or {}
+    return ("waiting" if state == "waiting" else "reviewing" if b.get("reviewing") else
+            ("searching" if last.get("agent") in ("computer", "hermes") else "working") if state == "working" else
+            "alert" if b.get("drafts") else "sad" if last.get("status") == "FAILED" else "idle")
 
 
 def roster_rows(data, show_hidden=False):
@@ -488,15 +500,6 @@ def roster_match(b, q):
     """The roster's search (OpenMausBot's): a bot whose name, role or instructions hold the words."""
     q = (q or "").strip().lower()
     return not q or any(q in str(b.get(k) or "").lower() for k in ("name", "role", "instructions"))
-
-
-def team_preview(d):
-    """A team file read before it is imported -> (the team's name, its members' names, why it can't be imported or None). Core checks it again."""
-    t = (d or {}).get("team") if isinstance(d, dict) else None
-    if not isinstance(t, dict) or d.get("format") != "openmaus.team":
-        return None, [], "That isn't an OpenMaus team file (.mausteam.json)."
-    names = [str(m.get("name") or "?") for m in t.get("members") or [] if isinstance(m, dict)]
-    return str(t.get("name") or "A team"), names, None if names else "That team file has no members."
 
 
 def colour_index(look):
@@ -756,6 +759,16 @@ class Unsent(str):
     unsent = True
 
 
+class Unsure(str):
+    """A call's words when Core took the connection and gave no answer in time: it may have done it. A message sent again keeps its id
+    (qtwindow.Window.command), so Core knows it for the same one."""
+
+
+def not_sent(err):
+    """What to tell the owner about a message that failed: never a flat "Not sent" when Monday may have it (2026-12-23: an order sent again ran twice)."""
+    return "Monday may still have it: look in the chat before you send it again." if isinstance(err, Unsure) else f"Not sent: {err}"
+
+
 class Core:
     """Monday Core's API. Errors come back as (None, words): the window says them, never hides them."""
 
@@ -787,7 +800,7 @@ class Core:
         except (httpx.ConnectError, httpx.ConnectTimeout) as e:  # never reached Core (nothing listening yet): Unsent, safe to send again
             return None, Unsent("Monday Core didn't answer in time." if isinstance(e, httpx.ConnectTimeout) else "Monday Core is unreachable.")
         except httpx.TimeoutException:
-            return None, "Monday Core didn't answer in time."
+            return None, Unsure("Monday Core didn't answer in time.")
         except httpx.HTTPError:
             return None, "Monday Core is unreachable."
         try:
@@ -1231,6 +1244,7 @@ class Speaker:
         self.core, self.on_error, self.on_state = core, on_error, on_state
         self.settings, self.jobs, self.ready, self.want = {}, queue.Queue(), queue.Queue(), None
         self.gen, self.making, self.active, self.marks = 0, False, False, None
+        self.since = 0.0  # when it last began to sound
         self.text, self.until, self.stopped_at = "", 0.0, 0.0  # what is being said; until when the microphone may still hear it; when the last stop came
         self.player = WavePlayer() if sys.platform == "win32" else None
         threading.Thread(target=self._make, daemon=True, name="speaker-make").start()
@@ -1271,6 +1285,15 @@ class Speaker:
 
     def talking(self):
         return time.monotonic() < self.until
+
+    def hears_itself(self, heard, began_ms, said=None):
+        """Is a finished sentence this voice's own, come back through the microphone? While it talks: by its words (is_echo). Sent later (the ear waits
+        2.4 s after the last word, and its own voice had cut it off: 2026-12-23): only when the sentence began (`began_ms`, the clock's) while it sounded."""
+        said = said or self.text
+        if self.talking():
+            return is_echo(heard, said)
+        at = time.monotonic() - (time.time() - began_ms / 1000) if began_ms else None
+        return at is not None and self.since <= at < self.until - ECHO_S and len(re.findall(r"[a-z0-9']+", (heard or "").lower())) >= ECHO_WORDS and is_echo(heard, said)
 
     def busy(self):
         """Something is being said, or made to be said."""
@@ -1325,7 +1348,7 @@ class Speaker:
     def _start_piece(self, item):
         gen, pcm, (rate, channels, width), reply_to, cue, last, t0 = item
         if not self.active:
-            self.active, self.until, self.want = True, float("inf"), None
+            self.active, self.since, self.until, self.want = True, time.monotonic(), float("inf"), None
             if self.player is not None:
                 self.player.pause(False)  # ("pause" said with nothing playing left the device paused: a new answer would never sound)
             self.marks = {"reply_to": reply_to, "tts_start": t0, "tts_first_audio": time.time() * 1000}
@@ -1344,7 +1367,7 @@ class Speaker:
             time.sleep(0.01)
 
     def _finished(self):
-        self.active, self.until = False, time.monotonic() + 1.5  # the room's echo outlasts the audio a little
+        self.active, self.until = False, time.monotonic() + ECHO_S  # the room's echo outlasts the audio a little
         self.on_state("idle")
         marks, self.marks = self.marks, None
         if marks and marks.get("reply_to"):
@@ -1557,6 +1580,9 @@ if __name__ == "__main__":
         asked[5]["said"] = None
         quiet = {"id": 11, "role": "monday", "kind": "completion", "text": "Opened.", "meta": {"reply_to": 5, "quiet": True, "speak": "x"}}
         assert to_say(quiet, asked, "assistant") is None, "an action seen to work isn't narrated"
+        rang = {"id": 60, "role": "monday", "kind": "text", "text": "Your timer is up.", "created_at": time.time(), "meta": {"rings": "timer"}}
+        assert to_say(rang, {}, "pure_agent", meeting=True) is None and to_say({**rang, "created_at": time.time() - 300}, {}, "assistant") is None, "never over a MOM, nor long after"
+        assert to_say(rang, asked, "pure_agent") == "Your timer is up." and to_say(rang, asked, "pure_agent") is None, "a timer is said in every mode, once"
         if sys.platform == "win32":  # the player: gapless, and a stop is silent at once (a silent buffer, so nothing is heard)
             pl = WavePlayer()
             assert pl.write(b"\x00\x00" * 24000, 24000) is None and pl.write(b"\x00\x00" * 24000, 24000) is None and pl.pending() == 2
@@ -1567,6 +1593,15 @@ if __name__ == "__main__":
         assert to_say({**ans, "id": 12, "meta": {"reply_to": 99, "answer": True}}, asked, "assistant") is None, "another window's command"
         assert to_say({"id": 13, "role": "monday", "kind": "permission", "text": "Run it?", "meta": {"reply_to": 5}}, asked, "assistant") \
             == "I need your permission: Run it?"
+        # cut off by its own voice in the room: the sentence is sent 2.4 s later, when the talking is over (2026-12-23: it went on as a request)
+        _sp, _t = Speaker.__new__(Speaker), time.monotonic()
+        _ms = lambda ago: (time.time() - ago) * 1000  # noqa: E731
+        _sp.text, _sp.since, _sp.until = "Tomorrow it will rain in Ahmedabad. Shall I open Chrome or Brave?", _t - 6, _t - 1  # (sounded from 6 to 2.5 s ago)
+        assert _sp.hears_itself("it will rain in Ahmedabad", _ms(3)) and not _sp.hears_itself("open the weather page please", _ms(3))
+        assert not _sp.hears_itself("Brave", _ms(3)) and not _sp.hears_itself("open Chrome or Brave", _ms(2)), "a word of it, or said once it had ended: the owner's answer"
+        assert not _sp.hears_itself("it will rain in Ahmedabad", _ms(8)) and not _sp.hears_itself("it will rain in Ahmedabad", None)
+        _sp.until = float("inf")
+        assert _sp.hears_itself("Brave", _ms(1)) and _sp.hears_itself("Brave", None), "while it talks: as before"
         assert is_echo("it's three pm", "It's 3 pm. It's three pm.") and not is_echo("stop", "It's three pm.") and is_echo("", "x")
         mac = os_voice_cmd("Hi", "/tmp/a.wav", 1.2, "darwin", lambda n: "/usr/bin/say" if n == "say" else None)
         assert mac == ["say", "-r", "210", "-o", "/tmp/a.wav", "--data-format=LEI16@22050", "Hi"], mac
@@ -1689,6 +1724,9 @@ if __name__ == "__main__":
         assert (bot_line(old), bot_mood(old)) == ("Idle · last · Fix login · failed · Tests failed · 1 failed", "sad"), "said as Core said it"
         assert bot_line({"status": {"state": "waiting", "last": {"title": "Pay the bill"}}}) == "Waiting for you · Pay the bill"
         assert bot_line({}) == "Idle · no tasks yet" and bot_mood({}) == "idle", "no status from Core: nothing invented"
+        assert [bot_mood({"status": {"state": s_, "last": {"agent": a_, "status": t_}}, **x_}) for s_, a_, t_, x_ in (
+            ("working", "codex", "RUNNING", {}), ("working", "computer", "RUNNING", {}), ("waiting", "computer", "RUNNING", {"drafts": 1}), ("idle", "codex", "FAILED", {}),
+            ("idle", "codex", "FAILED", {"drafts": 1}), ("idle", "codex", "COMPLETED", {"reviewing": 1}))] == ["working", "searching", "waiting", "sad", "alert", "reviewing"]
         assert colour_index(sc["look"]) == 3 and colour_index({"body": "#123456", "accent": "#FFFFFF"}) == -1
         assert roster_match(sc, "research") and roster_match(sc, " FIND things ") and roster_match(sc, "") and not roster_match(sc, "zzz")
         room = SAMPLE["/api/rooms"]["rooms"][0]  # rooms (OpenMausBot's): who answers, the composer's hint, who said a line
@@ -1696,10 +1734,6 @@ if __name__ == "__main__":
         assert room_hint(room) == "Message Desk: Scout answers · @ to bring a bot in, @everyone for all"
         assert room_hint({**room, "responder": "mentions"}).startswith("Message Desk: only those you @mention answer")
         assert (speaker({"role": "user"}), speaker({"role": "monday", "meta": {"bot": "Scout"}}), speaker({"role": "monday"})) == ("You", "Scout", "Monday")
-        assert team_preview({"format": "openmaus.team", "team": {"name": "Desk", "members": [{"name": "Scout"}, {"name": "Forge"}]}}) == \
-            ("Desk", ["Scout", "Forge"], None)
-        assert team_preview({"format": "x"})[2] and team_preview({"format": "openmaus.team", "team": {"name": "T", "members": []}})[2] and \
-            team_preview([1])[2], "not a team file, or one with nobody in it: said before anything is sent"
         assert bot_model_choices({"models": [{"id": "auto", "available": True}, {"id": "gemma4", "name": "Gemma 4", "where": "local", "available": True},
                                              {"id": "anthropic", "name": "Claude", "where": "cloud", "available": False}]}) == \
             [("", "Monday's own choice"), ("gemma4", "Gemma 4 · this PC")], "only the models that are there"
@@ -1783,6 +1817,7 @@ if __name__ == "__main__":
             "You choose who does it · it involves money, so Monday waits for your word (Jev isn't set up, so you choose.)"
         assert [m[1] for m in model_choices(SAMPLE["/api/models"])] == ["Automatic (Monday decides)", "Claude (cloud): not available"]
         assert provider_choices(SAMPLE["/api/voice"])[0] == ("custom", "Your voice: not configured")
+        assert provider_choices({"providers": [{"id": "natural", "label": "Natural", "status": "available"}]}) == [("natural", "Natural")]
         assert voice_choices({"settings": {"tts_provider": "google_free"}, "providers": [
             {"id": "custom", "label": "Your voice (cloned from your recording, on this PC)", "status": "not_configured"},
             {"id": "google_free", "label": "Google", "status": "available"}]}) == \

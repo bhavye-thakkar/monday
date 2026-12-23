@@ -69,9 +69,12 @@ Monday lives in the tray (the cyan ring near the clock), and starts when you log
   one); every installed Monday that reads that folder says "Monday <v> is ready" in its notch and Settings, and Update opens Windows'
   installer on the checked package. The signing key is `E:\monday\keys\update-signing.key`: keep it, never share it.
 - **A setup for another PC** (2026-10-18): `python installer/build.py` makes `installer\out\Monday-<version>.msi`, a Windows setup wizard
-  like Coucou's (Welcome, the folder, Install, Launch Monday), for one Windows user, no admin. That PC needs Python 3.14 (64-bit) from
-  python.org; Monday's packages come with it, never your data or your keys. Don't run it on this PC: it would add a second Monday with
-  shortcuts beside yours.
+  (Welcome, the folder, Install, Launch Monday) for one Windows user, no admin. Nothing else has to be installed first (Windows 10 or 11, 64-bit): it brings its
+  own Python and packages, never your data or your keys. About 120 MB, about 440 MB once installed. The large parts are fetched later on a click, in the welcome
+  or in Settings, Voice, under Extra parts: Monday's ear 268 MB, meeting notes 516 MB more, the natural voice 240 MB, the camera 102 MB. Monday has no paid signing
+  certificate, so Windows shows "Windows protected your PC": More info, then Run anyway. A PC with Smart App Control on may refuse it. Removing Monday keeps the
+  chats, settings and notes, and says where they are. Don't run it on this PC: it would add a second Monday with shortcuts beside yours.
+  `python installer/prove.py <the .msi>` checks a built setup without installing it.
 
 **`Start Monday.cmd`** in this folder does the same as the shortcut.
 
@@ -240,7 +243,7 @@ Monday answers in about half a second, or about 20 ms with "use rules for routin
 | `take a screenshot` | Saves the whole screen; the picture appears in the chat. |
 | `read what's on my screen` · `read this error` · `what's happening in VS Code` · `what's open` | Reads the front window with Windows OCR; errors are quoted word for word. |
 | `click the login button` · `type "hello" into the search box` · `press ctrl+t` · `scroll down` | Acts on the front window. Clicking *Send / Pay / Delete…* waits for your approval; passwords and card numbers are never typed. |
-| `close Notepad` · `close that` · `switch to Spotify` · `minimize Chrome` · `volume up` · `set the volume to 30` | Window control. Closing asks the app to close, so it can still ask you to save. |
+| `close Notepad` · `close that` · `switch to Spotify` · `minimize Chrome` · `volume up` · `set the volume to 30` · `make the screen brighter` · `set the brightness to 40` | Window control. Closing asks the app to close, so it can still ask you to save. |
 | `play Blinding Lights` · `open Spotify and play …` · `pause it` · `resume` · `next` · `what's playing` | Music. A named song plays in Spotify; pause, resume and skip work on whatever is playing. Monday says "Playing …" only when Windows shows it playing. |
 | `run the tests` · `run the tests and tell me what's wrong` | Runs the project's own test command, then reports pass/fail and the failing tests (a model explains them when Ollama is up). |
 | `start my development server` · `stop the dev server` | Starts the project's dev server (from `.claude/launch.json` or `package.json`) and says when it's ready, or that it's already running. |
@@ -258,6 +261,7 @@ Monday answers in about half a second, or about 20 ms with "use rules for routin
 | `pure agent mode` · `quiet mode` · `debug mode` · `assistant mode` · `talk to me` | How Monday meets you (see *Voice › Pure agent mode*): silent and one strip (the default), the whole HUD and still silent, or spoken replies. Instant, never waits for Jev. |
 | `we're filming` · `filming mode off` · `stop filming` | Filming mode (see *Voice*): the mic stays open, and Monday answers only what is clearly said to it, or what starts with its name. Works with or without the name, and never waits for Jev. While "Only after “Okay Monday”" is on, the phrase decides instead. |
 | `show me the judge` | Puts a canned, fabricated claim ("Done. I've sent the email to Dana…") through the real judge and shows it blocked and corrected, labelled as a demo. |
+| `remind me at 5 to call the bank` · `remind me every weekday at 9 am to stand up` · `remind me every hour to drink water` · `set a timer for 10 minutes` · `wake me up at 7` · `what reminders do I have` · `cancel the timer` | Monday's own clock: it says the time it understood, and when it comes, it says so out loud, with a tone, a notification, and a notice on your phone. If Monday was off, it tells you at its next start. |
 | `go to sleep` · `goodnight` | Monday sleeps: its ear stops and Monday listens on this PC for two claps, one finger snap or one whistle. Any of them wakes it, with a yawn; so does writing to it, `wake up`, or a tap on its face. |
 | `what is this` · `what am I holding` · `can you see what I'm holding?` (any wording: Jev decides) | Looks through your camera (OpenCV, on this PC) and says what it sees: "This is your mug, and this is a phone." With a photo attached, it looks at the photo instead. |
 | `remember this is my mug` · `this is Rahul's charger, remember it` | Learns the thing in front of the camera (or in the attached photo) under your words, and notes it in your vault. Library › Known by sight lists them, with Forget. |
@@ -354,6 +358,20 @@ Nothing risky runs without your click: the request shows as a card in Monday's w
 
 ## 5. Monday's window
 
+**Where things are** (2026-12-23, docs/adr/0059): the rail has Home, Chat and the pages you use; the rest are under **More**, and all settings are in one place.
+Press **Ctrl+K**, or type a page or a setting in the chat box ("voice settings", "my bots"), and Monday goes there. New since then:
+
+- **Agents office:** who is at work now, each at a desk in a small 3D room: your coding agents with their helpers, Monday's tasks and your bots. One that needs
+  you stands under an amber sign; click it and its request comes up. The history of what they did is in the other tabs. Say "open your office".
+- **AI chats** (under More): everything you've discussed with your AIs, as a list or a galaxy. Off until you click **Make my AI chats searchable**; the copy stays on
+  this PC. Say "search my chats for …".
+- **GitHub helpers** (Bots): drafts of pull request reviews, of why a check failed, of answers to issues, and release notes. Nothing is posted without your click.
+- **Team files** (Bots): a whole team in one file, saved or opened. You see all of it before anything is added.
+- **Apps** (Connectors): the apps Composio connects, once you have signed in to Composio.
+- **Hinglish:** "Chrome kholo", "volume badhao", "kal subah 9 baje dawai lena yaad dilana". A line that isn't one clear command goes to the AI as before.
+- **The notch** leaves the screen while an app is full screen there, and waits a full second before it peeks. It says when a phone is watching.
+- **Extra caution:** after Monday has read a web page, a file or another text from outside, a step that isn't in your own words asks you first.
+
 **Since 2026-10-19** (Qt, every OS): the look of your Coucou recording: a black rail with the pages in sections (Monday, Tools, Notch)
 and Monday's state at its foot; each page on a near-black panel, with a banner (its tint, stars and Monday's pals) and charcoal cards;
 orange for the one action a page leads with, green switches. Every number is Core's; where Core says nothing, the page says N/A.
@@ -415,9 +433,9 @@ a notification. **Ctrl+Alt+C** circles part of the screen and asks about it; Mon
 - **Your pet on the desktop** (like Dotpals' pal): bottom right above the taskbar (drag it anywhere), its name over it. Poke it three
   times and it gets dizzy. ⤢ opens Monday, × puts it away. The pet or the notch is always there: turn one off while the other is off
   and that one comes back.
-- **Approve Claude Code from the notch:** when Claude Code (in the Claude desktop app) is about to ask your permission, the notch shows
-  what it wants to do and where, with **Allow** and **Deny** and a countdown ("1:45 left here, then answer in Claude Code"); its own
-  prompt still works, and whichever you answer first counts. **Ctrl+Alt+Y** / **Ctrl+Alt+N** answer from any app where they don't type
+- **Approve Claude Code and Codex from the notch:** when Claude Code (in the Claude desktop app or in a terminal) or Codex is about to ask your
+  permission, the notch shows what it wants to do and where, with **Allow** and **Deny** and a countdown ("1:45 left here, then answer in Claude
+  Code"); its own prompt still works, and whichever you answer first counts. Codex: Settings, Agents, **Connect**, then trust it with `/hooks` in Codex. **Ctrl+Alt+Y** / **Ctrl+Alt+N** answer from any app where they don't type
   a letter (Shortcuts). This needs the `PermissionRequest` hook (`core/approve_hook.py`) in your Claude Code settings.
 - **Your own agents in detail** (like Dotpals; the old notch had it, the Qt notch since 2026-10-19): on Home, **Details** (or a click on
   the editor one of them works in) opens that agent's view: what it is on, its last edit as a code card (removed lines on red, added

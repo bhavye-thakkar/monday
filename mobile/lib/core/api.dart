@@ -18,8 +18,8 @@ import 'models.dart';
 const kRequestTimeout = Duration(seconds: 12);
 // this app's version and build number: the PC offers a newer build to install (2026-11-30). The same as pubspec.yaml's, or
 // test/version_test.dart fails (2026-12-23: given by build flags until then, and 0.3.12, built without them, called itself 0.3.6)
-const kAppVersion = '0.3.13';
-const kAppBuild = 6024;
+const kAppVersion = '0.4.0';
+const kAppBuild = 6030;
 const kNearWait = Duration(
     milliseconds:
         2500); // the PC's own addresses, tried together, get this long before ngrok
@@ -60,6 +60,28 @@ String pairCheck(String secret, String fingerprint) {
   );
 }
 
+/// What the PC's pairing picture says (2026-12-23, docs/adr/0058; core/remote.py start_pairing's `link`): the twelve digits, the first half of the
+/// certificate's SHA-256, and where the PC answers.
+typedef PairLink = ({String code, String half, List<String> addresses});
+
+/// monday://pair?c=<12 digits>&f=<32 hex>&a=<host:port>&a=…, or null for any other code.
+PairLink? parsePairLink(String text) {
+  final u = Uri.tryParse(text.trim());
+  if (u == null || u.scheme != 'monday' || u.host != 'pair') return null;
+  final Map<String, List<String>> q;
+  try {
+    q = u.queryParametersAll;
+  } catch (_) {
+    return null; // (a % that means nothing)
+  }
+  String one(String k) => q[k]?.length == 1 ? q[k]!.single : '';
+  final code = one('c'), half = one('f'), at = q['a'] ?? const <String>[];
+  if (!RegExp(r'^\d{12}$').hasMatch(code) || !RegExp(r'^[0-9a-f]{32}$').hasMatch(half) || at.isEmpty || at.length > 4) return null;
+  // a host and a port and nothing else: no path, no user, no other scheme
+  if (!at.every((a) => RegExp(r'^[A-Za-z0-9.-]+(:\d{1,5})?$').hasMatch(a))) return null;
+  return (code: code, half: half, addresses: [for (final a in at) 'https://$a']);
+}
+
 const kNotThePc =
     'This code doesn\'t match the PC that answered at that address, so nothing was sent. Check the code you typed; if it is right, '
     'something on this network is between the phone and the PC. Show a new code on the PC and try again on a network you trust.';
@@ -71,7 +93,8 @@ class PairingClient {
   static Future<Pairing> pair(
       {required String address,
       required String code,
-      required String deviceName}) async {
+      required String deviceName,
+      String? half}) async {
     final base = _clean(address);
     final uri = Uri.tryParse('$base/remote/pair');
     if (uri == null || uri.host.isEmpty) {
@@ -86,7 +109,9 @@ class PairingClient {
     }
     try {
       final fingerprint = await _identity(base);
-      if (pairCheck(parts.secret, fingerprint) != parts.check) {
+      if (pairCheck(parts.secret, fingerprint) != parts.check ||
+          (half != null && !fingerprint.startsWith(half))) {
+        // (half: 128 bits of the certificate, from the scanned picture: a stronger proof than the typed code's six digits)
         throw const ApiException(0, kNotThePc);
       }
       return await _send(uri, fingerprint, parts.secret, deviceName);
@@ -99,6 +124,15 @@ class PairingClient {
     } on http.ClientException catch (e) {
       throw ApiException(0, offlineWords(address.trim(), e));
     }
+  }
+
+  /// Which of the scanned addresses to pair at: all asked together who they are (nothing secret is sent), the first in the picture's order that
+  /// answers with its certificate, so the PC's own Wi-Fi goes before ngrok. null: none does.
+  static Future<String?> nearest(PairLink link) async {
+    final names = await Future.wait(link.addresses.map((a) =>
+        _identity(a).timeout(const Duration(seconds: 4)).then<String?>((fp) => fp, onError: (_) => null)));
+    final i = names.indexWhere((fp) => fp?.startsWith(link.half) ?? false);
+    return i < 0 ? null : link.addresses[i];
   }
 
   /// The certificate that answers at [base]: seen on the wire (Monday's own, self-signed) and named by the PC, which must agree;
@@ -232,7 +266,7 @@ class RemoteApi {
   /// Try the LAN address, then the public one. Only connection failures move on to the next address; an answer, any status,
   /// is the PC's and is returned as it is.
   Future<Map<String, dynamic>> _call(String method, String path,
-      {Object? body}) async {
+      {Object? body, List<int>? sound, Duration wait = kRequestTimeout}) async {
     final order = [
       if (_good != null) _good!,
       ...creds.addresses.where((a) => a != _good)
@@ -246,8 +280,13 @@ class RemoteApi {
         final uri = Uri.parse('${_clean(base)}$path');
         final req = http.Request(method, uri)..headers.addAll(_headers);
         if (body != null) req.body = jsonEncode(body);
+        if (sound != null) {
+          req
+            ..headers['content-type'] = 'audio/mp4'
+            ..bodyBytes = sound;
+        }
         final r = await http.Response.fromStream(
-            await _client.send(req).timeout(kRequestTimeout));
+            await _client.send(req).timeout(wait));
         _good = base;
         return _decode(r);
       } on SocketException catch (e) {
@@ -343,6 +382,25 @@ class RemoteApi {
 
   Future<void> decide(String approvalId, bool allow) => _call(
       'POST', '/remote/approvals/$approvalId/${allow ? 'allow' : 'deny'}');
+
+  /// What the owner's own agents ask now (docs/adr/0055); a PC not updated yet has none.
+  Future<List<Approval>> asks() async {
+    try {
+      final j = await _call('GET', '/remote/asks');
+      return (j['pending'] as List? ?? const []).map((a) => Approval.fromAsk(Map<String, dynamic>.from(a))).toList();
+    } on ApiException catch (e) {
+      if (e.status == 404) return const [];
+      rethrow;
+    }
+  }
+
+  /// Why the note couldn't go along, or null (it went, or there was none).
+  Future<String?> answerAsk(String id, bool allow, {Map<String, String>? answers, String note = ''}) async {
+    final j = await _call('POST', '/remote/asks/${Uri.encodeComponent(id)}',
+        body: {'decision': allow ? 'allow' : 'deny', if (answers != null) 'answers': answers, 'note': note});
+    final n = j['note'];
+    return n is Map && n['queued'] != true ? '${n['why'] ?? 'the session took no note'}' : null;
+  }
 
   // Home, History and Services (2026-12-02). A PC not updated yet answers 404 (ApiException.status): that part is left out.
   Future<HomeInfo> home() async => HomeInfo.fromJson(await _call('GET', '/remote/home'));
@@ -509,6 +567,36 @@ class RemoteApi {
       await sink.close();
     }
   }
+
+  // -- talking, the clipboard, the notes, sound, a word for an agent (2026-12-23, docs/adr/0058; core/pocket.py) ------------------------
+  /// A recording read into words by the PC's ear. The PC may have to start the ear first: up to 100 s.
+  Future<({String text, String reader, String? note})> voice(List<int> sound) async {
+    final j = await _call('POST', '/remote/voice', sound: sound, wait: const Duration(seconds: 100));
+    return (text: '${j['text'] ?? ''}', reader: '${j['reader'] ?? ''}', note: j['note'] as String?);
+  }
+
+  List<Map<String, dynamic>> _rows(Object? v) => [for (final x in v as List? ?? const []) Map<String, dynamic>.from(x as Map)];
+
+  /// The PC's copies, newest first: {id, kind: text | image | files, at, pinned, line, text (its first 300), more, w, h, size, files}.
+  Future<List<Map<String, dynamic>>> clips([String q = '']) async => _rows((await _call('GET', '/remote/clips?q=${Uri.encodeQueryComponent(q)}'))['clips']);
+  Future<Map<String, dynamic>> clip(String id) => _call('GET', '/remote/clips/${Uri.encodeComponent(id)}');
+  Future<void> clipImage(String id, File to) => _save('/remote/clips/${Uri.encodeComponent(id)}/image', to, null);
+  Future<void> toClipboard(String text) => _call('POST', '/remote/clipboard', body: {'text': text});
+
+  /// The PC's notes: {id, title, snippet, todo, pinned, updated_at, tags, folder}; one whole has `body`.
+  Future<List<Map<String, dynamic>>> notes([String q = '']) async => _rows((await _call('GET', '/remote/notes?q=${Uri.encodeQueryComponent(q)}'))['notes']);
+  Future<Map<String, dynamic>> note(String id) => _call('GET', '/remote/notes/${Uri.encodeComponent(id)}');
+  Future<Map<String, dynamic>> newNote(String title, String body) => _call('POST', '/remote/notes', body: {'title': title, 'body': body});
+
+  /// [base]: the version changed (its updated_at); 409 when the PC's is another by now, and nothing is written.
+  Future<Map<String, dynamic>> saveNote(String id, num base, {String? title, String? body}) => _call('PATCH', '/remote/notes/${Uri.encodeComponent(id)}',
+      body: {'base': base, if (title != null) 'title': title, if (body != null) 'body': body});
+
+  /// What plays on the PC and how loud: {media: {name, status, title, artist} | null, volume, muted}; [op] first does something about it.
+  Future<Map<String, dynamic>> media([String? op]) => op == null ? _call('GET', '/remote/media') : _call('POST', '/remote/media', body: {'op': op});
+
+  /// The owner's words for one of their own agent sessions (an Agents row "watched:…"): {queued, how: step | wake | queue, why}.
+  Future<Map<String, dynamic>> sayToAgent(String id, String text) => _call('POST', '/remote/agents/say', body: {'id': id, 'text': text});
 
   /// One key or shortcut on the PC (2026-11-29): ['enter'], ['ctrl', 'v']… only the keys of typing and editing (core/remote.py SCREEN_KEYS),
   /// pressed `times` times (1..200: core/remote.py KEY_TIMES_MAX).

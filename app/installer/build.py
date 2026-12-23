@@ -1,12 +1,15 @@
 """Monday's Windows setup (2026-10-17, the owner: "this type of setup", Coucou's installer): installer/out/Monday-<version>.msi, the standard
 Windows Installer wizard (installer/monday.wxs, WiX 5): Welcome, where (%LocalAppData%\\Programs\\Monday unless changed), Install, Finish
-with "Launch Monday"; for this Windows user, no admin. Python 3.14 from python.org is the one thing it needs on the PC (the wizard says so
-when it's missing); Monday's Python packages come with it.
+with "Launch Monday"; for this Windows user, no admin. Nothing else has to be installed first (docs/adr/0063): it brings its own Python, copied from this
+PC's python.org one, and Monday's packages. The large parts (the ear, meetings, the natural voice, the camera) are fetched later, on a click (core/parts.py).
 
     python installer/build.py        stage, build, then check what the package holds (an administrative extract: nothing is installed)
     python installer/build.py --publish [--channel <folder>] [--notes "..."]
                                      ...and put it with its signed manifest in the update channel (docs/adr/0010): installed copies
                                      offer it from their next check; --channel also makes that folder the package's own default
+    python installer/build.py --out <folder> [--as "Monday Test" --version 0.0.1]
+                                     a test build: staged and built there; --as makes a setup beside the real one (its own name, folder, shortcuts)
+    python installer/prove.py <msi>  runs what a package holds as on a PC without Python (nothing is installed)
     python installer/build.py --keygen   once: the owner's update key (E:\\monday\\keys, never packaged; its public half goes into
                                      core/update.py PUBLIC_KEY)
 
@@ -25,19 +28,31 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from importlib import metadata
 from pathlib import Path
+
+
+def arg(name):
+    return sys.argv[sys.argv.index(name) + 1] if name in sys.argv and sys.argv.index(name) + 1 < len(sys.argv) else None
+
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent                      # E:\monday\app
 PYLIB = ROOT.parent / "pylib"           # E:\monday\pylib
-STAGE, ART, OUT = HERE / "stage", HERE / "art", HERE / "out"
+PYLIB = PYLIB if PYLIB.is_dir() else Path(os.environ.get("MONDAY_PLACE") or ROOT.parent) / "pylib"  # (a copy of the source under test)
+WORK = Path(arg("--out")).resolve() if arg("--out") else HERE
+STAGE, ART, OUT = WORK / "stage", WORK / "art", WORK if arg("--out") else HERE / "out"
+PRODUCT = arg("--as") or "Monday"
+UPGRADE = "F00BE406-18F5-4A5B-A30B-1541E4891B38" if PRODUCT == "Monday" else str(uuid.uuid5(uuid.NAMESPACE_DNS, PRODUCT)).upper()
 WIX = Path(os.environ.get("USERPROFILE", "")) / ".dotnet" / "tools" / "wix.exe"
 SIGNING_KEY = ROOT.parent / "keys" / "update-signing.key"  # the owner's update key (docs/adr/0010): outside the app, never packaged
-APP = ["core", "static", "Start Monday.cmd", "preflight.py", "README.md", "THIRD_PARTY_NOTICES.md"]
+APP = ["core", "static", "Start Monday.cmd", "preflight.py", "README.md", "LICENSE.md", "THIRD_PARTY_NOTICES.md"]
 NEVER = re.compile(r"\.env$|window\.token$|\.db(-journal|-wal)?$|(^|[\\/])__pycache__([\\/]|$)|\.pyc$|\.key$|update-signing", re.I)  # anywhere: keys, tokens (not .pem: certifi's cacert.pem is HTTPS itself)
 PRIVATE = re.compile(r"^app[\\/](.+[\\/])?(data|Monday|\.claude|graphify-out)([\\/]|$)", re.I)  # the app's own data and the vault
 WEB = re.compile(r"\.(html?|css|js|chm)$", re.I)  # packages' docs and web parts: a Windows app only (preflight's rule); nothing Monday runs
+DRIVER = re.compile(r"^playwright[\\/]driver[\\/]package[\\/]", re.I)  # Playwright's own program is JavaScript: without it Monday's browser can't start (no package had it until now)
+PY_SKIP = re.compile(r"^Lib[\\/](test|idlelib|tkinter|turtledemo|ensurepip|site-packages)[\\/]|^Lib[\\/]turtle\.py$|^DLLs[\\/](_test|_ctypes_test|_tkinter|tcl86t|tk86t|zlib1|python_lib\.cat)|\.ico$", re.I)
 OLD_SHELL = ("webview", "bottle", "proxy_tools", "pywebview")  # pylib's WebView2 shell, gone 2026-10-15: nothing imports it
 PACKAGES = ["fastapi", "httpx", "psutil", "pydantic", "uvicorn", "pillow", "pywin32", "typesafe-sdk", "httpx2", "PyYAML", "pypdf",
             "requests", "cryptography", "winrt-runtime", "winrt-Windows.Foundation", "winrt-Windows.Foundation.Collections", "winrt-Windows.Globalization",
@@ -47,6 +62,8 @@ PACKAGES = ["fastapi", "httpx", "psutil", "pydantic", "uvicorn", "pillow", "pywi
 
 
 def version():
+    if PRODUCT != "Monday" and arg("--version"):
+        return arg("--version")
     return re.search(r'^VERSION = "([\d.]+)"', (ROOT / "core" / "monday.py").read_text(encoding="utf-8"), re.M).group(1)
 
 
@@ -82,8 +99,23 @@ def closure(names):
     return out
 
 
+def stage_python():
+    """This PC's own Python 3.14 from python.org (the one Monday is tested on, signed by the PSF; its licence allows it, LICENSE.txt goes along), without its tests,
+    Tcl, pip and docs, and Microsoft's C++ runtime beside it: greenlet, ONNX Runtime and CTranslate2 need msvcp140, which a new PC may not have."""
+    base, to = Path(sys.base_exec_prefix), STAGE / "python"
+    assert sys.version_info[:2] == (3, 14) and (base / "LICENSE.txt").is_file(), "build with Python 3.14 from python.org"
+    to.mkdir(parents=True)
+    for f in ("python.exe", "pythonw.exe", "python3.dll", "python314.dll", "vcruntime140.dll", "vcruntime140_1.dll", "LICENSE.txt"):
+        shutil.copy2(base / f, to / f)
+    for f in ("msvcp140.dll", "msvcp140_1.dll"):
+        shutil.copy2(PYLIB / "PySide6" / f, to / f)
+    for d in ("DLLs", "Lib"):
+        copy_tree(base / d, to / d, skip=lambda rel, d=d: PY_SKIP.search(str(Path(d) / rel)) or WEB.search(rel.name))
+
+
 def stage(channel=None):
     shutil.rmtree(STAGE, ignore_errors=True)
+    stage_python()
     for name in APP:
         copy_tree(ROOT / name, STAGE / "app" / name if (ROOT / name).is_dir() else STAGE / "app")
     if channel:  # the folder this package's Monday looks in for updates (core/update.py CHANNEL_FILE)
@@ -95,11 +127,11 @@ def stage(channel=None):
             if str(f).startswith(".."):  # console scripts (Scripts\): Monday runs none of them
                 continue
             src, dst = base / f, STAGE / "lib" / f
-            if src.is_file() and not NEVER.search(str(f)) and not WEB.search(str(f)):
+            if src.is_file() and not NEVER.search(str(f)) and (DRIVER.search(str(f)) or not WEB.search(str(f))):
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(src, dst)
     staged = [p.relative_to(STAGE) for p in STAGE.rglob("*") if p.is_file()]
-    bad = [str(r) for r in staged if NEVER.search(str(r)) or PRIVATE.search(str(r)) or (WEB.search(r.name) and r.parts[0] != "app")]
+    bad = [str(r) for r in staged if NEVER.search(str(r)) or PRIVATE.search(str(r)) or (WEB.search(r.name) and r.parts[0] != "app" and not DRIVER.search(str(Path(*r.parts[1:]))))]
     assert not bad, f"never in the package: {bad[:5]}"
     print(f"staged {len(staged)} files, {sum((STAGE / r).stat().st_size for r in staged) / 1e6:.1f} MB", flush=True)
 
@@ -107,7 +139,7 @@ def stage(channel=None):
 def art():
     """The wizard's two pictures in Monday's look: its icon on the dark of its window (WixUI: banner 493x58, dialog 493x312)."""
     from PIL import Image, ImageDraw
-    ART.mkdir(exist_ok=True)
+    ART.mkdir(parents=True, exist_ok=True)
     icon = Image.open(ROOT / "static" / "monday-256.png").convert("RGBA")
     dlg = Image.new("RGB", (493, 312), (255, 255, 255))
     ImageDraw.Draw(dlg).rectangle((0, 0, 163, 311), fill=(16, 17, 20))
@@ -124,17 +156,20 @@ def build():
     if not WIX.exists():
         sys.exit("WiX 5 isn't installed: dotnet tool install --global wix --version 5.0.2, then wix extension add -g "
                  "WixToolset.UI.wixext/5.0.2")
-    OUT.mkdir(exist_ok=True)
-    msi = OUT / f"Monday-{version()}.msi"
+    tmp = OUT / "tmp"  # (WiX unpacks some 400 MB here, not in the user's Temp: C: is often full)
+    tmp.mkdir(parents=True, exist_ok=True)
+    msi = OUT / f"{PRODUCT.replace(' ', '-')}-{version()}.msi"
     subprocess.run([str(WIX), "build", str(HERE / "monday.wxs"), "-ext", "WixToolset.UI.wixext", "-arch", "x64",
-                    "-d", f"Version={version()}", "-d", f"Stage={STAGE}", "-d", f"Art={ART}", "-o", str(msi)], check=True)
+                    "-d", f"Version={version()}", "-d", f"Stage={STAGE}", "-d", f"Art={ART}", "-d", f"Product={PRODUCT}",
+                    "-d", f"UpgradeCode={UPGRADE}", "-o", str(msi)], check=True, env={**os.environ, "TEMP": str(tmp), "TMP": str(tmp)})
+    shutil.rmtree(tmp, ignore_errors=True)
     print(f"built {msi.name}: {msi.stat().st_size / 1e6:.1f} MB", flush=True)
     return msi
 
 
 def check(msi):
     """What the package holds, from an administrative extract (msiexec /a: files out of the package, nothing installed or registered)."""
-    with tempfile.TemporaryDirectory(prefix="monday-msi-") as d:
+    with tempfile.TemporaryDirectory(prefix="monday-msi-", dir=OUT) as d:
         log = Path(d) / "extract.log"
         r = subprocess.run(["msiexec", "/a", str(msi), "/qn", f"TARGETDIR={Path(d) / 'x'}", "/l*", str(log)])
         assert r.returncode == 0, f"msiexec /a: exit {r.returncode} (log: {log.read_text(encoding='utf-16', errors='replace')[-800:]})"
@@ -144,12 +179,14 @@ def check(msi):
         for need in ("app/core/desktop.py", "app/core/__main__.py", "app/core/qtwindow.py", "app/static/monday.ico", "pylib/clr.py",
                      "pylib/PySide6/__init__.py", "lib/fastapi/__init__.py", "lib/pywin32.pth", "lib/psutil/__init__.py",
                      "lib/cryptography/__init__.py", "app/core/update.py", "lib/playwright/__init__.py", "lib/playwright/driver/node.exe",
-                     "app/core/screenshare.py"):
+                     "app/core/screenshare.py", "app/core/parts.py", "app/LICENSE.md", "lib/playwright/driver/package/cli.js", "python/python.exe", "python/pythonw.exe",
+                     "python/python314.dll", "python/vcruntime140_1.dll", "python/msvcp140.dll", "python/msvcp140_1.dll", "python/LICENSE.txt", "python/Lib/os.py",
+                     "python/Lib/encodings/__init__.py", "python/DLLs/_ssl.pyd", "python/DLLs/_sqlite3.pyd"):
             assert any(n.endswith(need.lower()) for n in names), f"missing from the package: {need}"  # (names are lowercased above)
-        inside = [Path(*p.parts[p.parts.index("Monday") + 1:]) if "Monday" in p.parts else p for p in files]  # (under the install folder)
+        inside = [Path(*p.parts[p.parts.index(PRODUCT) + 1:]) if PRODUCT in p.parts else p for p in files]  # (under the install folder)
         bad = [str(p) for p in inside if NEVER.search(str(p)) or PRIVATE.search(str(p))]
         assert not bad, f"never in the package: {bad[:5]}"
-        print(f"checked: {len(files)} files; the app, pylib and lib are there; no data, vault, .env, database or token", flush=True)
+        print(f"checked: {len(files)} files; the app, python, pylib and lib are there; no data, vault, .env, database or token", flush=True)
 
 
 def keygen():
@@ -193,11 +230,9 @@ def publish(msi, channel, notes=""):
           f"an installed Monday reads it as: {got['state']} ({got['detail']})", flush=True)
 
 
-def arg(name):
-    return sys.argv[sys.argv.index(name) + 1] if name in sys.argv and sys.argv.index(name) + 1 < len(sys.argv) else None
-
-
 if __name__ == "__main__":
+    if "--publish" in sys.argv and PRODUCT != "Monday":
+        sys.exit("A test setup is never published.")
     if "--keygen" in sys.argv:
         keygen()
         sys.exit(0)
@@ -208,5 +243,6 @@ if __name__ == "__main__":
     check(built)
     if "--publish" in sys.argv:
         publish(built, where or Path(os.environ.get("MONDAY_UPDATE_CHANNEL") or r"E:\monday\releases"), arg("--notes") or "")
+    print(built)
     shutil.rmtree(STAGE, ignore_errors=True)  # (the staged copies: the package has them)
     shutil.rmtree(ART, ignore_errors=True)

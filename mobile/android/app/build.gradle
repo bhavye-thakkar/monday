@@ -60,3 +60,9 @@ android {
 flutter {
     source = "../.."
 }
+
+dependencies {
+    // ZXing's QR reader (Apache-2.0, THIRD_PARTY_NOTICES.md): the artifact com.google.zxing:core:3.5.0 as Android Studio ships it, kept here so
+    // that no build has to download it
+    implementation files("libs/zxing-core-3.5.0.jar")
+}

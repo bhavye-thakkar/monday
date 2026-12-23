@@ -483,7 +483,7 @@ def _check_bar(check, n, K, locked, shut):
     did, area = [], QGuiApplication.primaryScreen().availableGeometry()
     K.reduced_motion = lambda: True
     n.shown, n.minutes, n._minutes_busy, n.mood, n.level, n._bars, n._bars_at, sid, armed = ("idle", "", ""), {}, False, "idle", None, [], 0.0, [None], [False]
-    n.state.meeting, n.state.sharing, n.win.ear.on = None, None, False
+    n.state.meeting, n.state.sharing, n.state.phones, n.win.ear.on = None, None, [], False
     n.art, n.clock = K.PetArt(), time.monotonic
     n._ear_sid, n.stop_armed = lambda: sid[0], lambda: armed[0]
     n._control, n.open, n.open_window, n._hotkey = (lambda k, w=w: did.append((w, k)) for w in ("control", "open", "window", "key"))

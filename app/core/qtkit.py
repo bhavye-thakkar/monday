@@ -39,6 +39,8 @@ from PySide6.QtWidgets import (QAbstractButton, QApplication, QComboBox, QDialog
 from .notch import (BAD as BAD_PET, DIZZY_S, DP_K, DP_PRESETS, DP_SHAPES, DP_Y, EAT_S, HATS, POKE_WINDOW_S, POKES,  # noqa: E402
                     REACT_S, TAPS, WARN as WARN_PET, prefs as pet_prefs, wear_now)
 from . import pets as PX  # noqa: E402  (the pixel pets of the owner's 2026-11-02 "Mini & Pets" recording)
+from . import qtoutfits as QO  # noqa: E402  (Monday's own newer outfits and faces, 2026-12-23)
+from . import cursorface  # noqa: E402  (the face on a bot's arrow)
 
 APP = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -91,8 +93,8 @@ RADIUS_HERO = 18           # a page's banner
 RAIL_W = 228
 NAV_H = 32
 ROW_H = 30                 # a card's setting row at least (with the card's 12 on each side of its hairline: Coucou's 55 apart, 62 with a hint)
-DROPDOWN_W = (120, 280)   # a dropdown sized to its choices: at least, at most
-HERO_H, HERO_SMALL_H = 170, 116  # a page's banner; the short one (MOM: its meeting comes first)
+DROPDOWN_W = (120, 320)   # a dropdown sized to its choices: at least, at most
+HERO_H, HERO_SMALL_H = 170, 88  # Home's banner; every other page's
 TOGGLE = (36, 20)
 KEY_PX = 9.5              # a button's shortcut in its little box ("Deny [Ctrl+Alt+N]")
 GLIDE_MS = 180            # a switch's knob
@@ -444,6 +446,7 @@ def _star_points(x, y, r):
 
 
 PUMPKIN = "#F28C28"        # the wardrobe's pumpkin: the pet's body in its orange
+ROUND_BODY = {"scarf", "colours", "bowtie", "cape"}   # what goes round the body, not on the face or the head
 
 
 # -- pixel pets (core/pets.py; the owner's 2026-11-02 "Mini & Pets" recording): a frame's pixels once, each scale once ----------------
@@ -503,7 +506,7 @@ MOVES = {
     "drop": (1.3, None, ((0, 0, 0, 0, 1, 1, 0), (.16, 0, -70, 0, .94, 1.08, 0), (.3, 0, -70, 0, 1, 1, 0), (.55, 0, 4, 0, 1.06, .92, 0), (.7, 0, -12, 0, .97, 1.04, 0),
                          (.84, 0, 2, 0, 1.02, .98, 0), (1, 0, 0, 0, 1, 1, 0))),
 }
-BEATS = {"happy": "hop", "waiting": "hop", "sad": "jitter"}  # what it does once as its state changes; a pal on a thread drops instead
+BEATS = {"happy": "hop", "proud": "hop", "waiting": "hop", "sad": "jitter"}  # what it does once as its state changes; a pal on a thread drops instead
 THROWN = {"heart": ("#FF4D7E", "M0 8.5 C-2.5 6.5 -10 2.5 -10 -3 C-10 -7.8 -4.8 -10 0 -5.5 C4.8 -10 10 -7.8 10 -3 C10 2.5 2.5 6.5 0 8.5 Z"),
           "sweat": ("#7CC7FF", "M0 -10 C3 -5 7 -1 7 3 C7 7 4 10 0 10 C-4 10 -7 7 -7 3 C-7 -1 -3 -5 0 -10 Z")}  # Dotpals' shapes ("star": _star_points)
 THROW_S, LOVE_S, LOVE_AGAIN_S, LONG_RUN_S, SWEAT_S = 1.1, 2.0, 20.0, 90.0, 6.0  # a thrown one's life; the pointer resting on it this long: hearts,
@@ -555,10 +558,10 @@ class PetArt:
         self.look = (dx * k * 2.6, dy * k * 1.8) if self.motion else (0.0, 0.0)
 
     def poke(self, now=None):
-        """A click on the pet: its reaction; POKES of them within POKE_WINDOW_S: dizzy. -> True when it got dizzy now."""
+        """A click on the pet: its reaction; a second one soon annoys it; POKES of them within POKE_WINDOW_S: dizzy. -> True when it got dizzy now."""
         now = now if now is not None else time.monotonic()
         self.pokes = [t for t in self.pokes if now - t < POKE_WINDOW_S] + [now]
-        self.emote("squint", 0.65, now)  # (Dotpals' "hey"; a move that brings eyes of its own has them instead)
+        self.emote(*("squint", 0.65) if len(self.pokes) < 2 else ("annoyed", 0.8), now)  # (Dotpals' "hey"; a move that brings eyes of its own has them instead)
         self.play(TAPS.get(self.p["kind"], "wave") if self.p["interact"] == "own" else self.p["interact"], now)
         if len(self.pokes) >= POKES:
             self.pokes, self.dizzy_at = [], now
@@ -574,7 +577,7 @@ class PetArt:
             self.emote("heart", 1.6, now)
 
     def emote(self, eyes, secs, now=None):
-        """Its eyes for a while: "heart", "star", "wide" or "squint"."""
+        """Its eyes for a while: "heart", "star", "wide" or "squint"; or one of qtoutfits' faces whole ("annoyed", "yawn")."""
         self.eyes_, self.eyes_until = eyes, (now if now is not None else time.monotonic()) + secs
 
     def throw(self, kind, n=1, now=None):
@@ -660,6 +663,8 @@ class PetArt:
         elif now - self.eat_at < EAT_S:
             mood = "eating"
         self._life(now, mood)
+        if now < self.eyes_until and self.eyes_ in QO.MOODS and mood not in ("offline", "dizzy", "eating"):
+            mood = self.eyes_
         if self.px is not None:  # a pixel pet: its frames, whole pixels (core/pets.py), none of the curves below
             self._pixel(p, rect, now, mood, self.p["size"] if scale is None else scale, amp)
             if self.thrown:
@@ -675,7 +680,7 @@ class PetArt:
             dy += math.sin(now * 2.1) * 2.2 * amp
         elif self.p["idle"] == "breathe":
             scale *= 1 + math.sin(now * 1.7) * 0.03 * amp
-        if mood == "working":
+        if mood in cursorface.AT_WORK:
             dy += math.sin(now * 6.0) * 1.2 * amp
         elif mood == "hearing":
             dy -= abs(math.sin(now * 5.0)) * 2.0 * amp
@@ -719,7 +724,7 @@ class PetArt:
         if pumpkin:
             self._ridges(p)
         self._face(p, now, self.rest if self.rest and mood == "idle" else mood)
-        self._wear(p)
+        self._wear(p, now)
         if self.p["kind"] == "blob" and self.sprout:
             p.save()
             p.translate(0.0, -28.0)
@@ -1156,6 +1161,12 @@ class PetArt:
                     p.drawEllipse(QRectF(s * ex - r + dx, ey - r + dy, r * 2, r * 2))
 
         eyes = self.eyes_ if now < self.eyes_until and mood not in ("offline", "dizzy", "eating") else None
+        if self.p["kind"] == "maus" and eyes is None and cursorface.draw(p, mood, ink, now, self.look, self._blinking(now)):
+            return
+        mood = cursorface.ELSEWHERE.get(mood, mood)
+        if eyes in (None, mood) and QO.face(p, mood, ink, ey, ex, now if mood != "yawn" else QO.YAWN_S - (self.eyes_until - now) if eyes else QO.YAWN_S / 2,
+                                            my_pal if parts else 5.0 if witch else 10.0):
+            return
         if eyes in ("heart", "star"):
             for s in (-1, 1):
                 p.save()
@@ -1267,22 +1278,31 @@ class PetArt:
             return (eye_y - DP_Y) * DP_K, spread * DP_K
         return (-6.0 if self.p["kind"] == "gem" else -4.0), (10.0 if self.p["kind"] == "witch" else 13.0)
 
+    def _face_at(self):
+        """How far its face's middle, where the painter is after its body, is from the body's: the witch looks along the notch (2026-12-23: her scarf hung
+        in the air beside her)."""
+        return (16.5, 15.5) if self.p["kind"] == "witch" else (0.0, 0.0)
+
     def _ridges(self, p):
         """The pumpkin's ridges, on its body under its face."""
         p.save()
+        p.translate(-self._face_at()[0], -self._face_at()[1])
         p.setPen(QPen(QColor(150, 64, 10, 120), 2.2))
         p.setBrush(Qt.BrushStyle.NoBrush)
         for dx in (-17.0, 0.0, 17.0):
             p.drawArc(QRectF(dx - 9.0, -26.0, 18.0, 56.0), 90 * 16, 180 * 16 if dx <= 0 else -180 * 16)
         p.restore()
 
-    def _wear(self, p):
+    def _wear(self, p, now=1.0):
         """What it wears: Dotpals' black beret and round glasses, and the 2026-10-26 recording's wardrobe (a party hat, a beanie, a crown,
-        sunglasses, a scarf, a witch hat, a pumpkin's stem, a Santa hat, bunny ears), drawn: never a picture or a glyph."""
+        sunglasses, a scarf, a witch hat, a pumpkin's stem, a Santa hat, bunny ears), and Monday's own newer ones (qtoutfits.py), drawn: never a
+        picture or a glyph."""
         wear, top = self.wearing(), self._head_top()
         ey, ex = self._eyes_at()
         p.save()
         p.setPen(Qt.PenStyle.NoPen)
+        at = self._face_at() if wear in ROUND_BODY else (0.0, 0.0)
+        p.translate(-at[0], -at[1])
         if wear == "beret" and not (self._parts() and self._parts()[2] == "beret"):  # (Blu's own beret is its top)
             p.rotate(-8.0)
             p.setBrush(QColor(24, 24, 27))
@@ -1384,6 +1404,7 @@ class PetArt:
                 p.setBrush(QColor(255, 160, 185))
                 p.drawEllipse(QRectF(-3.5, -29.0, 7.0, 25.0))
                 p.restore()
+        QO.wear(p, wear, top, ey, ex, now if self.motion else 1.0, at)
         p.restore()
 
     def _blinking(self, now):
@@ -1393,6 +1414,8 @@ class PetArt:
 
     def _extras(self, p, now, mood, dy):
         """Around the pet: sparkles when done, z's when asleep, a ? when waiting, a file going in, the sound it hears."""
+        if QO.extras(p, mood, now):
+            return
         if mood == "happy":
             for i, (x, y) in enumerate(((14.0, 22.0), (84.0, 18.0), (88.0, 60.0))):
                 p.setBrush(QColor(255, 230, 140, int(255 * max(0.0, math.sin(now * 3 + i * 2.1)))))
@@ -2000,6 +2023,7 @@ class OptionRow(Button):
         self.setMinimumHeight(0)
         self.setMaximumHeight(16777215)  # (a Button's height is fixed; this one's isn't)
         policy = self.sizePolicy()
+        policy.setHorizontalPolicy(policy.Policy.Preferred)  # (a button's own never goes below its sizeHint, here its width now: the page could only grow)
         policy.setHeightForWidth(True)
         self.setSizePolicy(policy)
 
@@ -2550,7 +2574,7 @@ class Card(QFrame):
         left = QVBoxLayout()
         left.setSpacing(3)
         left.addStretch(1)  # (title and hint together in the row's middle, beside a taller control too)
-        t = label(title, 13.5, 600)
+        t = label(title, 13.5, 600, wrap=True)
         left.addWidget(t)
         hint = label(words or "", 12, 400, TEXT_HINT, wrap=True)
         hint.setVisible(bool(words))
@@ -3001,14 +3025,15 @@ class Hero(QWidget):
     """A page's banner: its title and words on black, its colour glowing in the corner over drifting particles (Backdrop), and Monday's
     pals on its floor: they walk a little, rest, look at the pointer while it is over the banner and jump when clicked (Coucou 0.9.1's
     motion, MIT; Monday's own pals). It moves only while it shows, its window is in front, motion is allowed and the owner's pet isn't set
-    to Still (PAL_MOTION). compact: the short banner, its action beside the title."""
+    to Still (PAL_MOTION). compact: the short banner, every page's but Home's (2026-12-23): its action beside the title, taller only for words of two lines."""
     ZONE, EDGE, FLOOR = 340, 18, 8    # the pals' strip, its distance from the right edge, their floor from the bottom
     SIZES, STARTS = (66, 52, 44), ((), (0.5,), (0.25, 0.8), (0.2, 0.65, 0.95))  # one to three pals' boxes and places; more: all the last size, spread
+    SMALL = (38, 32, 28)  # their boxes in the short banner
     WALK, REST, NEXT = 28.0, (1.5, 5.0), (4.0, 10.0)  # px a second; s between two walks, and between the things one does by itself
     JUMP, HOP, STEP, GRAVITY = 260.0, 200.0, 70.0, 900.0  # upwards, px a second: a clicked pal's, one hopping by itself, a walk's little bounces
 
     def __init__(self, title: str, words: str, tint: str = "warm", pals=("white", "orange", "pink"), action: QWidget | None = None,
-                 seed: int | None = None, parent=None, compact: bool = False):
+                 seed: int | None = None, parent=None, compact: bool = True):
         super().__init__(parent)
         self.setFixedHeight(HERO_SMALL_H if compact else HERO_H)
         self.setMinimumWidth(480)
@@ -3018,13 +3043,13 @@ class Hero(QWidget):
         self.title_label = label(title, 30, 700)
         self.title_label.setFont(font(24 if compact else 30, 700, spacing=-0.6))
         self.words_label = label(words, 14, 400, "#b7bbc2", wrap=True)
-        if not compact:  # (Coucou's 420; with an action under them they keep to two lines, so they take a little more)
-            self.words_label.setMaximumWidth(420 if action is None else 620)
+        if not compact:  # (Coucou's 420 left one word alone on a second line on three pages; with an action under them they keep to two lines)
+            self.words_label.setMaximumWidth(460 if action is None else 620)
         self.title_label.setAccessibleName(title)
         for w in (self.title_label, self.words_label):  # (the pointer over them is over the banner)
             w.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         lay = QVBoxLayout(self)
-        pad = 20 if compact else 26
+        pad = 16 if compact else 26
         lay.setContentsMargins(pad, pad - 3, pad, pad)  # (3 less: a line of Segoe UI stands taller than Coucou's 1.1)
         lay.setSpacing(0)
         self.action_row = QHBoxLayout()
@@ -3056,7 +3081,7 @@ class Hero(QWidget):
         colours = [QColor(PALS.get(c, c)).name().upper() for c in list(pals)[:6]]
         if colours == [p["color"] for p in self.pals]:
             return
-        old, n = {p["color"]: p for p in self.pals}, len(colours)
+        old, n, sizes = {p["color"]: p for p in self.pals}, len(colours), self.SMALL if self.compact else self.SIZES
         rnd = random.Random(self._seed + n)
         out = []
         for i, color in enumerate(colours):
@@ -3064,7 +3089,7 @@ class Hero(QWidget):
             if p_ is None:  # (one that was there keeps its own blink)
                 p_ = {"color": color, "art": pal(color, idle="bob", intensity=0.8), "dir": 1.0, "next": rnd.uniform(2.0, 6.0), "up": 0.0, "v": 0.0}
                 p_["art"].blink_at = time.monotonic() + rnd.uniform(0.5, 4.0)
-            p_.update(size=self.SIZES[i] if n <= 3 else self.SIZES[-1], x=self.STARTS[n][i] if n <= 3 else 0.05 + 0.95 * i / (n - 1),
+            p_.update(size=sizes[i] if n <= 3 else sizes[-1], x=self.STARTS[n][i] if n <= 3 else 0.05 + 0.95 * i / (n - 1),
                       to=None, rest=rnd.uniform(*self.REST))  # x: 0..1 of what the strip leaves it
             out.append(p_)
         self.pals = out
@@ -3086,6 +3111,8 @@ class Hero(QWidget):
             self._go()
         elif e.type() in (QEvent.Type.Resize, QEvent.Type.LayoutRequest) and not self.compact:  # (the pals' strip ends before the banner's buttons)
             self.zone = max(120, min(self.ZONE, self.width() - self.EDGE - 38 - self.action_row.sizeHint().width()))
+        elif e.type() == QEvent.Type.LayoutRequest:  # (its words changed)
+            self._fit()
         return super().event(e)
 
     def showEvent(self, e):
@@ -3106,7 +3133,16 @@ class Hero(QWidget):
         """The short banner's words end before its pals, which stand beside them; too narrow for both, the words have it alone."""
         if self.compact:
             self.words_label.setContentsMargins(0, 0, self.zone if self._room() else 0, 0)
+            self._fit()
         super().resizeEvent(e)
+
+    def _fit(self):
+        """The short banner as tall as its words need: one line stands in HERO_SMALL_H."""
+        room = max(80, self.width() - 32 - (self.zone if self._room() else 0))
+        words = self.words_label.fontMetrics().boundingRect(0, 0, room, 999, int(Qt.TextFlag.TextWordWrap), self.words_label.text()).height()
+        tall = max(HERO_SMALL_H, 57 + words + 12)  # (57: the title and what stands over and under it)
+        if tall != self.height():
+            self.setFixedHeight(tall)
 
     def _room(self) -> bool:
         return not self.compact or self.width() >= 800
@@ -3310,6 +3346,33 @@ def palette() -> QPalette:
     return pal
 
 
+def own_clipboard():
+    """A check's own clipboard (2026-12-23), in its process only: until then every check left "x" on the owner's, for their next Ctrl+V and in their
+    kept copies, and one run from inside the Claude app's package, which can't open Windows' clipboard, failed for that alone."""
+    from PySide6.QtCore import QMimeData
+
+    class Clip(QObject):
+        dataChanged = Signal()
+        kept = QMimeData()
+
+        def mimeData(self):
+            return self.kept
+
+        def setMimeData(self, md):
+            self.kept = md
+            self.dataChanged.emit()
+
+        def text(self):
+            return self.kept.text()
+
+        def setText(self, text):
+            md = QMimeData()
+            md.setText(text)
+            self.setMimeData(md)
+    clip = Clip()
+    QGuiApplication.clipboard = staticmethod(lambda: clip)
+
+
 def make_app(argv=None) -> QApplication:
     """The one QApplication: Fusion (the same controls on every OS), dark (Windows and macOS draw dark title bars for it), the
     platform's UI face, the style sheet above, Monday's icon."""
@@ -3365,7 +3428,7 @@ def render(widget: QWidget, path: str, size: QSize | None = None) -> QPixmap:
 
 # -- self-check ------------------------------------------------------------------------------------------------------------
 PET_MOODS = ("thinking", "surprised", "shy", "idle", "working", "listening", "hearing", "speaking", "waiting", "happy", "eating", "flat", "sad", "sleepy", "dizzy",
-             "offline")
+             "offline", *cursorface.ELSEWHERE) + QO.MOODS
 
 
 def filled(w: QWidget, color: str) -> QWidget:
@@ -3382,7 +3445,7 @@ def _sheet() -> QWidget:
     v = QVBoxLayout(root)
     v.setContentsMargins(24, 24, 24, 24)
     v.setSpacing(16)
-    v.addWidget(Hero("Hello", "Say what you want; Monday does it on this computer.", "warm",
+    v.addWidget(Hero("Hello", "Say what you want; Monday does it on this computer.", "warm", compact=False,
                      action=Button("Ask Monday", "primary", dot=True)))
     rail = filled(QWidget(), RAIL)
     rail.setFixedWidth(RAIL_W)
@@ -3520,11 +3583,20 @@ def _check():
     check("a decorating pet's clock stops at Still and when hidden", runs == [True, False, True] and not logo._t.isActive(), str(runs))
     acts = QWidget()
     acts.setFixedSize(374, 32)
-    tight = Hero("H", "Words", action=acts)
+    tight = Hero("H", "Words", action=acts, compact=False)
     tight.resize(602, HERO_H)
     QApplication.sendEvent(tight, QEvent(QEvent.Type.LayoutRequest))
     check("a narrow banner's pals keep clear of its buttons", tight.width() - tight.EDGE - tight.zone >= 26 + 374, str(tight.zone))
-    hero = Hero("H", "Words", pals=("white", "orange", "pink"))
+    short = Hero("H", "Words of one line.", pals=("white", "orange"))
+    short.resize(1100, HERO_SMALL_H)
+    short.grab()  # (its places as shown)
+    one_line = short.height()
+    short.words_label.setText("Words that go on for more than one line. " * 4)
+    short.resize(620, HERO_SMALL_H)
+    short.grab()
+    check("the short banner is 88 px, taller only for words of two lines or more; its pals are small",
+          one_line == HERO_SMALL_H and short.height() > HERO_SMALL_H and [q["size"] for q in short.pals] == [38, 32], f"{one_line} {short.height()}")
+    hero = Hero("H", "Words", pals=("white", "orange", "pink"), compact=False)
     hero.resize(1100, HERO_H)
     hero.ground.fit(hero.size(), 1.0)
     kept = hero.pals

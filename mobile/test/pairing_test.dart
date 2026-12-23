@@ -159,6 +159,15 @@ void main() {
     expect(relay.seen, isEmpty, reason: 'the handshake failed before any request');
   });
 
+  test('scanned: someone in between whose six digits happen to fit is refused by the picture\'s half of the certificate', () async {
+    final relay = await _Listener.start(_relayCert, _relayKey, names: relayFp);
+    addTearDown(relay.close);
+    final fits = secret + pairCheck(secret, relayFp);
+    await expectLater(PairingClient.pair(address: relay.address, code: fits, half: pcFp.substring(0, 32), deviceName: 'Test'),
+        throwsA(isA<ApiException>().having((e) => e.reason, 'reason', kNotThePc)));
+    expect(relay.gotPair, isFalse);
+  });
+
   test('a mistyped check digit at the real PC: refused, nothing sent', () async {
     final pc = await _Listener.start(_pcCert, _pcKey, names: pcFp);
     addTearDown(pc.close);

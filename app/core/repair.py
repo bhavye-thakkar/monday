@@ -49,15 +49,18 @@ PROTECTED = {
     "core/app.py": None,     # the guard middleware (this computer only), the approve/deny endpoints (no self-check of its own pins them)
     "core/repair.py": None,  # a repair that rewrote verify() would leave the next one unguarded
     "core/monday.py": ("execute", "request_permission", "decide_permission", "heal", "repair_self", "pass_on", "load", "restart",
-                       "ask_open", "ask_answer", "grant"),
-    "core/router.py": ("permit", "tier", "classify", "request_risk", "command_risk", "grant_key", "grantable", "standing", "ask_kind"),
+                       "ask_open", "ask_answer", "ask_reply", "grant", "hand", "_hand", "owner_words"),
+    "core/router.py": ("permit", "_permit", "tier", "classify", "request_risk", "command_risk", "grant_key", "grantable", "standing", "ask_kind", "_outside"),
+    "core/caution.py": None,  # what asks again once text from outside was read (router.permit)
     "core/executor.py": ("_gate",),
-    "core/remote.py": ("_device", "_code_ok", "_pair_failed", "_limited", "_refuse", "revoke", "set_capability", "_build"),  # the phone's
+    "core/remote.py": ("_device", "_code_ok", "_pair_failed", "_limited", "_refuse", "revoke", "set_capability", "_caps", "_build"),  # the phone's
+    "core/pocket.py": ("routes", "_may"),  # what a phone may reach beyond them, and by which right (docs/adr/0058)
     "core/webhooks.py": ("check", "knock", "rate", "_take", "app", "start"),  # the webhooks' listener: who may call, how much, from where
     #                   auth, pairing, limits and allow-list (docs/adr/0009)
     # (2026-12-05) the scripts Claude Code runs on the owner's own sessions: the approve hook answers their PermissionRequests, and
     # agent_hooks' Stop / PreToolUse / MCP decide what is sent back or let through; and which keys a worker's environment carries
     "core/approve_hook.py": None,
+    "core/asks.py": None,    # (2026-12-23: which log is opened, when a card leaves, what the phone gets of a request)
     "core/agent_hooks.py": None,
     "core/probes.py": ("worker_env",),
 }
@@ -208,6 +211,44 @@ def changes(before, root=ROOT):
     return changed, sorted(f for f in new - old if not f.startswith(LIVE)), gone
 
 
+MARK = "data/repairs/unfinished.json"  # an agent's unchecked edits may be in Monday's own code now (under_way): there only while a repair is under way
+CUT_SHORT = None                       # what undo_unfinished found at this start (core/__main__.py), for Monday to say
+
+
+def _sha(p):
+    return hashlib.sha256(Path(p).read_bytes()).hexdigest() if Path(p).is_file() else None
+
+
+def under_way(folder, files=None, root=ROOT):
+    """An agent is let at Monday's own code (`folder`: its repair's). Said on disk, so that a stop in the middle is found at the next start
+    (undo_unfinished). files: what it touched, known once it has finished."""
+    p = Path(root) / MARK
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps({"folder": str(folder), "files": None if files is None else {f: _sha(Path(root) / f) for f in files}}), encoding="utf-8")
+
+
+def settled(root=ROOT):
+    (Path(root) / MARK).unlink(missing_ok=True)
+
+
+def undo_unfinished(root=ROOT):
+    """At Core's start, before the rest of Monday is imported (2026-12-23: a restart in the middle of a repair ran the agent's unchecked edits, and a
+    broken one kept Monday from starting at all). A file still exactly as the agent left it goes back; one changed since is newer work, and when
+    the agent itself was cut short nobody can tell its edits from the owner's: those are only named. -> {"back", "left", "folder"} or None."""
+    root = Path(root)
+    try:
+        m = json.loads((root / MARK).read_text("utf-8"))
+        folder, files = Path(m["folder"]), m.get("files") or {}
+        touched = changes(folder / "before", root)
+    except (OSError, ValueError, KeyError):
+        return None
+    mine = lambda fs: [f for f in fs if f in files and _sha(root / f) == files[f]]  # noqa: E731
+    back = [mine(fs) for fs in touched]
+    put_back(folder / "before", folder / "after-cut-short", *back, root=root)
+    left = [f for fs in touched for f in fs if f not in sum(back, [])]
+    return {"back": sum(back, []), "left": left, "folder": str(folder)} if left or any(back) else None
+
+
 def put_back(before, keep, changed, added, gone, root=ROOT):
     """Undo an agent's edits: its version of every file it touched goes to `keep` (nothing of its work is lost), then the
     project is as the copy has it: changed and missing files restored, new files moved out. -> how many files were put right."""
@@ -219,6 +260,7 @@ def put_back(before, keep, changed, added, gone, root=ROOT):
     for f in dict.fromkeys(changed + gone):
         (root / f).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(before / f, root / f)
+    settled(root)
     return len(set(changed + added + gone))
 
 
@@ -591,4 +633,29 @@ if __name__ == "__main__":  # python -m core.repair: offline. (python <copy>/cor
                 del sys.modules[k]
             sys.modules.update(saved)
             sys.argv = sys.argv[:1]
+    with tempfile.TemporaryDirectory() as d:  # a repair cut short is put back at the next start (2026-12-23)
+        root = Path(d) / "app"
+        (root / "core").mkdir(parents=True)
+        for n in ("a", "b", "c"):
+            (root / "core" / f"{n}.py").write_text(f"{n.upper()} = 1\n", encoding="utf-8")
+        folder = root / "data" / "repairs" / "R1"
+        folder.mkdir(parents=True)
+        assert undo_unfinished(root) is None, "nothing was cut short"
+        before = snapshot(folder, root)
+        under_way(folder, None, root)
+        (root / "core" / "a.py").write_text("A = 'broken\n", encoding="utf-8")
+        (root / "core" / "b.py").write_text("B = 'broken\n", encoding="utf-8")
+        cut = undo_unfinished(root)
+        assert cut["back"] == [] and cut["left"] == ["core/a.py", "core/b.py"] and "broken" in (root / "core" / "a.py").read_text("utf-8"), (
+            "the agent itself was cut short: nobody can tell its edits from the owner's, so they are named, not undone", cut)
+        assert undo_unfinished(root) is None, "said once"
+        (root / "core" / "new.py").write_text("N = 1\n", encoding="utf-8")
+        under_way(folder, ["core/a.py", "core/b.py", "core/new.py"], root)
+        (root / "core" / "b.py").write_text("B = 'the owner went on here'\n", encoding="utf-8")
+        cut = undo_unfinished(root)
+        assert cut["back"] == ["core/a.py", "core/new.py"] and cut["left"] == ["core/b.py"], cut
+        assert (root / "core" / "a.py").read_text("utf-8") == "A = 1\n" and not (root / "core" / "new.py").exists() and "owner" in (root / "core" / "b.py").read_text("utf-8")
+        under_way(folder, ["core/b.py"], root)
+        put_back(before, folder / "after", ["core/b.py"], [], [], root)
+        assert undo_unfinished(root) is None, "put back in time: nothing is left to undo"
     print("repair self-check: OK (frames, signature, cause, write-up, hand-over, what heal starts and for whom, copy, changes, put back, safety code, the old check on new code)")

@@ -21,7 +21,9 @@ import time
 import wave
 from pathlib import Path
 
-DIR = Path(os.environ.get("MONDAY_KOKORO_DIR", r"E:\monday\voice\kokoro"))
+from . import PLACE
+
+DIR = Path(os.environ.get("MONDAY_KOKORO_DIR") or os.path.join(PLACE, "voice", "kokoro"))
 MODEL, VOICES, VOCAB = "kokoro-v1.0.fp16.onnx", "voices-v1.0.bin", "config.json"
 RATE = 24000
 THREADS = 8                 # ONNX Runtime's CPU threads: measured here, a 2.4 s sentence in 1.0 s with 8, 1.6 s with 4, 2.3 s with 2 (ADR-0032)

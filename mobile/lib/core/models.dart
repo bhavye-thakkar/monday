@@ -31,6 +31,7 @@ class Hello {
   final int tasksRunning;
   final bool canApprove;
   final bool canControl;
+  final bool? personal; // may see the PC's clipboard and notes; null: a PC that doesn't know the right (2026-12-23, docs/adr/0058)
   final double serverTime;
   final List<String>
       lanUrls; // where the PC answers now, its own addresses (docs/adr/0031); an older PC names none
@@ -41,10 +42,23 @@ class Hello {
     required this.tasksRunning,
     required this.canApprove,
     required this.canControl,
+    this.personal,
     required this.serverTime,
     this.lanUrls = const [],
     this.publicUrl,
   });
+  /// The same PC with what an event changed: its name and addresses stay (until 2026-12-23 every CORE_STATE lost the addresses).
+  Hello copyWith({String? state, int? tasksRunning, bool? canApprove, bool? canControl, bool? personal, double? serverTime}) => Hello(
+        pc: pc,
+        state: state ?? this.state,
+        tasksRunning: tasksRunning ?? this.tasksRunning,
+        canApprove: canApprove ?? this.canApprove,
+        canControl: canControl ?? this.canControl,
+        personal: personal ?? this.personal,
+        serverTime: serverTime ?? this.serverTime,
+        lanUrls: lanUrls,
+        publicUrl: publicUrl,
+      );
   factory Hello.fromJson(Map<String, dynamic> j) {
     final caps = _m(j['capabilities']);
     final a = _m(j['addresses']);
@@ -54,6 +68,7 @@ class Hello {
       tasksRunning: _i(j['tasks_running']) ?? 0,
       canApprove: _b(caps['approve']),
       canControl: _b(caps['control']),
+      personal: caps.containsKey('personal') ? _b(caps['personal']) : null,
       serverTime: _d(j['time']) ?? 0,
       lanUrls: _sl(a['lan']),
       publicUrl: a['public'] == null ? null : _s(a['public']),
@@ -69,6 +84,7 @@ class Message {
   final String? taskId;
   final String source; // window, phone:<name>, voice…
   final String? model;
+  final String? bot; // which of the owner's bots said it
   final int?
       replyTo; // the prompt this row answers, as the PC linked them (docs/adr/0023)
   bool streaming;
@@ -84,6 +100,7 @@ class Message {
     this.taskId,
     this.source = '',
     this.model,
+    this.bot,
     this.replyTo,
     this.streaming = false,
     this.intent = '',
@@ -99,6 +116,7 @@ class Message {
         taskId: j['task_id'] == null ? null : _s(j['task_id']),
         source: _s(j['source']),
         model: j['model'] == null ? null : _s(j['model']),
+        bot: j['bot'] == null ? null : _s(j['bot']),
         replyTo: _i(j['reply_to']),
         intent: j['intent'] == null ? '' : _s(j['intent']),
         reactions: [for (final e in (j['reactions'] as List? ?? const [])) _s(e)],
@@ -196,6 +214,18 @@ class Task {
       status == 'verifying'; // (the PC checks the screen or the tests before it says done)
 }
 
+/// One question an agent asks before it goes on (Claude Code's AskUserQuestion): the options are its own words.
+class AskQuestion {
+  final String question;
+  final bool multi;
+  final List<(String, String)> options; // (label, description)
+  const AskQuestion(this.question, this.multi, this.options);
+  factory AskQuestion.fromJson(Map<String, dynamic> j) => AskQuestion(_s(j['question']), j['multiSelect'] == true, [
+        for (final o in (j['options'] as List? ?? const []).whereType<Map>())
+          if (_s(o['label']).isNotEmpty) (_s(o['label']), _s(o['description'])),
+      ]);
+}
+
 /// A permission request waiting for the owner (router.permit asked): one decision, allow or deny, nothing in between.
 class Approval {
   final String id;
@@ -204,13 +234,40 @@ class Approval {
   final String risk;
   final double askedAt;
   final String? agent;
+  // one of the owner's own agents asks (docs/adr/0055), not Monday: another route answers it, and it may carry questions, a plan or flags
+  final bool ask, plan, canNote;
+  final String place;
+  final List<String> flags;
+  final List<AskQuestion> questions;
   const Approval(
       {required this.id,
       this.taskId,
       required this.what,
       required this.risk,
       required this.askedAt,
-      this.agent});
+      this.agent,
+      this.ask = false,
+      this.plan = false,
+      this.canNote = false,
+      this.place = '',
+      this.flags = const [],
+      this.questions = const []});
+  factory Approval.fromAsk(Map<String, dynamic> j) => Approval(
+        id: _s(j['id']),
+        taskId: j['task_id'] == null ? null : _s(j['task_id']),
+        what: _s(j['what']),
+        risk: _s(j['risk']),
+        askedAt: _d(j['asked_at']) ?? 0,
+        agent: j['agent'] == null ? null : _s(j['agent']),
+        ask: true,
+        plan: j['plan'] == true,
+        canNote: j['can_note'] == true,
+        place: [_s(j['place']), _s(j['project'])].where((x) => x.isNotEmpty).join(' · '),
+        flags: [for (final f in j['flags'] as List? ?? const []) _s(f)],
+        questions: [
+          for (final q in (j['questions'] as List? ?? const []).whereType<Map>()) AskQuestion.fromJson(Map<String, dynamic>.from(q)),
+        ],
+      );
   factory Approval.fromJson(Map<String, dynamic> j) => Approval(
         id: _s(j['id']),
         taskId: j['task_id'] == null ? null : _s(j['task_id']),

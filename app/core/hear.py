@@ -24,7 +24,8 @@ Committed words are tidied (`tidy`). Between sentences the microphone stays open
 It runs in the voice environment's Python (E:\\monday\\voice\\env: faster-whisper, CTranslate2 int8 on the CPU), started by Monday Core
 (core/stt.py `Local`) and spoken to over its pipes, one JSON object per line:
     in:  {"op": "start", "sid", "patience", "vocab", "reader", "lang", "wake"} · {"op": "finish", "sid"} (end the sentence now) ·
-         {"op": "cancel", "sid"}
+         {"op": "cancel", "sid"} · {"op": "read", "rid", "data", "vocab", "reader", "lang"} (2026-12-23, docs/adr/0058: a finished recording,
+         base64, read beside the microphone's sentences; answered by {"type": "read", "rid", "text", "reader", "note", "seconds"} or "error")
          (vocab: the names to expect, most important first, given to Whisper as hotwords: Monday's own, its agents', the owner's
          projects and apps; 2026-10-15, the owner's "open Notepad" was heard as "open note where")
     out: {"type": "ready", "model", "careful", "load_s"} · {"type": "start"|"speech"|"wake"|"partial"|"final"|"error"|"end", "sid", ...} ·
@@ -50,6 +51,9 @@ A sentence (Endpointer, pure: the self-check drives it with made-up speech):
     python -m core.hear --wake-check [folder]   missed and false wakes on clips made here (Windows' voices), offline (the voice env)
     python -m core.hear                         the engine on its pipes (Core starts it)
 """
+import base64
+import io
+import itertools
 import json
 import os
 import re
@@ -65,7 +69,7 @@ from types import SimpleNamespace
 os.environ.setdefault("CT2_USE_MKL", "0")  # before anything loads CTranslate2: oneDNN, not Intel MKL, as MOM's engine since 2026-11-16 (ADR-0036).
 #                                            MKL commits packed copies of the layers it barely touches: the live ear held 1.48 GB, 0.29 GB without it
 #                                            (2026-11-20, measured with the owner's go-ahead: the same words, MKL 6% slower; ADR-0037). CT2_USE_MKL=1 overrides.
-from . import voice as voices
+from . import PLACE, hinglish, voice as voices
 from .audio import Capture, Cleaner, Voices, loud, similar
 
 RATE = 16000
@@ -89,7 +93,7 @@ GAP_MAX_S = 30.0                    # what is said between one sentence's end an
 #                                     its VAD verdicts) for the next sentence. 2026-10-27, the deaf gap: the microphone closed when a
 #                                     sentence was over while its phrases were still being read, 1-15 s after every room phrase, and
 #                                     "Monday" said then was never heard
-MODEL_DIR = Path(os.environ.get("MONDAY_EAR_DIR", r"E:\monday\voice"))  # whisper-<name> folders (plain files, on E:)
+MODEL_DIR = Path(os.environ.get("MONDAY_EAR_DIR") or os.path.join(PLACE, "voice"))  # whisper-<name> folders (plain files, on E:)
 # ponytail: base.en by default. small.en reads names and accents better, but needs ~1 GB more free memory than this PC has had
 # (2026-10-15: commit 0.5-1.5 GB free, its load failed in MKL); "MONDAY_EAR_MODEL=small.en,base.en" tries it first, once its
 # whisper-small.en folder is back on E: (unused, it went to the Recycle Bin on 2026-10-20: the owner, "remove which one is not in use").
@@ -101,6 +105,8 @@ THREADS = 4                         # CTranslate2's CPU threads
 FAST_DIR = MODEL_DIR / "whisper-small"
 CUDA_DIR = MODEL_DIR / "cuda"       # NVIDIA's cublas64_12 + cublasLt64_12 (hard links to Ollama's copy: no space, and they stay when Ollama changes)
 FAST_EVERY_S = 0.3
+CLIP_MAX_S = 75.0                   # a finished recording read whole (op "read": the phone's Talk, core/pocket.py) is at most this long
+CLIP_PHRASE_S = 15.0                # ...its phrases joined up to this much before they are read: fewer calls, and the reader hears more around each word
 # The card's reader reserves 1.4 GB, so it is a process of its own (Card): it starts when FAST_ROOM_MB is left to hand out and ends when less than
 # FAST_KEEP_MB is, and all of it comes back (put away inside the ear, 0.3 GB did). 2026-12-23: with the owner's other apps 452 MB were left.
 FAST_ROOM_MB, FAST_KEEP_MB = 3000, 800
@@ -543,6 +549,49 @@ class Vad:
         return float(self.np.asarray(out).reshape(-1)[0])
 
 
+def sound_of(data):
+    """A recording's bytes (a phone's AAC in MPEG-4; whatever FFmpeg opens) as the ear hears: 16 kHz, one channel, floats. Over CLIP_MAX_S it is refused while
+    it is decoded, whatever its header claims. (PyAV came in with faster_whisper, before stdin was read: loaded beside a pending read it could hang for good.)"""
+    import av
+    import numpy as np
+    parts, n = [], 0
+    try:
+        with av.open(io.BytesIO(data), metadata_errors="ignore") as c:
+            to16k = av.AudioResampler(format="s16", layout="mono", rate=RATE)
+            for frame in itertools.chain(c.decode(audio=0), [None]):  # (None: what the resampler still holds)
+                for f in to16k.resample(frame):
+                    parts.append(f.to_ndarray().reshape(-1))
+                    n += len(parts[-1])
+                if n > CLIP_MAX_S * RATE:
+                    raise OverflowError
+    except OverflowError:
+        raise ValueError(f"That recording is over {CLIP_MAX_S:.0f} seconds: say it in parts.") from None
+    except Exception as e:
+        raise ValueError(f"That recording can't be read ({type(e).__name__}).") from None
+    return np.concatenate(parts).astype(np.float32) / 32768 if parts else np.zeros(0, np.float32)
+
+
+def clip_phrases(audio, vad):
+    """A whole recording's speech, in pieces of up to CLIP_PHRASE_S: the ear's own Endpointer cuts it at the pauses (nothing read twice, nothing lost),
+    neighbours are joined, the silence between them left out."""
+    import numpy as np
+    ep, out, held = Endpointer(1e9), [], []  # (no silence ends it: the recording's end does)
+    ep.every, ep.waited = 1e9, -1e9          # (no quick guesses; and WAIT_S of silence at its start doesn't end it either)
+    audio = np.concatenate([audio, np.zeros(-len(audio) % CHUNK, np.float32)])
+    found = []
+    for i in range(0, len(audio), CHUNK):
+        x = audio[i:i + CHUNK]
+        found += [a[1] for a in ep.feed(x, vad(x)) if a[0] == "commit"]
+    if ep.speaking:
+        found.append(ep.take())
+    for chunks in found:
+        if held and (len(held) + len(chunks)) * CHUNK > CLIP_PHRASE_S * RATE:
+            out.append(np.concatenate(held))
+            held = []
+        held = held + chunks
+    return out + ([np.concatenate(held)] if held else [])
+
+
 def has_words(text):
     """Whisper writes "..." for a sound it can't read: that isn't words, and is never sent as a sentence (2026-10-15 it was)."""
     return bool(re.search(r"[^\W_]", text or ""))  # (a letter or a digit of any script: the minutes hear every language, 2026-11-04)
@@ -553,6 +602,7 @@ def has_words(text):
 NOISE_NO_SPEECH = 0.5        # at or over this, and less sure than SURE_LOGPROB, it is noise
 SURE_LOGPROB = -0.35
 LOOP_RATIO = 2.4             # compression ratio over this: the same phrase looping, Whisper's other way of making things up
+HINDI_DOUBT = 0.80            # an English reading under this may have been Hindi: read again in it (_indic). ponytail: not measured on the owner's voice yet; a few clips through --wav say
 DROP_CONFIDENCE = 0.15       # under this a reading is dropped, not shown as unclear
 STOCK = re.compile(r"^\W*(?:you|thank you|thanks|thanks for watching|thank you for watching|please subscribe|subscribe|bye|okay|ok|hmm|um|uh|ah|oh|"
                    r"thank you for your patience|thanks for your patience|"  # (2026-11-20, live: the end of a sentence the TV was in)
@@ -718,6 +768,7 @@ class Engine:
 
     def __init__(self, model, vad, mic_factory, fast=None):
         import numpy as np
+        self.sure = 1.0  # how sure the last reading here was (read)
         self.np, self.model, self.vad, self.fast = np, model, vad, fast  # fast: Whisper on the graphics card, or None (load_fast)
         self.cur, self.jobs, self.partial, self.cv, self.reading = None, deque(), None, threading.Condition(), False
         self.finishing = None  # a sentence over at the microphone, waiting for its reader (its final): the microphone stays open meanwhile
@@ -1021,7 +1072,7 @@ class Engine:
             if heard is None:  # a phrase after the wake phrase: the sentence's reader off this PC, when it has one (only once its voice is told)
                 text = self.cloud(s, audio) if s.voice_due is None else None
             if text is None:
-                text = heard if heard is not None else self.careful(audio, s.vocab)
+                text = self._indic(s, audio, heard if heard is not None else self.careful(audio, s.vocab))
                 s.read_by.add("whisper")
             s.words.append(tidy(text))
             self._ahead(s, audio, s.words[-1], s.words[:-1])
@@ -1110,7 +1161,9 @@ class Engine:
         if segs is None:
             segs, _ = self.model.transcribe(audio, **how)
         short = bool(name) and len(audio) <= NAME_CLIP_S * RATE  # a half-second name is kept even when Whisper doubts it is speech (2026-10-27); anything else answers to `trust`
-        return " ".join(w for w in (g.text.strip() if short and after_wake(g.text, name) is not None else trust([g], vocab)[0] for g in segs) if w).strip()
+        got = [(g.text.strip(), 1.0) if short and after_wake(g.text, name) is not None else trust([g], vocab)[:2] for g in segs]
+        self.sure = min((c for w, c in got if w), default=0.0)  # (how sure it is of the least sure part: _indic)
+        return " ".join(w for w, _ in got if w).strip()
 
     def cloud(self, s, audio):
         """A phrase said to Monday, read by the sentence's reader off this PC (CLOUD: Google's recognizer) -> its
@@ -1173,6 +1226,39 @@ class Engine:
         """A phrase read carefully on this PC: Whisper with beam 5 and the names to expect (Parakeet, the careful reader until 2026-10-20
         night, went: Google reads the owner's sentences, and Whisper's live words and wake phrase are all this PC needs)."""
         return self.read(audio, BEAM_COMMIT, vocab, fast=True)
+
+    def _indic(self, s, audio, text):
+        """Said in Hindi or Gujarati, and read here as doubtful English: read once more in that language, and kept only when that makes a command
+        (core/hinglish.py). An English sentence is never replaced, nor what Google read."""
+        if not self.fast or not str(s.lang or "").endswith("-IN") or self.sure >= HINDI_DOUBT or s.reader in s.read_by or hinglish.english(text):
+            return text
+        try:
+            segs = self.fast.transcribe(audio, language="gu" if s.lang == "gu-IN" else "hi", beam_size=1, temperature=0.0, vad_filter=False,
+                                        condition_on_previous_text=False, without_timestamps=True)[0]
+            said = " ".join(g.text.strip() for g in segs).strip()
+        except Exception as e:  # (the card is full or gone: the English reading stands)
+            emit(type="log", text=f"ear: no second reading in Hindi: {str(e)[:120]}")
+            return text
+        return said if hinglish.english(said) else text
+
+    def read_clip(self, cmd):
+        """A finished recording (the phone's Talk, 2026-12-23) read as a sentence said to Monday is: its phrases by the owner's reader, what that one
+        doesn't answer on this PC. Its own VAD and its own Sentence-like state: the microphone's sentence goes on untouched. Nothing is kept."""
+        try:
+            audio = sound_of(base64.b64decode(cmd["data"]))
+            s = SimpleNamespace(reader=cmd.get("reader") if cmd.get("reader") in CLOUD else "whisper", lang=cmd.get("lang") or "en-US", read_by=set(), note=None)
+            words = []
+            for x in clip_phrases(audio, Vad()):
+                text = self.cloud(s, x)
+                if text is None:
+                    text = self._indic(s, x, self.careful(x, cmd.get("vocab")))
+                    s.read_by.add("whisper")
+                words.append(tidy(text))
+            text = fix_names(" ".join(w for w in words if w), cmd.get("vocab"))
+            emit(type="read", rid=cmd.get("rid"), text=text if has_words(text) else "", reader="+".join(sorted(s.read_by)) or s.reader, note=s.note,
+                 seconds=round(len(audio) / RATE, 1))
+        except Exception as e:  # a file that isn't sound, a model with no memory left: said to who asked, and the ear goes on
+            emit(type="read", rid=cmd.get("rid"), error=str(e)[:200] or type(e).__name__)
 
     def _summary(self, s, why):
         emit(type="log", text=f"ear: session over after {time.monotonic() - s.t0:.0f} s ({why}): speech {s.n['speech']}, "
@@ -1351,6 +1437,8 @@ def serve():
             eng.finish(cmd.get("sid"))
         elif op == "cancel":
             eng.cancel(cmd.get("sid"), cmd.get("why") or "")
+        elif op == "read":  # a finished recording (a phone's), on a thread of its own: the microphone's sentences go on meanwhile
+            threading.Thread(target=eng.read_clip, args=(cmd,), name="ear-clip", daemon=True).start()
         elif op == "awake":  # two claps or a snap heard by Core (2026-10-21): the ear's gate opens like after "okay Monday"
             eng.awake(cmd.get("seconds"))
         elif op == "quit":
@@ -1611,6 +1699,44 @@ if __name__ == "__main__":
         fin = next((e for e in got if e.get("sid") == "g2" and e["type"] == "final"), {})
         assert fin.get("text") == "and write hello" and "heard no words" in (fin.get("note") or ""), ("read on this PC instead, said so", got)
 
+        # 2026-12-23, a finished recording (the phone's Talk): cut at its pauses, read by the owner's reader, the microphone's sentence untouched
+        def clip(*parts):  # (seconds, is it speech) -> the samples, each its own number, and a stand-in VAD that knows which are speech
+            on = np.concatenate([np.full(round(s * RATE), v, np.float32) for s, v in parts])
+            x = np.arange(1, len(on) + 1, dtype=np.float32)
+            return x, lambda c: float(on[int(c[0]) - 1]) if c[0] else 0.0
+        x, vad = clip((130, 0), (3, 1), (2, 0), (4, 1), (2, 0), (20, 1), (1, 0), (2, 1))
+        got_ = clip_phrases(x, vad)
+        whole = np.concatenate(got_)
+        whole = whole[whole > 0]
+        assert len(got_) == 3 and all(len(g) <= PHRASE_MAX_S * RATE for g in got_) and len(set(whole.tolist())) == len(whole), \
+            ("short phrases together, a long one alone, nothing read twice", [round(len(g) / RATE, 1) for g in got_])
+        assert set(x[[round(s * RATE) for s in (130.1, 132.9, 135.1, 138.9, 141.1, 160.9, 162.1, 163.9)]].tolist()) <= set(whole.tolist()), \
+            "speech after 130 s of silence is still heard, and a phrase still open at the end is kept"
+        assert clip_phrases(np.zeros(5 * RATE, np.float32), lambda c: 0.0) == [], "silence holds no phrase"
+        real_, sound = (Vad, sound_of), clip((0.5, 0), (2, 1), (1, 0), (14, 1), (0.5, 0))
+        heard_ = []
+        try:
+            globals().update(Vad=lambda: sound[1], sound_of=lambda data: sound[0] if data == b"m4a" else (_ for _ in ()).throw(ValueError("That recording can't be read.")))
+            read_ = iter([("open Notepad", None), (None, "Google's recognizer said HTTP 429")])
+            google_read = lambda audio, lang="en-US": next(read_)  # noqa: E731
+            eng = Engine(None, lambda x: 0.0, lambda e: type("M", (), {"want": lambda self: None})())
+            eng.read = lambda audio, beam, vocab=None, name=None, fast=False: heard_.append(vocab) or "and ask keylo code to write hello"
+            eng.start("m1", "normal")
+            open_ = eng.cur
+            got.clear()
+            cmd = {"op": "read", "rid": "c1", "data": base64.b64encode(b"m4a").decode(), "reader": "google", "lang": "en-IN", "vocab": "Kilo Code"}
+            eng.read_clip(cmd)
+            assert got[-1] == {"type": "read", "rid": "c1", "text": "open Notepad and ask Kilo Code to write hello", "reader": "google+whisper",
+                               "note": "Google's recognizer said HTTP 429; read on this PC instead", "seconds": 18.0} and heard_ == ["Kilo Code"], got[-1]
+            eng.read_clip({**cmd, "rid": "c2", "reader": "whisper"})
+            assert got[-1]["reader"] == "whisper" and got[-1]["note"] is None and len(heard_) == 3, ("this PC alone: nothing leaves it", got[-1])
+            eng.read_clip({**cmd, "rid": "c3", "data": base64.b64encode(b"no sound").decode()})
+            assert got[-1] == {"type": "read", "rid": "c3", "error": "That recording can't be read."}, got[-1]
+            assert eng.cur is open_ and not open_.words and not open_.ep.heard, "the microphone's own sentence is untouched"
+            eng.cancel("m1")
+        finally:
+            globals().update(Vad=real_[0], sound_of=real_[1])
+
         # 2026-12-22, a part that is whole starts while the owner goes on ("open Notepad and …"): read carefully, in their voice, told once
         long, voice = [np.zeros(int(2.2 * RATE), np.float32)], [0.6]
         eng = Engine(None, lambda x: 0.0, lambda e: type("M", (), {"want": lambda self: None})())
@@ -1682,6 +1808,19 @@ if __name__ == "__main__":
             "I had had a long day" and tidy("one two three, one two three") == "one two three, one two three", "Whisper's loop once; a person's repeat kept"
         assert DANGLING.search("open YouTube and") and DANGLING.search("Play a song by") and not DANGLING.search("open YouTube") \
             and not DANGLING.search("play Honey Singh"), "a sentence that stops on “and” isn't over"
+        # a doubtful English reading of Hindi or Gujarati is read again in it, and kept only when that makes a command (2026-12-23)
+        eng, tongues, back = Engine(None, lambda x: 0.0, lambda e: type("M", (), {"want": lambda self: None})()), [], ["क्रोम खोलो"]
+        card = SimpleNamespace(transcribe=lambda audio, **k: tongues.append(k["language"]) or ([SimpleNamespace(text=back[0])], None))
+        said = lambda lang="en-IN", sure=0.4, fast=card, read_by=(), text="Crome colo", reader="google": (  # noqa: E731
+            setattr(eng, "sure", sure), setattr(eng, "fast", fast), eng._indic(SimpleNamespace(lang=lang, reader=reader, read_by=set(read_by)), chunk, text))[2]
+        assert said() == "क्रोम खोलो" and said("gu-IN") == "क्रोम खोलो" and tongues == ["hi", "gu"], tongues
+        assert all(said(**k) == "Crome colo" for k in ({"lang": "en-US"}, {"sure": 0.95}, {"fast": None}, {"read_by": ["google"]})) and len(tongues) == 2, "nothing read again"
+        back[0] = "आज मौसम अच्छा है"
+        assert said() == "Crome colo" and said(text="open Chrome") == "open Chrome", "Hindi that is no command: the English words stand"
+        eng.model = SimpleNamespace(transcribe=lambda audio, **k: ([SimpleNamespace(text=" open Chrome", no_speech_prob=0.0, avg_logprob=-0.1, compression_ratio=1.0),
+                                                                    SimpleNamespace(text=" now", no_speech_prob=0.1, avg_logprob=-0.9, compression_ratio=1.0)], None))
+        eng.fast = None
+        assert eng.read(chunk, 5) == "open Chrome now" and 0.3 < eng.sure < 0.5, ("as sure as its least sure part", eng.sure)
         sent = []
         google_read = lambda audio, lang="en-US": sent.append(lang) or ("and send it", None)  # noqa: E731
         eng = Engine(None, lambda x: 0.9, lambda e: type("M", (), {"want": lambda self: None})())

@@ -24,6 +24,9 @@ from the PC (Settings → Files and updates: the newest APK in `E:\monday\releas
   each checked against the frames beside it); `--self-test` checks the checker.
 - What the PC tells (`core/notices.py`: tasks, approvals, answers, fixes, the laptop online…) notifies the phone, only while Monday is out of sight: over the live
   stream while Android lets the app run, else by Android's own check about every 15 minutes (`Notes.kt` `Check`, `lib/core/notices.dart`). No permanent notification.
+- Since 2026-12-23 (docs/adr/0058): the pairing code is scanned from the PC's Settings → Phone (`ScanActivity.kt`, ZXing); talking to Monday (`talk.dart`, `Recorder.kt`:
+  the PC's own ear reads it); the PC's clipboard and notes (`clips_page.dart`, `notes_page.dart`), each only with the right the owner gives this phone on the PC; and
+  answers for the owner's own agents (`ask_parts.dart`).
 - A prompt written while the PC is away is kept on the phone and sent when it is back (up to 12 hours).
 
 Build (this PC: `E:\flutter`; Gradle needs IPv4 and its home on E:):

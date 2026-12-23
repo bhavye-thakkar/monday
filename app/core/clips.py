@@ -20,9 +20,9 @@ ROOT = Path(__file__).resolve().parent.parent
 CLIPS_DIR = ROOT / "data" / "clips"          # the pictures and thumbnails (a copy's `image` / `thumb` name their files here)
 ID_CHARS = 12
 KINDS = ("text", "link", "html", "image", "files")
-MAX_IMAGE_BYTES = 64 << 20   # a picture kept at most this big (a 4K screenshot is ~5 MB; past this, only its thumbnail and its size)
+MAX_IMAGE_BYTES = 64 << 20   # a picture kept at most this big (a 4K screenshot is ~5 MB; a bigger one isn't kept)
 THUMB_PX = 192               # a thumbnail's longer side (drawn at 96 logical px in the notch: crisp at 200 %)
-TEXT_CHARS = 4000            # words kept of a copy (island.CLIP_CHARS: the same)
+TEXT_CHARS = 1_000_000       # words kept of a copy: all of any real one (4,000 until 2026-12-23: a long text came back cut when it was pasted again)
 HTML_CHARS = 200_000         # formatted words kept at most (a whole page copied from a browser can be megabytes)
 FILES_MAX = 50               # paths kept of one copy
 IMAGE_EXT = {".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".tif", ".tiff", ".heic", ".avif", ".ico", ".svg"}
@@ -34,6 +34,10 @@ _URL = re.compile(r"^(?:https?|ftp)://\S+$", re.I)
 _SECRETISH = re.compile(r"\b(?:\d[ -]?){13,19}\b|\b(?:sk|pk|rk)-[A-Za-z0-9_-]{16,}|\bAKIA[0-9A-Z]{16}\b|\bgh[pousr]_[A-Za-z0-9]{20,}|"
                         r"\bxox[abprs]-[A-Za-z0-9-]{10,}|\bAIza[0-9A-Za-z_-]{30,}|-----BEGIN [A-Z ]*PRIVATE KEY-----", re.I)
 _MIXED = re.compile(r"^\S{12,128}$")
+# ...and what has such a mix and is none: a web address, an e-mail address, an id, a date (a path, and a file by its ending, are told in looks_secret)
+_PLAIN = re.compile(r"^(?:[a-z][a-z0-9+.-]*://\S+|www\.\S+|(?-i:(?:[a-z0-9-]+\.)+[a-z]{2,})(?::\d+)?(?:[/?#]\S*)?|(?:mailto:)?[\w.+-]+@[\w-]+(?:\.[\w-]+)+|"
+                    r"\{?[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\}?|\d{4}-\d\d-\d\d(?:[T_]\S*)?)$", re.I)
+_TOKEN = re.compile(r"^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)[A-Za-z0-9+/]{32,}={0,2}$")  # (base64: its "/" is no path's)
 
 
 def new_id():
@@ -47,8 +51,8 @@ def looks_secret(text):
         return False
     if _SECRETISH.search(t):
         return True
-    if re.match(r"^[A-Za-z]:[\\/]|^\\\\|^/|://", t) or "/" in t or "\\" in t:
-        return False  # (a path or an address copied is no password)
+    if _PLAIN.match(t) or ("/" in t or "\\" in t) and not _TOKEN.match(t) or Path(t).suffix.lower() in IMAGE_EXT | VIDEO_EXT | AUDIO_EXT | DOC_EXT:
+        return False  # (a path, a file or an address copied is no password)
     if " " not in t and "\n" not in t and _MIXED.match(t):
         classes = sum(bool(re.search(p, t)) for p in (r"[a-z]", r"[A-Z]", r"\d", r"[^A-Za-z0-9]"))
         return classes >= 3
@@ -101,7 +105,7 @@ def text_entry(text, html=None, at=None):
     html = str(html or "")
     kind = "html" if html.strip() and html.strip() != text.strip() else "link" if _URL.match(text.strip()) else "text"
     e = {"id": new_id(), "kind": kind, "at": time.time() if at is None else at, "text": text[:TEXT_CHARS], "pinned": False,
-         "hash": content_hash(kind, text[:TEXT_CHARS])}
+         "hash": content_hash(kind, text)}
     if kind == "html":
         e["html"] = html[:HTML_CHARS]
     return e
@@ -295,6 +299,12 @@ if __name__ == "__main__":  # python -m core.clips: entries of each kind on file
     assert looks_secret("sk-abcdefghijklmnopqrstuvwxyz") and looks_secret("4111 1111 1111 1111") and looks_secret("Xy9#kLm2pQ7vR4tW")
     assert not looks_secret("hello world") and not looks_secret("https://example.com/a/b") and not looks_secret("buy milk")
     assert not looks_secret("C:\\Users\\bhavy\\Videos\\clip-2026.mp4") and not looks_secret("E:/monday/app/core/qtnotch.py")
+    # (2026-12-23: a copied YouTube link was "a password", so "what's on my clipboard" refused to read it)
+    for _t in ("https://www.youtube.com/watch?v=dQw4w9WgXcQ", "youtu.be/dQw4w9WgXcQ", "www.Example.com/Page1", "Bhavya.T2024@example.com", "3f2504e0-4f89-41d3-9a0c-0305e82c3301",
+               "2026-12-23T18:30:00", "Report-2026.pdf", "IMG_20261223.jpg", "~/notes/Plan2.md", "docs.example.com"):
+        assert not looks_secret(_t), (_t, "is an address, a file, a date or an id")
+    for _t in ("P@ssw0rd2026!", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", "Tr0ub4dor&3xyz", "https://x.com/?key=sk-abcdefghijklmnopqrstuvwxyz", "Hunter2.Hunter2"):
+        assert looks_secret(_t), (_t, "is a password or a key")
     assert text_entry("  ") is None and text_entry("sk-abcdefghijklmnopqrstuvwxyz") is None
     t = text_entry("buy milk\nand eggs")
     assert t["kind"] == "text" and t["text"] == "buy milk\nand eggs" and len(t["id"]) == ID_CHARS and words_of(t) == "buy milk"

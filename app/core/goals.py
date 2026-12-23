@@ -106,6 +106,7 @@ class Goals:
     def __init__(self, m):
         self.m, self.db = m, m.db
         self.running = {}  # goal id -> its advancing asyncio task
+        self.at = {}       # goal id -> what its step under way started (outcome's `st`: its task ids), so stopping the goal stops that too
         for g in self.db.all("SELECT id FROM goals WHERE status='active'"):  # a restart: nothing half-done is run again unasked
             self.db.update("goals", "id", g["id"], status="paused", note="Monday restarted while it worked on this goal.")
 
@@ -160,6 +161,7 @@ class Goals:
             run = self.running.pop(g["id"], None)
             if run:
                 run.cancel()
+            await self._end_step(g["id"])
             if op == "forget":
                 for s in self.steps(g):
                     side.delete(self.db, "todo", str(s["id"]))
@@ -199,11 +201,16 @@ class Goals:
     def start(self, g):
         if g["status"] in ("done", "stopped"):
             return self.say(g, f"{g['title']} is {g['status']}.")
-        if g["id"] in self.running and not self.running[g["id"]].done():
-            return self.say(g, f"I'm already working on {g['title']}.")
         self.db.update("goals", "id", g["id"], status="active", note=None)
+        if g["id"] in self.running and not self.running[g["id"]].done():  # (paused while its step ran on: active again, or it stopped at that step's end)
+            return self.say(g, f"I'm already working on {g['title']}.")
         self.running[g["id"]] = self.m.spawn(self._advance(g["id"]))
         return self.say(g, f"Working on {g['title']}.")
+
+    async def _end_step(self, goal_id):
+        """The tasks the goal's step under way started: stopped with it (2026-12-23: the goal stopped and its task went on)."""
+        for tid in (self.at.pop(goal_id, None) or {}).get("tasks") or ():
+            await self.m.stop_task(tid, "goal")
 
     # -- advancing -----------------------------------------------------------------------------------------------------------------
     async def _advance(self, goal_id):
@@ -226,27 +233,33 @@ class Goals:
                             "or “skip the step”.")
                 return
             self.db.update("goals", "id", goal_id, step_id=s["id"])
-            verdict, words = await self._run_step(s["title"])
+            st = self.at[goal_id] = {}
+            verdict, words = await self._run_step(s["title"], st)
+            if verdict == "stalled":  # given up on: it doesn't go on by itself behind a goal that says paused
+                await self._end_step(goal_id)
+            self.at.pop(goal_id, None)
             g = self.db.one("SELECT * FROM goals WHERE id=?", goal_id)
-            if not g or g["status"] != "active":
+            if not g:
                 return
-            if verdict == "done":
+            if verdict == "done":  # (ticked also when the goal was paused meanwhile: "continue" did the step a second time)
                 side.todo_done(self.db, s["id"], True)
                 self.db.update("goals", "id", goal_id, step_id=None, progress_at=time.time())
                 self.m.emit("SIDE_CHANGED", side.state(self.db))
                 continue
+            if g["status"] != "active":
+                return
             note = {"failed": f"Step {k} didn't work: {words}", "asked": f"Step {k} needs your answer: {words}",
                     "stalled": f"Step {k} has had no result for {int(STEP_TIMEOUT_S // 60)} minutes"}[verdict]
             self.db.update("goals", "id", goal_id, status="paused", step_id=None, note=note[:500])
             self.say(g, f"{g['title']}: {note[:300]}. Paused: “continue my goal” tries it again, “skip the step” moves on.")
             return
 
-    async def _run_step(self, text):
-        """One step as an ordinary command, its result read on the bus. -> ("done" | "failed" | "asked" | "stalled", words)."""
+    async def _run_step(self, text, st):
+        """One step as an ordinary command, its result read on the bus (st: what it started, outcome's). -> ("done" | "failed" | "asked" | "stalled", words)."""
         q = self.m.bus.subscribe()  # before the command: no event is missed
         try:
             r = await self.m.command(text, source="goal")
-            mid, st, end = (r.get("message") or {}).get("id"), {}, time.monotonic() + STEP_TIMEOUT_S
+            mid, end = (r.get("message") or {}).get("id"), time.monotonic() + STEP_TIMEOUT_S
             while (left := end - time.monotonic()) > 0:
                 try:
                     ev = await asyncio.wait_for(q.get(), left)
@@ -307,4 +320,49 @@ if __name__ == "__main__":
     assert goal_title("to get fit by December.") == "Get fit by December"
     long_title = goal_title("understand Python decorators well enough to explain them to a friend this week")
     assert long_title == "Understand Python decorators well enough to explain them…" and len(long_title) <= side.GROUP_MAX, long_title
+
+    async def drive():  # the goal's own loop, with a stand-in Monday and a real database (2026-12-23)
+        import tempfile
+        import types
+        from pathlib import Path
+        from .db import DB
+        with tempfile.TemporaryDirectory() as d:
+            db, said, stopped = DB(Path(d) / "g.db"), [], []
+
+            async def stop_task(tid, by):
+                stopped.append(tid)
+            m = types.SimpleNamespace(db=db, emit=lambda *a, **k: None, reply=lambda text, **k: said.append(text), spawn=asyncio.ensure_future, stop_task=stop_task)
+            goals = Goals(m)
+            gid = side.group_create(db, "Run")
+            for s in ("First", "Second"):
+                side.todo_create(db, s, jev={"who": "monday"}, group_id=gid)
+            now = time.time()
+            goal = db.insert("goals", group_id=gid, text="run", title="Run", status="planned", created_at=now, progress_at=now)
+            get = lambda: db.one("SELECT * FROM goals WHERE id=?", goal)  # noqa: E731
+            gate, ran = asyncio.Event(), []
+
+            async def step(text, *a):
+                ran.append(text)
+                for st in a:
+                    st["tasks"] = {f"T{len(ran)}"}
+                await gate.wait()
+                return "done", "ok"
+            goals._run_step = step
+            goals.start(get())
+            await asyncio.sleep(0)
+            await goals.handle({"op": "pause"})
+            gate.set()
+            await asyncio.sleep(0.05)
+            assert [s["state"] for s in goals.steps(get())] == ["done", "next"] and ran == ["First"], ("paused while its step ended: the step counts, and isn't done twice", ran)
+            gate.clear()
+            goals.start(get())
+            await asyncio.sleep(0)
+            await goals.handle({"op": "pause"})
+            await goals.handle({"op": "continue"})
+            assert get()["status"] == "active" and "already" in said[-1], ("going on while its step still runs: it is active again", get()["status"], said[-1])
+            await goals.handle({"op": "stop"})
+            await asyncio.sleep(0)
+            assert stopped == ["T2"] and get()["status"] == "stopped", ("stopping the goal stops what its step started", stopped)
+            db.c.close()
+    asyncio.run(drive())
     print("goals self-check: OK")

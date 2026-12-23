@@ -438,6 +438,20 @@ def _server(tool):
 BUILD = re.compile(r"\b(build|tsc|make|compile|cargo\s+check)\b", re.I)
 _CMD = re.compile(r"""\bcmd\s*:\s*(["'`])((?:\\.|(?!\1).)*)\1""", re.S)
 _PATCH_FILE = re.compile(r"^\*\*\* (?:Update|Add|Delete) File: (.+)$", re.M)
+_PATCH_PATH = re.compile(r"^\s*\*\*\* (?:(?:Update|Add|Delete) File|Move to): (.+)$", re.M)  # (Codex reads a patch's lines trimmed)
+
+
+def patch_files(inp):
+    """Every file Codex's apply_patch names, where one is moved to included (what is allowed must not hide a path)."""
+    inp = inp if isinstance(inp, dict) else {}
+    return list(dict.fromkeys(x.strip() for x in _PATCH_PATH.findall(str(inp.get("command") or inp.get("input") or ""))))
+
+
+def net_target(tool, inp):
+    """The address, when Codex asks whether a command may reach the internet ("network-access api.github.com:443" beside the command), else "".
+    An agent writes a command's description itself, so this is only ever a word on the card: the risk goes by the command (router.ask_kind)."""
+    said = str(inp.get("description") or "") if tool == "Bash" else ""
+    return _cut(said[len("network-access "):], 120) if said.startswith("network-access ") else ""
 
 
 def _codex_call(s, code, sid):
@@ -2569,6 +2583,11 @@ def answers_cover(questions, answers):
 def ask_words(tool, inp):
     """What an agent asks permission for, in words (Claude Code's PermissionRequest hook, core/approve_hook.py): (what, detail)."""
     tool, inp = str(tool or ""), inp if isinstance(inp, dict) else {}
+    if net_target(tool, inp):
+        return "run a command online", _cut(f"{net_target(tool, inp)} · {(str(inp.get('command') or '').strip() or '?').splitlines()[0]}", 160)
+    if tool == "apply_patch":  # (Codex's own way to edit)
+        files = patch_files(inp)
+        return f"edit {len(files)} files" if len(files) > 1 else "edit a file", _cut(", ".join(files) or "a patch that names no file", 160)
     if tool in ("Bash", "PowerShell"):
         return "run a command", _cut((inp.get("command") or "").splitlines()[0] if inp.get("command") else inp.get("description") or "", 160)
     if tool in ("Edit", "MultiEdit", "Write", "NotebookEdit"):
@@ -2597,8 +2616,10 @@ def ask_full(tool, inp):
     tool, inp = str(tool or ""), inp if isinstance(inp, dict) else {}
     if tool in ("Edit", "MultiEdit", "Write", "NotebookEdit", "WebFetch", "AskUserQuestion"):
         return ""  # (a path or an address is always whole; a question is shown with its options)
-    text = {"Bash": "command", "PowerShell": "command", "WebSearch": "query", "ExitPlanMode": "plan"}.get(tool)
+    text = {"Bash": "command", "PowerShell": "command", "WebSearch": "query", "ExitPlanMode": "plan", "apply_patch": "command"}.get(tool)
     text = str(inp.get(text) or "").strip() if text else json.dumps(inp, ensure_ascii=False)
+    if net_target(tool, inp):
+        text = f"{net_target(tool, inp)} · {text}"
     if " ".join(text.split()) == " ".join(ask_words(tool, inp)[1].split()):
         return ""
     return text if len(text) <= ASK_FULL else f"{text[:ASK_FULL]}\n… {len(text) - ASK_FULL:,} more characters, not shown here: read them in the agent's own window."
@@ -2702,8 +2723,16 @@ def ask_flags(tool, inp):
     tool, inp = str(tool or ""), inp if isinstance(inp, dict) else {}
     path = inp.get("file_path") or inp.get("notebook_path")
     cmds = [(inp["command"], None)] if tool in ("Bash", "PowerShell") and inp.get("command") else []
-    return [f["text"] for f in evidence.flags(cmds, changed=[path] if path and tool != "Read" else [], read=[path] if path and tool == "Read" else [],
+    return [f["text"] for f in evidence.flags(cmds, changed=patch_files(inp) if tool == "apply_patch" else [path] if path and tool != "Read" else [], read=[path] if path and tool == "Read" else [],
                                               before=True)]
+
+
+def now_line(item):
+    """What a session at work is doing now: its plan's step, else its last one ("Editing billing.ts"); "" when it isn't at work."""
+    s = item["summary"]
+    last = next((x for x in reversed(s["steps"]) if x["label"]), None) if item["state"] == "working" else None
+    verb = {"EDIT": "Editing ", "READ": "Reading ", "SEARCH": "Searching ", "AGENT": "A helper: "}.get(last["kind"], "") if last else ""  # a run says itself
+    return (plan_line(s) or (verb + last["label"] if last else "")) if item["state"] == "working" else ""
 
 
 def words(item):
@@ -2712,10 +2741,8 @@ def words(item):
     s, st = item["summary"], item["state"]
     # the session's own name first, as its app shows it ("/loop , /ponytail:ponytail-gain": the owner, 2026-10-20), else who and where
     who = (s.get("name") or (f"{s['agent']}" + (f" · {s['project']}" if s.get("project") else ""))) + (" (its own report)" if s.get("untrusted") else "")
-    last = next((x for x in reversed(s["steps"]) if x["label"]), None)
     if st == "working":
-        verb = {"EDIT": "Editing ", "READ": "Reading ", "SEARCH": "Searching ", "AGENT": "A helper: "}.get(last["kind"], "") if last else ""  # a run says itself
-        title = f"{who} · " + (plan_line(s) or (verb + last["label"] if last else "working"))
+        title = f"{who} · " + (now_line(item) or "working")
     elif st == "done":
         title = f"{who} · done" + (f" in {_dur(s['took'])}" if s.get("took") else "")
     else:
@@ -3369,6 +3396,15 @@ if __name__ == "__main__":
     assert ask_full("mcp__m__t", {"a": "b " * 200}).startswith('{"a": "b b') and ask_full("mcp__m__t", {"a": 1}) == "" == ask_full("Edit", {"file_path": "x"}) == ask_full(None, None)
     assert (_f := ask_full("Bash", {"command": "a" * 5000})).startswith("a" * ASK_FULL + "\n… 1,000 more characters"), _f[-90:]
     assert ask_words("Edit", {"file_path": r"C:\shop\billing.ts"}) == ("edit a file", r"C:\shop\billing.ts")
+    p1 = {"command": "*** Begin Patch\n*** Update File: src/a.ts\n@@\n-x\n+y\n*** End Patch"}  # Codex's edits (docs/adr/0055)
+    p3 = {"command": "*** Begin Patch\n*** Update File: src/a.ts\n*** Move to: ../out/a.ts\n@@\n+y\n  *** Add File: .env\n+KEY=1\n*** End Patch"}
+    assert ask_words("apply_patch", p1) == ("edit a file", "src/a.ts") and ask_words("apply_patch", p3) == ("edit 3 files", "src/a.ts, ../out/a.ts, .env")
+    assert ask_words("apply_patch", {"command": "x"})[1] == "a patch that names no file" and ask_full("apply_patch", p1) == p1["command"], "the whole patch can be read"
+    assert any(".env" in f for f in ask_flags("apply_patch", p3)) and not ask_flags("apply_patch", p1), ask_flags("apply_patch", p3)
+    net = {"command": "gh pr list", "description": "network-access api.github.com:443"}
+    assert ask_words("Bash", net) == ("run a command online", "api.github.com:443 · gh pr list") and ask_full("Bash", net) == "", "the address and the command, both"
+    assert ask_full("Bash", {**net, "command": "gh pr list\nrm -rf x"}) == "api.github.com:443 · gh pr list\nrm -rf x"
+    assert ask_words("PowerShell", net)[0] == "run a command" == ask_words("Bash", {**net, "description": "about network-access x"})[0]
     assert ask_words("mcp__github__create_issue", {"title": "x"}) == ("use create issue", '{"title": "x"}') and ask_words(None, None)[0] == "use a tool"
     c1 = claude([{"type": "assistant", "timestamp": T("12:00"), "message": {"content": [], "usage": {
         "input_tokens": 1200, "cache_creation_input_tokens": 30000, "cache_read_input_tokens": 20000, "output_tokens": 300}}}])

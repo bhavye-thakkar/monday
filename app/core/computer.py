@@ -26,6 +26,7 @@ from pathlib import Path
 import psutil
 
 from . import cua_proxy, probes
+from .clips import looks_secret  # noqa: E402  (one rule: what a clipboard history may keep, what is read out, pasted or recorded)
 
 ROOT = Path(__file__).resolve().parent.parent
 SHOTS = ROOT / "data" / "uploads"          # screenshots become ordinary `files` rows, served by /api/files/{id}
@@ -72,6 +73,8 @@ WIN = sys.platform == "win32"
 class ComputerError(Exception):
     pass
 
+
+LOOK_OFF = "You turned off “Monday can look at my screen” (Settings → Approvals), so it didn't look. Turn it on there to let it."
 
 SESSION_ENDED = re.compile(r"session has ended|call start_session", re.I)
 WINDOW_GONE = re.compile(r"\bno window with window_id \d+ exists\b", re.I)
@@ -150,8 +153,11 @@ if WIN:
     user32.SetClipboardData.restype, user32.SetClipboardData.argtypes = ctypes.c_void_p, (wintypes.UINT, ctypes.c_void_p)
     user32.GetClassNameW.argtypes = (wintypes.HWND, wintypes.LPWSTR, ctypes.c_int)
     user32.GetCursorPos.argtypes = (ctypes.POINTER(wintypes.POINT),)
+    user32.GetAncestor.argtypes, user32.GetAncestor.restype = (wintypes.HWND, wintypes.UINT), wintypes.HWND
+    user32.WindowFromPoint.argtypes, user32.WindowFromPoint.restype = (wintypes.POINT,), wintypes.HWND
 
 KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE = 0x1, 0x2, 0x4
+HANDS_OFF_S = 2.0        # typing waits this long for the owner to let go of Ctrl, Alt, Shift or the Windows key
 TYPE_KEY_DELAY_S = 0.01  # between typed characters (AutoHotkey's default key delay); raise it if an app still drops keys
 PASTE_MIN_CHARS = 120    # text this long, or with line breaks, goes in through the clipboard and Ctrl+V: one exact insert instead of thousands
 #                          of injected keystrokes (2026-10-13: long dictations arrived garbled or short); the owner's clipboard text is put back
@@ -256,16 +262,34 @@ def tap(vk, times=1):
         _send([_key(vk), _key(vk, True)])
 
 
+def hands_off():
+    """Until the owner lets go of Ctrl, Alt, Shift and the Windows key (HANDS_OFF_S at most): typed over a held one, words become shortcuts."""
+    end = time.monotonic() + HANDS_OFF_S
+    while time.monotonic() < end and any(user32.GetAsyncKeyState(k) & 0x8000 for k in (0x10, 0x11, 0x12, 0x5B, 0x5C)):
+        time.sleep(0.03)
+
+
+def same_front(hwnd, words):
+    """ComputerError with `words` when another window has come to the front since `hwnd` was: what follows would land in it."""
+    if user32.GetForegroundWindow() != hwnd:
+        raise ComputerError(f"Another window came to the front, so {words}.")
+
+
 def type_unicode(text):
     """Types exactly `text` into the focused control (KEYEVENTF_UNICODE: no keyboard layout guessing), one character
     at a time: Windows 11's Notepad garbles keys injected as one batch (it got "Hello," then dots). Blocking: call it
-    through asyncio.to_thread."""
+    through asyncio.to_thread. ComputerError when another window comes to the front meanwhile (2026-12-23: the owner clicked into a chat, and the
+    rest of the words and the Enter went there)."""
+    hands_off()
+    front, n = user32.GetForegroundWindow(), 0
     for line_no, line in enumerate(text.split("\n")):
         if line_no:
             tap(VK["enter"])
             time.sleep(TYPE_KEY_DELAY_S)
         units = line.encode("utf-16-le")
         for i in range(0, len(units), 2):
+            same_front(front, f"I stopped typing after {n} of {len(text)} characters")
+            n += 1
             code = int.from_bytes(units[i:i + 2], "little")
             _send([INPUT(type=1, u=_INPUTUNION(ki=KEYBDINPUT(wVk=0, wScan=code, dwFlags=KEYEVENTF_UNICODE | up, time=0, dwExtraInfo=0)))
                    for up in (0, KEYEVENTF_KEYUP)])
@@ -426,17 +450,9 @@ _SECRETISH = re.compile(r"\b(?:\d[ -]?){13,19}\b|\b(?:sk|pk|rk)-[A-Za-z0-9_-]{16
                         r"\bxox[bpas]-[A-Za-z0-9-]{10,}|\bAIza[0-9A-Za-z_-]{30,}|-----BEGIN [A-Z ]*PRIVATE KEY-----")
 
 
-def looks_secret(text):
-    t = (text or "").strip()
-    if _SECRETISH.search(t):
-        return True
-    classes = sum(bool(re.search(rx, t)) for rx in (r"[a-z]", r"[A-Z]", r"\d", r"[^\w\s]"))
-    return " " not in t and 12 <= len(t) <= 128 and classes >= 3  # one long mixed word: a password or a token
-
-
 def shows_secret(text):
     """A card number, an API key or token, a private key: what a picture of the whole screen must not carry off this PC (looks_secret's
-    one long mixed word is every address bar's URL, so a look at the screen goes by these alone)."""
+    one long mixed word is many a harmless name on a page, so a look at the screen goes by these alone)."""
     return bool(_SECRETISH.search(text or ""))
 
 
@@ -489,15 +505,17 @@ CRITICAL_PROCESSES = {"system", "idle", "registry", "smss.exe", "csrss.exe", "wi
 
 
 def process_matches(query, procs, titles, loose=False):
-    """Processes called what the owner called them: by their name (with or without .exe), else by a window whose title names that app
+    """Processes called what the owner called them: by their own name (with or without .exe), never a longer one that only holds the word
+    ("edge" ended msedgewebview2, the web view inside other apps: 2026-12-23), else by a window whose title names that app
     (names_app; `loose` only to say what runs, never to end it)."""
     q = _norm(query).replace(" ", "")
     exe = PROCESS_HINTS.get(_norm(query)) or ALIASES.get(_norm(query))
+    own = re.compile(rf"(?:microsoft\.?|ms-?|win)?{re.escape(q)}(?:app|desktop|launcher|client)?(?:32|64)?(?:\..*)?")
     out = []
     for pr in procs:
         name = (pr["name"] or "").lower()
         stem = name.removesuffix(".exe")
-        if q and (q == stem.replace(" ", "") or (exe and name == str(exe).lower()) or (len(q) > 3 and q in stem.replace(" ", ""))
+        if q and (own.fullmatch(stem.replace(" ", "")) or (exe and name == str(exe).lower()) or (loose and len(q) > 3 and q in stem.replace(" ", ""))
                   or names_app(titles.get(pr["pid"], ""), query, loose)):
             out.append(pr)
     return out
@@ -720,6 +738,23 @@ def foreground_raw():
     return hwnd, buf.value, cls.value
 
 
+def in_front(hwnd):
+    """Is this window the one in use: itself in front, or a dialog of its own (those windows() leaves out)?"""
+    return user32.GetAncestor(user32.GetForegroundWindow(), 3) == hwnd  # GA_ROOTOWNER
+
+
+def dialog_of(hwnd):
+    """A dialog of this window has the keyboard: a key or words meant for "here" are for it."""
+    return WIN and in_front(hwnd) and user32.GetForegroundWindow() != hwnd
+
+
+def covers(w, point):
+    """Does what lies under this point belong to that window? (Monday's own chat can lie over it.)"""
+    hwnd, pid = user32.WindowFromPoint(wintypes.POINT(round(point[0]), round(point[1]))), wintypes.DWORD()
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    return w.hwnd in (user32.GetAncestor(hwnd, 2), user32.GetAncestor(hwnd, 3)) or pid.value == w.pid
+
+
 def _flat(s):
     """Text as an editor holds it, for exact comparison: one newline kind, no trailing spaces on a line, none at the ends."""
     return "\n".join(line.rstrip() for line in (s or "").replace("\r\n", "\n").replace("\r", "\n").split("\n")).strip()
@@ -743,6 +778,14 @@ def seen(want, text):
 def foreground():
     hwnd = user32.GetForegroundWindow() if WIN else 0
     return next((w for w in windows() if w.hwnd == hwnd), None)
+
+
+def idle_s():
+    """Seconds since the keyboard or mouse of this PC was last used (0 when Windows can't say)."""
+    if not WIN:
+        return 0
+    li = (ctypes.c_uint * 2)(8, 0)  # LASTINPUTINFO: its size, the tick of the last input
+    return ((ctypes.windll.kernel32.GetTickCount() - li[1]) & 0xFFFFFFFF) / 1000 if user32.GetLastInputInfo(ctypes.byref(li)) else 0
 
 
 def locked():
@@ -1512,9 +1555,35 @@ def special_folder(target):
 SAVE_DIALOG = re.compile(r"^\s*save(?:\s+(?:as|file\s+as|a\s+copy))?\s*$", re.I)
 
 
+BRIGHT_STEP, BRIGHT_MIN = 20, 10     # percent: one "brighter", and as dark as "darker" goes (0 can be black)
+
+
+def _screen_light():
+    """(read, set) of the brightness of this laptop's own screen, from Windows' monitor classes (0.1 s); read() is None when Windows has no such screen."""
+    import pythoncom
+    import win32com.client
+    pythoncom.CoInitialize()  # (kept by the pool's thread: the objects below live on it)
+    wmi = win32com.client.GetObject(r"winmgmts:\\.\root\WMI")
+
+    def read():
+        try:
+            return next((int(m.CurrentBrightness) for m in wmi.InstancesOf("WmiMonitorBrightness") if m.Active), None)
+        except pythoncom.com_error:  # (only monitors on a cable: "not supported")
+            return None
+
+    def put(n):
+        for m in wmi.InstancesOf("WmiMonitorBrightnessMethods"):
+            if m.Active:
+                got = m.Methods_("WmiSetBrightness").InParameters.SpawnInstance_()  # (its two arguments by name: their order isn't promised)
+                got.Properties_("Timeout").Value, got.Properties_("Brightness").Value = 1, n
+                m.ExecMethod_("WmiSetBrightness", got)
+    return read, put
+
+
 class Computer:
     look = None  # Jev's look at a window for what find() can't name or read (core/jev.py locate), set by Monday
     mine = None  # Monday's own Chrome's test for a window (chrome.Chrome.mine), set by Monday: never "the owner's browser"
+    may_look = staticmethod(lambda: True)  # the owner's switch "Look at my screen" (can_look), set by Monday: off, capture() takes no picture
 
     def __init__(self, own_name=lambda: "Monday"):
         self.driver = Driver()
@@ -1530,8 +1599,17 @@ class Computer:
                 or (w.title == self.own_name() and (getattr(w, "process", "") or "").lower() in ("pythonw.exe", "python.exe", "monday.exe")))  # the desktop app's own windows
 
     def front(self):
-        """The window the owner is looking at: the top one that isn't Monday's own HUD, phone page or console."""
-        return next((w for w in windows() if not self.is_own(w)), None)
+        """The window the owner is using: the one in front (or the one its dialog belongs to); with Monday's own in front, the top one that isn't
+        kept always on top (2026-12-23: a video in a corner took "close this" and "press Enter")."""
+        mine = [w for w in windows() if not self.is_own(w)]
+        if not mine:
+            return None
+        now = user32.GetAncestor(user32.GetForegroundWindow(), 3)
+        return next((w for w in mine if w.hwnd == now), None) or next((w for w in mine if not user32.GetWindowLongW(w.hwnd, -20) & 0x8), mine[0])  # WS_EX_TOPMOST
+
+    def bring_back(self, hwnd):
+        """The window a step was approved for, in front again. False when it is gone, or Windows won't let it come."""
+        return any(w.hwnd == hwnd for w in windows()) and (in_front(hwnd) or activate(hwnd))
 
     def windows_for(self, target, app=None):
         """Top-level windows of an app: by its program (.exe or Store package), else by a title that names the app, not one that mentions it
@@ -1904,14 +1982,33 @@ class Computer:
         return done(f"{len(wins)} window{'s' if len(wins) != 1 else ''} open, front first:\n" + "\n".join(f"• {l}" for l in lines),
                     verified=True, windows=[w.view() for w in wins[:30]])
 
+    async def list_tabs(self, app=None):
+        """The tabs open in `app` ("chrome", "notepad"), or in every browser when none is named. Only read: no window comes forward."""
+        if app:
+            w, found = await self.target_window(app)
+            if not w:
+                return failed(f"{(found or {}).get('name') or app} isn't open.")
+            wins = [w]
+        else:
+            wins = [w for w in windows() if not self.is_own(w) and browser_of_process(w.process)]
+        if not wins:
+            return done("No browser is open.", verified=True)
+        read = [(w, await self.tabs(w)) for w in wins[:4]]
+        say = lambda w: (browser_of_process(w.process) or {}).get("name") or Path(w.process or "app").stem.title()  # noqa: E731
+        lines = [f"{say(w)}, {len(t)} tab{'s' if len(t) != 1 else ''}:\n" + "\n".join(f"• {x['name']}" + (" (in front)" if x["selected"] else "") for x in t[:20])
+                 + (f"\n…and {len(t) - 20} more" if len(t) > 20 else "") if t else f"{say(w)} shows no tabs I can read." for w, t in read]
+        return done("\n".join(lines), verified=any(t for _, t in read) or None, window=wins[0].view())
+
     # -- look -------------------------------------------------------------------------------------------------------
     async def capture(self, w):
         """Pixels of one window and a function mapping image pixels to screen pixels. Straight from the screen when the
         window is in front, else through the driver, which can capture a window behind others. A minimized window has
         no pixels, so it is shown without taking focus for the capture and minimized again (only read() gets here with
-        one: clicks act on the front window)."""
-        front = self.front()
-        if w.hwnd == user32.GetForegroundWindow() or (front and front.hwnd == w.hwnd):
+        one: clicks act on the front window). With "Look at my screen" off there is none, whoever asks."""
+        if not self.may_look():
+            raise ComputerError(LOOK_OFF)
+        front = self.front()  # (first of the others isn't enough: Monday's own chat may lie over it, and was read as if it were the app's, 2026-12-23)
+        if in_front(w.hwnd) or (front and front.hwnd == w.hwnd and not self.driver.available()):
             l, t, r, b = w.rect
             return grab((l, t, r, b)), lambda x, y: (l + x, t + y)
         tmp = ROOT / "data" / "tmp"
@@ -2008,6 +2105,11 @@ class Computer:
             return []
         return [{**e, "name": e.get("name") or e.get("label")} for e in st.get("elements") or [] if e.get("element_token")]
 
+    async def lines(self, w):
+        """The window's words and controls line by line, as the screen agent reads them (cua_proxy.rows_of): with the words that are no control."""
+        st = await self.driver.call("get_window_state", {"pid": w.pid, "window_id": w.hwnd, "include_screenshot": False})
+        return [t for t, _ in cua_proxy.rows_of(st.get("tree_markdown") or st.get("text"), st.get("elements"))]
+
     async def find(self, label, w, roles=None):
         """An element by what the owner calls it: UIA names first, then OCR text on the window's pixels."""
         want = _norm(label)
@@ -2026,6 +2128,8 @@ class Computer:
             return {"element": max(scored, key=lambda s: s[0])[1]}
         if len(want.split()) > LABEL_WORDS:  # a sentence isn't a control's name: read off the pixels it's most likely the owner's own words in a
             return None                      # chat (2026-10-20: "click Statistics in Monday's own window" clicked that text in the Claude app)
+        if not self.may_look():  # (not found by its name: a caller's failure says why, unseen())
+            return None
         img, to_screen = await self.capture(w)
         lines = await ocr(img)
         box = find_text(lines, label)
@@ -2039,6 +2143,10 @@ class Computer:
                 (l, t), (r, b) = (to_screen(rr[0], rr[1]), to_screen(rr[2], rr[3])) if rr else ((0, 0), (0, 0))
                 return {"point": to_screen(*spot["point"]), "text": label, "via": "jev", "box": (l, t, r - l, b - t) if rr else None}
         return None
+
+    def unseen(self):
+        """What a failure to find something adds while the owner keeps Monday from looking at the screen."""
+        return "" if self.may_look() else " I went by its controls' names alone: “Look at my screen” is off (Settings → Approvals)."
 
     async def point(self, target, w=None, kind="circle"):
         """Dotpals' marks: where `target` is in the window in front, as a rectangle on the screen to circle (UI Automation's bounds, else the
@@ -2075,7 +2183,7 @@ class Computer:
             return failed("No app window is open to click in.")
         hit = await self.find(target, w, roles=("Button", "Hyperlink", "MenuItem", "TabItem", "ListItem", "CheckBox", "RadioButton"))
         if not hit:
-            return failed(f"I couldn't find “{target}” in {w.title}.", window=w.view())
+            return failed(f"I couldn't find “{target}” in {w.title}.{self.unseen()}", window=w.view())
         if "element" in hit:
             e = hit["element"]
             args = {"pid": w.pid, "element_token": e["element_token"], "button": button, "count": count}
@@ -2087,6 +2195,8 @@ class Computer:
                 await self.driver.call("click", {**args, "delivery_mode": "foreground"})
             return done(f"Clicked “{e.get('name')}” in {w.title}.", verified=None, window=w.view(), via="ui-automation")
         activate(w.hwnd)
+        if not covers(w, hit["point"]):
+            return failed(f"Another window lies over “{hit['text']}” in {w.title}, so I didn't click.", window=w.view())
         click_at(*hit["point"], button=button, count=count)
         how = "by Jev's look at the window" if hit.get("via") == "jev" else "by reading the screen"
         return done(f"Clicked “{hit['text']}” in {w.title} (found {how}).", verified=None, window=w.view(), via=hit.get("via", "ocr"))
@@ -2181,35 +2291,53 @@ class Computer:
             return None, failed(f"{name}'s open document already holds text and no new one appeared, so I didn't type into it.")
         return w, None
 
+    @staticmethod
+    def fills(e):
+        """May what this control holds be replaced (set_value replaces all of it)? When it is empty, a list's box, or one for searching or an address; never a
+        draft or a document (2026-12-23: "type … in Message" wiped what the owner had half written there)."""
+        return not str(e.get("value") or "").strip() or e.get("role") == "ComboBox" or bool(re.search(r"\b(?:search|find|filter|address|url)\b", e.get("name") or "", re.I))
+
     async def type(self, text, field=None, enter=False, w=None):
-        w = w or self.front()
+        dialog, w = w is None, w or self.front()
         if not w:
             return failed("No app window is open to type into.")
+        dialog = dialog and not field and dialog_of(w.hwnd)
         if field:
             hit = await self.find(field, w, roles=("Edit", "ComboBox", "Document"))
             if not hit:
-                return failed(f"I couldn't find a “{field}” field in {w.title}.", window=w.view())
-            if "element" in hit:
+                return failed(f"I couldn't find a “{field}” field in {w.title}.{self.unseen()}", window=w.view())
+            after = "element" in hit and not self.fills(hit["element"])  # it holds text: the new words go after it
+            if "element" in hit and not after:
                 e = hit["element"]
                 try:
                     await self.driver.call("set_value", {"pid": w.pid, "element_token": e["element_token"], "value": text})
                     back = [x for x in await self.elements(w, query=text[:20]) if text[:20].lower() in (x.get("value") or "").lower()]
                     if enter:
-                        activate(w.hwnd)
+                        if not activate(w.hwnd):
+                            return failed(f"I filled in “{e.get('name')}”, but Windows didn't let me focus {w.title}, so I didn't press Enter.", window=w.view())
                         tap(VK["enter"])
                     return done(f"Typed into “{e.get('name')}”" + (" and pressed Enter." if enter else "."), verified=bool(back) or None,
                                 window=w.view())
                 except ComputerError:
                     pass  # not a ValuePattern control: fall through to clicking it and typing
-            activate(w.hwnd)
+            if not activate(w.hwnd):
+                return failed(f"Windows didn't let me focus {w.title}, so I didn't type anything.", window=w.view())
             if "point" in hit:
                 click_at(*hit["point"])
             else:
                 await self.driver.call("click", {"pid": w.pid, "element_token": hit["element"]["element_token"], "delivery_mode": "foreground"})
-        elif not activate(w.hwnd):
+            if after:
+                press(["ctrl", "end"])
+        elif not dialog and not activate(w.hwnd):
             return failed(f"Windows didn't let me focus {w.title}, so I didn't type anything.")
-        there = None if field else await asyncio.to_thread(notepad_put, w.hwnd, text)  # (None: not a Notepad)
-        how = "Typed" if there is not None else await self.insert(text)
+        there = None if field or dialog else await asyncio.to_thread(notepad_put, w.hwnd, text)  # (None: not a Notepad)
+        front = user32.GetForegroundWindow() if user32 else None
+        try:
+            how = "Typed" if there is not None else await self.insert(text)
+            if enter:
+                same_front(front, "I didn't press Enter")
+        except ComputerError as e:
+            return failed(f"{e} It was meant for {w.title}.", window=w.view())
         if enter:  # after Enter the text may rightly be gone (sent, searched): nothing to read back
             tap(VK["enter"])
             return done(f"{how} {len(text)} characters into {w.title} and pressed Enter.", verified=None, window=w.view())
@@ -2217,7 +2345,7 @@ class Computer:
             ok, why = await self.saw_exact(w, text)
             said = {True: " I read it back: it matches exactly.", False: f" I read it back and it doesn't match: {why}.", None: f" {why}."}[ok]
             return done(f"{how} {len(text)} characters into {w.title}." + said, verified=ok, window=w.view())
-        ok = there if there is not None else await self.saw_text(w, text)
+        ok = there if there is not None else None if dialog else await self.saw_text(w, text)
         said = {True: " I can see it there.", False: " but I can't see it there, so it may have gone elsewhere.", None: ""}[ok]
         return done(f"Typed {len(text)} characters into {w.title}." + said if ok is not False
                     else f"Typed {len(text)} characters into {w.title}," + said, verified=ok, window=w.view())
@@ -2229,15 +2357,20 @@ class Computer:
         if len(text) < PASTE_MIN_CHARS and "\n" not in text:
             await asyncio.to_thread(type_unicode, text)
             return "Typed"
+        front = user32.GetForegroundWindow()
         before = await asyncio.to_thread(clipboard_text)
         await asyncio.to_thread(set_clipboard, text.replace("\r\n", "\n").replace("\n", "\r\n"))
-        press(["ctrl", "v"])
-        await asyncio.sleep(PASTE_SETTLE_S)
-        if before is not None:
-            try:
-                await asyncio.to_thread(set_clipboard, before)
-            except ComputerError:
-                pass
+        try:
+            await asyncio.to_thread(hands_off)
+            same_front(front, "I pasted nothing")
+            press(["ctrl", "v"])
+            await asyncio.sleep(PASTE_SETTLE_S)
+        finally:
+            if before is not None:
+                try:
+                    await asyncio.to_thread(set_clipboard, before)
+                except ComputerError:
+                    pass
         return "Pasted"
 
     async def document_text(self, w):
@@ -2275,8 +2408,8 @@ class Computer:
                        f"found “{tail[at:at + 24]}”")
 
     async def keys(self, keys, w=None):
-        w = w or self.front()
-        if w and not activate(w.hwnd):
+        here, w = w is None, w or self.front()
+        if w and not (here and dialog_of(w.hwnd)) and not activate(w.hwnd):
             return failed(f"Windows didn't let me focus {w.title}, so I didn't press anything.")
         press(keys)
         return done(f"Pressed {'+'.join(keys)}" + (f" in {w.title}." if w else "."), verified=None, window=w.view() if w else None)
@@ -2291,6 +2424,61 @@ class Computer:
         sign = 1 if direction in ("up", "left") else -1
         wheel(sign * amount, horizontal=direction in ("left", "right"))
         return done(f"Scrolled {direction} in {w.title}.", verified=None, window=w.view())
+
+    async def theme(self, mode, winreg=None):
+        """Windows in light or dark mode, its apps and its own bars (2026-12-23): the two values Settings writes, every window told, read back.
+        `winreg`: a stand-in for the self-check, which tells nobody."""
+        real, names = winreg is None, ("AppsUseLightTheme", "SystemUsesLightTheme")
+        try:
+            if real:
+                import winreg
+            at = (winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", 0)
+
+            def now():
+                got = []
+                with winreg.OpenKey(*at, winreg.KEY_READ) as k:
+                    for n in names:
+                        try:
+                            got.append(bool(winreg.QueryValueEx(k, n)[0]))
+                        except FileNotFoundError:
+                            got.append(True)  # (never set: light, as Windows ships)
+                return got
+            was, want = now(), mode == "light"
+            if was == [want, want]:
+                return done(f"It was already in {mode} mode.", verified=True)
+            with winreg.OpenKey(*at, winreg.KEY_SET_VALUE) as k:
+                for n in names:
+                    winreg.SetValueEx(k, n, 0, winreg.REG_DWORD, int(want))
+            if real:  # WM_SETTINGCHANGE to every window (HWND_BROADCAST): the taskbar and the apps redraw now, not at the next sign-in
+                await asyncio.to_thread(_ask, 0xFFFF, 0x1A, 0, ctypes.cast(ctypes.c_wchar_p("ImmersiveColorSet"), ctypes.c_void_p))
+            if now() != [want, want]:
+                return failed(f"Windows didn't switch to {mode} mode.")
+            before = "part light, part dark" if was[0] != was[1] else "light" if was[0] else "dark"
+            return done(f"Windows is in {mode} mode now (it was {before}).", verified=True)
+        except (ImportError, OSError) as e:
+            return failed(f"Windows' light and dark mode can't be changed here: {e}")
+
+    async def brightness(self, op, level=None, screen=None):
+        """This laptop's own screen brighter or darker (2026-12-23: "lower the brightness to 30" went to the screen agent), read back: up or down (by `level`, else
+        BRIGHT_STEP), set, max, min. A monitor on a cable isn't Windows' to change: said. `screen`: the self-check's stand-in, (read, set)."""
+        def go():
+            read, put = screen or _screen_light()
+            was = read()
+            if was is None:
+                return failed("Windows can't change this screen's brightness: a monitor on a cable has its own buttons.")
+            want = {"up": was + (level or BRIGHT_STEP), "down": max(BRIGHT_MIN, was - (level or BRIGHT_STEP)), "max": 100, "min": BRIGHT_MIN}.get(op, level)
+            want = max(0, min(100, want))
+            if want == was:
+                return done(f"The brightness is already {was}%.", verified=True)
+            put(want)
+            end = time.monotonic() + 1.5
+            while (now := read()) != want and time.monotonic() < end:
+                time.sleep(0.05)
+            return done(f"Brightness {was}% → {now}%.", verified=True) if now == want else failed(f"Windows left the brightness at {now}%.")
+        try:
+            return await asyncio.to_thread(go)
+        except Exception as e:  # (no Windows, or its monitor service doesn't answer)
+            return failed(f"The brightness can't be changed here: {type(e).__name__}.")
 
     async def volume(self, op, level=None):
         """Windows' own volume, exactly (2026-12-12, Phase 5; Blu's hands.js): set to a level, up or down VOLUME_STEP, mute and unmute as
@@ -2332,7 +2520,7 @@ class Computer:
             w = w or self.front()
             pt = await self.point_of(target, w) if w else None
             if not pt:
-                return failed(f"I couldn't find “{target}” on the screen.")
+                return failed(f"I couldn't find “{target}” on the screen.{self.unseen()}")
             x, y = pt
         user32.SetCursorPos(int(x), int(y))
         at = cursor()
@@ -2362,7 +2550,7 @@ class Computer:
             return failed("No app window is open to drag in.")
         a, b = await self.point_of(source, w), await self.point_of(target, w)
         if not a or not b:
-            return failed(f"I couldn't find “{source if not a else target}” in {w.title}.", window=w.view())
+            return failed(f"I couldn't find “{source if not a else target}” in {w.title}.{self.unseen()}", window=w.view())
         if not activate(w.hwnd):
             return failed(f"Windows didn't let me focus {w.title}, so I didn't drag anything.")
         drag_path(a, b)
@@ -2477,10 +2665,17 @@ class Computer:
         return done(f"{len(procs)} processes running. Top by {'CPU' if key == 'cpu' else 'memory'}:\n" + "\n".join(f"• {r}" for r in rows),
                     verified=True, processes=top)
 
+    def to_kill(self, target):
+        return [x for x in process_matches(target, process_table(memory=False), {x.pid: x.title for x in windows()}) if x["pid"] != os.getpid()]
+
+    def kill_brief(self, target):
+        """What a force close would end, for its card; None when nothing by that name runs."""
+        hits = self.to_kill(target)
+        return f"Ends {', '.join(dict.fromkeys(x['name'] for x in hits))} ({len(hits)} process{'es' if len(hits) != 1 else ''}). What isn't saved there is lost." if hits else None
+
     async def kill(self, target):
         """Force-close an app's processes (the permission engine asks first). Windows' own processes never."""
-        procs = process_table(memory=False)
-        hits = [x for x in process_matches(target, procs, {x.pid: x.title for x in windows()}) if x["pid"] != os.getpid()]
+        hits = self.to_kill(target)
         if not hits:
             return failed(f"{target} isn't running.")
         from .router import CRITICAL_UNIX  # macOS' and Linux's own (router rules first; this checks again at the moment of acting)
@@ -2501,7 +2696,11 @@ class Computer:
         while alive and time.monotonic() < end:
             await asyncio.sleep(POLL_S)
             alive = [pid for pid in gone if psutil.pid_exists(pid)]
-        return done(f"Force-closed {target} ({len(gone)} process{'es' if len(gone) != 1 else ''}).", verified=not alive and len(gone) == len(hits))
+        if alive or len(gone) < len(hits):
+            left = len(hits) - len(gone) + len(alive)
+            return failed(f"I couldn't end {target}: {left} of its {len(hits)} process{'es' if len(hits) != 1 else ''} still run{'s' if left == 1 else ''} "
+                          "(Windows refuses when an app runs as administrator).")
+        return done(f"Force-closed {target} ({len(gone)} process{'es' if len(gone) != 1 else ''}).", verified=True)
 
     async def inspect(self, target=None):
         """The controls a window exposes through UI Automation: its buttons, fields, menus, links, tabs."""
@@ -2559,15 +2758,15 @@ class Computer:
             dlg = await self.wait_dialog(SAVE_DIALOG)
         if not dlg:
             if path:
-                return failed(f"{w.title} didn't open a Save dialog, so I couldn't save it as {Path(path).name}.", window=w.view())
-            return done(f"Pressed Ctrl+S in {w.title}. It didn't ask for a name, so it saved to its own file (I can't see which from here).",
-                        verified=None, window=w.view())
-        if not path:
+                return failed(f"{w.title} didn't open a Save dialog, so I couldn't save it as {Path(path).name}.", window=w.view(), since=t0)
+            if not dialog_of(w.hwnd):
+                return done(f"Pressed Ctrl+S in {w.title}. It didn't ask for a name; I can't see from here whether it saved.", verified=None, window=w.view())
+        if not path:  # (a dialog, or a box of the app's own kind, as Office's: said as saved until 2026-12-23)
             return {"ok": False, "verified": False, "needs": "file name", "window": w.view(),
                     "text": f"{w.title} is asking where to save. Say “save it as notes.txt” (or type a name in the dialog)."}
         # by the box's own handles, no keys: typed blind, half a path and its Enter went into the chat the owner had clicked on (2026-12-22)
         if not fill_save_box(dlg, str(path)):
-            return failed(f"I couldn't fill in {w.title}'s Save box, so nothing was saved. It is still open.", window=w.view())
+            return failed(f"I couldn't fill in {w.title}'s Save box, so nothing was saved. It is still open.", window=w.view(), since=t0)
         final = Path(path) if Path(path).suffix else Path(str(path) + ".txt")  # Notepad-style apps add their extension
         end = time.monotonic() + SAVE_WAIT_S
         while time.monotonic() < end:
@@ -2583,7 +2782,7 @@ class Computer:
             for f in (Path(path), final):
                 if f.exists() and f.stat().st_mtime >= t0 - 1:
                     return done(f"Saved {f}.", verified=True, path=str(f), window=w.view())
-        return done(f"Put {path} into the Save dialog, but no file appeared within {SAVE_WAIT_S:g}s.", verified=False, window=w.view())
+        return done(f"Put {path} into the Save dialog, but no file appeared within {SAVE_WAIT_S:g}s.", verified=False, window=w.view(), since=t0)
 
     async def wait_dialog(self, rx, timeout=3.0):
         """The hwnd of a dialog (#32770) whose title matches rx, once it's in front, else None."""
@@ -2609,7 +2808,7 @@ class Computer:
             targets[f"E{i}"] = {"element": e}
             val = f" = {str(e.get('value'))[:60]!r}" if e.get("value") else ""
             rows.append(f"E{i} {e.get('role')} {str(e.get('name') or '')[:70]!r}{val}")
-        if len(els) < 8:
+        if len(els) < 8 and self.may_look():
             try:
                 img, to_screen = await self.capture(w)
             except ComputerError as e:
@@ -2628,13 +2827,17 @@ class Computer:
         if "element" in target:
             e = target["element"]
             if kind == "type":
-                try:
-                    await self.driver.call("set_value", {"pid": w.pid, "element_token": e["element_token"], "value": kw["text"]})
-                    return done(f"Typed into “{e.get('name')}”.", verified=None)
-                except ComputerError:
-                    await self.driver.call("click", {"pid": w.pid, "element_token": e["element_token"], "delivery_mode": "foreground"})
-                    await asyncio.to_thread(type_unicode, kw["text"])
-                    return done(f"Typed into “{e.get('name')}”.", verified=None)
+                if self.fills(e):
+                    try:
+                        await self.driver.call("set_value", {"pid": w.pid, "element_token": e["element_token"], "value": kw["text"]})
+                        return done(f"Typed into “{e.get('name')}”.", verified=None)
+                    except ComputerError:
+                        pass  # (no value of its own to set: clicked and typed)
+                await self.driver.call("click", {"pid": w.pid, "element_token": e["element_token"], "delivery_mode": "foreground"})
+                if not self.fills(e):
+                    press(["ctrl", "end"])
+                await asyncio.to_thread(type_unicode, kw["text"])
+                return done(f"Typed into “{e.get('name')}”.", verified=None)
             args = {"pid": w.pid, "element_token": e["element_token"], "button": kw.get("button", "left"), "count": kw.get("count", 1)}
             try:
                 await self.driver.call("click", args)
@@ -2643,7 +2846,8 @@ class Computer:
                     raise
                 await self.driver.call("click", {**args, "delivery_mode": "foreground"})
             return done(f"Clicked “{e.get('name')}”.", verified=None)
-        activate(w.hwnd)
+        if not activate(w.hwnd):
+            return failed(f"Windows didn't let me focus {w.title}, so I didn't click anything.", window=w.view())
         click_at(*target["point"], button=kw.get("button", "left"), count=kw.get("count", 1))
         if kind == "type":
             await asyncio.to_thread(type_unicode, kw["text"])
@@ -2758,6 +2962,33 @@ if __name__ == "__main__":  # python -m core.computer [--live]
         assert placed("center", (0, 0, 800, 600), _wk) == (560, 220, 1360, 820) and placed("up", (100, 30, 900, 630), _wk)[1] == 0, "never off the top"
         assert placed("smaller", (100, 100, 1100, 900), _wk) == (200, 180, 1000, 820) and placed("bigger", (0, 0, 1900, 1030), _wk) == (0, 0, 1920, 1040)
         assert placed("nudge_right", (1500, 100, 1900, 500), _wk) == (1520, 100, 1920, 500) and placed("smaller", (0, 0, 300, 200), _wk)[2:] == (320, 240)
+        # the screen's brightness on a stand-in screen, never the owner's: each move read back; never dimmed to black by "down"; a screen Windows can't change is said
+        _lit = [50]
+        _bright = lambda op, n=None, scr=(lambda: _lit[0], lambda v: _lit.__setitem__(0, v)): asyncio.run(_tc.brightness(op, n, scr))  # noqa: E731
+        assert [_bright(*a)["text"] for a in (("up",), ("set", 30), ("down",), ("down",), ("down",), ("up", 5), ("max",))] == [
+            "Brightness 50% → 70%.", "Brightness 70% → 30%.", "Brightness 30% → 10%.", "The brightness is already 10%.", "The brightness is already 10%.",
+            "Brightness 10% → 15%.", "Brightness 15% → 100%."]
+        assert not _bright("up", None, (lambda: None, None))["ok"] and "its own buttons" in _bright("up", None, (lambda: None, None))["text"]
+        # light and dark mode (2026-12-23) on a stand-in registry, never the owner's own theme: both values, read back, and what it was
+        class _Themes(dict):
+            HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_DWORD, deaf = 1, 2, 3, 4, False
+            __enter__, __exit__ = lambda self: self, lambda self, *a: False
+            OpenKey = lambda self, *a: self  # noqa: E731
+
+            def QueryValueEx(self, k, n):
+                if n not in self:
+                    raise FileNotFoundError(n)
+                return self[n], 4
+
+            def SetValueEx(self, k, n, _, kind, v):
+                if not self.deaf:
+                    self[n] = v
+        _th = _Themes(AppsUseLightTheme=0, SystemUsesLightTheme=0)
+        assert asyncio.run(_tc.theme("light", _th))["text"] == "Windows is in light mode now (it was dark)." and dict(_th) == {"AppsUseLightTheme": 1, "SystemUsesLightTheme": 1}
+        assert asyncio.run(_tc.theme("light", _Themes()))["text"] == "It was already in light mode.", "never set: light"
+        assert "part light" in asyncio.run(_tc.theme("dark", _Themes(AppsUseLightTheme=1, SystemUsesLightTheme=0)))["text"]
+        _th.deaf = True
+        assert not asyncio.run(_tc.theme("dark", _th))["ok"], "what Windows didn't take is not said as done"
         # (2026-12-12, Phase 5) the volume as Windows has it, exactly: set, louder / quieter, mute and unmute as said, read back
         from . import mixer as _mx
         _spk, _real_master = {"level": 40, "muted": False}, _mx.master
@@ -2793,6 +3024,17 @@ if __name__ == "__main__":  # python -m core.computer [--live]
             assert not r["ok"] and "has 3 tabs open, so there's no tab 5" in r["text"], ("a Translate bubble's language tabs aren't the browser's", r)
             r = await _tc.select_tab(_bw, "spotify")
             assert not r["ok"] and "No tab in Brave matches “spotify”" in r["text"] and "Inbox - Gmail" in r["text"], r
+            was, before = _sel["i"], list(_pressed)
+            r = await _tc.list_tabs()
+            assert r["ok"] and r["verified"] is True and r["text"].startswith("Brave, 3 tabs:\n• ") and r["text"].count("(in front)") == 1 and \
+                "Inbox - Gmail" in r["text"] and "Russian" not in r["text"] and (_sel["i"], _pressed) == (was, before), ("the tabs said, nothing pressed", r)
+
+            async def _no_strip(w):
+                return []
+            _tc.tabs = _no_strip
+            r = await _tc.list_tabs()
+            assert r["text"] == "Brave shows no tabs I can read." and r["verified"] is None, r
+            del _tc.tabs
             _strip.clear()  # full screen: no tab strip; a position by the browser's keys, a title refused
             _keys = []
 
@@ -2809,6 +3051,79 @@ if __name__ == "__main__":  # python -m core.computer [--live]
     finally:
         _browsers_read = _real_browsers_read
         shutil.rmtree(_exe_dir, ignore_errors=True)
+    # a named box that already holds text (2026-12-23): written after it, never over it; an empty one, a list's and a search box are filled as a whole
+    _real_type = activate, press, type_unicode
+
+    async def _typed(el, by):
+        calls, c = [], Computer.__new__(Computer)
+
+        async def call(tool, args=None, **_k):
+            calls.append(tool)
+            return {}
+        c.driver = _types.SimpleNamespace(call=call)
+        w = _types.SimpleNamespace(pid=1, hwnd=2, title="Mail", view=lambda: {})
+
+        async def find(*_a, **_k):
+            return {"element": el}
+
+        async def elements(*_a, **_k):
+            return []
+
+        async def saw(*_a, **_k):
+            return True
+        c.find, c.elements, c.saw_text = find, elements, saw
+        await (c.type("see you", field=el["name"], w=w) if by == "type" else c.act_on({"element": el}, w, "type", text="see you"))
+        return calls
+    try:
+        activate, press, type_unicode = (lambda h: True), (lambda k: _pressed.append("+".join(k))), (lambda t: None)
+        for _by in ("type", "act_on"):
+            for _el, _want, _end in (({"name": "Message", "role": "Edit", "value": "Hello Sam, about"}, ["click"], ["ctrl+end"]),
+                                     ({"name": "Text editor", "role": "Document", "value": "my notes"}, ["click"], ["ctrl+end"]),
+                                     ({"name": "Message", "role": "Edit", "value": ""}, ["set_value"], []),
+                                     ({"name": "Search Google", "role": "Edit", "value": "cats"}, ["set_value"], []),
+                                     ({"name": "Country", "role": "ComboBox", "value": "India"}, ["set_value"], [])):
+                _pressed = []
+                _got = asyncio.run(_typed({**_el, "element_token": "t"}, _by))
+                assert _got == _want and _pressed == _end, ("typing into a box that holds text", _by, _el, _got, _pressed)
+    finally:
+        activate, press, type_unicode = _real_type
+    assert not looks_secret("https://www.youtube.com/watch?v=dQw4w9WgXcQ") and looks_secret("Xy9#kLm2pQ7vR4tW"), "one rule for what a password looks like (core/clips.py)"
+    # another window comes to the front while Monday types (2026-12-23): it stops there, and no Enter lands in it; a held Ctrl is waited for
+    if sys.platform == "win32":
+        _real_t = user32, _send, activate, notepad_put
+        _keys, _fronts, _held = [], [], []
+
+        def _front_now():
+            return _fronts.pop(0) if len(_fronts) > 1 else _fronts[0]
+        user32 = _types.SimpleNamespace(GetForegroundWindow=_front_now, GetAncestor=lambda h, how: h, GetAsyncKeyState=lambda k: -32768 if _held and _held.pop() else 0)
+        _send = lambda seq: _keys.append(seq[0].u.ki.wScan or seq[0].u.ki.wVk)  # noqa: E731
+        activate, notepad_put = (lambda h: True), (lambda h, t: None)
+        _w = _types.SimpleNamespace(pid=1, hwnd=5, title="Mail", view=lambda: {})
+
+        async def _none(*_a, **_k):
+            return None
+        _tc2 = Computer.__new__(Computer)
+        _tc2.saw_text = _none
+        _word = [ord(c) for c in "hello"]
+        try:
+            _fronts[:] = [5]
+            r = asyncio.run(_tc2.type("hello", enter=True, w=_w))
+            assert r["ok"] and _keys == [*_word, VK["enter"]], (r, _keys)
+            _keys[:], _fronts[:] = [], [5, 5, 5, 5, 9]
+            r = asyncio.run(_tc2.type("hello", enter=True, w=_w))
+            assert not r["ok"] and "came to the front" in r["text"] and 0 < len(_keys) < 5 and VK["enter"] not in _keys, (r, _keys)
+            _keys[:], _fronts[:], _held[:] = [], [5], [1, 1, 1]
+            asyncio.run(_tc2.type("hello", w=_w))
+            assert _keys == _word and not _held, "a held Ctrl, Alt or Shift is let go first"
+            _keys[:], activate = [], lambda h: False  # noqa: E731
+
+            async def _box(*_a, **_k):
+                return {"point": (1, 1)}
+            _tc2.find = _box
+            r = asyncio.run(_tc2.type("hello", field="To", enter=True, w=_w))
+            assert not r["ok"] and not _keys, ("Windows kept the window back: nothing is clicked or typed", r, _keys)
+        finally:
+            user32, _send, activate, notepad_put = _real_t
     assert url_for("github.com") == "https://github.com" and url_for("YouTube") == "https://www.youtube.com"
     assert url_for("https://x.com/a") == "https://x.com/a" and url_for("notepad") is None and url_for("the settings") is None
     assert site_word("https://www.youtube.com/results?search_query=x") == "youtube" and site_word("https://mail.google.com") == "google"
@@ -2976,6 +3291,39 @@ if __name__ == "__main__":  # python -m core.computer [--live]
         return {"save": {"element": {"name": "Save", "frame": {"x": 100, "y": 50, "width": 60, "height": 24}}},
                 "open": {"point": (300, 200), "text": "Open", "box": (280.4, 190, 40, 20)},
                 "gear": {"point": (500, 400), "text": "gear", "via": "jev", "box": None}}.get(label)
+    # 2026-12-23: "Look at my screen" off is off for a click, a check and the goal loop too (until then only the four looking actions asked): no picture
+    # of a window is taken, by anyone; a control is still found by its name, and what only a picture could find says why it wasn't
+    _shots, _real = [], (grab, ocr)
+
+    async def _no_words(img):
+        return []
+
+    async def _jev_look(label, img):
+        _shots.append(label)
+    try:
+        grab, ocr = (lambda rect=None: _shots.append(rect)), _no_words
+        _lc = Computer()
+        _lw = _ty.SimpleNamespace(hwnd=1, pid=2, title="Paint", process="mspaint.exe", rect=(0, 0, 9, 9), view=lambda: {})
+        _lc.front, _lc.look = (lambda: _lw), _jev_look
+        _lc.driver = _ty.SimpleNamespace(available=lambda: False)  # (the real one would be asked about this made-up window)
+        _lc.elements = lambda w, query=None, limit=None: asyncio.sleep(0, [{"name": "Save", "role": "Button", "element_token": "s", "frame": {"x": 1, "y": 1, "width": 2, "height": 2}}])
+        assert asyncio.run(_lc.find("the gear", _lw)) is None and _shots == [(0, 0, 9, 9), "the gear"], ("on: a picture, then Jev's look at it", _shots)
+        _shots.clear()
+        _lc.may_look = lambda: False
+        assert asyncio.run(_lc.find("save", _lw))["element"]["element_token"] == "s", "off: its name still finds it"
+        for _step in (_lc.click("the gear"), _lc.type("hi", field="the gear"), _lc.drag("the gear", "save"), _lc.move_mouse(target="the gear")):
+            _r = asyncio.run(_step)
+            assert not _r["ok"] and "couldn't find" in _r["text"] and "“Look at my screen” is off" in _r["text"], _r
+        assert "E1 Button 'Save'" in asyncio.run(_lc.observe(w=_lw))["text"], "the goal loop goes by the controls"
+        for _step in (_lc.capture(_lw), _lc.read("window")):
+            try:
+                asyncio.run(_step)
+                raise AssertionError("a picture was taken")
+            except ComputerError as _e:
+                assert str(_e) == LOOK_OFF
+        assert _shots == [], ("off: not one picture", _shots)
+    finally:
+        grab, ocr = _real
     _pc = Computer.__new__(Computer)
     _pc.front, _pc.find = (lambda: _W()), _found
     _r = _a.run(_pc.point("save"))
@@ -3013,8 +3361,46 @@ if __name__ == "__main__":  # python -m core.computer [--live]
         assert process_matches("youtube", _pr, {6: "Lofi - YouTube - Google Chrome"}) == [], "the browser isn't ended for a tab"
         assert [p["pid"] for p in process_matches("youtube", _pr, {6: "Lofi - YouTube - Google Chrome"}, loose=True)] == [6]
         assert [p["pid"] for p in process_matches("minecraft", [{"pid": 1, "name": "javaw.exe"}], {1: "Minecraft 1.20.1"})] == [1]
+        # a program is ended by its own name, never by a longer one that holds the word (2026-12-23: "edge" took every app's msedgewebview2)
+        _pn = lambda q, *names: [p["name"] for p in process_matches(q, [{"pid": i, "name": n} for i, n in enumerate(names)], {})]  # noqa: E731
+        assert _pn("edge", "msedge.exe", "msedgewebview2.exe") == ["msedge.exe"] and _pn("word", "WINWORD.EXE", "1Password.exe", "wordpad.exe") == ["WINWORD.EXE"]
+        assert _pn("note", "ONENOTE.EXE", "Notepad.exe") == [] and _pn("notepad", "Notepad.exe", "notepad++.exe") == ["Notepad.exe"]
+        assert _pn("teams", "ms-teams.exe") and _pn("whatsapp", "WhatsApp.Root.exe") and _pn("epic games", "EpicGamesLauncher.exe") and _pn("obs", "obs64.exe")
     finally:
         windows, family, _program = _real_windows, _real_fam, _real_prog
+    # which window "this" is (2026-12-23): the one in use, not a video kept on top; a dialog's own window when the dialog is in front
+    _fc = Computer.__new__(Computer)
+    _fc.own_name = lambda: "Monday"
+    _real_u, _fg, _root = user32, [0], {}
+    user32 = _types.SimpleNamespace(GetForegroundWindow=lambda: _fg[0], GetAncestor=lambda h, how: _root.get(h, h), GetWindowLongW=lambda h, i: 0x8 if h == 1 else 0,
+                             WindowFromPoint=lambda p: 8, GetWindowThreadProcessId=lambda h, r: 0)
+    windows = lambda: [Win(1, 1, "Picture in picture", "chrome.exe"), Win(2, 2, "Behind - Notepad", "Notepad.exe"), Win(3, 3, "Report - Word", "WINWORD.EXE")]  # noqa: E731
+    try:
+        _fg[0] = 3
+        assert _fc.front().hwnd == 3, "the window in use"
+        _fg[0], _root[8] = 8, 3
+        assert _fc.front().hwnd == 3 and in_front(3) and not in_front(2), "its own dialog in front: still that window"
+        assert covers(windows()[2], (5, 5)) and not covers(windows()[1], (5, 5)), "what lies under a point"
+        _fg[0] = 99
+        assert _fc.front().hwnd == 2, "Monday's own window in front: the next one that isn't kept on top"
+    finally:
+        user32, windows = _real_u, _real_windows
+    # a force close says what it couldn't end, and what it will end
+    _real_table, _real_proc = process_table, psutil.Process
+
+    class _Stuck:
+        def __init__(self, pid):
+            self.pid = pid
+
+        def kill(self):
+            raise psutil.AccessDenied(self.pid)
+    process_table, windows, psutil.Process = (lambda **k: [{"pid": 999991, "name": "zed.exe"}, {"pid": 999992, "name": "zed.exe"}]), (lambda: []), _Stuck
+    try:
+        _k = asyncio.run(_pc.kill("zed"))
+        assert not _k["ok"] and "zed" in _k["text"] and "Force-closed" not in _k["text"], ("nothing ended: not said as done", _k)
+        assert _pc.kill_brief("zed") == "Ends zed.exe (2 processes). What isn't saved there is lost." and _pc.kill_brief("nothere") is None
+    finally:
+        process_table, windows, psutil.Process = _real_table, _real_windows, _real_proc
     assert all(_pc.is_own(Win(1, 2, "Monday", p)) for p in ("pythonw.exe", "Monday.exe")) and not _pc.is_own(Win(1, 2, "Monday", "notepad.exe")), \
         "the desktop app's own window, as Python's pythonw or as Monday.exe (2026-10-21), is never the one a command is about"
     if WIN:
@@ -3023,7 +3409,8 @@ if __name__ == "__main__":  # python -m core.computer [--live]
         _c = Computer.__new__(Computer)  # window_of needs no driver: "save it" means the window Monday just wrote in, while it's open
         some = next(iter(windows()), None)
         assert _c.window_of(None) is None and (some is None or _c.window_of({**some.view(), "at": time.time() - WORKED_IN_S - 1}) is None)
-        assert some is None or _c.window_of({**some.view(), "at": time.time()}).hwnd == some.hwnd
+        _open = windows()  # (any of them: the front one may close between two looks, 2026-12-23)
+        assert not _open or any(getattr(_c.window_of({**w.view(), "at": time.time()}), "hwnd", None) == w.hwnd for w in _open)
     if "--live" in sys.argv:  # opens Calculator; closes it only if it wasn't already open (never touches the owner's windows)
         async def live():
             c = Computer()
@@ -3043,11 +3430,7 @@ if __name__ == "__main__":  # python -m core.computer [--live]
             await c.close_driver()
         asyncio.run(live())
     if "--live-notepad" in sys.argv:  # the owner's Demo 1 + save + clipboard, on the real desktop, only when nobody's using it
-        class _LII(ctypes.Structure):
-            _fields_ = [("cbSize", ctypes.c_uint), ("dwTime", ctypes.c_uint)]
-        li = _LII(cbSize=ctypes.sizeof(_LII))
-        user32.GetLastInputInfo(ctypes.byref(li))
-        idle = (ctypes.windll.kernel32.GetTickCount() - li.dwTime) / 1000
+        idle = idle_s()
         if locked() or (idle < 120 and "--force" not in sys.argv):
             sys.exit(f"skipped: the PC is {'locked' if locked() else f'in use (last input {idle:.0f}s ago)'}; nothing was touched")
 

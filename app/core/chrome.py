@@ -25,10 +25,10 @@ import time
 import urllib.parse
 from pathlib import Path
 
+from . import PLACE
 from .computer import SEARCH, browser_info, done, failed, site_word, url_for
 
-PROFILE = (Path("E:/monday/chrome-profile") if os.path.isdir("E:/")  # large, busy folders live on E: here, not in OneDrive
-           else Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "Monday" / "chrome-profile")
+PROFILE = Path(PLACE) / "chrome-profile"  # beside the app (E:\monday\chrome-profile here): a large, busy folder, never in OneDrive
 SHOTS = Path(__file__).resolve().parent.parent / "data" / "screenshots"
 MAX_ELEMENTS = 40      # per observation: a small state judges better (Jev 1.13 notes)
 TEXT_MAX = 1500        # page text in an observation; read() returns more
@@ -421,12 +421,18 @@ def coverage_words(p):
     return f"read to the bottom ({screens} screen{'s' * (screens != 1)}{extra})"
 
 
+def channel(info=None):
+    """Playwright's name for the browser Monday drives: this PC's Chrome, else Edge, which Windows brings; None with neither."""
+    info = info or browser_info
+    return next((c for n, c in (("chrome", "chrome"), ("edge", "msedge")) if (info(n) or {}).get("exe")), None)
+
+
 def available():
-    """(True, None) when Monday can run its Chrome here, else (False, why)."""
+    """(True, None) when Monday can run its own browser here, else (False, why)."""
     if not importlib.util.find_spec("playwright"):
         return False, "Playwright isn't installed (pip install playwright; the installed Chrome is used, no browser download)."
-    if not (browser_info("chrome") or {}).get("exe"):
-        return False, "Google Chrome isn't installed."
+    if not channel():
+        return False, "Neither Google Chrome nor Microsoft Edge is installed."
     return True, None
 
 
@@ -463,6 +469,7 @@ def _acts(f):
     async def act(self, *a, **k):
         if self.control == "owner":
             raise ManualControl("You have control of Monday's Chrome, so I didn't touch it. Press Resume to give it back.")
+        self.box = None
         async with self._keep_focus():  # out of sight, nothing Monday does may take the owner's keyboard
             return await f(self, *a, **k)
     return act
@@ -487,6 +494,7 @@ class Chrome:
         self.viewers, self._cast, self._frame_ev, self._pub = 0, None, asyncio.Event(), None
         self.logs = {}          # page -> its console errors/warnings, uncaught exceptions and failed requests
         self.previous = None    # the last action and what came of it (BrowserState.previous)
+        self.box = self.box_left = None  # what a page's own box asked during the last action, already answered; one left for the owner (_box)
         self.pids = {}          # window process id -> is it Monday's Chrome (its command line names Monday's profile)
         self.bing_reloaded = False  # Bing reloads the first search of each browser session (~0.8 s after load, &rdr=1)
         self.reading = None     # the tab Monday reads the web in (reading_tab): whatever else plays (a video) keeps its own
@@ -502,6 +510,8 @@ class Chrome:
         if not ok:
             raise RuntimeError(why)
         from playwright.async_api import async_playwright
+        if channel() == "msedge" and self.profile == PROFILE:  # (a Chrome installed later never opens Edge's profile)
+            self.profile = PROFILE.with_name("edge-profile")
         self.profile.mkdir(parents=True, exist_ok=True)
         self.pw = self.pw or await async_playwright().start()
         async with self._keep_focus(FOCUS_WATCH_LAUNCH_S):
@@ -510,12 +520,13 @@ class Chrome:
 
     async def _launch(self):
         self.ctx = await self.pw.chromium.launch_persistent_context(
-            str(self.profile), channel="chrome", headless=self.headless, no_viewport=not self.headless, accept_downloads=True,
+            str(self.profile), channel=channel(), headless=self.headless, no_viewport=not self.headless, accept_downloads=True,
             # the live view needs pages that keep painting when another window covers Monday's Chrome
             args=["--no-first-run", "--no-default-browser-check", "--disable-features=CalculateNativeWinOcclusion",
                   "--disable-backgrounding-occluded-windows", "--disable-renderer-backgrounding"])
         self.ctx.on("close", lambda *_: self._closed())
         self.ctx.on("page", self._watch)
+        self.ctx.on("dialog", self._box)
         for p in self.ctx.pages:
             self._watch(p)
         self.page = self.ctx.pages[0] if self.ctx.pages else await self.ctx.new_page()
@@ -726,7 +737,30 @@ class Chrome:
         page = page or self.page
         return (await page.title()).strip() or urllib.parse.urlsplit(page.url).hostname or page.url
 
+    def _box(self, d):
+        """A page's own box ("Are you sure?"): the page stands still until it is answered. The owner's to answer while they have the window in front of
+        them; else its words are kept for the step that raised it (_did, observe) and it gets Cancel (OK for a mere notice, and for leaving a page).
+        2026-12-23: nothing listened, so Playwright answered No unseen and Monday said "Clicked"."""
+        # ponytail: always Cancel for Monday; an OK after the owner's yes needs a question of its own
+        if self.control == "owner" and self.window == "screen" and not self.headless:
+            self.box_left = d
+            return
+        if d.type != "beforeunload":
+            self.box = {"type": d.type, "text": " ".join(d.message.split())[:300]}
+        self._spawn(self._answer_box(d, d.type in ("alert", "beforeunload")))
+
+    async def _answer_box(self, d, ok):
+        try:
+            await (d.accept() if ok else d.dismiss())
+        except Exception:  # answered meanwhile, or its page is gone
+            pass
+
     def _did(self, action, r):
+        if self.box and r["ok"]:
+            no = self.box["type"] in ("confirm", "prompt")
+            r = {**r, "ok": not no, "verified": False if no else r.get("verified"), "text": r["text"].rstrip() + (
+                f" The page then asked “{self.box['text']}” and I answered Cancel, so it didn't go through. If you want it, take control of Monday's Chrome and press it there."
+                if no else f" The page said “{self.box['text']}”.")}
         self.previous = {"action": action, "ok": r["ok"], "result": r["text"][:200]}
         return r
 
@@ -753,7 +787,7 @@ class Chrome:
         return {"url": p.url, "title": await p.title(), "tabs": tabs, "ready": info["ready"], "elements": els,
                 "text": info["text"], "scroll": {"y": info["y"], "height": info["h"], "view": info["vh"]},
                 "errors": len(errors), "captcha": bool(CAPTCHA.search(p.url) or CAPTCHA.search(info["text"][:400])),
-                "previous": self.previous, "media": media}
+                "previous": self.previous, "media": media, "box": self.box}
 
     async def _text(self, limit=READ_MAX):
         return await self.page.evaluate("(n) => (document.body ? document.body.innerText : '').replace(/\\n{3,}/g, '\\n\\n').slice(0, n)", limit)
@@ -1469,6 +1503,9 @@ class Chrome:
     def give_back(self):
         """Resume: Monday may act again. A task that waited looks at the page again before its next step."""
         was, self.control, self.taken = self.taken, "monday", None
+        left, self.box_left = self.box_left, None
+        if left:  # (a box still open holds the page: every look at it would wait for ever)
+            self._spawn(self._answer_box(left, False))
         self.turn.set()
         self.changed()
         return was
@@ -1748,7 +1785,8 @@ if __name__ == "__main__":  # python -m core.chrome [--live]: offline checks; --
     assert key_name(["ctrl", "l"]) == "Control+L" and key_name(["enter"]) == "Enter" and key_name(["shift", "tab"]) == "Shift+Tab"
     assert short(Exception("Timeout 5000ms exceeded.\nCall log:\n  - waiting for locator")) == "Timeout 5000ms exceeded."
     assert CAPTCHA.search("https://www.google.com/sorry/index?continue=") and not CAPTCHA.search("https://www.google.com/search?q=x")
-    assert "E:" in str(PROFILE) or "Monday" in str(PROFILE)
+    assert PROFILE == Path(PLACE) / "chrome-profile"
+    assert [channel(lambda n, here=here: {"exe": n if n in here else None}) for here in (("chrome", "edge"), ("edge",), ())] == ["chrome", "msedge", None]
     # a whole page (2026-10-30): its lines under its own headings, what scrolled away kept, each tab's panel, how far it was read said plainly
     _f = {"url": "https://a.example/p", "title": "P", "text": "Intro\nPlans\nPro  $29\nFAQ\nNo setup fee", "status": 200,
           "headings": [{"level": 1, "text": "Plans"}, {"level": 2, "text": "FAQ"}, {"level": 2, "text": "Not drawn"}],
@@ -1851,6 +1889,38 @@ if __name__ == "__main__":  # python -m core.chrome [--live]: offline checks; --
         assert (await c.view()) == {"running": False, "control": "monday", "driver": None, "taken": None, "headless": False, "viewers": 0,
                                     "window": "panel"}, "not open; its window would live out of sight (the panel shows its pages)"
         assert Chrome(headless=True).window == "screen" and Chrome(window="screen").window == "screen"
+
+        # a page's own box (2026-12-23): said and answered Cancel for Monday, left alone while the owner has the window in front of them
+        class Box:
+            def __init__(self, kind, message):
+                self.type, self.message, self.did = kind, message, []
+
+            async def accept(self):
+                self.did.append("ok")
+
+            async def dismiss(self):
+                self.did.append("cancel")
+        c, sure = Chrome(window="screen"), Box("confirm", "Delete this\n  booking?")
+        c._box(sure)
+        await asyncio.sleep(0)
+        r = c._did("click Delete", done("Clicked “Delete”."))
+        assert sure.did == ["cancel"] and not r["ok"] and r["verified"] is False and "Delete this booking?" in r["text"] and "Cancel" in r["text"], (sure.did, r)
+        c.box, hello, leave = None, Box("alert", "Saved"), Box("beforeunload", "")
+        c._box(hello)
+        r = c._did("click Save", done("Clicked “Save”.", verified=True))
+        assert r["ok"] and r["verified"] and "Saved" in r["text"], r
+        c.box = None
+        c._box(leave)
+        await asyncio.sleep(0)
+        assert hello.did == ["ok"] and leave.did == ["ok"] and c.box is None
+        await c.take("test")
+        theirs = Box("confirm", "Sure?")
+        c._box(theirs)
+        await asyncio.sleep(0)
+        assert not theirs.did, "the owner has the window: their box waits for them"
+        c.give_back()
+        await asyncio.sleep(0)
+        assert theirs.did == ["cancel"], "given back with the box still open: closed, or every look at the page would hang"
     asyncio.run(offline_control())
     if "--live" in sys.argv:
         page = ("<title>Monday check</title><label>Name <input id=n></label> <label>Password <input type=password value=hunter2></label>"
@@ -1885,6 +1955,9 @@ if __name__ == "__main__":  # python -m core.chrome [--live]: offline checks; --
                 assert "checked" in (await c.console())["text"], "the page's console error is caught"
                 assert (await c.scroll("down"))["verified"]
                 assert (await c.screenshot())["verified"]
+                await c.page.set_content("<title>t</title><button onclick=\"document.title=confirm('Delete it?')?'gone':'kept'\">Delete</button>")
+                r = await c.click(name="Delete")
+                assert not r["ok"] and "Delete it?" in r["text"] and await c.page.title() == "kept" and (await c.observe())["box"]["text"] == "Delete it?", r
                 await c.page.set_content("<a href='data:text/plain;base64,TW9uZGF5IGRvd25sb2Fk' download='notes.txt'>Get the notes</a>")
                 r = await c.download(folder=d)  # no name: the first link that looks like a file
                 assert r["ok"] and r["verified"] and Path(r["path"]).read_text() == "Monday download", r

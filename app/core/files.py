@@ -310,6 +310,7 @@ def move(path, dest_folder, roots=()):
 
 
 def write(path, text, roots=()):
+    """`text` in a new file, or at the end of one that already holds something: what is there is never replaced (2026-12-23: "write buy milk to todo.txt" wiped the list)."""
     p = Path(path)
     if secret(p):
         return failed(f"Monday never writes credential or key files like {p.name}.")
@@ -318,10 +319,26 @@ def write(path, text, roots=()):
     if not p.parent.is_dir():
         return failed(f"The folder {p.parent} doesn't exist.")
     try:
+        old = p.read_bytes() if p.exists() else b""
+        if old:
+            if b"\0" in old:
+                raise ValueError
+            old.decode("utf-8")
+            with p.open("a", encoding="utf-8", newline="\r\n" if b"\r\n" in old else "\n") as f:
+                f.write(("" if old.endswith(b"\n") else "\n") + text + "\n")
+            now = p.read_bytes()
+            return done(f"Added it to the end of {p}. What was in the file is still there.", path=str(p),
+                        verified=now.startswith(old) and text in now[len(old):].decode("utf-8").replace("\r\n", "\n"))
         p.write_text(text, encoding="utf-8")
+    except ValueError:  # (UnicodeDecodeError is one)
+        return failed(f"{p.name} isn't a plain text file, so I left it as it is.")
     except OSError as e:
         return failed(f"I couldn't write {p.name}: {e.strerror or e}.")
     return done(f"Wrote {len(text)} characters to {p}.", verified=p.read_text(encoding="utf-8") == text, path=str(p))
+
+
+# silent, no question, undoable, no error box; and Windows asks before what doesn't fit in the Recycle Bin is gone for good (FOF_WANTNUKEWARNING, 2026-12-23)
+RECYCLE_FLAGS = 0x4 | 0x10 | 0x40 | 0x400 | 0x4000
 
 
 def _recycle(path):
@@ -333,9 +350,7 @@ def _recycle(path):
         _fields_ = [("hwnd", wintypes.HWND), ("wFunc", ctypes.c_uint), ("pFrom", ctypes.c_wchar_p), ("pTo", ctypes.c_wchar_p),
                     ("fFlags", ctypes.c_ushort), ("fAnyOperationsAborted", wintypes.BOOL), ("hNameMappings", ctypes.c_void_p),
                     ("lpszProgressTitle", ctypes.c_wchar_p)]
-    FO_DELETE, FOF_SILENT, FOF_NOCONFIRMATION, FOF_ALLOWUNDO, FOF_NOERRORUI = 3, 0x4, 0x10, 0x40, 0x400
-    op = SHFILEOPSTRUCTW(wFunc=FO_DELETE, pFrom=str(path) + "\0", pTo=None,
-                         fFlags=FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI)
+    op = SHFILEOPSTRUCTW(wFunc=3, pFrom=str(path) + "\0", pTo=None, fFlags=RECYCLE_FLAGS)  # FO_DELETE
     rc = ctypes.windll.shell32.SHFileOperationW(ctypes.byref(op))
     return None if rc == 0 and not op.fAnyOperationsAborted else f"Windows refused (code {rc})"
 
@@ -392,6 +407,7 @@ if __name__ == "__main__":  # python -m core.files: everything in a throwaway fo
         r = create(tmp / "notes.txt", text="hello\nworld")
         assert r["ok"] and r["verified"], r
         assert not create(tmp / "notes.txt")["ok"], "never overwrites"
+        assert RECYCLE_FLAGS & 0x4000 and RECYCLE_FLAGS & 0x40, "too big for the Recycle Bin: Windows asks first, it isn't gone without a word (2026-12-23)"
         assert read(tmp / "notes.txt")["lines"] == ["hello", "world"]
         assert not read(tmp / ".env")["ok"] and "never reads" in read(tmp / ".env")["text"]
         assert create(tmp / "sub", folder=True)["verified"]
@@ -401,7 +417,14 @@ if __name__ == "__main__":  # python -m core.files: everything in a throwaway fo
         assert not rename(tmp / "todo.txt", "a/b.txt")["ok"], "no path separators in a new name"
         r = move(tmp / "todo.txt", tmp / "sub")
         assert r["verified"] and (tmp / "sub" / "todo.txt").exists()
-        assert write(tmp / "sub" / "todo.txt", "milk")["verified"] and not write(tmp / ".env", "x")["ok"]
+        assert write(tmp / "new.txt", "milk")["verified"] and not write(tmp / ".env", "x")["ok"]
+        for old, want in ((b"eggs\r\nrent", b"eggs\r\nrent\r\nmilk \xe2\x82\xb940\r\n"), (b"eggs\n", b"eggs\nmilk \xe2\x82\xb940\n")):  # added to, never replaced (2026-12-23)
+            (tmp / "list.txt").write_bytes(old)
+            r = write(tmp / "list.txt", "milk ₹40")
+            assert r["verified"] and (tmp / "list.txt").read_bytes() == want, (r, (tmp / "list.txt").read_bytes())
+        for blob in (b"PK\x03\x04\x00\x00", "é".encode("cp1252")):  # a Word file, or words in another encoding: left alone
+            (tmp / "report.docx").write_bytes(blob)
+            assert not write(tmp / "report.docx", "milk")["ok"] and (tmp / "report.docx").read_bytes() == blob
         assert not create(Path(os.environ.get("SystemRoot", "C:\\Windows")) / "monday-test.txt")["ok"], "outside the user folder"
         # text_of: what a model may read of a dropped or attached file, Office files through their own XML
         import zipfile

@@ -1,5 +1,6 @@
 package ai.monday.monday_companion
 
+import android.Manifest
 import android.app.KeyguardManager
 import android.content.ActivityNotFoundException
 import android.content.ContentValues
@@ -38,7 +39,49 @@ class MainActivity : FlutterActivity() {
 
     override fun onDestroy() {
         tts?.shutdown()
+        recorder.cancel()
         super.onDestroy()
+    }
+
+    // The PC's pairing picture and talking (2026-12-23, docs/adr/0058): each asks for its permission at the first press, and answers once
+    private val recorder by lazy { Recorder(this) }
+    private var scan: MethodChannel.Result? = null
+    private var asked: Pair<String, (Boolean) -> Unit>? = null // the permission Android asks for now, and what waits for it
+    private fun allowed(permission: String, then: (Boolean) -> Unit) {
+        if (checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED) return then(true)
+        if (asked != null) return then(false)
+        asked = permission to then
+        requestPermissions(arrayOf(permission), ASKED)
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode != ASKED) return
+        val (permission, then) = asked ?: return
+        asked = null
+        then(checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED)
+    }
+
+    private fun scan(result: MethodChannel.Result) {
+        if (scan != null) return result.success(mapOf("why" to "cancelled"))
+        scan = result
+        allowed(Manifest.permission.CAMERA) { yes ->
+            if (yes) startActivityForResult(Intent(this, ScanActivity::class.java), SCAN) else scanned(mapOf("why" to "denied"))
+        }
+    }
+
+    private fun scanned(got: Map<String, String?>) {
+        scan?.success(got)
+        scan = null
+    }
+
+    private fun recordStart(result: MethodChannel.Result) = allowed(Manifest.permission.RECORD_AUDIO) { yes ->
+        try {
+            if (yes) recorder.start()
+            result.success(if (yes) "recording" else "denied")
+        } catch (e: Exception) {
+            result.error("record", e.message, null)
+        }
     }
 
     // Read aloud (2026-12-18): Android's own voice, made on the first use and kept while the app is open
@@ -107,6 +150,7 @@ class MainActivity : FlutterActivity() {
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == SCAN) return scanned(mapOf("text" to data?.getStringExtra(ScanActivity.TEXT), "why" to (data?.getStringExtra(ScanActivity.WHY) ?: "cancelled")))
         if (requestCode != OWNER) return
         owner?.success(if (resultCode == RESULT_OK) "yes" else "no")
         owner = null
@@ -152,6 +196,14 @@ class MainActivity : FlutterActivity() {
                         result.success(null)
                     }
                     "confirmOwner" -> confirmOwner(call.argument<String>("title"), call.argument<String>("detail"), result)
+                    "scan" -> scan(result)
+                    "recordStart" -> recordStart(result)
+                    "recordLevel" -> result.success(recorder.level())
+                    "recordStop" -> result.success(recorder.stop())
+                    "recordCancel" -> {
+                        recorder.cancel()
+                        result.success(null)
+                    }
                     else -> result.notImplemented()
                 }
             } catch (e: Exception) {
@@ -237,6 +289,8 @@ class MainActivity : FlutterActivity() {
         private const val UPDATE_COPY = "update_apk"
         private const val OWNER = 7013
         private const val NOTIFY = 7014
+        private const val ASKED = 7015
+        private const val SCAN = 7016
         private val PAGES = setOf("chat", "screen", "tasks")
         const val TEXT = "monday.text"
         const val PAGE = "monday.page"

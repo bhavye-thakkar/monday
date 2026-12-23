@@ -23,6 +23,8 @@ from pathlib import Path
 
 import httpx
 
+from . import BUNDLED, PLACE
+
 ROOT = Path(__file__).resolve().parent.parent
 PORT = int(os.environ.get("MONDAY_PORT", "8765"))
 BASE = f"http://127.0.0.1:{PORT}"
@@ -34,6 +36,7 @@ RESTART_EXIT = 75                               # core/monday.py RESTART_EXIT: a
 WINDOWS_ENDING = 0x40010004                     # a process's exit when Windows itself ends the session (shut down, restart, sign out): not a crash
 ENDING_WAIT_S = 30                              # ...and how long this app waits after it before starting Core again (a shutdown called off)
 RESTART_DELAY_S = 2
+STOP_WAIT_S = 15                                # Core asked to stop (its tasks, its Chrome) and still there after this: ended
 MAX_CRASHES, CRASH_WINDOW_S = 5, 120            # this many crashes this close together: stop and say so
 CORE_WAIT_S = 90                                # a cold start (Ollama, the screen driver) answers well within this
 REFRESH_WAIT_S = 600                            # a Core running older code waits this long at most for its work to end before it restarts
@@ -91,6 +94,20 @@ def port_taken():
         return True
     except OSError:
         return False
+
+
+def core_pid():
+    """The process listening on Core's port when it is this folder's Core (`-m core`), else None: a hung one this window didn't start."""
+    import psutil
+    for c in psutil.net_connections("tcp"):
+        if c.status == psutil.CONN_LISTEN and c.laddr.port == PORT and c.pid:
+            try:
+                p = psutil.Process(c.pid)
+                if p.cmdline()[-2:] == ["-m", "core"] and os.path.samefile(p.cwd(), ROOT):
+                    return c.pid
+            except (psutil.Error, OSError):
+                pass
+    return None
 
 
 def wait_core(timeout=CORE_WAIT_S, stop=lambda: False):
@@ -151,6 +168,12 @@ def ask_core(path, **body):
         return True
     except httpx.HTTPError:
         return False
+
+
+def busy_question(hello, what):
+    """What to ask before Quit or Restart, from Core's handshake (GET /api/hello `busy_with`), or None: nothing would be cut short."""
+    doing = (hello or {}).get("busy_with") or []
+    return f"Right now {' and '.join(doing)}. {what} Monday anyway?" if doing else None
 
 
 # -- the supervisor ------------------------------------------------------------------------------------------------
@@ -263,6 +286,25 @@ class Supervisor:
         if wait_core(stop=lambda: proc.poll() is not None or self.quitting):
             self.set("running")
 
+    def restart(self):
+        """The tray's Restart: Core is asked to, and one that hangs (no answer, or still there STOP_WAIT_S after it) is ended; the loop above starts it again.
+        Until 2026-12-23 a hung Core made this button do nothing: start() leaves a loop that runs alone, and the loop waited for the hung one."""
+        p = self.proc
+        ours = p is not None and p.poll() is None
+        self.set("restarting")
+        asked = ask_core("/api/shutdown", restart=True)
+        if ours:
+            try:
+                p.wait(STOP_WAIT_S if asked else 0)
+            except subprocess.TimeoutExpired:
+                p.kill()
+        elif not asked:  # (one this window didn't start: the window before it did)
+            pid = core_pid()
+            if pid:
+                import psutil
+                psutil.Process(pid).kill()
+        self.start()
+
     def stop(self):
         """Quit: Core shuts down cleanly (its tasks, its Chrome); killed only if it doesn't within 15 s."""
         self.quitting = True
@@ -272,7 +314,7 @@ class Supervisor:
             ask_core("/api/shutdown")
         if alive:
             try:
-                p.wait(15)
+                p.wait(STOP_WAIT_S)
             except subprocess.TimeoutExpired:
                 p.kill()
 
@@ -387,11 +429,12 @@ def launch_qt():
     exe = monday_exe()
     if exe and Path(sys.executable).resolve() != exe.resolve():  # Python's pythonw (the shortcuts, Start Monday.cmd): Monday.exe runs Monday,
         # the root of its processes in Task Manager once this launch has ended
-        p = subprocess.Popen([str(exe), "-m", "core.desktop", *sys.argv[1:]], cwd=ROOT)
         try:
-            code = p.wait(5)
+            code = subprocess.Popen([str(exe), "-m", "core.desktop", *sys.argv[1:]], cwd=ROOT).wait(5)
         except subprocess.TimeoutExpired:
             return 0
+        except OSError as e:  # (an antivirus or Smart App Control refuses a program it doesn't know: Monday still opens)
+            code = f"refused: {e}"
         if code == 0:  # (it handed a running Monday the request)
             return 0
         print(f"{APP_EXE} stopped at once (exit code {code}): Monday runs on Python's pythonw instead", file=sys.stderr)
@@ -400,7 +443,7 @@ def launch_qt():
     from PySide6.QtGui import QDesktopServices, QGuiApplication, QIcon
     from PySide6.QtNetwork import QLocalServer, QLocalSocket
     from PySide6.QtWidgets import QMenu, QSystemTrayIcon
-    from .qtkit import make_app
+    from .qtkit import confirm, make_app
     if sys.platform == "win32":
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_ID)
     app = make_app(sys.argv)
@@ -505,8 +548,18 @@ def launch_qt():
     def restart():
         if sup.state in ("failed", "stopped"):
             sup.start()
-        elif not ask_core("/api/shutdown", restart=True):
-            sup.start()
+        else:  # (off the app's thread: a hung Core is waited for before it is ended)
+            threading.Thread(target=sup.restart, daemon=True).start()
+
+    def sure(what, then):
+        """The owner's own Quit or Restart: asked first when it would end a recording or a task (2026-12-23). A Core that isn't running has nothing to ask."""
+        def got(d, _err):
+            q = busy_question(d, what)
+            if q is None or confirm(None, f"{what} Monday?", q, what):
+                then()
+        if sup.state != "running":
+            return then()
+        bridge.call("GET", "/api/hello", None, got, 5)
 
     def quit_all():  # Core takes a few seconds to stop its tasks and its Chrome: off the app's thread
         tray.setToolTip("Monday · quitting…")
@@ -532,8 +585,9 @@ def launch_qt():
 
     menu = QMenu()
     menu.addAction("Open Monday", open_window)
+    menu.addAction("Settings", lambda: (win.show_page("settings"), open_window()))
     again = menu.addAction("Restart Monday")
-    again.triggered.connect(restart)
+    again.triggered.connect(lambda: sure("Restart", restart))
     menu.addAction("Open the log", lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(LOG))))
     menu.addAction("Circle and ask", notch.circle)  # Dotpals' circle (core/qtoverlay.py), as Ctrl+Alt+C
     show_notch = menu.addAction("Hide the notch")
@@ -541,7 +595,7 @@ def launch_qt():
     menu.aboutToShow.connect(lambda: (again.setText("Start Monday again" if sup.state in ("failed", "stopped") else "Restart Monday"),
                                       show_notch.setText("Hide the notch" if notch.p["visible"] else "Show the notch")))
     menu.addSeparator()
-    menu.addAction("Quit Monday", quit_all)
+    menu.addAction("Quit Monday", lambda: sure("Quit", quit_all))
     tray.setContextMenu(menu)
     tray.activated.connect(lambda why: open_window() if why in (QSystemTrayIcon.ActivationReason.Trigger,
                                                                 QSystemTrayIcon.ActivationReason.DoubleClick) else None)
@@ -758,6 +812,57 @@ def install():
     return made
 
 
+def uninstall(ui=0):
+    """The setup removes Monday (installer/monday.wxs CleanUp; never during an update): it closes, and what it put outside its folder goes, as does what can be
+    fetched or made again. The owner's things stay: app\\data, app\\Monday, .env, the browser's profile, backups. Only for an installed Monday: never on the
+    source folder. Each step is on its own, so one that fails doesn't stop the rest. -> the steps done"""
+    from . import agent_hooks, update
+    if not BUNDLED or update.source_tree():
+        return []
+    import shutil
+
+    import psutil
+    place, me, done = Path(PLACE), {os.getpid(), *(p.pid for p in psutil.Process().parents())}, []
+
+    def ours():
+        out = []
+        for p in psutil.process_iter(["exe"]):
+            if p.pid not in me and p.info["exe"] and Path(p.info["exe"]).is_relative_to(place):
+                out.append(p)
+        return out
+
+    def close():
+        if ours():  # (with none of this folder's running nothing is told to quit: another Monday may be listening on the same name)
+            subprocess.run([sys.executable, "-s", "-m", "core.desktop", "--quit"], cwd=ROOT, timeout=20)
+            psutil.wait_procs(ours(), 30)
+            for p in ours():
+                p.terminate()
+
+    def link():
+        import pythoncom
+        import win32com.client
+        pythoncom.CoInitialize()
+        p = startup_link()
+        if p.exists() and os.path.normcase(win32com.client.Dispatch("WScript.Shell").CreateShortcut(str(p)).WorkingDirectory) == os.path.normcase(str(ROOT)):
+            p.unlink()
+
+    def again():
+        for d in ("python", "lib", "pylib", "app/core"):
+            for c in list((place / d).rglob("__pycache__")):
+                shutil.rmtree(c, ignore_errors=True)
+        for d in ("app/data/runtime", "app/data/tmp", "parts", "voice", "models"):
+            shutil.rmtree(place / d, ignore_errors=True)
+    for step in (close, link, agent_hooks.leave, again):
+        try:
+            step()
+            done.append(step.__name__)
+        except Exception as e:
+            print(f"uninstall: {step.__name__}: {type(e).__name__}: {e}", file=sys.stderr)
+    if ui > 2:
+        ctypes.windll.user32.MessageBoxW(0, f"Monday is removed. Your chats, settings and notes are still in {place}. Delete that folder if you don't want them.", "Monday", 0x40)
+    return done
+
+
 # -- Monday's own program (Windows) --------------------------------------------------------------------------------
 def name_exe(path, icon=ICON):
     """A copy of a Python program, named Monday: its version's FileDescription and ProductName ("Python", the name Task Manager shows) say
@@ -802,6 +907,14 @@ def monday_copy(src, dst, dlls=(), home=None):
     stayed two rows, and Hermes' two python.exe one). Made again when src is newer. -> dst, or None (the caller runs src, as before)."""
     import shutil
     src, dst = Path(src), Path(dst)
+    if home:  # written when it differs, the program made again or not: an update can bring Monday its own Python while this copy still names the PC's
+        cfg, words = dst.parent.parent / "pyvenv.cfg", f"home = {home}\ninclude-system-site-packages = {'false' if BUNDLED else 'true'}\n"
+        try:
+            if not cfg.exists() or cfg.read_text(encoding="utf-8") != words:
+                cfg.parent.mkdir(parents=True, exist_ok=True)
+                cfg.write_text(words, encoding="utf-8")
+        except OSError as e:
+            print(f"{cfg} wasn't written: {e}", file=sys.stderr)
     if not (dst.exists() and dst.stat().st_mtime >= src.stat().st_mtime):
         tmp = dst.with_name(dst.stem + ".partial")
         try:
@@ -809,8 +922,6 @@ def monday_copy(src, dst, dlls=(), home=None):
             for d in map(Path, dlls):
                 if d.exists():
                     shutil.copy2(d, dst.parent / d.name)
-            if home:
-                (dst.parent.parent / "pyvenv.cfg").write_text(f"home = {home}\ninclude-system-site-packages = true\n", encoding="utf-8")
             shutil.copy2(src, tmp)
             name_exe(tmp)
             os.replace(tmp, dst)
@@ -829,7 +940,8 @@ def monday_exe(gui=True, runtime=RUNTIME):
     if sys.platform != "win32":
         return None
     base, home = Path(sys.base_exec_prefix), Path(runtime) / sys.version.split()[0]
-    dlls = [base / f for f in (f"python{sys.version_info.major}{sys.version_info.minor}.dll", "python3.dll", "vcruntime140.dll", "vcruntime140_1.dll")]
+    dlls = [base / f for f in (f"python{sys.version_info.major}{sys.version_info.minor}.dll", "python3.dll", "vcruntime140.dll", "vcruntime140_1.dll",
+                                "msvcp140.dll", "msvcp140_1.dll")]  # (the last two only beside the setup's own Python)
     return monday_copy(base / ("pythonw.exe" if gui else "python.exe"), (home if gui else home / "core") / "bin" / APP_EXE, dlls, home=base)
 
 
@@ -866,6 +978,8 @@ if __name__ == "__main__":
         for p in install():
             print("made", p)
         print("icon", ICON)
+    elif "--uninstall" in sys.argv:
+        uninstall(int(sys.argv[-1]) if sys.argv[-1].isdigit() else 0)
     elif "--check" in sys.argv:
         import builtins
         import dis
@@ -946,6 +1060,9 @@ if __name__ == "__main__":
         assert core_fit({"root": str(ROOT), "stale": True}) == "stale", "its code changed on disk since it started: older code"
         assert core_fit({"root": str(ROOT.parent / "elsewhere"), "stale": False}) == "foreign", "another app folder's Core"
         assert core_fit({"name": "Monday", "version": "0.2.0"}) == "ok", "a Core from before the handshake: used as before"
+        assert busy_question({"busy_with": ["a meeting is being recorded", "2 tasks are running"]}, "Quit") == \
+            "Right now a meeting is being recorded and 2 tasks are running. Quit Monday anyway?"
+        assert busy_question({"busy_with": []}, "Quit") is None and busy_question(None, "Restart") is None, "idle, or no answer: nothing to ask"
         # each click on Monday (2026-10-24): once Core answers with the code on disk, the start-up check (`then`); a stale Core restarted
         # first (once, when idle) and waited for; another app folder's Core never checked
         _hello, _ask, REFRESH_POLL_S = hello, ask_core, 0.01
@@ -982,6 +1099,19 @@ if __name__ == "__main__":
             sup.proc = _Proc()
             sup.stop()
             assert quits == ["/api/shutdown"] and sup.proc.done and not sup.proc.killed, ("a Core slow to answer is still asked to stop", quits)
+            # Restart (2026-12-23): a Core that hangs is ended, so the supervisor starts another; one that goes when asked is left to go
+
+            class _Hung(_Proc):
+                def wait(self, timeout=None):
+                    if self.killed:
+                        return 1
+                    raise subprocess.TimeoutExpired("core", timeout)
+            for proc_, answers, killed in ((_Hung(), False, True), (_Hung(), True, True), (_Proc(), True, False)):
+                ask_core = lambda path, answers=answers, **body: answers  # noqa: E731
+                sup = Supervisor(lambda s, d: None)
+                sup.proc, sup.start = proc_, lambda: None
+                sup.restart()
+                assert proc_.killed is killed, ("Restart ends a Core that hangs, and only that", answers, proc_.killed)
         finally:
             hello, ask_core = _hello, _ask
         assert ready_words({"state": "degraded", "missing": ["Ollama offline"], "internet": "offline"}) == \
@@ -1032,11 +1162,15 @@ if __name__ == "__main__":
                 for e in (app, core):
                     lang, cp = win32api.GetFileVersionInfo(str(e), "\\VarFileInfo\\Translation")[0]
                     assert win32api.GetFileVersionInfo(str(e), f"\\StringFileInfo\\{lang:04x}{cp:04x}\\FileDescription") == "Monday", e
-                out = subprocess.run([str(core), "-c", "import sys, httpx; print(sys.base_prefix)"], capture_output=True, text=True, cwd=ROOT,
+                out = subprocess.run([str(core), "-c", "import core, sys, httpx; print(sys.base_prefix)"], capture_output=True, text=True, cwd=ROOT,
                                      timeout=60)
                 assert out.returncode == 0 and out.stdout.strip() == sys.base_prefix and not out.stderr, ("the same Python, its packages", out)
                 stamp = app.stat().st_mtime
                 assert monday_exe(runtime=Path(d)) == app and app.stat().st_mtime == stamp, "made once per Python version"
+                cfg = app.parent.parent / "pyvenv.cfg"  # an update that brings Monday its own Python: the copy names the new one, and isn't made again
+                monday_copy(Path(sys.base_exec_prefix) / "pythonw.exe", app, home="D:/another/python")
+                assert "D:/another/python" in cfg.read_text(encoding="utf-8") and app.stat().st_mtime == stamp, cfg.read_text(encoding="utf-8")
+                assert uninstall() == [], "the source folder is never uninstalled"
                 py = Path(d) / "voice" / "bin" / "python.exe"  # another Python, its DLLs beside it: Monday.exe beside them (the ear)
                 py.parent.mkdir(parents=True)
                 (py.parent.parent / "pyvenv.cfg").write_text(f"home = {sys.base_exec_prefix}\n", encoding="utf-8")

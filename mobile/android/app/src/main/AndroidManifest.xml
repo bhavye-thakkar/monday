@@ -7,6 +7,13 @@
     <!-- Monday's notices, and the check for them kept through a restart of the phone (Notes.kt; no foreground service since 2026-12-22) -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
+    <!-- the PC's pairing picture, and talking to Monday (2026-12-23, docs/adr/0058): each asked for at its first press; a phone without a
+         camera types the code -->
+    <uses-permission android:name="android.permission.CAMERA"/>
+    <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+    <uses-feature android:name="android.hardware.camera" android:required="false"/>
+    <uses-feature android:name="android.hardware.camera.autofocus" android:required="false"/>
+    <uses-feature android:name="android.hardware.microphone" android:required="false"/>
     <application
         android:label="Monday"
         android:name="${applicationName}"
@@ -37,6 +44,11 @@
               android:resource="@xml/shortcuts"
               />
         </activity>
+        <activity
+            android:name=".ScanActivity"
+            android:exported="false"
+            android:screenOrientation="portrait"
+            android:theme="@android:style/Theme.Black.NoTitleBar"/>
         <!-- Shared text and the icon's shortcuts (2026-12-02): text only, no files; it shows nothing and hands them to MainActivity.
              Exported, as the share sheet needs: what comes in is typed text in a box or one of three pages, never sent or run. -->
         <activity

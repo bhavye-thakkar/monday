@@ -13,6 +13,7 @@ chats… three dots: delete, rename, pin, move to group… add groups too… arc
 import re
 import time
 
+from . import remind
 from .db import ACTIVE
 
 KINDS = ("task", "todo", "chat")
@@ -68,7 +69,7 @@ def state(db):
     tasks = db.all(f"SELECT id, title, status, agent, created_at FROM tasks WHERE id IN ({','.join('?' * len(refs))})", *refs) if refs else []
     return {"groups": db.all("SELECT * FROM groups ORDER BY created_at"), "todos": db.all("SELECT * FROM todos ORDER BY created_at DESC"),
             "meta": meta, "tasks": tasks, "deleted": [r["ref"] for r in db.all("SELECT ref FROM side WHERE kind='task' AND deleted_at IS NOT NULL")],
-            "chat_title": db.setting(CHAT_TITLE_KEY) or CHAT_TITLE}
+            "chat_title": db.setting(CHAT_TITLE_KEY) or CHAT_TITLE, "reminders": remind.shown(db)}
 
 
 def update(db, kind, ref, changes):
@@ -224,6 +225,7 @@ if __name__ == "__main__":  # python -m core.side
         assert state(db)["chat_title"] == "Home"
         delete(db, "task", "TASK-T-2")
         assert [t["id"] for t in db.tasks()] == ["TASK-T-1", "TASK-T-0"], "a deleted task leaves every list"
+        assert [t["id"] for t in db.tasks(like="%task-t-%")] == ["TASK-T-1", "TASK-T-0"] and not db.tasks(like="%nothing like it%"), "...and the search"
         assert db.one("SELECT id FROM tasks WHERE id='TASK-T-2'") and "TASK-T-2" in state(db)["deleted"], "...but its record stays"
         try:
             update(db, "task", "TASK-T-2", {"pinned": True})

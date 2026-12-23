@@ -11,13 +11,14 @@ window that asked (core/native.py Ear), who reads the words (`reader_for`), and 
   October and gave "final 0" sessions again on 2026-11-03; the owner moved off it both times, and it was removed 2026-11-20.
 """
 import asyncio
+import base64
 import collections
 import json
 import os
 import sys
 import time
 
-from . import voice as voices
+from . import BUNDLED, PLACE, parts, voice as voices
 
 if sys.platform == "win32":
     import winreg
@@ -87,7 +88,8 @@ def recent_words(recent):
 
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-VOICE_PYTHON = os.environ.get("MONDAY_VOICE_PYTHON") or r"E:\monday\voice\env\python.exe"  # = core/speech.py's: the voice environment
+_ENV = os.path.join(PLACE, "voice", "env", "python.exe")  # = core/speech.py's: the voice environment
+VOICE_PYTHON = os.environ.get("MONDAY_VOICE_PYTHON") or (sys.executable if BUNDLED and not os.path.exists(_ENV) else _ENV)  # an installed Monday's ear runs on Monday's own Python, with the packages of parts\ (docs/adr/0063)
 ENGINE_LOAD_S = 60           # the engine's start (Python, CTranslate2, the model): 3-26 s once Windows has the files in memory; a load that hangs is a failure said so
 ENGINE_COLD_S = 180          # ...the first start in a Core's life: 49 s measured from a cold disk, past 60 s beside the boot's other starts ("the engine didn't start: it
 #                              didn't say it was ready within 60 s" at 3 of 13 starts, 11-10..11-29; the kill threw the load away and the retry 50-68 s later worked)
@@ -132,6 +134,7 @@ class Local:
                  lang=lambda: "en-US", wake=lambda: None):
         from .desktop import named_python  # (Windows: the ear runs as Monday.exe beside the voice environment's python.exe, 2026-10-21)
         self.python, self.argv = python or named_python(VOICE_PYTHON), argv
+        self.absent = lambda: None if python else parts.missing("ear")  # what the ear still needs on this PC, in words (nothing for a stand-in engine)
         self.log = log or (lambda text: None)
         self.opened, self.unmeant = "", 0  # the last "session open" line written; sessions since the last line with nothing in them for Monday
         self.word_reader, self.lang = reader, lang  # who reads each sentence's words (asked per sentence: a change needs no restart), and in what language
@@ -139,6 +142,7 @@ class Local:
         self.woke = collections.OrderedDict()  # sid -> True: the ear heard the wake phrase in that sentence (Monday.for_me trusts it)
         self.patience = patience          # the owner's listening patience (core/voice.py PATIENCE): how long a pause ends a sentence
         self.vocab, self.vocab_last = vocab, ""  # the names to expect (Monday.ear_vocab, a coroutine), and the last ones known
+        self.clips, self.clip_n = {}, 0   # recordings being read (read_clip): id -> the future its words come to
         self.fix_text = None  # the owner's word list, applied to the words read (Monday sets it: voice.fix_words, 2026-12-12)
         self.committed = {}                      # sid -> what the ear read carefully of that sentence (careful()); never in status()
         self.proc = self.reader = self.starting = None
@@ -168,8 +172,8 @@ class Local:
         return await asyncio.shield(self.starting)
 
     async def _spawn(self):
-        if not os.path.exists(self.python):
-            why = f"The ear's Python isn't installed ({self.python}): its environment holds faster-whisper."
+        why = self.absent() or (None if os.path.exists(self.python) else f"The ear's Python isn't installed ({self.python}): its environment holds faster-whisper.")
+        if why:
             self.failed = (time.monotonic(), why)
             return why
         env = {**os.environ, "OPENBLAS_NUM_THREADS": "1", "PYTHONIOENCODING": "utf-8", "PYTHONUNBUFFERED": "1", "HF_HUB_OFFLINE": "1"}
@@ -208,6 +212,9 @@ class Local:
         code = await proc.wait()
         self.model = None
         self.log(f"ear: the engine exited (code {code})")
+        for fut in list(self.clips.values()):  # (whoever waits for a recording's words hears of it now, not at their time limit)
+            if not fut.done():
+                fut.set_result({"error": "The ear's engine stopped. Try again."})
         if self.sid:  # a session it was hearing: said, never left open
             sid = self.sid
             self._push(sid, {"type": "error", "code": "network", "message": "The ear's engine stopped; it starts again with the next sentence."})
@@ -269,6 +276,11 @@ class Local:
             self.on_barge()
             if sid is None:
                 return
+        if t == "read":  # a finished recording's words (read_clip)
+            fut = self.clips.get(ev.get("rid"))
+            if fut is not None and not fut.done():
+                fut.set_result(ev)
+            return
         if t == "microphone":  # the ear tried the microphone again by itself after a lasting refusal (hear.MIC_RETRY_S) and it is back
             self.mic_lost = None
             self.log("ear: the microphone is back")
@@ -421,13 +433,34 @@ class Local:
         while len(self.gone) > QUEUE_MAX:
             self.gone.pop()
 
+    async def read_clip(self, data):
+        """A finished recording's words (2026-12-23, the phone's Talk through core/pocket.py; docs/adr/0058), read beside the microphone's sentences by the same
+        engine and the same reader -> {"text" ("" when no words were heard), "reader", "note", "seconds"}. RuntimeError with why when the ear can't
+        start or can't read it. Nothing is stored or logged; the time limit is the caller's."""
+        why = await self._engine()
+        if why:
+            raise RuntimeError(f"The ear can't start: {why}")
+        self.clip_n += 1
+        rid = f"c{self.clip_n}"
+        fut = self.clips[rid] = asyncio.get_running_loop().create_future()
+        try:
+            self._send({"op": "read", "rid": rid, "data": base64.b64encode(data).decode(), "vocab": await self._vocab_now(),
+                        "reader": self.word_reader(), "lang": self.lang()})
+            r = await fut
+        finally:
+            self.clips.pop(rid, None)
+        if r.get("error"):
+            raise RuntimeError(r["error"])
+        text = r.get("text") or ""
+        return {"text": self.fix_text(text) if self.fix_text and text else text, "reader": r.get("reader"), "note": r.get("note"), "seconds": r.get("seconds")}
+
     async def warm(self):
         """The engine started now, not at the next session (after a MOM let go of its memory: Monday.meeting_room) -> None, or why not."""
         return await self._engine()
 
     def status(self):
-        ok = os.path.exists(self.python)
-        why = None if ok else f"The ear's Python isn't installed ({self.python})."
+        why = self.absent() or (None if os.path.exists(self.python) else f"The ear's Python isn't installed ({self.python}).")
+        ok = why is None
         # a failed start counts only ENGINE_RETRY_S: after that it may be tried again, and saying "unavailable" for good kept the window from ever asking (2026-11-10:
         # the ear stayed down after one start found no memory, until Core restarted)
         failed = self.failed if self.failed and not self.model and time.monotonic() - self.failed[0] < ENGINE_RETRY_S else None
@@ -516,6 +549,12 @@ if __name__ == "__main__":  # python -m core.stt: the session bookkeeping, again
                   "            + str(c.get('reader')) + ' in ' + str(c.get('lang')) + ', wake ' + str(c.get('wake')) + ')')\n"
                   "        for t, x in (('start', {}), ('speech', {}), ('partial', {'text': 'open note'}), ('final', {'text': 'Open Notepad.'}), ('end', {})):\n"
                   "            say(type=t, sid=c['sid'], **x)\n"
+                  "    elif c['op'] == 'read' and c['data'] == 'ZGll':\n"
+                  "        sys.exit(4)\n"
+                  "    elif c['op'] == 'read':\n"
+                  "        time.sleep(0.05)\n"
+                  "        say(type='read', rid=c['rid'], **({'error': 'no sound'} if c['data'] == 'YmFk' else {'text': 'open note pad ' + c['data'], 'reader': c['reader'],\n"
+                  "            'note': c['lang'] + ' ' + str(c['vocab']), 'seconds': 1.5}))\n"
                   "    elif c['op'] == 'speaking':\n"
                   "        say(type='barge', sid=None)\n"
                   "    elif c['op'] == 'cancel':\n"
@@ -653,6 +692,20 @@ if __name__ == "__main__":  # python -m core.stt: the session bookkeeping, again
             await asyncio.sleep(0.01)
         assert any("ear: lock op True voiceprint [1.0, 0.0]" in s for s in said), ("a lock while a sentence is open reaches the ear", said[-3:])
         loc.is_locked, loc.voiceprint, loc.on_locked_out = lambda: False, lambda: None, lambda: None
+
+        # a finished recording (2026-12-23, the phone's Talk): each gets its own words, through the owner's word list, by their reader
+        loc.fix_text = lambda t: t.replace("note pad", "Notepad")
+        one, two = await asyncio.gather(loc.read_clip(b"one"), loc.read_clip(b"two"))
+        assert one == {"text": "open Notepad b25l", "reader": "google", "note": "en-US Monday, Notepad, Kiro", "seconds": 1.5} and two["text"].endswith("dHdv"), (one, two)
+        for data, why_ in ((b"bad", "no sound"), (b"die", "engine stopped")):  # what can't be read is said; an engine that dies under it is said at once, not waited for
+            try:
+                await asyncio.wait_for(loc.read_clip(data), 10)
+                raise AssertionError(data)
+            except RuntimeError as e:
+                assert why_ in str(e), e
+        assert loc.clips == {} and not any("Notepad b25l" in s for s in said), "nothing of it is kept or logged"
+        loc.fix_text = None
+        assert await loc.warm() is None and loc.model == "stand-in", "the next one starts the engine again"
 
         async def broken():
             raise NameError("name 'stt' is not defined")

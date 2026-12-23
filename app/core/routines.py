@@ -48,6 +48,8 @@ def next_occurrence(s, after):
     """The next time on this computer's clock strictly after `after` (epoch s), or None (a single time already past)."""
     if s["type"] == "once":
         return s["at"] if s["at"] > after else None
+    if s["type"] == "every":  # (a reminder's only, core/remind.py: "every 2 hours")
+        return after + s["seconds"]
     hour, minute = map(int, s["time"].split(":"))
     days, base = set(_days(s.get("weekdays"))), datetime.fromtimestamp(after)
     for offset in range(9):
@@ -61,6 +63,9 @@ def schedule_words(s):
     """"Every day at 08:30", "Weekdays at 08:30", "Mon, Wed at 18:00", "Once, Tue 21 Oct 09:00"."""
     if s["type"] == "once":
         return "Once, " + time.strftime("%a %d %b %H:%M", time.localtime(s["at"]))
+    if s["type"] == "every":
+        n, unit = (s["seconds"] // 3600, "hour") if s["seconds"] % 3600 == 0 else (s["seconds"] // 60, "minute")
+        return f"Every {unit}" if n == 1 else f"Every {n} {unit}s"
     days = _days(s.get("weekdays"))
     when = "Every day" if days == ALL_DAYS else "Weekdays" if days == [1, 2, 3, 4, 5] else "Weekends" if days == [0, 6] else \
         ", ".join(DAY_NAMES[d] for d in days)

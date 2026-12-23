@@ -22,6 +22,8 @@ import time
 import uuid
 from ctypes import POINTER, byref, c_int32, c_uint16, c_uint32, c_uint64, c_void_p
 
+from . import PLACE
+
 RATE, CHUNK = 16000, 512     # what everything downstream hears: 16 kHz mono, 32 ms chunks (Silero VAD's window)
 BUFFER_S = 1.0               # asked of Windows: a busy Python thread loses nothing for this long
 POLL_S = 0.008               # how often a source asks for more (a packet is 10 ms)
@@ -361,7 +363,7 @@ SPEECH_RATIO = 4.0           # a bin this far over its tracked minimum is speech
 TARGET_DB = -23.0            # the speech level a read turn is brought to (Whisper's features and Google's recognizer aren't level-invariant)
 MAX_GAIN_DB = 40.0           # never more than this
 PEAK_DB = -1.5               # ...and never past this
-SPEAKER_MODEL = os.environ.get("MONDAY_SPEAKER_MODEL", r"E:\monday\models\speaker\embedding.onnx")  # CAM++ (3D-Speaker), an ONNX speaker embedding
+SPEAKER_MODEL = os.environ.get("MONDAY_SPEAKER_MODEL") or os.path.join(PLACE, "models", "speaker", "embedding.onnx")  # CAM++ (3D-Speaker), an ONNX speaker embedding
 VOICE_MIN_S = 1.0            # a clip shorter than this carries too little voice to compare
 WIN_S, HOP_S = 1.5, 0.5      # inside one turn, a voice read over this long every this often (3D-Speaker's own diarization reads 1.5 s windows)
 CHANGE_SAME = 0.45           # two windows of one turn this alike or more are one person (measured 2026-11-29 on the bench meetings, tests/bench: windows inside one

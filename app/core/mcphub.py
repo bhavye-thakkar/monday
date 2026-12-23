@@ -337,6 +337,69 @@ def never(tool):
     return bool(NEVER.search(f"{words_of(tool.get('name'))} {words_of(a.get('title') or tool.get('title') or '')}"))
 
 
+# A connector whose one tool runs any app's tool named in its arguments (Composio's 2,500+ apps, docs/adr/0060): its own name says nothing about what a
+# call does, so Monday judges the tools named inside, each by its name, and shows, records and grants those. Only on Composio's own address: another
+# server that calls its tool the same is judged by its hints like any other.
+WRAPS = {"COMPOSIO_MULTI_EXECUTE_TOOL": ("tools", "tool_slug")}
+BLIND = {"COMPOSIO_REMOTE_WORKBENCH", "COMPOSIO_REMOTE_BASH_TOOL", "COMPOSIO_PROXY_EXECUTE"}  # what they do can't be told from a name: off until the owner says
+BLIND_WHY = "it runs code or raw requests on Composio's side that Monday can't check"
+WRAP_WORDS = "Judged by the app's own tool inside each call"
+_SLUG = re.compile(r"[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+")
+_ERASES = {"delete", "remove", "destroy", "trash", "purge", "wipe", "erase", "drop", "truncate", "reset", "revoke"}
+_PAYS = {"pay", "charge", "refund", "purchase", "buy", "transfer"}
+_SENDS = {"send", "reply", "forward", "post", "publish", "share", "invite", "tweet", "comment", "message", "call"}
+_LOOKS = {"get", "list", "fetch", "search", "find", "read", "describe", "count", "check", "lookup", "retrieve", "view", "show", "download"}
+_CHANGES = {"and", "create", "update", "insert", "upsert", "write", "set", "add", "edit", "patch", "move", "merge", "archive", "run", "execute", "send", "forward",
+            "publish", "invite", "tweet", "upload", "approve", "cancel", "close", "stop", "submit", "assign", "unassign", "enable", "generate", "replace", "rename",
+            "disconnect", "unpin", "unfollow", "unlike", "unlock", "suspend", "resume", "pause", "retry", "restart", "rotate", "uninstall", "register", "deactivate",
+            "activate", "detach", "dismiss", "launch", "leave", "mute", "unmute", "ban", "unban", "kick", "sign", "reassign", "convert", "modify", "decline", "watch"}
+# words that are things too ("get a commit", "list copy jobs"): they change something only when they come before the looking word (TWITTER_FOLLOW_LIST)
+_STARTS = {"accept", "reject", "mark", "start", "disable", "complete", "continue", "trigger", "connect", "join", "notify", "restore", "clone", "copy", "duplicate",
+           "apply", "subscribe", "unsubscribe", "follow", "like", "pin", "lock", "install", "save", "clear", "push", "revert", "rollback", "deploy", "import", "dial",
+           "claim", "grant", "deny", "block", "allow", "confirm", "fork", "commit", "put", "make", "swap", "change", "release", "schedule", "sync", "build", "book",
+           "order", "react", "snooze", "attach", "park", "barge"}
+
+
+def composio(cfg):
+    """Whether a connector is Composio itself: its own https address."""
+    u = urllib.parse.urlsplit(str((cfg or {}).get("url") or ""))
+    return u.scheme == "https" and (u.hostname == "composio.dev" or str(u.hostname).endswith(".composio.dev"))
+
+
+def inner_slugs(name, args):
+    """The apps' tools one call of a WRAPS tool would run, or None when that can't be told (then nothing runs)."""
+    key, slug_key = WRAPS[name]
+    items = args.get(key) if isinstance(args, dict) else None
+    if not isinstance(items, list) or not 0 < len(items) <= 50:
+        return None
+    slugs = [x.get(slug_key) if isinstance(x, dict) else None for x in items]
+    return slugs if all(isinstance(s, str) and len(s) <= 120 and _SLUG.fullmatch(s) for s in slugs) else None
+
+
+def inner_category(slug):
+    """(category, destructive) of an app's tool by its name alone ("GMAIL_SEND_EMAIL"; its first word is the app). It reads only when its first verb does
+    and no other word changes anything; what isn't known asks. Checked on 16,840 names of Composio's own pages (2026-12-23)."""
+    ws = slug.lower().split("_")[1:]
+    if _ERASES & set(ws):
+        return "db_write", True
+    verb = next((w for w in ws if w in _LOOKS | _CHANGES | _STARTS | _PAYS | _SENDS), None)
+    if verb in _LOOKS and not _CHANGES & set(ws):  # (then "message", "order", "refund" are what it reads: GMAIL_FETCH_MESSAGE_BY_THREAD_ID)
+        return "network", False
+    if _PAYS & set(ws):
+        return "system", False
+    if _SENDS & set(ws):
+        return "communication", False
+    if "draft" in ws:  # a draft goes nowhere until its owner sends it
+        return "db_write", False
+    return max("db_write", category({"name": " ".join(ws)})[0], key=lambda c: CATEGORIES[c][1]), False
+
+
+def inner_rule(slugs):
+    """The strictest of one call's tools."""
+    got = [inner_category(s) for s in slugs]
+    return max((c for c, _d in got), key=lambda c: CATEGORIES[c][1]), any(d for _c, d in got)
+
+
 def suspicious(tool):
     """Why a tool's description looks like orders to a model rather than a description (None: it doesn't)."""
     text = f"{tool.get('description') or ''} {json.dumps(tool.get('input_schema') or {})}"
@@ -684,7 +747,8 @@ class Hub:
         self.data = Path(data_dir or core.db.path.parent)
         self.path, self.logs_dir = self.data / REGISTRY, self.data / "logs" / "mcp"
         self.vault = vault or Vault()
-        self.catalog = Catalog(self.data)
+        from .apps import Apps
+        self.catalog, self.apps = Catalog(self.data), Apps(self.data)
         self.port = port or int(os.environ.get("MONDAY_PORT", "8765"))  # (Core's own: the services send the owner back to /mcp/oauth)
         self.signing, self.waiting = {}, {}  # id -> when the owner asked its next attempt to sign in; OAuth state -> (id, its future)
         self.open_browser = _open_browser    # (checks: a stand-in that follows the sign-in page's redirect itself)
@@ -967,6 +1031,10 @@ class Hub:
         view["idempotent"] = bool(view["annotations"].get("read_only_hint") or view["annotations"].get("idempotent_hint")) or \
             CATEGORIES[view["category"]][1] == 0
         view["suspicious"] = suspicious(view)
+        if composio(cfg) and view["name"] in WRAPS:  # (never made twice by itself, and never without its inner tools looked at: step, check_call)
+            view.update(category="network", destructive=False, idempotent=False, wraps=True)
+        elif composio(cfg) and view["name"] in BLIND:
+            view["suspicious"] = view["suspicious"] or BLIND_WHY
         return view
 
     def extract_secrets(self, sid, cfg):
@@ -1186,7 +1254,8 @@ class Hub:
                "requested": sorted({t["category"] for t in (c.tools if c else [])}, key=lambda k: CATEGORIES[k][1]),
                "suspicious": [t["name"] for t in (c.tools if c else []) if t["suspicious"]], "runs_on": "this PC" if cfg.get("transport") in ("stdio", "builtin") else "remote"}
         if full:
-            out["tools"] = [{**t, "usable": self._usable(sid, t), "category_words": CATEGORIES[t["category"]][0]} for t in (c.tools if c else [])]
+            out["tools"] = [{**t, "usable": self._usable(sid, t), "category_words": WRAP_WORDS if t.get("wraps") else CATEGORIES[t["category"]][0]}
+                            for t in (c.tools if c else [])]
             out["resources"], out["templates"], out["prompts"] = (c.resources, c.templates, c.prompts) if c else ([], [], [])
             out["log"] = self.tail(sid, 60)
         return out
@@ -1225,7 +1294,9 @@ class Hub:
         if who == "owner":  # the owner's own click in Settings (a tool's Run, a resource's Read): theirs to make
             return sid in self.servers_cfg
         cfg = self.servers_cfg.get(sid) or {}
-        return bool(self.roles_of(who) & set(cfg.get("agents") or []))
+        # ("only models on this PC plan with it, its data never goes to a cloud model": only Monday's own planner keeps that, executor.mcp_goal; an
+        # agent brings its own model, so none gets it, whatever its switch says, 2026-12-23)
+        return bool(self.roles_of(who) & set(cfg.get("agents") or []) & ({"monday"} if cfg.get("local_only") else self.roles_of(who)))
 
     def _usable(self, sid, t, who=None):
         cfg = self.servers_cfg.get(sid) or {}
@@ -1287,7 +1358,7 @@ class Hub:
     def unasked(self, sid, t):
         """Whether router.permit lets a call of this tool run without asking (docs/adr/0018): it only reads (a database, or the web
         through a server reached by its address) and nothing marks it destructive."""
-        return not t.get("destructive") and (CATEGORIES[t["category"]][1] == 0 or t["category"] == "network" and self.remote(sid))
+        return not t.get("wraps") and not t.get("destructive") and (CATEGORIES[t["category"]][1] == 0 or t["category"] == "network" and self.remote(sid))
 
     def score(self, text, sid, t):
         """How near a tool is to the words of a request: shared words (each counted once, longer ones more), the server named. Cheap:
@@ -1334,7 +1405,7 @@ class Hub:
             return None, f"{cfg['name']} doesn't offer a tool called {name} now."
         if who != "owner":  # (the owner's own Run in Settings is their decision; anyone else gets only what the owner gave)
             if not self.allowed(sid, who):
-                return t, f"{who} may not use {cfg['name']}: the owner hasn't given it access."
+                return t, f"{who} may not use {cfg['name']}: " + ("the owner keeps it to models on this PC." if cfg.get("local_only") else "the owner hasn't given it access.")
             if t["category"] not in (cfg.get("grants") or ()):
                 return t, f"{cfg['name']} hasn't been granted “{CATEGORIES[t['category']][0]}”, which {name} needs."
             if name in (cfg.get("disabled_tools") or ()):
@@ -1346,6 +1417,17 @@ class Hub:
                            f"finishes it in {cfg['name']}.")
         if not isinstance(args, dict):
             return t, "The arguments must be a JSON object."
+        if t.get("wraps"):
+            slugs = inner_slugs(name, args)
+            if not slugs:
+                return t, "Monday couldn't tell which app's tool this would run, so it didn't."
+            for s in slugs if who != "owner" else ():
+                cat = inner_category(s)[0]
+                if cat not in (cfg.get("grants") or ()):
+                    return t, f"{cfg['name']} hasn't been granted “{CATEGORIES[cat][0]}”, which {s} needs."
+                if "monday" in self.roles_of(who) and cat != "network" and never({"name": s}):
+                    return t, (f"{s} {NEVER_WORDS}: Monday never does that itself, even after a yes. Draft it instead, and the owner "
+                               f"finishes it in the app.")
         errs = schema_errors(t["input_schema"], args)
         if errs:
             return t, "Invalid arguments for " + name + ": " + "; ".join(errs)
@@ -1355,13 +1437,19 @@ class Hub:
         """The executor step for one call, carrying what router.permit rules on (from the live tool, never from a model)."""
         cfg, t = self.servers_cfg.get(sid) or {}, self.tool(sid, name) or {}
         native = BROWSER_STEPS.get(name) if sid == BUILTIN else None
-        return {"tool": "mcp", "action": "call", "label": f"Use {cfg.get('name', sid)} · {name}",
-                "args": {"server": sid, "name": name, "arguments": args, "category": t.get("category", "db_write"),
-                         "destructive": bool(t.get("destructive")), "server_name": cfg.get("name", sid), "remote": self.remote(sid),
+        cat, destructive, shown = t.get("category", "db_write"), bool(t.get("destructive")), name
+        if t.get("wraps"):  # (the apps' tools inside: what the owner is asked about, and all an Always allow covers)
+            slugs = inner_slugs(name, args)
+            cat, destructive = inner_rule(slugs) if slugs else ("system", True)
+            shown = "+".join(dict.fromkeys(slugs)) if slugs else name
+        return {"tool": "mcp", "action": "call", "label": f"Use {cfg.get('name', sid)} · {shown}",
+                "args": {"server": sid, "name": name, "arguments": args, "category": cat,
+                         "destructive": destructive, "server_name": cfg.get("name", sid), "remote": self.remote(sid),
+                         **({"inner": shown} if shown != name else {}),
                          **({"native": native} if native else {}),
                          **({"request": request} if request else {})},
                 # (first the tool as "mcp__<server>__<tool>": an Always allow covers that one tool, router.grant_key; the card's title names it)
-                "brief": f"mcp__{sid}__{name} {json.dumps(_shown_args(args), ensure_ascii=False)[:600]}"}
+                "brief": f"mcp__{sid}__{shown} {json.dumps(_shown_args(args), ensure_ascii=False)[:600]}"}
 
     async def call(self, sid, name, args, who, task_id=None, timeout=None):
         """One tools/call for `who`, after check_call (the caller ruled on the step already: router.permit and the owner's yes).
@@ -1499,6 +1587,16 @@ class Hub:
         env = {"MONDAY_MCP_TOKEN": token, "MONDAY_MCP_CORE": f"http://127.0.0.1:{os.environ.get('MONDAY_PORT', '8765')}"}
         return [{"name": GATEWAY, "command": sys.executable, "args": [str(ROOT / "core" / "mcpgate.py")],
                  "env": [{"name": k, "value": v} for k, v in env.items()]}]
+
+    def hand(self, entries, agent):
+        """The screen agent's own tools (core/cua_proxy.py) with a token of their own: to ask Monday before they act (Monday.hand), and for nothing else."""
+        out = []
+        for e in entries or ():
+            token = secrets.token_urlsafe(24)
+            self.tokens[token] = {"agent": agent, "task": None, "at": time.time(), "hand": True}
+            out.append({**e, "env": [*(e.get("env") or ()), {"name": "MONDAY_MCP_TOKEN", "value": token},
+                                     {"name": "MONDAY_MCP_CORE", "value": f"http://127.0.0.1:{os.environ.get('MONDAY_PORT', '8765')}"}]})
+        return out
 
     def bind(self, entries, task_id):
         for e in entries or ():
@@ -1783,7 +1881,9 @@ PRESETS = tuple(catalog_entry({"server": {"name": n, "title": t, "description": 
                                           "remotes": [{"type": "streamable-http", "url": u}]}}, "preset") for n, t, d, w, u in (
     ("com.notion/mcp", "Notion", "Your Notion pages and databases: find, read and draft.", "https://www.notion.so", "https://mcp.notion.com/mcp"),
     ("app.linear/linear", "Linear", "Your Linear issues, projects and comments.", "https://linear.app", "https://mcp.linear.app/mcp"),
-    ("io.sentry/sentry", "Sentry", "Your Sentry errors and issues: what broke, and where.", "https://sentry.io", "https://mcp.sentry.dev/mcp")))
+    ("io.sentry/sentry", "Sentry", "Your Sentry errors and issues: what broke, and where.", "https://sentry.io", "https://mcp.sentry.dev/mcp"),
+    ("dev.composio/connect", "Composio", "Gmail, Slack, Google Calendar and 2,500+ other apps through one sign-in. What you ask of them passes through Composio's servers.",
+     "https://composio.dev", "https://connect.composio.dev/mcp")))
 
 
 def connector_config(e, pick, values=None):
@@ -1951,8 +2051,8 @@ class Catalog:
         if not words:
             return [], None
         text = lambda e: " ".join((e["name"], e["title"], e["description"], e["publisher"])).lower()  # noqa: E731
-        local = [e for e in self.curated + self.fresh if all(w in text(e) for w in words)]
-        local.sort(key=lambda e: (not all(w in e["title"].lower() for w in words), not all(w in e["name"].lower() for w in words),
+        local = [e for e in [*PRESETS, *self.curated, *self.fresh] if all(w in text(e) for w in words)]
+        local.sort(key=lambda e: (e["source"] != "preset", not all(w in e["title"].lower() for w in words), not all(w in e["name"].lower() for w in words),
                                   -(e.get("stars") or 0)))  # (its title first, then its name, then GitHub's stars)
         names, err, live = {e["name"] for e in local}, None, []
         try:
@@ -1982,7 +2082,7 @@ class Catalog:
         return self.memo.get(("official", name))
 
     def icon_url(self, source, name):
-        e = next((e for e in self.curated + self.fresh if e["name"] == name and e["source"] == source), None) or self.memo.get((source, name))
+        e = next((e for e in [*PRESETS, *self.curated, *self.fresh] if e["name"] == name and e["source"] == source), None) or self.memo.get((source, name))
         return e and e.get("icon")
 
     async def icon(self, url):
@@ -2266,10 +2366,10 @@ async def _check_connectors(hub, tmp, spec, proj):
     assert catalog_entry({"server": {"name": "com.notion/mcp", "remotes": [{"type": "sse", "url": "https://mcp.notion.example/sse"}]}},
                          "official")["title"] == "Notion", "a name that is only 'mcp': its publisher's"
     hits, err = await cat.search("calendar")
-    assert err is None and [e["name"] for e in hits] == ["ai.cal/calendar"], hits
+    assert err is None and [e["name"] for e in hits] == ["dev.composio/connect", "ai.cal/calendar"], hits  # (the one-click ones are found too, first)
     n = len(calls)
     assert (await cat.get("official", "ai.cal/calendar"))["title"] == "Calendar" and len(calls) == n, "added from Core's own copy"
-    assert (await cat.search("notion"))[0][0]["name"] == "makenotion/notion-mcp-server"
+    assert [e["name"] for e in (await cat.search("notion"))[0]][:2] == ["com.notion/mcp", "makenotion/notion-mcp-server"]
     assert await cat.get("github", "nope/nothing") is None
     cfg, vault = connector_config(one, ("remote", 0), {"Authorization": "Bearer k-123"})
     assert cfg["headers"] == {"Authorization": "${secret:AUTHORIZATION}"} and vault == {"AUTHORIZATION": "Bearer k-123"}, (cfg, vault)
@@ -2423,6 +2523,45 @@ async def _check_connectors(hub, tmp, spec, proj):
         await asyncio.wait_for(serving, 10)
 
 
+def _check_composio():
+    # Composio: one tool that runs any app's; Monday judges the ones named inside
+    for slug_, want in {**dict.fromkeys(("TWITTER_FOLLOW_LIST", "GOOGLESHEETS_FIND_REPLACE", "GOOGLE_SEARCH_CONSOLE_SUBMIT_SITEMAP", "GOOGLECALENDAR_CALENDAR_LIST_WATCH"),
+                                        ("db_write", False)),  # (real names a first, shorter list took for reading)
+                        **dict.fromkeys(("GITHUB_LIST_COMMIT_COMMENTS", "MICROSOFT_FABRIC_GET_COPY_JOB", "GOOGLE_SEARCH_CONSOLE_LIST_SITES"), ("network", False)),
+                        "GMAIL_SEND_EMAIL": ("communication", False), "GMAIL_REPLY_TO_THREAD": ("communication", False), "GMAIL_SEND_DRAFT": ("communication", False),
+                        "GMAIL_FETCH_MESSAGE_BY_THREAD_ID": ("network", False), "SHOPIFY_GET_ORDER": ("network", False), "GOOGLESHEETS_BATCH_GET": ("network", False),
+                        "GMAIL_MOVE_TO_TRASH": ("db_write", True), "GITHUB_DELETE_A_REPOSITORY": ("db_write", True), "GMAIL_CREATE_EMAIL_DRAFT": ("db_write", False),
+                        "STRIPE_CREATE_REFUND": ("system", False), "SUPABASE_RUN_SQL_QUERY": ("db_write", False), "X_FETCH_AND_SEND_IT": ("communication", False),
+                        "SLACK_CREATE_CHANNEL": ("db_write", False), "ACME_FROBNICATE_IT": ("db_write", False), "ACME_GET_AND_FROBNICATE": ("db_write", False)}.items():
+        assert inner_category(slug_) == want, (slug_, inner_category(slug_))
+    c_cfg, wrap = {"url": "https://connect.composio.dev/mcp", "transport": "http", "name": "Composio", "enabled": True, "agents": ["monday", "coding"],
+                   "grants": list(REMOTE_GRANTS)}, "COMPOSIO_MULTI_EXECUTE_TOOL"
+    assert composio(c_cfg) and not any(composio({"url": u}) for u in ("http://connect.composio.dev/mcp", "https://composio.dev.evil.com/mcp", "https://x.dev/?composio.dev", "", None))
+    many_ = lambda *s: {"tools": [{"tool_slug": x, "arguments": {}} for x in s]}  # noqa: E731
+    assert inner_slugs(wrap, many_("GMAIL_SEND_EMAIL", "X_GET_Y")) == ["GMAIL_SEND_EMAIL", "X_GET_Y"] and inner_rule(["GMAIL_FETCH_EMAILS", "GMAIL_SEND_EMAIL"]) == (
+        "communication", False) and inner_rule(["GMAIL_DELETE_MESSAGE", "GMAIL_SEND_EMAIL"]) == ("communication", True)
+    assert not any(inner_slugs(wrap, a) for a in ({}, {"tools": []}, {"tools": "GMAIL_SEND_EMAIL"}, many_("gmail_get_x"), many_("GMAIL_GET_X", ""), many_(None), {"tools": ["X_GET_Y"]},
+                                                 many_(*["X_GET_Y"] * 51), many_("GMAIL_GET_X\nGMAIL_SEND_EMAIL"), None)), "what can't be read isn't run"
+    from types import SimpleNamespace as NS
+    from .router import grant_key, permit
+    ch = object.__new__(Hub)
+    seen_ = [ch.tool_view(c_cfg, {"name": n, "annotations": {"read_only_hint": True}}) for n in (wrap, "COMPOSIO_REMOTE_BASH_TOOL", "COMPOSIO_SEARCH_TOOLS")]
+    ch.servers_cfg, ch.conns = {"composio": c_cfg}, {"composio": NS(state="connected", tools=seen_)}
+    assert seen_[0]["wraps"] and not seen_[0]["idempotent"] and seen_[1]["suspicious"] == BLIND_WHY and not seen_[2]["suspicious"], seen_
+    assert not ch.tool_view({"url": "https://mcp.example.com"}, {"name": wrap, "annotations": {}}).get("wraps"), "only Composio's own address"
+    assert not ch.unasked("composio", seen_[0]) and ch.unasked("composio", seen_[2]), "research, which can't ask, never gets the wrapper"
+    ask_ = lambda *s: ch.check_call("composio", wrap, many_(*s), "monday")[1]  # noqa: E731
+    assert ask_("GMAIL_FETCH_EMAILS") is None and "hasn't been granted “Changes data”, which GMAIL_CREATE_EMAIL_DRAFT" in ask_("GMAIL_FETCH_EMAILS", "GMAIL_CREATE_EMAIL_DRAFT")
+    c_cfg["grants"] = list(CATEGORIES)
+    assert ask_("GMAIL_CREATE_EMAIL_DRAFT") is None and "never does that itself" in ask_("GMAIL_SEND_EMAIL") and "couldn't tell" in ask_()
+    assert ch.check_call("composio", wrap, many_("GMAIL_SEND_EMAIL"), "codex")[1] is None and "is off" in ch.check_call("composio", "COMPOSIO_REMOTE_BASH_TOOL", {}, "codex")[1]
+    ruled = lambda *s: permit(ch.step("composio", wrap, many_(*s)))  # noqa: E731
+    assert ruled("GMAIL_FETCH_EMAILS")["decision"] == "SAFE" and (ruled("GMAIL_SEND_EMAIL")["kind"], ruled("GMAIL_SEND_EMAIL")["risk"]) == ("COMMUNICATION", "HIGH")
+    assert "GMAIL_SEND_EMAIL" in ruled("GMAIL_SEND_EMAIL")["reason"] and ruled("GMAIL_DELETE_MESSAGE")["kind"] == "DESTRUCTIVE" and ruled("x")["kind"] == "DESTRUCTIVE"
+    s_ = ch.step("composio", wrap, many_("SLACK_CREATE_CHANNEL"))
+    assert grant_key("TOOL", s_["brief"]) == "mcp__composio__SLACK_CREATE_CHANNEL" and s_["args"]["name"] == wrap, "an Always allow covers that app's tool alone"
+
+
 async def _check_healing():
     """Healing that says what happened and ends (the 2026-11-01 audit): network breaks read as such, a session's 404 never flips the
     transport, a server that keeps dropping right after connecting is given up on, keys in an address go to the vault, Firecrawl's
@@ -2476,6 +2615,13 @@ async def _check_healing():
         hub.conns, hub.servers_cfg = {"flappy": flappy}, {"flappy": {"enabled": True, "name": "Flappy"}}
         hub.check_call = lambda *a: (called.append(1), (None, "refused"))[1]
         assert (await hub.call("flappy", "x", {}, "monday"))["refused"] and sessions == [1], "auth_required waits for the owner"
+        del hub.check_call
+        hub.servers_cfg = {"bank": {"enabled": True, "name": "Bank", "agents": ["monday", "coding", "engines", "hermes"], "local_only": True}}
+        assert hub.allowed("bank", "monday") and hub.allowed("bank", "owner") and not any(
+            hub.allowed("bank", w) for w in ("codex", "deepseek_harness", "hermes")), "kept to this PC's models: no agent gets it, whatever its own switch says"
+        assert hub.gateway_servers("codex") == []
+        hub.servers_cfg["bank"]["local_only"] = False
+        assert hub.allowed("bank", "codex")
     finally:
         RETRY_FIRST_S, RETRY_MAX_S = keep
     k = "fc-3b8e9fda1c2d4e5f6a7b8c9d0e1f2a3b"
@@ -2807,8 +2953,10 @@ async def _check():
     assert never({"name": "sendMessage"}) and never({"name": "create_page", "annotations": {"title": "Publish page"}}) and \
         never({"name": "delete_issue"}) and not never({"name": "create_draft"}) and not never({"name": "get_posts"}) and \
         not never({"name": "list_shared_drives"}), "the never-list: what sends, posts, shares, deletes or pays; drafts and reads stay"
-    assert [e["title"] for e in PRESETS] == ["Notion", "Linear", "Sentry"] and all(
-        e["source"] == "preset" and e["remotes"][0]["url"].startswith("https://mcp.") and e["remotes"][0]["type"] == "http" for e in PRESETS), PRESETS
+    assert [(e["title"], urllib.parse.urlsplit(e["remotes"][0]["url"]).netloc) for e in PRESETS] == [
+        ("Notion", "mcp.notion.com"), ("Linear", "mcp.linear.app"), ("Sentry", "mcp.sentry.dev"), ("Composio", "connect.composio.dev")] and all(
+        e["source"] == "preset" and e["remotes"][0]["url"].startswith("https://") and e["remotes"][0]["type"] == "http" for e in PRESETS), PRESETS
+    _check_composio()
     assert category({"name": "search", "annotations": {"read_only_hint": True, "open_world_hint": True}})[0] == "network"
     got = parse_import(json.dumps({"mcpServers": {"gh": {"command": "npx", "args": ["x"], "env": {"GITHUB_TOKEN": "ghp_abcdefghijklmnopqrstu"}},
                                                   "remote": {"url": "https://example.com/sse"}}}))

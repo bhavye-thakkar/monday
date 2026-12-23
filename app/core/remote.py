@@ -22,13 +22,20 @@ streams.
   router.permit and the standing grants stay Monday's own (AGENTS.md rule 3).
 - Audit: every mutation writes a receipt with the device's name and the route, never a token, a secret or a code.
 - The screen (docs/adr/0031): GET /remote/screen streams JPEG frames of what the PC shows (multipart/x-mixed-replace) to a phone with
-  `control`, one request however long it watches; nothing is kept on either side. /remote/hello names the PC's addresses now (the LAN
+  `control`, one request however long it watches; nothing is kept on either side. Since 2026-12-23 (docs/adr/0057) Core knows who watches
+  (`watching`, the event PHONE_WATCH) and the owner's Stop on the PC ends the pictures and keeps that phone out for WATCH_HOLD_S
+  (`watch_stop`: 423); a phone revoked or without `control` loses them at once. /remote/hello names the PC's addresses now (the LAN
   ones, the tunnel's), so a phone follows a PC that moved to another router address or a VPN without a sweep.
 - The phone's Home, History and Services (2026-12-02; Coucou 0.9.1's phone app, MIT): GET /remote/home (the plan limits on this PC's disk, this
   week's numbers, the last decisions, the AI tools with their sign-in as Core last saw them: only what Core holds, it starts no discovery),
   /remote/decisions, /remote/projects (names), /remote/search (the rows /remote/messages and /remote/tasks may give) and
   /remote/tasks/{id}/changes (file names and line counts, never a line). One write: POST /remote/chats/new. An older app never asks for them;
   a newer app takes their 404 as "not there".
+- The owner's own agents (Claude Code, Codex) asking them something (docs/adr/0055): GET /remote/asks, POST /remote/asks/{id} with the device's
+  `approve`: allow or deny, never always; the whole command goes to the phone, the agent's raw input, its log and its session never do.
+- Pairing by the phone's camera, talking, the clipboard, the notes, sound (docs/adr/0058, 2026-12-23): start_pairing() also gives a `link`, which the window
+  draws as a QR code (core/qr.py); the routes are core/pocket.py's: POST /remote/voice, /remote/clips, /remote/clipboard, /remote/notes, /remote/media,
+  /remote/agents/say. The clipboard and the notes need a right of their own, `personal`.
 
 python -m core.remote    self-check: the sub-app driven in-process against a stand-in Core (a real core.db on a scratch path).
 """
@@ -36,6 +43,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import contextlib
 import hashlib
 import hmac
 import ipaddress
@@ -57,7 +65,8 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
-from . import feedback
+from . import asks as asks_mod
+from . import feedback, watch
 
 ROOT = Path(__file__).resolve().parent.parent
 REMOTE_HOST = "0.0.0.0"          # every interface: the phone comes in over the LAN (or ngrok, which connects to 127.0.0.1)
@@ -92,8 +101,11 @@ DECISION_WORDS = 2000            # one past decision's words in the list
 CHANGES_MAX = 200                # a task's files counted line by line
 MESSAGE_COLS = "SELECT m.*, t.title AS task_title, t.prompt AS task_prompt FROM messages m LEFT JOIN tasks t ON t.id = m.task_id WHERE "
 MESSAGE_CUT = (" AND m.source IS NOT ? AND json_extract(m.meta, '$.chatroom') IS NULL AND m.kind != 'permission'"  # (? is TEST_SOURCE)
-               " AND NOT (m.kind = 'system' AND COALESCE(json_extract(m.meta, '$.quiet'), 0))")
-CAPABILITIES = ("approve", "control")
+               " AND NOT (m.kind = 'system' AND COALESCE(json_extract(m.meta, '$.quiet'), 0))"
+               " AND COALESCE(m.text, '') != 'I''m back: I restarted to load my latest code.'")  # (its wording until 2026-12-23; the new one is a quiet line)
+CAPABILITIES = ("approve", "control", "personal")  # personal: the clipboard and the notes (core/pocket.py)
+NEW_RIGHTS = {"personal"}        # a phone paired before this right existed has it off until the owner switches it on in Settings → Phone
+QR_LAN_MOST = 3                  # LAN addresses in the pairing code's link (the phone asks them all at once), then ngrok's
 CODERS = ("claude_code", "codex", "gemini_cli", "kilo", "grok_build")  # agents.HEADLESS; the rest are computer agents or engines
 STATUS_WORDS = {"QUEUED": "queued", "STARTING": "running", "RUNNING": "running", "WAITING": "waiting", "WAITING_FOR_PERMISSION": "waiting",
                 "WAITING_FOR_USER": "waiting", "VERIFYING": "verifying", "COMPLETED": "done", "FAILED": "failed", "CANCELLED": "cancelled",
@@ -105,6 +117,8 @@ CLOSE = "_CLOSE"                 # a stream's own stop word (never sent)
 SCREEN_W, SCREEN_Q, SCREEN_EVERY_S = 720, 55, 0.7   # a phone's live view of the screen: the width, the JPEG quality, the interval
 SCREEN_W_MAX, SCREEN_EVERY_MIN_S = 1280, 0.25
 SCREEN_BOUNDARY = "frame"
+WATCH_HOLD_S = 600               # the owner's Stop keeps that phone out this long (its app asks again by itself every few seconds)
+WATCH_OFF_S = 4                  # a phone whose stream dropped counts as watching this long: the app is back within 3 s (screen_page.dart)
 INPUT_RATE = (30, 1.0)           # the screen view's taps and scroll steps per device per second (a drag sends ~12): its own budget
 # The owner writing to the PC from the phone (2026-11-29, "right now I can see it and scroll it, but I also want to write to it from there"):
 SCREEN_TEXT_MAX = 4000           # characters in one text input (a long one goes in through the clipboard: computer.Computer.insert). Named
@@ -354,6 +368,12 @@ def _text(v):
     return v if isinstance(v, str) or v is None else json.dumps(v, default=str)
 
 
+class AskReplyIn(BaseModel):
+    decision: Literal["allow", "deny"]  # (never "always": a standing yes is given at the PC)
+    answers: dict[str, str] | None = None  # each question → the owner's pick
+    note: str = Field("", max_length=500)
+
+
 class PairIn(BaseModel):
     code: str = ""
     name: str = ""
@@ -443,6 +463,8 @@ class Remote:
         self._acting = {}            # device id -> asyncio.Lock: one phone's inputs land one at a time, in order (a key never mid-word: review)
         self._focus_q = None         # the text-box question under way (computer.focus_editable on FOCUS_POOL): never a second one beside it
         self._streams = {}                           # device id -> its open event streams' queues
+        self._watch, self._watch_held = {}, {}       # device id -> who watches the screen now, with each stream's stop; -> who may not, until when
+        # ponytail: holds live in memory, a Core restart ends them; "May control this PC" off keeps a phone out for good
         self._refused = {}                           # address -> {"since", "counts"}: refusals, one receipt a minute
         self.grab = None                             # the screen as a PIL image (computer.grab); a self-check sets a stand-in
         self.plan_files = None                       # () -> Claude Code's kept limits, its relay on, Codex's log; a self-check sets a stand-in
@@ -650,10 +672,15 @@ class Remote:
             j = json.loads(text)
         except ValueError:
             j = {}
-        if "start" in str(j.get("msg") or "") and str(j.get("url", "")).startswith("https://"):  # ("started tunnel", as ngrok 3 says it)
+        msg = str(j.get("msg") or "")
+        if "start" in msg and str(j.get("url", "")).startswith("https://"):  # ("started tunnel", as ngrok 3 says it)
             self.public = j["url"]
+        if self.public and (j.get("url") == self.public or msg in ("client session established", "tunnel session started")):
             self.tunnel = ("online", f"From any network through ngrok: {self.public}. The phone tries it when the Wi-Fi fails; ngrok's free plan "
                                      "carries 1 GB a month, and ngrok's servers can read what passes through them.")
+        elif self.public and ("session closed" in msg or "failed to reconnect" in msg):  # (it said online all through an outage until 2026-12-23)
+            self._ngrok_err = str(j.get("err") or msg)[:300]
+            self.tunnel = ("starting", "ngrok lost its connection and is reconnecting: until then the phone reaches Monday on this Wi-Fi only.")
         elif j.get("lvl") in ("eror", "crit"):
             self._ngrok_err = str(j.get("err") or j.get("msg"))[:300]
         if self.public and j.get("url") == self.public:  # (its own address, said once in Monday's words: core.log keeps no info line of ngrok's beside it)
@@ -682,14 +709,17 @@ class Remote:
     # -- the owner's side (Monday's window, through core/app.py with the window token) -----------------------------------------------
     def start_pairing(self):
         """A new 12-digit code: the secret (single use, PAIR_CODE_S long, only its hash kept) and the check that binds it to this
-        listener's certificate (docs/adr/0033). The window shows the code and the addresses. ValueError while the listener is off."""
+        listener's certificate (docs/adr/0033). The window shows the code and the addresses, and draws `link` for the phone's camera (docs/adr/0058): the
+        code, the certificate's first 32 hex digits and the addresses. It lives and dies with the code, and is never logged. ValueError while the listener is off."""
         if not (self.on and self.fingerprint):
             raise ValueError("Phone access is off: turn it on first.")
         secret = f"{secrets.randbelow(10 ** PAIR_SECRET_DIGITS):0{PAIR_SECRET_DIGITS}d}"
         until = time.time() + PAIR_CODE_S
         self._pairing = [_sha(secret), until, 0]
-        return {"code": secret + pair_check(secret, self.fingerprint), "expires_at": until, "on": True,
-                "addresses": {"lan": [f"https://{ip}:{self.port}" for ip in lan_ips()], "public": self.public}}
+        code, lan = secret + pair_check(secret, self.fingerprint), [f"https://{ip}:{self.port}" for ip in lan_ips()]
+        hosts = [a.removeprefix("https://").rstrip("/") for a in [*lan[:QR_LAN_MOST], self.public] if a]
+        return {"code": code, "expires_at": until, "on": True, "addresses": {"lan": lan, "public": self.public},
+                "link": f"monday://pair?c={code}&f={self.fingerprint[:32]}" + "".join(f"&a={h}" for h in hosts)}
 
     def devices(self):
         rows = self.core.db.all("SELECT id, name, platform, app_version, capabilities, created_at, last_seen, last_address, revoked_at, "
@@ -703,6 +733,7 @@ class Remote:
             return False
         if not row.get("revoked_at"):
             self.core.db.update("devices", "id", row["id"], revoked_at=time.time())
+        self.watch_stop(row["id"], hold=False, why="revoked")
         self.core.receipt(None, "remote.revoke", "success", {"device": row.get("name"), "by": by, "route": "DELETE /remote/devices"})
         self.core.emit("DEVICE_REVOKED", {"device_id": str(row["id"]), "name": row.get("name")}, persist=False)
         return True
@@ -715,6 +746,8 @@ class Remote:
             raise KeyError("No such device.")
         caps = {**self._caps(row), key: bool(value)}
         self.core.db.update("devices", "id", row["id"], capabilities=caps)
+        if not caps["control"]:
+            self.watch_stop(row["id"], hold=False, why="revoked")
         self.core.receipt(None, "remote.capability", "success", {"device": row.get("name"), key: bool(value)})
         self.core.emit("DEVICE_CHANGED", {"device_id": str(row["id"]), "capabilities": caps}, persist=False)  # live on that phone
         return caps
@@ -729,7 +762,7 @@ class Remote:
             except ValueError:
                 c = None
         c = c if isinstance(c, dict) else {}
-        return {k: bool(c.get(k, True)) for k in CAPABILITIES}
+        return {k: bool(c.get(k, k not in NEW_RIGHTS)) for k in CAPABILITIES}
 
     @staticmethod
     def _addr(request):
@@ -846,7 +879,7 @@ class Remote:
             t = m.get("task") if isinstance(m.get("task"), dict) else {}
             text = t.get("title") or m.get("task_title") or t.get("prompt") or m.get("task_prompt") or ""
         return {"id": m["id"], "role": role, "text": text, "ts": m.get("created_at"), "task_id": m.get("task_id"),
-                "source": m.get("source") or "", "model": meta.get("model"),
+                "source": m.get("source") or "", "model": meta.get("model"), "bot": meta.get("bot") or None,  # (one of the owner's bots said it)
                 "reply_to": meta.get("reply_to"),  # the prompt this row answers: the phone's Prompts (docs/adr/0023)
                 "intent": meta.get("intent") if role == "user" else None,  # set once the PC took the prompt up (ROUTED)
                 # (2026-12-18, Phase 6) its reactions; a new version of an earlier message (edit_of: the first one's id), or one replaced
@@ -941,10 +974,13 @@ class Remote:
                              "progress": None, "result": None, "error": None})
         except Exception as e:  # bots are a window feature; without them the list is still right
             _log(f"bots not listed: {e!r}"[:200])
+        asking = {a["key"]: a for a in getattr(core, "asks", {}).values() if a["decision"] is None and a.get("key")}  # who waits for the owner now
         for w in getattr(core, "watched", None) or []:
+            ask = asking.get(w.get("key"))
             rows.append({"id": f"watched:{w.get('key')}", "name": w.get("name") or w.get("agent") or "Session", "kind": "watched", "task_id": None,
-                         "state": w.get("state") if w.get("state") in ("working", "done", "idle") else "idle", "step": w.get("title") or "",
-                         "tool": w.get("agent") or "", "waiting": False, "progress": None, "result": None, "error": None})
+                         "state": "waiting" if ask else w.get("state") if w.get("state") in ("working", "done", "idle") else "idle",
+                         "step": asks_mod.phone_view(ask)["what"] if ask else w.get("title") or "",
+                         "tool": w.get("agent") or "", "waiting": bool(ask), "progress": None, "result": None, "error": None})
         return rows
 
     # -- Home (2026-12-02) --------------------------------------------------------------------------------------------------------------
@@ -1080,6 +1116,13 @@ class Remote:
                 return []
             typ = "PERMISSION_EXPIRED" if p.get("status") == "EXPIRED" else typ
             out = {"id": str(p["id"])}
+        elif typ == "AGENT_ASK":  # one of the owner's own agents asks (docs/adr/0055)
+            a = getattr(core, "asks", {}).get((d.get("ask") or {}).get("id"))
+            if not a or a["decision"] is not None:
+                return []
+            typ, out = "ASK", asks_mod.phone_view(a)
+        elif typ == "AGENT_ASK_DONE":
+            typ, out = "ASK_DONE", {"id": d.get("id"), "decision": d.get("decision")}
         elif typ == "ROUTED":  # the PC took a prompt up (2026-11-12): the phone shows WORKING from the PC's word, never from a timer of its own
             r = d.get("route") or {}
             if not r.get("message_id") or r.get("chatroom"):
@@ -1181,23 +1224,110 @@ class Remote:
         return out.getvalue(), im.size
 
     async def _screen(self, device, w, q, every):
-        """The frames, one every `every` s, until the phone hangs up (or the listener stops, which cancels every response)."""
-        n = 0
+        """The frames, one every `every` s, until the phone hangs up, the owner stops it or takes its right away (`watch_stop`), or the
+        listener stops, which cancels every response."""
+        row = self.core.db.one("SELECT * FROM devices WHERE id=?", device["id"])  # (its right again, now that the pictures begin: from here on
+        if not row or row.get("revoked_at") or not self._caps(row)["control"] or self._watch_held_for(device["id"]):  # watch_stop finds them)
+            return
+        n, stop = 0, asyncio.Event()
+        self._watch_add(device, stop)
         _log(f"screen: {device.get('name')} watches ({w} px wide, every {every} s)")
+
+        async def rest(s):  # (a wait that Stop ends)
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(stop.wait(), s)
         try:
-            while True:
+            while not stop.is_set():
                 try:
                     jpeg, size = await asyncio.to_thread(self._frame, w, q)
                 except Exception as e:  # no frame now (a secure desktop, no display): said, tried again
                     _log(f"screen: no frame: {e!r}"[:200])
-                    await asyncio.sleep(max(every, 1.0))
+                    await rest(max(every, 1.0))
                     continue
+                if stop.is_set():  # (stopped while this one was made: it isn't sent)
+                    break
                 n += 1
                 yield (f"--{SCREEN_BOUNDARY}\r\nContent-Type: image/jpeg\r\nContent-Length: {len(jpeg)}\r\nX-Frame: {n}\r\n"
                        f"X-Size: {size[0]}x{size[1]}\r\n\r\n".encode() + jpeg + b"\r\n")
-                await asyncio.sleep(every)
+                await rest(every)
+            yield f"--{SCREEN_BOUNDARY}--\r\n".encode()
         finally:
+            self._watch_drop(device, stop)
             _log(f"screen: {device.get('name')} stopped watching after {n} frame{'' if n == 1 else 's'}")
+
+    # who watches, and the owner's Stop (2026-12-23, docs/adr/0057). One phone can have two streams (its page and its small window): it counts once
+    def _watch_add(self, device, stop):
+        did = str(device["id"])
+        if new := did not in self._watch:
+            self._watch[did] = {"id": did, "name": device.get("name") or "A phone", "since": time.time(), "stops": set()}
+        self._watch[did]["stops"].add(stop)
+        if new:
+            self._watch_tell("started")
+
+    def _watch_drop(self, device, stop):
+        """A stream ended by itself: the phone's last one counts for WATCH_OFF_S more, so the sign doesn't blink while its app comes back."""
+        w = self._watch.get(str(device["id"]))
+        if not w or stop not in w["stops"]:
+            return  # (watch_stop's doing: told already)
+        w["stops"].discard(stop)
+        if not w["stops"]:
+            try:
+                asyncio.get_running_loop().call_later(WATCH_OFF_S, self._watch_gone, w)
+            except RuntimeError:
+                self._watch_gone(w)
+
+    def _watch_gone(self, w):
+        if self._watch.get(w["id"]) is w and not w["stops"]:
+            del self._watch[w["id"]]
+            self._watch_tell("phone")
+
+    def watching(self):
+        """{"phones": [who watches the screen now, since when], "held": [who was stopped, until when]}, for the window and the notch."""
+        held = [{**h} for did, h in list(self._watch_held.items()) if self._watch_held_for(did)]
+        return {"phones": [{k: w[k] for k in ("id", "name", "since")} for w in self._watch.values()], "held": held}
+
+    def _watch_tell(self, why):
+        self.core.emit("PHONE_WATCH", {"on": bool(self._watch), **self.watching(), "why": why}, persist=False)
+
+    def _watch_held_for(self, device_id):
+        """Until when the owner's Stop keeps this phone out, or None."""
+        h = self._watch_held.get(str(device_id))
+        if h and h["until"] <= time.time():
+            del self._watch_held[str(device_id)]
+            h = None
+        return h and h["until"]
+
+    def watch_stop(self, device_id=None, by="window", hold=True, why="stopped"):
+        """Every picture to that phone ends now (None: to every phone watching). hold: the owner's Stop, which also keeps it out for WATCH_HOLD_S;
+        without: its right went (revoked, "May control this PC" off), and every request looks at that itself."""
+        told = False
+        for did in [str(device_id)] if device_id is not None else list(self._watch):
+            w = self._watch.pop(did, None)
+            for s in w["stops"] if w else ():
+                s.set()
+            told = told or bool(w)
+            row = w or (self.core.db.one("SELECT id, name FROM devices WHERE id=?", int(did)) if hold else None)
+            if not hold:
+                told = self._watch_held.pop(did, None) is not None or told
+            elif row:
+                told = True
+                self._watch_held[did] = {"id": did, "name": row["name"] or "A phone", "until": time.time() + WATCH_HOLD_S}
+                self._receipt(None, "remote.screen", "stopped", row, "POST /api/remote/watching", by=by, minutes=WATCH_HOLD_S // 60)
+                with contextlib.suppress(RuntimeError):  # (the page that says "Stopped until" hears when that is over)
+                    asyncio.get_running_loop().call_later(WATCH_HOLD_S + 0.5, lambda did=did: did in self._watch_held and not
+                                                          self._watch_held_for(did) and self._watch_tell("allowed"))
+        if told:
+            self._watch_tell(why)
+
+    def watch_again(self, device_id):
+        """The owner lets a stopped phone watch again: its app is back by itself."""
+        if self._watch_held.pop(str(device_id), None):
+            self._watch_tell("allowed")
+
+    def _held_out(self, device):
+        """423 while the owner's Stop holds: no receipt each time (the app asks again by itself)."""
+        if until := self._watch_held_for(device["id"]):
+            raise HTTPException(423, f"Stopped on the PC. It can watch again at {time.strftime('%H:%M', time.localtime(until))}.")
 
     # -- the sub-application: the allow-list ----------------------------------------------------------------------------------------------
     def _build(self):
@@ -1505,6 +1635,31 @@ class Remote:
             self._receipt(p.get("task_id"), "remote.decide", decision, d, "POST /remote/approvals/{id}/{decision}", permission_id=pid)
             return {"ok": True, "id": str(pid), "status": p.get("status")}
 
+        @app.get("/remote/asks")
+        async def asks(request: Request):
+            await dev(request)
+            return {"pending": [asks_mod.phone_view(a) for a in core.asks.values() if a["decision"] is None]}
+
+        @app.post("/remote/asks/{aid}")
+        async def ask_reply(aid: str, body: AskReplyIn, request: Request):
+            d = await dev(request)
+            a = core.asks.get(aid)
+            if not a:
+                raise HTTPException(404, "It isn't waiting any more.")
+            if not d["capabilities"]["approve"]:
+                self._refuse(request, "approve", 403, "this phone may not answer approvals")
+            if a["decision"] is not None:
+                raise HTTPException(409, "Already answered.")
+            if body.decision == "allow" and a.get("questions") and not watch.answers_cover(a["questions"], body.answers):
+                raise HTTPException(400, "Answer every question first.")
+            if body.decision == "allow" and body.note.strip() and not a.get("can_note"):
+                raise HTTPException(409, "A note can only go with Deny here. Clear it to allow.")
+            ok, note = await core.ask_reply(aid, body.decision, body.answers, body.note, by=f"phone:{d['name']}")
+            if not ok:
+                raise HTTPException(409, "Already answered.")
+            self._receipt(a.get("task"), "remote.ask", body.decision, d, "POST /remote/asks/{id}", agent=a["agent"], asked=a["tool"])
+            return {"ok": True, "id": aid, "decision": body.decision, "note": note}
+
         @app.get("/remote/agents")
         async def agents(request: Request):
             await dev(request)
@@ -1559,6 +1714,7 @@ class Remote:
             d = await dev(request)
             if not d["capabilities"]["control"]:
                 self._refuse(request, "control", 403, "this phone may not watch the screen")
+            self._held_out(d)
             w, q, every = max(240, min(int(w), SCREEN_W_MAX)), max(30, min(int(q), 85)), max(SCREEN_EVERY_MIN_S, min(float(every), 5.0))
             self._receipt(None, "remote.screen", "watching", d, "GET /remote/screen", width=w, every=every)
             return StreamingResponse(self._screen(d, w, q, every), media_type=f"multipart/x-mixed-replace; boundary={SCREEN_BOUNDARY}",
@@ -1572,6 +1728,7 @@ class Remote:
             d = await device_of(request, limit=False)
             if not d["capabilities"]["control"]:
                 self._refuse(request, "control", 403, "this phone may not control the PC")
+            self._held_out(d)
             q, now = self._inputs.setdefault(d["id"], deque()), time.time()
             while q and q[0] < now - INPUT_RATE[1]:
                 q.popleft()
@@ -1596,11 +1753,15 @@ class Remote:
             how, editable = None, None
             text = body.text.replace("\r\n", "\n")
             async with self._acting.setdefault(d["id"], asyncio.Lock()):  # one phone's inputs one at a time, in order (FIFO): Enter never lands
-                if body.kind == "text" and body.live and len(text) < computer.PASTE_MIN_CHARS:  # mid-word (review 2026-11-30). Each letter as the
-                    await asyncio.to_thread(computer.type_unicode, text)                           # owner types it, Enter as Enter
-                    how = "Typed"
-                elif body.kind == "text":  # (what has the focus takes it, as from the PC's own keyboard: a tap on a field first puts it there)
-                    how = await self.core.computer.insert(text)
+                if body.kind == "text":  # (what has the focus takes it, as from the PC's own keyboard: a tap on a field first puts it there)
+                    try:
+                        if body.live and len(text) < computer.PASTE_MIN_CHARS:  # mid-word (review 2026-11-30). Each letter as the owner types it, Enter as Enter
+                            await asyncio.to_thread(computer.type_unicode, text)
+                            how = "Typed"
+                        else:
+                            how = await self.core.computer.insert(text)
+                    except computer.ComputerError as e:  # (another window came to the front on the PC while it was typed)
+                        raise HTTPException(409, str(e))
                 elif body.kind == "key":
                     await asyncio.to_thread(lambda: [computer.press(list(keys)) for _ in range(body.times)])
                 else:
@@ -1624,6 +1785,9 @@ class Remote:
                 log["later"] = asyncio.get_running_loop().call_later(log["since"] + INPUT_RECEIPT_S - now, self._input_receipt, d["id"])
             return {"ok": True, **({"done": how} if how else {}), **({"editable": editable} if body.kind == "tap" else {})}  # (done: "Typed" |
             #                                                                                   "Pasted"; editable: True | False | None, unknown)
+
+        from . import pocket
+        pocket.routes(self, app, dev)  # talking, the clipboard, the notes, sound, writing to an agent (docs/adr/0058)
 
         @app.get("/remote/events")
         async def events(request: Request, since: int | None = None):
@@ -1679,6 +1843,7 @@ def _selfcheck():
             self.db, self.bus, self.state, self.runs, self.watched, self.stops = db, Bus(), "IDLE", {}, [], []
             self.chat_model, self.events = "auto", []
             self.ai_tools, self.ai_tools_at = None, 0.0
+            self.asks, self.replies = {}, []  # the owner's own agents' asks (docs/adr/0055)
 
         name = "Monday"
 
@@ -1788,6 +1953,25 @@ def _selfcheck():
     assert len(full) == 12 and full.isdigit() and full[PAIR_SECRET_DIGITS:] == pair_check(code, fp1), "the check binds the code to the certificate"
     assert pair_check(code, "cd" * 32) != full[PAIR_SECRET_DIGITS:] or pair_check(code, "ef" * 32) != full[PAIR_SECRET_DIGITS:], "another certificate, another check"
     assert pairing["expires_at"] > time.time() and "lan" in pairing["addresses"]
+    from urllib.parse import parse_qs, urlsplit
+    u = urlsplit(pairing["link"])  # what the window draws for the phone's camera (docs/adr/0058)
+    asked = parse_qs(u.query)
+    assert (u.scheme, u.netloc) == ("monday", "pair") and asked["c"] == [full] and asked["f"] == [fp1[:32]], pairing["link"]
+    assert asked.get("a", []) == [f"{ip}:{r.port}" for ip in lan_ips()[:QR_LAN_MOST]], asked
+    r.public, keep_ips = "https://quiet-otter-42.ngrok-free.app", lan_ips
+    globals()["lan_ips"] = lambda: ["192.168.29.5", "100.101.102.103", "10.0.0.7", "10.0.0.8"]
+    try:
+        r.port, keep_port = 8790, r.port
+        link = r.start_pairing()["link"]
+        assert link.split("&a=")[1:] == ["192.168.29.5:8790", "100.101.102.103:8790", "10.0.0.7:8790", "quiet-otter-42.ngrok-free.app"], link
+        from . import qr
+        assert len(link) <= 190 and len(qr.matrix(link)) <= 57, ("it fits the codes core/qr.py draws", len(link))
+    finally:
+        r.public, r.port = None, keep_port
+        globals()["lan_ips"] = keep_ips
+    pairing = r.start_pairing()
+    full = pairing["code"]
+    code = full[:PAIR_SECRET_DIGITS]
     old = c.post("/remote/pair", json={"code": "00000000", "name": "x"})
     assert old.status_code == 401 and "too old" in old.json()["detail"], "an 8-digit code is a companion that pairs unverified"
     assert c.post("/remote/pair", json={"code": full, "name": "x"}).status_code == 401, "the phone sends the secret alone, never the check"
@@ -1795,10 +1979,12 @@ def _selfcheck():
     assert p.status_code == 200, p.text
     p = p.json()
     assert p["device_id"] == "1" and len(p["secret"]) > 30 and p["fingerprint"] == fp1 and p["pc"]["name"] == socket.gethostname()
-    assert p["pc"]["version"] == "test" and p["capabilities"] == {"approve": True, "control": True} and p["addresses"]["public"] is None
+    assert p["pc"]["version"] == "test" and p["capabilities"] == {"approve": True, "control": True, "personal": True} and p["addresses"]["public"] is None
     assert p["addresses"]["lans"] == [f"https://{ip}:{r.port}" for ip in lan_ips()] and (p["addresses"]["lan"] or "") == (p["addresses"]["lans"] or [""])[0]
     assert p["pc"]["id"] == r.pc()["id"] and db.setting("pc_id") == p["pc"]["id"], "the PC id is a setting made once"
-    assert db.one("SELECT name, platform, capabilities FROM devices WHERE id=1") == {"name": "Bhavy's Pixel", "platform": "android", "capabilities": {"approve": True, "control": True}}
+    assert db.one("SELECT name, platform, capabilities FROM devices WHERE id=1") == {"name": "Bhavy's Pixel", "platform": "android", "capabilities": {"approve": True, "control": True, "personal": True}}
+    assert Remote._caps({"capabilities": {"approve": True, "control": False}}) == {"approve": True, "control": False, "personal": False} == \
+        Remote._caps({"capabilities": '{"control": false}'}), "a phone paired before the right existed doesn't get it by itself"
     secrets_seen += [code, p["secret"]]
     bearer1 = {"authorization": f"Bearer 1.{p['secret']}"}
     said = []
@@ -1853,7 +2039,7 @@ def _selfcheck():
     h = c.get("/remote/hello", headers=bearer1)
     assert h.status_code == 200 and h.headers["x-content-type-options"] == "nosniff", h.text
     h = h.json()
-    assert h["ok"] is True and h["state"] == "IDLE" and h["tasks_running"] == 0 and h["capabilities"] == {"approve": True, "control": True}
+    assert h["ok"] is True and h["state"] == "IDLE" and h["tasks_running"] == 0 and h["capabilities"] == {"approve": True, "control": True, "personal": True}
     assert h["pc"]["name"] == socket.gethostname() and h["time"] > 0
     assert h["addresses"] == {"lan": [f"https://{ip}:{r.port}" for ip in lan_ips()], "public": None}, "hello names the PC's addresses (adr/0031)"
     assert db.one("SELECT last_address FROM devices WHERE id=1")["last_address"] == "testclient"
@@ -1862,6 +2048,13 @@ def _selfcheck():
                  "/remote/shutdown", "/remote/devices", "/remote/files/put", "/remote/files/delete", "/monday.html"):
         assert c.get(path, headers=bearer1).status_code in (404, 405), path
         assert c.post(path, headers=bearer1).status_code in (404, 405), path
+    for method, path in (("post", "voice"), ("get", "clips"), ("post", "clipboard"), ("get", "notes"), ("post", "notes"), ("get", "media"), ("post", "media"),
+                         ("post", "agents/say")):  # core/pocket.py's (its own check drives them): here, and only for a paired phone with the right
+        assert c.request(method, f"/remote/{path}", **({"json": {"text": "x", "op": "play"}} if method == "post" else {})).status_code == 401, path
+    r.set_capability(1, "personal", False)
+    assert c.get("/remote/notes", headers=bearer1).status_code == 403 and c.get("/remote/hello", headers=bearer1).json()["capabilities"]["personal"] is False
+    r.set_capability(1, "personal", True)
+    assert c.get("/remote/notes", headers=bearer1).json() == {"notes": []}
     assert c.get("/remote/hello", headers={"host": "192.168.1.9:8790", **bearer1}).status_code == 200, "the Host header isn't restricted"
     assert "text/html" not in c.get("/nothing").headers.get("content-type", "")
 
@@ -1915,6 +2108,7 @@ def _selfcheck():
     db.insert("messages", role="monday", kind="task", text="", task_id="TASK-1", created_at=now)
     db.insert("messages", role="monday", kind="permission", text="May I?", permission_id=1, created_at=now)
     db.insert("messages", role="monday", kind="system", text="quiet", meta={"quiet": True}, created_at=now)
+    db.insert("messages", role="monday", kind="text", text="I'm back: I restarted to load my latest code.", created_at=now)
     db.insert("messages", role="monday", kind="system", text="New chat", meta={"chat_start": True}, created_at=now)
     db.insert("messages", role="user", kind="text", text="test", source=TEST_SOURCE, created_at=now)
     db.insert("messages", role="user", kind="text", text="room talk", meta={"chatroom": "r1"}, created_at=now)
@@ -2012,7 +2206,45 @@ def _selfcheck():
     assert db.one("SELECT decided_by FROM permissions WHERE id=?", pid)["decided_by"] == "phone:Bhavy's Pixel"
     assert c.post(f"/remote/approvals/{pid}/deny", headers=bearer1).status_code == 409
     assert c.post("/remote/approvals/999/allow", headers=bearer1).status_code == 404
-    assert c.get("/remote/hello", headers=bearer2).json()["capabilities"] == {"approve": False, "control": True}
+    assert c.get("/remote/hello", headers=bearer2).json()["capabilities"] == {"approve": False, "control": True, "personal": True}
+
+    # the owner's own agents' asks (docs/adr/0055): answered from the phone with the same right, never "always", the whole command and nothing else
+    long_cmd = "git push origin main && echo " + "x" * 400
+
+    def an_ask(aid, **k):
+        core.asks[aid] = {"id": aid, "agent": "Codex", "place": "", "tool": "Bash", "what": "run a command", "detail": long_cmd[:160], "whole": long_cmd,
+                          "input": {"command": long_cmd, "secret": "raw"}, "log": "C:/x.jsonl", "key": "S1", "risk": "MEDIUM", "project": "shop", "flags": [],
+                          "questions": None, "at": now, "until": now + 60, "task": None, "decision": None, "can_note": False, **k}
+
+    async def replied(aid, decision, answers=None, note="", by=None):
+        core.asks[aid]["decision"] = decision
+        core.replies.append((aid, decision, answers, note, by))
+        return True, None
+    core.ask_reply = replied
+    an_ask("a1")
+    row = c.get("/remote/asks", headers=bearer1).json()["pending"]
+    assert len(row) == 1 and long_cmd in row[0]["what"] and not {"input", "log", "key"} & set(row[0]) and "raw" not in json.dumps(row), row
+    was, core.watched = getattr(core, "watched", None), [{"key": "S1", "name": "shop", "agent": "Codex", "state": "working", "title": "Fix the cart"}]
+    mine = next(a for a in c.get("/remote/agents", headers=bearer1).json()["agents"] if a["id"] == "watched:S1")
+    assert mine["state"] == "waiting" and mine["waiting"] is True and "git push" in mine["step"], mine
+    core.watched = was
+    fr = r._frames({"type": "AGENT_ASK", "data": {"ask": {"id": "a1"}}})
+    assert fr and "ASK" in json.dumps(fr[0]) and long_cmd in json.dumps(fr), fr
+    assert c.post("/remote/asks/a1", json={"decision": "allow"}).status_code == 401
+    assert c.post("/remote/asks/a1", json={"decision": "allow"}, headers=bearer2).status_code == 403 and core.asks["a1"]["decision"] is None
+    assert [c.post("/remote/asks/a1", json={"decision": x}, headers=bearer1).status_code for x in ("always", "gone")] == [422, 422]
+    assert c.post("/remote/asks/a1", json={"decision": "allow", "note": "and then test"}, headers=bearer1).status_code == 409 and not core.replies, "no note with a yes here"
+    assert c.post("/remote/asks/a1", json={"decision": "deny", "note": "use a branch"}, headers=bearer1).json()["ok"] is True
+    assert core.replies == [("a1", "deny", None, "use a branch", "phone:Bhavy's Pixel")], core.replies
+    assert c.post("/remote/asks/a1", json={"decision": "allow"}, headers=bearer1).status_code == 409 and c.post("/remote/asks/zz", json={"decision": "allow"}, headers=bearer1).status_code == 404
+    said = json.dumps([str(x.get("detail")) for x in db.all("SELECT * FROM receipts WHERE tool='remote.ask'")])
+    assert "Codex" in said and "git push" not in said and "use a branch" not in said, said
+    assert r._frames({"type": "AGENT_ASK", "data": {"ask": {"id": "a1"}}}) == [] and "ASK_DONE" in json.dumps(r._frames({"type": "AGENT_ASK_DONE", "data": {"id": "a1", "decision": "deny"}}))
+    qs = [{"question": "Which port?", "header": "Port", "multiSelect": False, "options": [{"label": "3000", "description": ""}, {"label": "8080", "description": ""}]}]
+    an_ask("q1", tool="AskUserQuestion", questions=qs)
+    assert c.post("/remote/asks/q1", json={"decision": "allow"}, headers=bearer1).status_code == 400, "every question first"
+    assert c.post("/remote/asks/q1", json={"decision": "allow", "answers": {"Which port?": "3000"}}, headers=bearer1).status_code == 200
+    core.asks.clear()
     try:
         r.set_capability(1, "shutdown", True)
         raise AssertionError("an unknown capability")
@@ -2244,6 +2476,10 @@ def _selfcheck():
     kept = r.public, r.tunnel
     r._ngrok_line(json.dumps({"lvl": "info", "msg": "started tunnel", "name": "command_line", "url": "https://x.ngrok-free.dev"}), "tok")
     assert r.public == "https://x.ngrok-free.dev" and r.tunnel[0] == "online" and "1 GB" in r.tunnel[1], (r.public, r.tunnel)
+    r._ngrok_line(json.dumps({"lvl": "eror", "msg": "session closed, starting reconnect loop", "obj": "csess"}), "tok")
+    assert r.tunnel[0] == "starting" and "reconnecting" in r.tunnel[1] and r.public, ("an outage isn't online", r.tunnel)
+    r._ngrok_line(json.dumps({"lvl": "info", "msg": "tunnel session started", "obj": "tunnels.session"}), "tok")
+    assert r.tunnel[0] == "online", r.tunnel
     r._ngrok_line(json.dumps({"lvl": "eror", "err": "authentication failed: tok is bad"}), "tok")
     assert "tok" not in r._ngrok_err and "[redacted]" in r._ngrok_err, r._ngrok_err
     r.public, r.tunnel = kept
@@ -2360,7 +2596,97 @@ def _selfcheck():
     with Image.open(BytesIO(frames[0])) as im:
         assert im.format == "JPEG" and im.size == (320, 180) and im.getpixel((10, 10))[2] > 150, (im.format, im.size)
     assert frames[1][:2] == b"\xff\xd8" and 1 < len(frames[1]) < 60000, len(frames[1])
+
+    # who watches, and Stop (docs/adr/0057): one sign per phone however many streams, the owner's Stop ends them and holds it out, a phone
+    # revoked or without control loses its pictures at once (until 2026-12-23 an open stream never looked at its right again)
+    async def watch_check():
+        did, off_s = p3["device_id"], globals()["WATCH_OFF_S"]
+        globals()["WATCH_OFF_S"] = 0.3
+        told = lambda: [(d["on"], d["why"], len(d["phones"]), len(d["held"])) for t, d in core.events if t == "PHONE_WATCH"]  # noqa: E731
+
+        async def phone(who=bearer3):  # a stream opened: (its task, what it got, a first frame came)
+            got, first = [], asyncio.Event()
+
+            async def send(msg):
+                got.append(msg)
+                if msg.get("body"):
+                    first.set()
+            scope = {"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "GET", "scheme": "https", "path": "/remote/screen",
+                     "raw_path": b"/remote/screen", "query_string": b"w=320&q=40&every=5", "root_path": "", "client": ("10.0.0.2", 4243),
+                     "server": ("10.0.0.1", 8790), "headers": [(b"authorization", who["authorization"].encode())]}
+            t = asyncio.create_task(r.app(scope, lambda: asyncio.Event().wait(), send))
+            await asyncio.wait({t, asyncio.ensure_future(first.wait())}, timeout=10, return_when=asyncio.FIRST_COMPLETED)
+            return t, got
+
+        async def ends(*tasks):  # it ended by itself, within a second (its next frame is 5 s away), its last word sent
+            for t, got in tasks:
+                await asyncio.wait_for(t, 1)
+                assert not got[-1].get("more_body") and any(m.get("body", b"").startswith(f"--{SCREEN_BOUNDARY}--".encode()) for m in got), got[-1]
+        status = lambda got: next(m["status"] for m in got if m["type"] == "http.response.start")  # noqa: E731
+        core.events.clear()
+        r._watch.clear()  # (the stream above ended with its loop, before WATCH_OFF_S was up)
+        try:
+            a, b = await phone(), await phone()
+            assert told() == [(True, "started", 1, 0)] and [x["name"] for x in r.watching()["phones"]] == ["MCP phone"], told()
+            since = r.watching()["phones"][0]["since"]
+            for t, _got in (a, b):  # the phone's network drops, and it is back within WATCH_OFF_S: no word of it
+                t.cancel()
+            await asyncio.gather(a[0], b[0], return_exceptions=True)
+            a = await phone()
+            await asyncio.sleep(0.5)
+            assert told() == [(True, "started", 1, 0)] and r.watching()["phones"][0]["since"] == since, told()
+            b = await phone()
+            r.watch_stop()  # the owner's Stop: every stream of every phone watching
+            await ends(a, b)
+            assert told()[1:] == [(False, "stopped", 0, 1)] and not r.watching()["phones"], told()
+            n = db.one("SELECT COUNT(*) AS n FROM receipts")["n"]
+            t, got = await phone()
+            assert status(got) == 423 and b"Stopped on the PC. It can watch again at " in b"".join(m.get("body", b"") for m in got) and \
+                db.one("SELECT COUNT(*) AS n FROM receipts")["n"] == n, "held out, and no receipt each time its app asks again"
+            r.watch_again(did)
+            a = await phone()
+            assert status(a[1]) == 200 and told()[2:] == [(False, "allowed", 0, 0), (True, "started", 1, 0)], told()
+            r.set_capability(did, "control", False)
+            await ends(a)
+            assert status((await phone())[1]) == 403 and told()[-1] == (False, "revoked", 0, 0), "control taken away: its open pictures end, not only the next"
+            n = len(told())
+            assert [x async for x in r._screen({"id": int(did), "name": "MCP phone"}, 320, 40, 5)] == [] and len(told()) == n, \
+                "its right went between the request and the first picture: none"
+            r.set_capability(did, "control", True)
+            code = r.start_pairing()["code"][:PAIR_SECRET_DIGITS]
+            async with __import__("httpx").AsyncClient(transport=__import__("httpx").ASGITransport(r.app), base_url="https://pc") as h:
+                p4 = (await h.post("/remote/pair", json={"code": code, "name": "Lost phone"})).json()
+            secrets_seen.extend((code, p4["secret"]))
+            a, b = await phone(), await phone({"authorization": f"Bearer {p4['device_id']}.{p4['secret']}"})
+            assert len(r.watching()["phones"]) == 2 and told()[-1] == (True, "started", 2, 0), told()
+            r.revoke(p4["device_id"])
+            await ends(b)
+            assert not a[0].done() and told()[-1] == (True, "revoked", 1, 0), "a revoked phone's pictures end at once; the other phone's go on"
+            a[0].cancel()
+            await asyncio.gather(a[0], return_exceptions=True)
+            await asyncio.sleep(0.5)
+            assert told()[-1] == (False, "phone", 0, 0) and r.watching() == {"phones": [], "held": []}, told()
+            r._watch_held[did] = {"id": did, "name": "MCP phone", "until": time.time() - 1}
+            assert r._watch_held_for(did) is None and r.watching()["held"] == [], "a hold ends by the clock"
+            r.watch_stop("9999")
+            assert r.watching()["held"] == [], "no such phone: nothing held"
+            r.watch_stop(did)
+            assert [x["id"] for x in r.watching()["held"]] == [did], "a phone between two streams is held out too"
+        finally:
+            globals()["WATCH_OFF_S"] = off_s
+    asyncio.run(watch_check())
+    held = c.post("/remote/screen/input", json={"kind": "tap", "x": 0.5, "y": 0.5}, headers=bearer3)
+    assert held.status_code == 423 and "Stopped on the PC" in held.json()["detail"], "held out: its taps too"
+    r.watch_again(p3["device_id"])
     r.grab = None
+    from . import app as _app  # the window's two routes: the same Remote behind Core's own app, asked with and without the window's token
+    _app.core, _app.window_token, core.remote = core, "the window", r
+    pc, win = TestClient(_app.app, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 5000)), {_app.WINDOW_HEADER: "the window"}
+    ask = lambda headers=win, **b: pc.post("/api/remote/watching", json=b, headers=headers)  # noqa: E731
+    assert ask({}, on=False).status_code == 403 and ask({}, on=True, device=p3["device_id"]).status_code == 403, "Stop, and letting it back: the window's only"
+    assert ask(on=True).status_code == 400 and ask(on=False, device="x").status_code == 400, "which phone?"
+    assert [x["name"] for x in ask(on=False, device=p3["device_id"]).json()["held"]] == ["MCP phone"] == [x["name"] for x in pc.get("/api/remote/watching").json()["held"]]
+    assert ask(on=True, device=p3["device_id"]).json() == {"phones": [], "held": []}
 
     # the screen view's hands (2026-11-13): a tap clicks at that fraction of the desktop, a drag scrolls; control only; never on the lock
     # screen; its own rate; one receipt per INPUT_RECEIPT_S with counts. A stand-in mouse: this check never clicks the PC it runs on
@@ -2424,6 +2750,12 @@ def _selfcheck():
                 assert tap(kind="key", keys=["backspace"], times=3).status_code == 200 and pressed[-3:] == [("backspace",)] * 3
                 assert tap(kind="key", keys=["backspace"], times=0).status_code == 400 and \
                     tap(kind="key", keys=["backspace"], times=KEY_TIMES_MAX + 1).status_code == 400 and len(pressed) == 5
+
+                def _elsewhere(_text):
+                    raise _computer.ComputerError("Another window came to the front, so I stopped typing after 1 of 2 characters.")
+                _computer.type_unicode = _elsewhere
+                stopped = tap(kind="text", text="hi", live=True)
+                assert stopped.status_code == 409 and "came to the front" in stopped.json()["detail"], (stopped.status_code, stopped.text)
             finally:
                 _computer.type_unicode = real_type
             del typed[1:], pressed[2:]
@@ -2486,7 +2818,7 @@ def _selfcheck():
     db.c.close()
     if not os.environ.get("MONDAY_DB"):
         shutil.rmtree(folder, ignore_errors=True)  # the temp folder (its database, certificate and key) goes with the check
-    print("remote self-check: OK (17 parts: certificate, pairing, lockout, auth, allow-list, rate limit, model registry/selection, command, messages, tasks, approvals, home, "
+    print("remote self-check: OK (18 parts: the pairing link, certificate, pairing, lockout, auth, allow-list, rate limit, model registry/selection, command, messages, tasks, approvals, home, "
           "rotation, revocation, events, listener, the screen; receipts without secrets)")
 
 

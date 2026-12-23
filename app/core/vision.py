@@ -21,7 +21,9 @@ import threading
 import time
 from pathlib import Path
 
-MODELS = Path(os.environ.get("MONDAY_MODELS") or r"E:\monday\models")
+from . import PLACE, parts
+
+MODELS = Path(os.environ.get("MONDAY_MODELS") or os.path.join(PLACE, "models"))
 DETECTOR = "object_detection_yolox_2022nov.onnx"
 NAMER = "image_classification_mobilenetv2_2022apr.onnx"
 NAMES_FILE = "labelsimagenet1k.h"
@@ -178,11 +180,11 @@ class Eyes:
         """(ok, why): the models in MODELS and OpenCV importable. The camera itself is only known by opening it."""
         missing = [f for f in (DETECTOR, NAMER, NAMES_FILE) if not (MODELS / f).is_file()]
         if missing:
-            return False, f"The vision models aren't in {MODELS}: {', '.join(missing)}."
+            return False, parts.missing("camera") or f"The vision models aren't in {MODELS}: {', '.join(missing)}."
         import importlib.util  # found, not imported: OpenCV's first import held Core's event loop ~3 s (2026-10-10); _nets imports it, in a thread
         missing = [m for m in ("cv2", "numpy") if importlib.util.find_spec(m) is None]
         if missing:
-            return False, f"OpenCV isn't installed here ({missing[0]})."
+            return False, parts.missing("camera") or f"OpenCV isn't installed here ({missing[0]})."
         return True, None
 
     def status(self):

@@ -384,7 +384,7 @@ class ContextManager:
                 t = self.db.task(tid)
                 if t and t["status"] == "INTERRUPTED" and rel == "continue":
                     return {**d, "intent": "RESUME", "agent": None, "rule": "context:resume", "steps": None, "task_id": tid, "context": ctx}
-                if t and s.get("kind") == "task" and t["status"] in ("COMPLETED", "CANCELLED") and (t.get("route") or {}).get("acp_session") \
+                if t and s.get("kind") == "task" and t["status"] in ("COMPLETED", "CANCELLED", "FAILED") and (t.get("route") or {}).get("acp_session") \
                         and (t.get("agent") in engines or t.get("agent") in router.KEEPS_SESSION) and (not named or not t.get("project_id") or t["project_id"] == named) and jev_follows(jev):
                     # (Jev decides, 2026-11-29: the owner, "it should not go directly to the harness … the prompt goes to Jev first, which decides". The
                     # resolver's own "continue" put a chat question back into the agent's session; now Jev's reading must say it follows on too)

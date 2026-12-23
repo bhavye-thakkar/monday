@@ -107,12 +107,18 @@ def span(text, now=None):
     t, today = text.lower(), _day(now)
     if re.search(r"\byesterday\b", t):
         return today - dt.timedelta(days=1), today, "yesterday"
+    if re.search(r"\bday after tomorrow\b", t):  # (2026-12-23: read as tomorrow until then)
+        return today + dt.timedelta(days=2), today + dt.timedelta(days=3), "the day after tomorrow"
     if re.search(r"\btomorrow\b", t):
         return today + dt.timedelta(days=1), today + dt.timedelta(days=2), "tomorrow"
     if re.search(r"\b(today|tonight|this (morning|afternoon|evening))\b", t):
         return today, today + dt.timedelta(days=1), "today"
     if re.search(r"\bnext week\b", t):
         start = today + dt.timedelta(days=7 - today.weekday())
+        named = re.search(r"\b(" + "|".join(WEEKDAYS) + r")\b", t)
+        if named:  # "next week on Friday", "Friday next week": that one day
+            start += dt.timedelta(days=WEEKDAYS.index(named[1]))
+            return start, start + dt.timedelta(days=1), f"{named[1].title()} next week"
         return start, start + dt.timedelta(days=7), "next week"
     if re.search(r"\bthis weekend\b|\bweekend\b", t):
         sat = today + dt.timedelta(days=(5 - today.weekday()) % 7)
@@ -131,7 +137,8 @@ def clock(text):
     t = text.lower()
     if re.search(r"\b(at\s+)?noon\b", t):
         return 12, 0
-    m = re.search(r"\bat\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm|a\.m\.|p\.m\.)?\b", t) or re.search(r"\b(\d{1,2})(?::(\d{2}))?\s*(am|pm|a\.m\.|p\.m\.)\b", t)
+    ap = r"(am|pm|a\.m\.?|p\.m\.?)"  # ((?!\w), not \b: no word ends at a dot, so "3 p.m." was read as 3 in the morning until 2026-12-23)
+    m = re.search(rf"\bat\s+(\d{{1,2}})(?::(\d{{2}}))?\s*{ap}?(?!\w)", t) or re.search(rf"\b(\d{{1,2}})(?::(\d{{2}}))?\s*{ap}(?!\w)", t)
     if not m:
         return None
     h, mi, ap = int(m[1]), int(m[2] or 0), (m[3] or "").replace(".", "")
@@ -159,9 +166,12 @@ def minutes(text):
 def event_title(text):
     """What the event is called: the request without its verb, its date, time and duration, and the calendar words."""
     t = re.sub(r"^(?:please\s+)?(?:add|create|schedule|put|book|set\s+up|make)\s+(?:an?\s+|the\s+)?", "", text.strip(), flags=re.I)
-    for rx in (r"\b(?:to|on|in|into)\s+(?:my\s+|the\s+)?(?:google\s+)?calendar\b", r"\bfor half an hour\b", r"\bfor an? hour\b",
+    mon = r"(?:jan|feb|mar|apr|may|jun|jul|aug|sept?|oct|nov|dec)[a-z]*"
+    for rx in (rf"\b(?:on\s+)?(?:the\s+)?\d{{1,2}}(?:st|nd|rd|th)?\s+(?:of\s+)?{mon}\b", rf"\b(?:on\s+)?{mon}\s+(?:the\s+)?\d{{1,2}}(?:st|nd|rd|th)?\b", r"\bon\s+the\s+\d{1,2}(?:st|nd|rd|th)\b",
+               r"\b(?:the\s+)?day\s+after\s+tomorrow\b", r"\bin\s+\w+\s+(?:days?|weeks?|hours?|minutes?)\b", r"\bevery\s+(?=\w+day\b)", r"\bevery\s+(?:day|week)\b",
+               r"\b(?:to|on|in|into)\s+(?:my\s+|the\s+)?(?:google\s+)?calendar\b", r"\bfor half an hour\b", r"\bfor an? hour\b",
                r"\bfor \d+(?:\.\d+)?\s*(?:minutes?|mins?|hours?|hrs?)\b", r"\b(?:at\s+)?noon\b",
-               r"\bat\s+\d{1,2}(?::\d{2})?\s*(?:am|pm|a\.m\.|p\.m\.)?", r"\b\d{1,2}(?::\d{2})?\s*(?:am|pm)\b",
+               r"\bat\s+\d{1,2}(?::\d{2})?\s*(?:am|pm|a\.m\.?|p\.m\.?)?", r"\b\d{1,2}(?::\d{2})?\s*(?:am|pm|a\.m\.?|p\.m\.?)(?!\w)",
                r"\b(?:on\s+)?(?:this\s+|next\s+)?(?:today|tonight|tomorrow|" + "|".join(WEEKDAYS) + r")\b"):
         t = re.sub(rx, " ", t, flags=re.I)
     t = re.sub(r"\s+", " ", t).strip(" ,.")
@@ -688,7 +698,10 @@ if __name__ == "__main__":  # python -m core.google: offline (a fake Google over
     assert span("what's on tomorrow", now)[2] == "tomorrow" and span("anything today?", now)[0] == _day(now)
     assert span("this week", now)[1] == _day(now) + dt.timedelta(days=3) and span("next week", now)[0].weekday() == 0
     assert span("on tuesday", now)[0].weekday() == 1 and span("the doc from yesterday", now)[2] == "yesterday" and span("my notes", now) is None
+    assert span("day after tomorrow", now)[0] == _day(now) + dt.timedelta(days=2) and span("next week on friday", now)[0] == _day(now) + dt.timedelta(
+        days=11 - now.weekday()) and span("friday next week", now)[2] == "Friday next week" and span("next week", now)[2] == "next week"  # (2026-12-23)
     assert clock("tomorrow at 3pm") == (15, 0) and clock("at 15:30") == (15, 30) and clock("at noon") == (12, 0) and clock("12am") == (0, 0)
+    assert clock("a call at 3 p.m.") == clock("at 3 p.m") == (15, 0) and clock("9 a.m. standup") == (9, 0) and event_title("Add a call with Sam at 3 p.m. tomorrow") == "Call with Sam"
     assert clock("add a meeting to my calendar") is None and minutes("for 30 minutes") == 30 and minutes("for an hour") == 60
     assert minutes("for 2 hours") == 120 and minutes("lunch") == EVENT_MINUTES
     assert event_title("Add a meeting with Sam to my calendar tomorrow at 3pm for 30 minutes") == "Meeting with Sam"

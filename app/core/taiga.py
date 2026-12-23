@@ -17,7 +17,9 @@ import subprocess
 import sys
 from pathlib import Path
 
-DIR = Path(os.environ.get("MONDAY_TAIGA_DIR") or r"E:\monday\taiga")
+from . import PLACE
+
+DIR = Path(os.environ.get("MONDAY_TAIGA_DIR") or os.path.join(PLACE, "taiga"))
 WEIGHTS = DIR / "biome-s1" / "release" / "hf" / "model.safetensors"
 PYTHON = DIR / "venv" / "Scripts" / "python.exe"
 SIZE_LIMIT = 5_000_000  # the owner's "5 MB" (decimal bytes): the weights file

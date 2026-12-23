@@ -21,6 +21,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.request
 
 ACTS = {"click", "double_click", "right_click", "scroll", "type_text", "press_key", "hotkey", "set_value", "invoke_menu", "bring_to_front",
         "paste_text", "drag", "do_steps"}
@@ -55,6 +56,25 @@ POINTER_MS = 1500          # one glide and press, at most: the program answers b
 PRESSES = {"click": 1, "right_click": 1, "double_click": 2, "paste_text": 1}  # acts it shows as presses; the others it only travels for
 DRAG_MS = 500
 FRAMES_MAX = 2000          # element centres kept from the latest snapshots
+# Before it acts it asks Monday (Core's Monday.hand, docs/adr/0056): what a window says can hold orders, so what isn't in the owner's own words waits for
+# their yes, as do Send, Pay and Delete. Core answers within its 50 s hold, and the agent's client gives a call about a minute.
+HAND_WAIT_S = 55.0
+SEEN_KEPT = 20             # windows read since the last act, told with the next one
+
+
+def ask_monday(body, wait=HAND_WAIT_S):
+    """Monday's answer to `body`: {"go": True}, {"go": False, "why"} or {"wait": True}. None outside a session of Monday's (a test, a bench). No answer: no act."""
+    token = os.environ.get("MONDAY_MCP_TOKEN")
+    if not token:
+        return None
+    try:
+        req = urllib.request.Request(f"{os.environ['MONDAY_MCP_CORE']}/api/mcp/gateway/hand", json.dumps(body).encode(),
+                                     {"Authorization": f"Bearer {token}", "Content-Type": "application/json"})
+        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=wait) as r:
+            return json.load(r)
+    except Exception as e:
+        print(f"ask_monday: {type(e).__name__}: {e}", file=sys.stderr)
+        return {"go": False, "why": "Monday isn't answering, so nothing was done."}
 
 
 def frames_of(result, frames):
@@ -314,7 +334,8 @@ def mondays_chrome(pid):
     import psutil
     hands()
     from core.chrome import PROFILE
-    return str(PROFILE).lower().replace("\\", "/") in " ".join(psutil.Process(pid).cmdline()).lower().replace("\\", "/")
+    line = " ".join(psutil.Process(pid).cmdline()).lower().replace("\\", "/")
+    return any(str(p).lower().replace("\\", "/") in line for p in (PROFILE, PROFILE.with_name("edge-profile")))
 
 
 def theirs(h, exe, mine):
@@ -480,7 +501,7 @@ def _tool(words, need=(), **props):
 # made one act a turn, 3-33 s each (live 2026-12-22): the acts go through do_steps alone, one or many.
 TODOS = "todos your whole to-do as it stands now, for the owner's screen"  # (read by workers.Acp off the call itself; nothing here uses it)
 _STEP = ("click, double_click, right_click, type (text; its element is clicked first), paste (what was just copied), key (keys: [\"ctrl\", \"l\"], [\"enter\"]), "
-         "scroll (direction, amount), drag (x, y, to_x, to_y), set_value (value), menu (path: [\"File\", \"Save as\"]) or wait (seconds)")
+         "scroll (direction, amount), drag (x, y, to_x, to_y), set_value (value: it replaces everything the field holds), menu (path: [\"File\", \"Save as\"]) or wait (seconds)")
 TOOLS = {
     "list_windows": _tool("The open windows: app, pid, title, window_id, and which one is in front."),
     "list_apps": _tool("The apps that are running or installed."),
@@ -675,6 +696,47 @@ def step_act(s, pid, wid, sid):
     raise ValueError(f"“{do}” isn't one of click, double_click, right_click, type, paste, key, scroll, drag, set_value, menu, wait")
 
 
+def acts_of(steps, pid, wid, sid, els, at=None, field=""):
+    """What do_steps would do, as Core rules on it (caution.steps_of): each act with the words of the control it is on. `at`: the window's corner on the
+    screen, to know what a click by x, y lands on; `field`: where the keyboard is now. A step that says too little ends the list, as it ends the steps."""
+    out, by_no = [], {str(e.get("element_index")): e for e in els or () if isinstance(e, dict)}
+    for s in steps:
+        try:
+            name, a, _ = step_act(s, pid, wid, sid)
+        except (ValueError, TypeError):
+            break
+        token, el = str(a.get("element_token") or ""), None
+        if a.get("name"):
+            try:
+                el = control_named(els, a["name"])
+            except ValueError:  # (not there yet, or several: by the agent's word, and told again once it is known, do_steps)
+                el = {"label": a["name"]}
+        elif token:
+            el = by_no.get(token.rsplit(":", 1)[-1]) if token.rsplit(":", 1)[0] == sid else None
+        elif at and "x" in a:
+            x, y = at[0] + a["x"], at[1] + a["y"]
+            on = [(f["w"] * f["h"], i) for i, e in by_no.items() for f in [e.get("frame")] if f and f["x"] <= x < f["x"] + f["w"] and f["y"] <= y < f["y"] + f["h"]]
+            el = by_no[min(on)[1]] if on else None
+        label, role = squash((el or {}).get("label"), 160), (el or {}).get("role")
+        told = {"name": label, **({"role": role} if role else {})}
+        if name in CLICKS:
+            out.append({"do": name, **told})
+            field = label or field
+        elif name == PASTE and a.get("clipboard"):
+            out.append({"do": "paste", "name": label or field})
+        elif name in (PASTE, "set_value"):
+            out.append({"do": "type", "name": label or field, "text": a.get("text") or a.get("value")})
+        elif name == PRESS:
+            out.append({"do": "key", "name": field, "keys": a["keys"]})
+        elif name == "invoke_menu":
+            out.append({"do": "menu", "name": a["path"][-1]})
+        elif name == "drag":
+            out.append({"do": "drag"})
+        else:
+            out.append({"do": name})  # (a scroll, a wait: nothing to rule on)
+    return out
+
+
 def may_look():
     """The owner's switch "Monday can look at my screen", as Core keeps it. No picture while it is off or can't be read; the controls' words, as before."""
     path = os.environ.get("MONDAY_DB") or os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data", "monday.db")
@@ -736,6 +798,13 @@ def hands():
         sys.path.insert(0, root)
     from core import computer
     return computer
+
+
+def rules():
+    """core/caution.py, loaded the same way: which clicks are a plain Yes, and what the dialog above one asks."""
+    hands()
+    from core import caution
+    return caution
 
 
 def landed(text, got):
@@ -872,6 +941,7 @@ def main():
     list_ids, lock, sending, frames, was, answered, pastes, n = set(), threading.Lock(), threading.Lock(), {}, [None], {}, {}, itertools.count(1)
     meta = [None]  # the agent's latest per-request envelope (params._meta), put on Monday's own requests too
     reads, titles, bodies, numbered, warned = {}, {}, {}, {}, set()  # by window: its last read's snapshot, its title, rows and controls then; told that it changed
+    seen_windows = {}  # window -> {"title", "process"}: read since the last act (ask_monday)
     jobs, dropped = queue.Queue(), set()  # the agent's calls, one at a time; the ids it gave up ("all": it is gone)
     pointer = Pointer(os.environ.get("MONDAY_POINTER", POINTER_EXE), keep=True)
     threading.Thread(target=pointer.ask, args=("clear",), daemon=True).start()  # (started now, 0.3-1.9 s, not at the first click)
@@ -915,6 +985,12 @@ def main():
             return False, [c for c in res.get("content") or [] if c.get("type") == "text"]
         frames_of(res, frames)
         reads[wid], titles[wid], numbered[wid] = sid, sc.get("window_title") or title_of(wid), sc.get("elements")
+        if os.environ.get("MONDAY_MCP_TOKEN"):  # (told now, on a thread of its own: a request that only reads is remembered too)
+            read = {"title": str(titles[wid] or "")[:500], "process": process_of(wid)}
+            seen_windows[wid] = read
+            while len(seen_windows) > SEEN_KEPT:
+                seen_windows.pop(next(iter(seen_windows)))
+            threading.Thread(target=ask_monday, args=({"op": "read", **read}, ACT_WAIT_S), daemon=True).start()
         tree = sc.get("tree_markdown") or said(res)
         rows, shot, lines, size = rows_of(tree, sc.get("elements")), next((c for c in res["content"] if c.get("type") == "image"), None), [], ""
         if not query:
@@ -933,6 +1009,29 @@ def main():
                 f"{keyboard_in(wid)}{size}\n" + (fit(rows, cap) or ("No control says that." if query else "It names no controls: go by its picture and the words drawn in it."))
                 + ("\nOnly drawn in it, no control (click by x, y):\n" + "\n".join(lines) if lines else ""))
         return True, [{"type": "text", "text": text}] + ([shot] if shot else [])
+
+    def process_of(wid):
+        return str(next((w.process for w in open_now() if w.hwnd == wid), "") or "")[:300]
+
+    def at_(wid):
+        try:
+            return corner(wid)
+        except (OSError, AttributeError):  # (gone, or off Windows)
+            return None
+
+    def held(what, acts, wid=None, rows=()):
+        """Monday's word on these acts -> None (go), else (the words for the agent, it is only waiting)."""
+        if not os.environ.get("MONDAY_MCP_TOKEN"):
+            return None
+        title, sure = title_of(wid) if wid else "", next((x["name"] for x in acts if x["do"] in CLICKS and rules().PLAIN_YES.match(x["name"])), None)
+        ok = ask_monday({"op": "act", "title": title[:500], "process": process_of(wid) if wid else "", "acts": acts, "seen": list(seen_windows.values()),
+                   "dialog": rules().dialog_of(title, rows, sure) if sure else ""})
+        if ok.get("go"):
+            seen_windows.clear()
+            return None
+        if ok.get("wait"):
+            return f"The owner is being asked and hasn't answered yet; nothing was done. Call {what} to go on waiting: it isn't asked or done twice.", True
+        return f"Nothing was done: {ok.get('why') or 'Monday said no.'}", False
 
     def glance(pid, wid):
         """The window between two steps, without its picture (0.2 s): (its rows, where the keyboard is, the app's windows), its controls."""
@@ -1039,11 +1138,18 @@ def main():
         why = moved(wid)
         if why:
             return {"isError": True, "content": [{"type": "text", "text": why}, *look(pid, wid, AFTER_CHARS)[1]]}
+        in_ = re.search(r'"(.*)"', keyboard_in(wid)) if os.environ.get("MONDAY_MCP_TOKEN") else None
+        told = acts_of(steps[:STEPS_MAX], pid, wid, reads.get(wid), numbered.get(wid), at_(wid), in_[1] if in_ else "") if os.environ.get("MONDAY_MCP_TOKEN") else []
+        no = held(f"do_steps again now with pid {pid}, window_id {wid} and exactly the same steps", told, wid, (bodies.get(wid) or "").split("\n"))
+        why = None if no else moved(wid)  # (the owner took their time: it is still the window they were asked about)
+        if no or why:
+            return words(no[0], not no[1]) if no else {"isError": True, "content": [{"type": "text", "text": why}, *look(pid, wid, AFTER_CHARS)[1]]}
+        there = {squash(e.get("label"), 160) for e in numbered.get(wid) or () if isinstance(e, dict)}
         had, did, start, sid, seen, now = {w.hwnd for w in open_now()}, [], time.monotonic(), reads.get(wid), numbered.get(wid), None
         # (sid, seen: the look its numbers are from; now: the window as glance() saw it, until the next act)
         if front_window() != wid and (covered(wid) or any(isinstance(s, dict) and str(s.get("do") or "").lower() in TYPED for s in steps)):
             raised(pid, wid)  # (typing brings it there anyway: first, so that no click before it is lost)
-        for s in steps[:STEPS_MAX]:
+        for n_, s in enumerate(steps[:STEPS_MAX]):
             if rid in dropped or "all" in dropped:
                 why = "stopped"
             elif time.monotonic() - start > STEPS_MAX_S:
@@ -1058,6 +1164,17 @@ def main():
                     now = now or glance(pid, wid)
                     el = control_named(now[1], by) if by else same_control(seen, i[1], now[1]) if i[0] == sid else None
                     a["element_token"] = el["element_token"] if el else a["element_token"]
+                    is_ = squash(el.get("label"), 160) if by else ""
+                    if by and n_ < len(told) and (is_ != told[n_].get("name", is_) or is_ not in there and rules().PLAIN_YES.match(is_)):
+                        # (it only showed up now, "Yes" to a question nobody had read: ruled on as it is, with the steps after it)
+                        t_ = time.monotonic()
+                        rest = acts_of(steps[n_:STEPS_MAX], pid, wid, sid, now[1], at_(wid))
+                        no = held(f"do_steps again now with pid {pid}, window_id {wid} and only step {n_ + 1} and those after it", rest, wid, now[0][0].split("\n"))
+                        start += time.monotonic() - t_
+                        if no:
+                            why = f"at step {n_ + 1} ({label}): {no[0]}"
+                            break
+                        told[n_:] = rest
             except (ValueError, TypeError) as e:
                 why = f"step {len(did) + 1} ({squash(json.dumps(s, ensure_ascii=False), 90)}): {e}"
                 break
@@ -1097,6 +1214,11 @@ def main():
         """launch_app: the owner's browser Monday's own way (new_window), else the driver, twice when Windows' app list was busy, never Monday's own
         Chrome for the owner's (owners_app); then its first steps, or a look once it has stopped drawing itself."""
         steps, args = args.get("steps"), {k: v for k, v in args.items() if k != "steps" and v}
+        urls = [args["urls"]] if isinstance(args.get("urls"), str) else args.get("urls")
+        no = held("launch_app again now with exactly the same arguments", [{"do": "open", **{k: v for k, v in (
+            ("name", args.get("name")), ("urls", urls), ("path", args.get("path"))) if v}}])
+        if no:
+            return words(no[0], not no[1])
         had, res, named = {w.hwnd for w in open_now()}, None, args.get("name")
         try:
             res = new_window(args, hands())
@@ -1583,6 +1705,83 @@ for line in sys.stdin:
             assert say[8][1] and "Done: click [7]. Stopped: after step 1: nothing in the window shows that it did anything" in say[8][2] and "Not done: 1 of 2" in say[8][2], \
                 ("a click Windows swallowed: nothing is written or sent after it", say[8])
             assert say[5][1] and "Done: nothing. Stopped: step 1" in say[5][2] and "no control is called that" in say[5][2], say[5]
+        # Monday asked before each act (docs/adr/0056), a stand-in for Core answering: go, no, still waiting, and nobody there
+        import http.server
+        els = [{"element_index": 5, "element_token": "s1:5", "role": "Button", "label": "Send", "frame": {"x": 110, "y": 220, "w": 40, "h": 20}},
+               {"element_index": 6, "element_token": "s1:6", "role": "Edit", "label": "Password", "frame": {"x": 100, "y": 200, "w": 400, "h": 400}}]
+        assert acts_of([{"do": "click", "element": 5}, {"do": "click", "x": 20, "y": 25}, {"do": "click", "name": "password"}, {"do": "type", "text": "hi"}, {"do": "key", "keys": ["enter"]},
+                        {"do": "paste"}, {"do": "menu", "path": ["File", "Delete"]}, {"do": "wait"}, {"do": "click", "name": "Yes"}, {"do": "what"}, {"do": "click", "element": 5}],
+                       1, 2, "s1", els, (100, 200)) == [
+            {"do": "click", "name": "Send", "role": "Button"}, {"do": "click", "name": "Send", "role": "Button"}, {"do": "click", "name": "Password", "role": "Edit"},
+            {"do": "type", "name": "Password", "text": "hi"}, {"do": "key", "name": "Password", "keys": ["enter"]}, {"do": "paste", "name": "Password"},
+            {"do": "menu", "name": "Delete"}, {"do": "wait"}, {"do": "click", "name": "Yes"}], "each act by its control's words, also by its place; nothing after a step that fails"
+        assert "MONDAY_MCP_TOKEN" in os.environ or ask_monday({"op": "read"}) is None, "outside a session of Monday's: as before"
+        told, answer = [], [{"go": True}]
+
+        class Stand(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                b = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                assert self.path == "/api/mcp/gateway/hand" and self.headers["Authorization"] == "Bearer t-1"
+                told.append(b)
+                data = json.dumps({"go": True} if b["op"] == "read" else answer[0]).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, *a):
+                pass
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "mcp"), "w", encoding="utf-8") as f:
+                f.write('''import json, sys
+reads, clicks = 0, 0
+for line in sys.stdin:
+    m = json.loads(line); n, a = m["params"]["name"], m["params"]["arguments"]
+    r = {"content": [{"type": "text", "text": f"did {n}"}]}
+    if n == "get_window_state":
+        reads += 1
+        rows = [(5, "Button", "Go"), (6, "ListItem", "Asha Rao")] + ([(8, "Button", "Yes")] if clicks else [])
+        tree = f'- Window "Files"\\n  - Text "clicks {clicks}"' + ('\\n  - Text "Are you sure you want to delete 3 files?"' if clicks else "")
+        r["structuredContent"] = {"snapshot_id": f"s{reads}", "window_id": 26, "window_title": "Files", "tree_markdown":
+            tree + "".join(f'\\n  - [{i}] {k} "{t}" [actions=[invoke]]' for i, k, t in rows),
+            "elements": [{"element_index": i, "element_token": f"s{reads}:{i}", "role": k, "label": t} for i, k, t in rows]}
+    elif n == "click":
+        clicks += 1
+    print(json.dumps({"jsonrpc": "2.0", "id": m["id"], "result": r}), flush=True)
+''')
+            srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Stand)
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            p = subprocess.Popen([sys.executable, os.path.abspath(__file__)], cwd=d, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8",
+                                 env={**os.environ, "MONDAY_CUA_DRIVER": sys.executable, "MONDAY_POINTER": "", "MONDAY_MCP_TOKEN": "t-1",
+                                      "MONDAY_MCP_CORE": f"http://127.0.0.1:{srv.server_port}"})
+
+            def ask(tool, **a):
+                p.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": {"pid": 999999, "window_id": 26, **a}}}) + "\n")
+                p.stdin.flush()
+                r = json.loads(p.stdout.readline())["result"]
+                return bool(r.get("isError")), " ".join(c["text"] for c in r["content"])
+            ask("get_window_state")
+            answer[0] = {"go": False, "why": "You denied: Click “Go”."}
+            err, said = ask("do_steps", steps=[{"do": "click", "element": 5}])
+            assert err and said == "Nothing was done: You denied: Click “Go”.", said
+            last = [b for b in told if b["op"] == "act"][-1]
+            assert last["acts"] == [{"do": "click", "name": "Go", "role": "Button"}] and [w["title"] for w in last["seen"]] == ["Files"], ("told what it read and what it would do", last)
+            answer[0] = {"go": False, "wait": True, "why": "Still waiting"}
+            err, said = ask("do_steps", steps=[{"do": "click", "element": 5}])
+            assert not err and "nothing was done" in said and "Call do_steps again now with pid 999999, window_id 26 and exactly the same steps" in said, said
+            err, said = ask("launch_app", name="Notepad")
+            assert not err and "Call launch_app again" in said and told[-1]["acts"] == [{"do": "open", "name": "Notepad"}], said
+            answer[0] = {"go": True}
+            err, said = ask("do_steps", steps=[{"do": "click", "element": 5}, {"do": "click", "name": "Yes"}])
+            asked = [b for b in told if b["op"] == "act"][-2:]
+            assert not err and "Done: click [5]; click “Yes”." in said, said
+            assert [len(b["acts"]) for b in asked] == [2, 1] and not asked[0]["dialog"].count("delete") and "delete 3 files?" in asked[1]["dialog"], ("a Yes that only came up now: asked again, with its question", asked)
+            srv.shutdown()
+            srv.server_close()
+            err, said = ask("do_steps", steps=[{"do": "click", "element": 6}])
+            assert err and "Monday isn't answering, so nothing was done." in said, said
+            p.stdin.close()
+            assert p.wait(20) == 0
         h = hands()
         assert h.shows_secret("sk-" + "a" * 30) and not h.shows_secret(prompt) and h.PASTE_SETTLE_S > 0, "the real helpers load beside it"
         with tempfile.TemporaryDirectory() as d:  # the owner's switch "Monday can look at my screen", as Core keeps it: off or unreadable, no picture

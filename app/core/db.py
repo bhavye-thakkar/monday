@@ -237,9 +237,23 @@ MIGRATIONS = [
     UPDATE specs SET conv = COALESCE((SELECT COALESCE('room:' || json_extract(m.meta, '$.chatroom'), json_extract(m.meta, '$.to_bot'), '')
         FROM messages m WHERE m.id = specs.source), '');
     """,
+    # 2026-12-23: reminders, timers and alarms (core/remind.py): `at` when it rings, `every` the repeat (core/routines.py's schedule) or null
+    """
+    CREATE TABLE reminders (
+        id INTEGER PRIMARY KEY, kind TEXT NOT NULL, text TEXT NOT NULL, at REAL NOT NULL, every TEXT, created_at REAL NOT NULL, rung_at REAL,
+        cancelled_at REAL);
+    """,
+    # 2026-12-23: the GitHub helpers' drafts (core/reviews.py, docs/adr/0060): one row per version (sha) of a pull request, failed run or issue
+    """
+    CREATE TABLE pr_reviews (
+        id INTEGER PRIMARY KEY, kind TEXT NOT NULL, repo TEXT NOT NULL, number INTEGER NOT NULL DEFAULT 0, sha TEXT NOT NULL DEFAULT '', bot TEXT, title TEXT,
+        url TEXT, author TEXT, status TEXT NOT NULL, draft TEXT, model TEXT, read_chars INTEGER, left_out TEXT, seconds REAL, warning TEXT,
+        tries INTEGER NOT NULL DEFAULT 0, created_at REAL NOT NULL, finished_at REAL, posted_at REAL, posted_url TEXT, error TEXT, UNIQUE(repo, number, sha, kind));
+    CREATE INDEX pr_reviews_status ON pr_reviews(status, id);
+    """,
 ]
 
-JSON_COLS = {"meta", "data", "files_changed", "usage", "graphify", "route", "detail", "answers", "steps", "commands", "marks", "jev",
+JSON_COLS = {"meta", "every", "data", "files_changed", "usage", "graphify", "route", "detail", "answers", "steps", "commands", "marks", "jev",
              "workflow", "result", "tests", "after", "capabilities", "requirements", "constraints", "decisions", "versions", "task_ids", "tags",
              "plan", "sources", "devices", "segments", "centroid", "media", "head", "visuals"}
 ACTIVE = ("QUEUED", "STARTING", "RUNNING", "WAITING", "WAITING_FOR_PERMISSION", "WAITING_FOR_USER",
@@ -403,7 +417,7 @@ class DB:
         return self.one("SELECT t.*, p.name AS project, p.path AS project_path FROM tasks t "
                         "LEFT JOIN projects p ON p.id=t.project_id WHERE t.id=?", task_id)
 
-    def tasks(self, statuses=None, limit=100):
+    def tasks(self, statuses=None, limit=100, like=None):
         # a task the owner deleted is gone from every list (core/side.py); its receipts and events stay. Nor is a preflight's test task
         # in any list (2026-11-26: the window's Tasks page showed its "READY" tasks; the phone already left them out, remote._test)
         sql = ("SELECT t.*, p.name AS project FROM tasks t LEFT JOIN projects p ON p.id=t.project_id "
@@ -412,6 +426,9 @@ class DB:
         if statuses:
             sql += f" AND t.status IN ({','.join('?' * len(statuses))})"
             args = list(statuses)
+        if like:  # the window's search (2026-12-23: on its own it still found a deleted task, and 58 tests among 90)
+            sql += " AND (t.id LIKE ? OR t.title LIKE ? OR t.prompt LIKE ? OR t.agent LIKE ? OR p.name LIKE ?)"
+            args += [like] * 5
         return self.all(sql + " ORDER BY t.created_at DESC LIMIT ?", *args, limit)
 
     def interrupt_orphans(self):
