@@ -10302,6 +10302,10 @@ def _check_told(check, n, bridge, core):
     # shuffle, on the Music page
     ran, keep_now, keep_read = [], n.media.now, n.media.read
     n.media.read, n.media.control = lambda: None, ran.append
+    until = time.monotonic() + 5
+    while n.media._reading and time.monotonic() < until:  # (the owner's real player, asked just before: its answer lands now, not over the stand-in's)
+        app.processEvents()
+        time.sleep(0.005)
     v, h = n.music_view, n.music_view.height()
     seen = []
     for sh in ({"can": {}}, {"can": {"shuffle": True}, "shuffle": None}, {"can": {"shuffle": True}, "shuffle": True}):

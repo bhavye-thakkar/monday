@@ -859,14 +859,16 @@ class Driver:
         self._reader = None
         self._lock = asyncio.Lock()
         self.frames, self.cursor_at = {}, None  # Monday's cursor (cua_proxy): where the last snapshots' elements are; where it was last sent
+        self.pointer = cua_proxy.Pointer(os.environ.get("MONDAY_POINTER", cua_proxy.POINTER_EXE))
 
     def available(self):
         return probes.cua_driver() is not None
 
-    async def _cursor(self, tool, point):
-        """Monday's cursor made ready for an act (`tool`) at `point` (the driver draws it; the owner's own mouse doesn't move)."""
-        for name, args in cua_proxy.cursor_calls(tool, point, self.cursor_at):
-            await self._rpc("tools/call", {"name": name, "arguments": args}, CURSOR_TIMEOUT_S)
+    async def _cursor(self, tool, point, args=None):
+        """Monday's cursor made ready for an act (`tool`) at `point` (DeepSeek's pointer, else the driver's arrow; the owner's own mouse doesn't move)."""
+        drawn = await asyncio.to_thread(self.pointer.go, tool, args, point, cua_proxy.address(args)[1])
+        for name, a in cua_proxy.cursor_calls(tool, point, self.cursor_at, drawn):
+            await self._rpc("tools/call", {"name": name, "arguments": a}, CURSOR_TIMEOUT_S)
         self.cursor_at = point or self.cursor_at
 
     async def show_cursor(self, point):
@@ -874,6 +876,7 @@ class Driver:
         try:
             await self._ensure()
             await self._cursor(None, point)
+            await asyncio.to_thread(self.pointer.done)
         except ComputerError:
             self.cursor_at = None
 
@@ -930,10 +933,14 @@ class Driver:
         await self._ensure()
         if tool in cua_proxy.ACTS:
             try:
-                await self._cursor(tool, cua_proxy.cursor_point(tool, args, self.frames))
+                await self._cursor(tool, cua_proxy.cursor_point(tool, args, self.frames), args)
             except ComputerError:  # (the act matters, not its cursor)
                 self.cursor_at = None
-        r = await self._rpc("tools/call", {"name": tool, "arguments": cua_proxy.in_session(tool, args)}, timeout)
+        try:
+            r = await self._rpc("tools/call", {"name": tool, "arguments": cua_proxy.in_session(tool, args)}, timeout)
+        finally:
+            if tool in cua_proxy.ACTS:
+                await asyncio.to_thread(self.pointer.done)
         text = " ".join(c.get("text", "") for c in r.get("content") or [] if c.get("type") == "text").strip()
         if r.get("isError"):
             if _retry and SESSION_ENDED.search(text):
@@ -950,6 +957,7 @@ class Driver:
         return out if isinstance(out, dict) else {"text": text}
 
     async def close(self):
+        await asyncio.to_thread(self.pointer.close)
         if self.proc and self.proc.returncode is None:
             self.proc.stdin.close()
             try:
@@ -1144,6 +1152,11 @@ class Apps:
                        [difflib.SequenceMatcher(None, q, w).ratio() / NEAR_WORD for w in n.split() if len(w) > 3 and w not in VENDORS])
         score, name = max(((close(_norm(a["name"])), a["name"]) for a in await self.all() if not MAINTENANCE.search(_norm(a["name"]))), default=(0, None))
         return name if score >= 1 else None
+
+    def longer(self, query):
+        """Does another name here begin with these words and go on ("Outlook" -> "Outlook Classic", "Google" -> "Google Chrome")? The owner may be about to say it."""
+        q = _norm(query or "") + " "
+        return any(n.startswith(q) for n in [*(_norm(a["name"]) for a in self.items or []), *ALIASES, *SITES] if not MAINTENANCE.search(n))
 
     async def find(self, query, scored=False):
         """Best installed app for what the owner said, or None. Exact names beat aliases beat word matches. scored: (app, its score), the
@@ -1661,7 +1674,7 @@ class Computer:
             w = next((w for w in windows() if pred(w)), None)
             if w:
                 return w
-            await asyncio.sleep(POLL_S)
+            await asyncio.sleep(0.03)  # (one look at the windows takes 1 ms)
         return None
 
     # -- open --------------------------------------------------------------------------------------------------------

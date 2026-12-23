@@ -48,6 +48,12 @@ GLIDES = {"click", "double_click", "right_click", "type_text", "set_value", "pas
 NO_SESSION = {"bring_to_front", "paste_text"}  # acts whose driver call takes no session
 CURSOR_IDLE_MS = 5000      # it leaves the screen: Core and each agent have a driver, so one that is done must not stay beside the next
 CURSOR_WAIT_S = 5.0        # one cursor call's answer, at most
+# DeepSeek's window pointer (docs/adr/0053), beside its harness: an arrow that glides to each spot and a border round the window worked in. Without that
+# folder the driver's arrow does it, as before.
+POINTER_EXE = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "deepseek-harness", "pointer", "dsh-cua-animator.exe")
+POINTER_MS = 1500          # one glide and press, at most: the program answers by then
+PRESSES = {"click": 1, "right_click": 1, "double_click": 2, "paste_text": 1}  # acts it shows as presses; the others it only travels for
+DRAG_MS = 500
 FRAMES_MAX = 2000          # element centres kept from the latest snapshots
 
 
@@ -108,15 +114,139 @@ def glide_ms(was, point):
     return round(min(500, 90 + 0.4 * math.dist(was, point))) if was and point else 250
 
 
-def cursor_calls(name, point, was):
+def cursor_calls(name, point, was, drawn=False):
     """The driver calls before an act (`name`; None: only show it) at `point`, the cursor last sent to `was`: its session (the driver ends an idle
-    one, and an act in an ended one is refused; 2 ms, nothing when it is there), its pace, and the move where the act doesn't glide itself."""
-    calls = [("start_session", {"session": CURSOR}),
+    one, and an act in an ended one is refused; 2 ms, nothing when it is there), its pace, and the move where the act doesn't glide itself.
+    `drawn`: DeepSeek's pointer is there already (Pointer.go), so the driver's stays off (and its clicks take 20 ms, not 420)."""
+    calls = [("start_session", {"session": CURSOR}), ("set_agent_cursor_enabled", {"session": CURSOR, "enabled": not drawn})]
+    if drawn:
+        return calls
+    calls = [*calls,
              ("set_agent_cursor_motion", {"session": CURSOR, "glide_duration_ms": glide_ms(was, point), "idle_hide_ms": CURSOR_IDLE_MS,
                                           "turn_radius": 1})]  # straight there: its own 80 px turned like a car, 1.8 times the way going back
     if point and name not in GLIDES:
         calls.append(("move_cursor", {"session": CURSOR, "x": round(point[0]), "y": round(point[1]), "scope": "window"}))
     return calls
+
+
+def window_at(point):
+    """The top-level window at a screen point, None where there is none (or off Windows)."""
+    if sys.platform != "win32" or not point:
+        return None
+    import ctypes
+    from ctypes import wintypes
+    u = ctypes.WinDLL("user32")
+    u.WindowFromPoint.argtypes, u.WindowFromPoint.restype = [wintypes.POINT], wintypes.HWND
+    u.GetAncestor.argtypes, u.GetAncestor.restype = [wintypes.HWND, wintypes.UINT], wintypes.HWND
+    return u.GetAncestor(u.WindowFromPoint(wintypes.POINT(round(point[0]), round(point[1]))), 2)
+
+
+def corner(wid):
+    """The window's top left on the screen, in real pixels, without its invisible frame: what DeepSeek's pointer counts from."""
+    import ctypes
+    from ctypes import wintypes
+    hands()  # (this process counts in real pixels, as above)
+    r = wintypes.RECT()
+    if ctypes.WinDLL("dwmapi").DwmGetWindowAttribute(wintypes.HWND(wid), 9, ctypes.byref(r), 16):
+        raise OSError("the window is gone")
+    return r.left, r.top
+
+
+class Pointer:
+    """DeepSeek's pointer program (JSON lines, one answer each): go() before an act answers when the arrow has arrived and the input is due, done() after
+    it. It draws in the window's own place in the pile, clicks fall through it, and it leaves with this process. Anything wrong with it: off for good, and
+    the driver's arrow shows the way again; only too slow (a starved PC) gets a second chance. `rest_s` after the last act the arrow leaves the screen, and its program ends (Core's, which would keep it
+    for ever) or waits for the next act (`keep`: an agent's, back in 0.1 s)."""
+
+    START_S = 10  # its first start from a cold disk: 1.9 s
+
+    def __init__(self, exe=POINTER_EXE, rest_s=CURSOR_IDLE_MS / 1000, keep=False):
+        self.argv = [exe] if isinstance(exe, str) else exe
+        self.off, self.rest_s = sys.platform != "win32" or not os.path.isfile(self.argv[-1]), rest_s
+        self.keep, self.slow = keep, False
+        self.proc, self.said, self.n, self.wid, self.timer, self.lock = None, None, 0, None, None, threading.RLock()
+
+    def ask(self, method, **a):
+        with self.lock:
+            if self.off:
+                return False
+            try:
+                first = self.proc is None
+                if first:
+                    self.proc = subprocess.Popen(self.argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                    self.said = queue.Queue()
+                    threading.Thread(target=self.read, args=(self.proc.stdout, self.said), daemon=True).start()
+                self.n += 1
+                self.proc.stdin.write((json.dumps({"id": self.n, "method": method, "owner": CURSOR, **a}) + "\n").encode())
+                self.proc.stdin.flush()
+                until = time.monotonic() + POINTER_MS / 1000 + (self.START_S if first else 2)
+                while True:
+                    r = json.loads(self.said.get(timeout=max(0.01, until - time.monotonic())))
+                    if r.get("id") == self.n:
+                        return "error" not in r
+            except (OSError, ValueError, AttributeError, queue.Empty) as e:  # (gone, talking nonsense, or silent: that once may be a busy PC)
+                self.off, self.slow = self.slow or not isinstance(e, queue.Empty), True
+                self.close()
+                return False
+
+    @staticmethod
+    def read(f, q):
+        for line in f:
+            q.put(line)
+        q.put(b"null")  # (it ended: whoever waits is told now, not at the time limit)
+
+    def go(self, name, args, point, wid=None):
+        """The pointer to where the act `name` lands in window `wid` (else the one at `point`, a screen spot); a key or a menu only lights the border
+        (done). True once its input is due; False: it isn't there, the driver's arrow does it."""
+        args = args or {}
+        with self.lock:
+            if self.timer:
+                self.timer.cancel()
+                self.timer = None
+            if self.off:
+                return False
+            try:
+                wid = wid or window_at(point)
+                left, top = corner(wid) if wid and point else (0, 0)
+            except OSError:  # (gone, or hidden: nothing to point at)
+                return True
+            if self.wid not in (None, wid):
+                self.ask("clear")  # one arrow: the last window's leaves as this one's comes
+            self.wid = wid
+            x, y = (point[0] - left, point[1] - top) if point else (args.get("x", args.get("from_x")), args.get("y", args.get("from_y")))
+            if not wid or not all(isinstance(v, (int, float)) for v in (x, y)):
+                return not self.off
+            gesture = ({"kind": "drag", "toX": args["to_x"], "toY": args["to_y"], "durationMs": DRAG_MS} if name == "drag" and "to_x" in args and "to_y" in args
+                       else {"kind": "click", "count": PRESSES[name], "holdMs": 0} if name in PRESSES else {"kind": "move"})
+            return self.ask("point", window=str(wid), timeoutMs=POINTER_MS, pointer={"x": x, "y": y, "gesture": gesture})
+
+    def done(self):
+        """The act is over: the border lights, and the pointer rests where it is."""
+        with self.lock:
+            if self.wid and not self.off:
+                self.ask("settle", window=str(self.wid))
+            if self.proc is not None:
+                self.timer = threading.Timer(self.rest_s, self.rest)
+                self.timer.daemon = True
+                self.timer.start()
+
+    def rest(self):
+        """No act for rest_s: the arrow leaves the screen."""
+        with self.lock:
+            if self.timer is None:  # (the next act began while this waited for the lock)
+                return
+            if self.keep:
+                self.ask("clear")
+                self.wid = None
+            else:
+                self.close()
+
+    def close(self):
+        with self.lock:
+            if self.proc is not None:
+                self.proc.kill()  # (it keeps nothing, and what it drew goes with it)
+            self.proc = self.wid = None
 
 
 def in_session(name, args):
@@ -272,6 +402,11 @@ def new_window(args, h, mine=mondays_chrome, profile=last_profile, run=subproces
     if not before or not last:  # (not open: started here, it would be this short-lived process's child)
         return None
     run([b["exe"], f"--profile-directory={last}", "--new-window", *urls])
+    return newcomer(exe, before, h, mine)
+
+
+def newcomer(exe, before, h, mine=mondays_chrome):
+    """launch_app's answer once a window of the owner's `exe` that isn't in `before` is there; None: none came in LAUNCH_WAIT_S."""
     end = time.monotonic() + LAUNCH_WAIT_S
     while time.monotonic() < end:
         time.sleep(0.1)
@@ -727,7 +862,7 @@ def keyboard_in(wid):
 def other_windows(text):
     """list_windows as the agent reads it: without Monday's own windows and the drawn cursors, the one in front marked."""
     front = front_window()
-    rows = [ln for ln in text.split("\n") if ln.startswith("- ") and not re.match(r"- (Monday|cua-driver)\.exe ", ln) and "Cua.AgentCursorOverlay" not in ln]
+    rows = [ln for ln in text.split("\n") if ln.startswith("- ") and not re.match(r"- (Monday|cua-driver|dsh-cua-animator)\.exe ", ln) and "Cua.AgentCursorOverlay" not in ln]
     return "\n".join(ln + (" (in front)" if f"[window_id: {front}]" in ln else "") for ln in rows) or "No window is open."
 
 
@@ -738,6 +873,8 @@ def main():
     meta = [None]  # the agent's latest per-request envelope (params._meta), put on Monday's own requests too
     reads, titles, bodies, numbered, warned = {}, {}, {}, {}, set()  # by window: its last read's snapshot, its title, rows and controls then; told that it changed
     jobs, dropped = queue.Queue(), set()  # the agent's calls, one at a time; the ids it gave up ("all": it is gone)
+    pointer = Pointer(os.environ.get("MONDAY_POINTER", POINTER_EXE), keep=True)
+    threading.Thread(target=pointer.ask, args=("clear",), daemon=True).start()  # (started now, 0.3-1.9 s, not at the first click)
 
     def out(data):
         with lock:
@@ -855,15 +992,24 @@ def main():
         return f"Nothing was done: this window showed “{squash(then, 80)}” when you last looked at it and shows “{squash(now, 80)}” now."
 
     def perform(name, args, first=True):
-        """One act, whole: Monday's cursor there first (cursor_calls), the driver, and again() where it refused for a reason Monday can put right."""
+        """One act, whole: the pointer there first, the act, and the border round its window."""
+        point = cursor_point(name, args, frames)
+        drawn = pointer.go(name, args, point, address(args)[1])
+        try:
+            return do_act(name, args, first, point, drawn)
+        finally:
+            pointer.done()
+
+    def do_act(name, args, first, point, drawn):
+        """The act: the driver's own cursor there where DeepSeek's pointer isn't (cursor_calls), the driver, and again() where it refused for a reason
+        Monday can put right."""
         if name == PRESS:
             try:
                 ok, text = own_press(args, hands())
             except Exception as e:  # (a key Monday has no name for: said, nothing pressed)
                 ok, text = False, f"Nothing was pressed: {type(e).__name__}: {e}"
             return words(text, not ok)
-        point = cursor_point(name, args, frames)
-        for tool, a in cursor_calls(name, point, was[0]):
+        for tool, a in cursor_calls(name, point, was[0], drawn):
             call(tool, a, CURSOR_WAIT_S)
         was[0] = point or was[0]
         if name == PASTE:
@@ -951,7 +1097,7 @@ def main():
         """launch_app: the owner's browser Monday's own way (new_window), else the driver, twice when Windows' app list was busy, never Monday's own
         Chrome for the owner's (owners_app); then its first steps, or a look once it has stopped drawing itself."""
         steps, args = args.get("steps"), {k: v for k, v in args.items() if k != "steps" and v}
-        had, res = {w.hwnd for w in open_now()}, None
+        had, res, named = {w.hwnd for w in open_now()}, None, args.get("name")
         try:
             res = new_window(args, hands())
         except ValueError as e:
@@ -965,6 +1111,12 @@ def main():
                 res = call("launch_app", args, LAUNCH_ANSWER_S)
             try:
                 res = (None if res.get("isError") else owners_app(res, had, hands())) or res
+                # Chrome running with no window open: the driver's process hands the page over and ends, and its answer names no window. The agent
+                # looked for it itself, two turns of its AI (6.7 s of 44, TASK-2026-0753)
+                b = hands().browser_named(str(named)) if named and not res.get("isError") and not (res.get("structuredContent") or {}).get("windows") else None
+                exe = b and os.path.basename(b["exe"])
+                if exe and not any(w.hwnd in had for w in theirs(hands(), exe, mondays_chrome)):
+                    res = newcomer(exe, had, hands()) or res
             except Exception as e:  # (a process gone in between, no windows to list: the driver's own answer)
                 print(f"owners_app: {type(e).__name__}: {e}", file=sys.stderr)
         sc = res.get("structuredContent") or {}
@@ -1108,7 +1260,54 @@ if __name__ == "__main__":
         assert cursor_point("set_value", {"snapshot_id": "s00000002", "element_index": 32}, fr) == (965.0, 570.5)
         assert cursor_point("click", {"pid": 1, "x": 5, "y": 5}, fr) is None and cursor_point("get_window_state", {"element_token": "s00000002:32"}, fr) is None
         names = lambda *a: [n for n, _ in cursor_calls(*a)]  # noqa: E731
-        ready = ["start_session", "set_agent_cursor_motion"]
+        ready = ["start_session", "set_agent_cursor_enabled", "set_agent_cursor_motion"]
+        assert cursor_calls("scroll", (965.0, 570.5), None, True) == [("start_session", {"session": CURSOR}), (
+            "set_agent_cursor_enabled", {"session": CURSOR, "enabled": False})], "DeepSeek's pointer is there: the driver draws none"
+        # DeepSeek's pointer (docs/adr/0053): there before the act, counted from its window's corner; one at a time; gone, or never there: the driver's arrow
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            log, prog, real_corner = os.path.join(d, "log"), os.path.join(d, "pointer.py"), corner
+            with open(prog, "w") as f:
+                f.write(f"import json, sys\nfor line in sys.stdin:\n    r = json.loads(line)\n    print(line.strip(), file=open({log!r}, 'a'))\n"
+                        "    if (r.get('pointer') or {}).get('x') == 666:\n        break\n    print(json.dumps({'id': r['id']}), flush=True)\n")
+            corner = lambda wid: (100, 50)  # noqa: E731
+            hand = Pointer([sys.executable, prog])
+            if sys.platform == "win32":
+                def soon(true):  # (a busy PC: 2026-12-22, the stand-in needed over 11 s to start beside Core's own start)
+                    end = time.monotonic() + 20
+                    while not true() and time.monotonic() < end:
+                        time.sleep(0.05)
+                    return true()
+                last = lambda: json.loads(open(log).read().splitlines()[-1])["method"]  # noqa: E731
+                late = Pointer([sys.executable, "-c", "import time; time.sleep(60)", prog])
+                late.START_S = 0
+                assert not late.go("click", {}, (1, 1), 7) and not late.off and late.proc is None, "slow once: it may try again"
+                assert not late.go("click", {}, (1, 1), 7) and late.off, "slow twice: the driver's arrow from now on"
+                Pointer.START_S = 60
+                assert hand.go("click", {}, (965.0, 570.5), 7) and hand.go("press_key", {}, None, 7) and hand.go("drag", {"from_x": 1, "from_y": 2, "to_x": 3, "to_y": 4}, None, 8)
+                hand.done()
+                said = [json.loads(x) for x in open(log)]
+                assert [x["method"] for x in said] == ["point", "clear", "point", "settle"], said
+                assert said[0]["window"] == "7" and said[0]["pointer"] == {"x": 865.0, "y": 520.5, "gesture": {"kind": "click", "count": 1, "holdMs": 0}}, said[0]
+                assert said[2]["pointer"] == {"x": 1, "y": 2, "gesture": {"kind": "drag", "toX": 3, "toY": 4, "durationMs": DRAG_MS}} and said[3]["window"] == "8", said
+                t = time.monotonic()
+                assert not hand.go("click", {"x": 666, "y": 1}, None, 8) and time.monotonic() - t < 1.5 and hand.off and not hand.go("click", {}, (1, 1), 7), "it ended: at once"
+                resting = Pointer([sys.executable, prog], rest_s=0.1)
+                assert resting.go("click", {}, (1, 1), 7)
+                resting.done()
+                assert soon(lambda: resting.proc is None) and not resting.off and resting.go("click", {}, (1, 1), 7), "Core's ends when it rests, and comes back"
+                resting.close()
+                kept = Pointer([sys.executable, prog], rest_s=0.1, keep=True)
+                assert kept.go("click", {}, (1, 1), 9)
+                kept.done()
+                assert soon(lambda: last() == "clear") and kept.proc is not None, "an agent's leaves the screen and stays ready"
+                assert kept.go("click", {}, (1, 1), 9)
+                kept.rest()  # (a timer that fired as this act began)
+                assert last() == "point", "an act's arrow isn't taken away in the middle of it"
+                kept.close()
+            assert not Pointer(os.path.join(d, "none.exe")).go("click", {}, (1, 1), 7)
+            Pointer.START_S = 10
+            corner = real_corner
         assert names("click", (965.0, 570.5), (900, 500)) == ready, "a click glides there itself: moved for it too, it glided twice"
         assert names("press_key", (965.0, 570.5), (900, 500)) == ready + ["move_cursor"], "a key doesn't move it: moved for it"
         assert names("click", None, (900, 500)) == ready, "no place known: Monday's pace all the same"
@@ -1310,6 +1509,7 @@ at five" [actions=[select]]
         r = new_window({"name": "Chrome"}, h, mine, lambda e: "Profile 1", run)
         assert ran == [[sys.executable, "--profile-directory=Profile 1", "--new-window"]] and "(new)" in r["content"][0]["text"], (ran, r)
         assert [w["window_id"] for w in r["structuredContent"]["windows"]] == [3, 4, 2], r
+        assert newcomer(exe, {4, 2}, h, mine)["structuredContent"]["windows"][0]["window_id"] == 3, "the window the driver's answer didn't name"
         assert new_window({"name": "Notepad"}, h, mine, lambda e: "x", run) is None and web_address("web.whatsapp.com") == "https://web.whatsapp.com" and new_window({"urls": ["https://x"]}, h, mine, lambda e: "x", run) is None
         assert new_window({"name": "Chrome"}, h, mine, lambda e: None, run) is None and len(ran) == 1, "no profile known: the driver's launch"
         assert web_address("127.0.0.1:8899/x") == "http://127.0.0.1:8899/x"
@@ -1327,7 +1527,6 @@ at five" [actions=[select]]
         assert owners_app(wrong, {1}, h, mine)["isError"] and new_window({"name": "Chrome"}, h, mine, lambda e: "x", run) is None and len(ran) == 1, \
             "never Monday's own instead"
         # the whole proxy over its pipes, a stand-in driver behind it: what is refused undone comes back to the agent done, once, under its own id
-        import tempfile
         with tempfile.TemporaryDirectory() as d:
             with open(os.path.join(d, "mcp"), "w", encoding="utf-8") as f:  # (run as `<python> mcp --direct`, in the driver's place)
                 f.write("""import json, sys
@@ -1357,7 +1556,7 @@ for line in sys.stdin:
     print(json.dumps({"jsonrpc": "2.0", "id": m["id"], "result": r}), flush=True)
 """)
             p = subprocess.Popen([sys.executable, os.path.abspath(__file__)], cwd=d, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
-                                 encoding="utf-8", env={**os.environ, "MONDAY_CUA_DRIVER": sys.executable})
+                                 encoding="utf-8", env={**os.environ, "MONDAY_CUA_DRIVER": sys.executable, "MONDAY_POINTER": ""})
             say = []
             for i, (tool, a) in enumerate([("get_window_state", {}), ("do_steps", {"steps": [{"do": "click", "element": 5}]}), ("do_steps", {"steps": [{"do": "key", "keys": ["ctrl", "n"]}]}),
                                            ("click", {"element_index": 5}),

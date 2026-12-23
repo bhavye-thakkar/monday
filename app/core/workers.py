@@ -62,10 +62,10 @@ SCREEN_THINK_NOTE = (
     "[Monday: think before you act. Read the request for what has to be true on the screen at the end: which app or page, which person or thing, "
     "which exact words, and what was not asked for. Then make your first call straight away, with your to-do in its todos (2 to 6 short steps, in order, "
     "the last one checking the result; the first in_progress), and send todos again with an act whenever a step is done. The owner watches that list live. "
-    "In your last message, say what the window shows.]")
+    "Your last message is one or two short sentences: what the window shows.]")
 # A turn cut short that the same session can go on from (Acp.run)
-ROOM_NOTE = ("[Monday: you ran out of room in the middle of the work, and room was made. Look at the window you were working in, then go on from there; "
-             "don't do again what is done.]")
+ROOM_NOTE = ("[Monday: you ran out of room in the middle of the work, and room was made. Go on from where you were (if that was in a window, look at it "
+             "first); don't do again what is done.]")
 EYES_NOTE = ("[Monday: the AI that sees pictures stopped answering, so you go on without pictures, from the controls and words each window lists. Look at the "
              "window you were working in, then go on from there; don't do again what is done.]")
 AGAIN_NOTE = ("[Monday: your last answer took too long and was cut off. Everything your tools did before it counts and is above: go on from there. If all of "
@@ -942,6 +942,8 @@ class Acp(Worker):
                 "browser's address, ctrl+f, ctrl+n, esc, enter. When something fails twice, find another way; never a third time the same.\n"
                 "- Check: after each answer, say in one short sentence what the window shows and whether the step worked. You are done only when the window itself "
                 "shows the result; if you couldn't do it, say so plainly.\n"
+                "- Stop: the moment an act's answer shows everything the owner asked for, you are done. That answer was your check: don't look once more, and don't "
+                "tidy up (clear a search, press esc, close or click away) unless they asked. Write your last message straight away.\n"
                 "- Windows: pass the window_id with the pid on every act: two windows of one app share a pid (a browser's ChatGPT and Claude, two Notepads).\n"
                 "- Apps: use the owner's installed apps, where they are signed in (e.g. WhatsApp Desktop, Calculator, Notepad), unless they name another place such as "
                 "Chrome. Open apps by name, not by a file's path. To find something inside an app (a chat, a project, a file in it), use that app's own search box or "
@@ -2035,6 +2037,16 @@ if __name__ == "__main__":  # python -m core.workers  -> JSON-lines adapters aga
         (Path(d) / "monday-screen.patch.yml").write_text("", encoding="utf-8")
         assert own.argv() == [*both, "--patch", str(Path(d) / "monday-screen.patch.yml")]
         assert AcpEngine({"key": probes.SCREEN_ENGINE, "name": "DeepSeek Harness", "argv": both}).argv() == both, "the coder's stays as it was"
+    room = probes.ROOT.parent / "deepseek-harness" / "monday-acp.patch.yml"  # every model listed there has a point at which the harness sums a long session up
+    if room.is_file():  # (window - answer - headroom; below it, it asked for answers of 1 token: TASK-2026-0721, docs/adr/0053)
+        text = room.read_text("utf-8")
+        head = int(re.search(r"^    headroomTokens: (\d+)", text, re.M)[1])
+        for model in re.split(r"^ +- id: '", text, flags=re.M)[1:]:
+            model = model.split("\n- id:")[0]
+            window, answer = (int((re.search(rf"^ +{k}: (\d+)", model, re.M) or [0, 0])[1]) for k in ("contextWindow", "maxTokens"))
+            assert window - answer - head >= window // 2, ("it would never make room", model[:40], window, answer, head)
+        assert text.count("streamIdleTimeoutMs: !!js \"process.argv.some((a) => a.includes('monday-screen')) ? 10000 : 300000\"") == 2, "a stalled free AI is asked again"
+        assert "- id: llm-pi-ai" not in room.with_name("monday-screen.patch.yml").read_text("utf-8"), "a patch replaces a whole config: there it takes every AI away"
 
     async def eyes():
         """A screen task moves to an AI that sees pictures only when the owner lets it and the AI has just clicked right."""

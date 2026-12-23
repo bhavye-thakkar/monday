@@ -36,6 +36,7 @@ from .monday import GUARD_MINUTES_MAX, GUARD_MINUTES_MIN, ROOT, TEST, TEST_REPAI
 
 PORT = int(os.environ.get("MONDAY_PORT", "8765"))
 HOST = "127.0.0.1"  # this computer only (2026-10-15: no phone, no LAN, no tunnel)
+HELPERS = ("hear.py", "audio.py", "say.py", "minutes.py")  # run in processes of Core's own (the ear, the voice, MOM): their fixes need a new start too (2026-12-23)
 LOADED: dict = {}  # the files of Monday's own modules this Core runs, and their mtimes when it started (stale: GET /api/hello)
 
 
@@ -103,6 +104,7 @@ async def lifespan(app):
     here = os.path.dirname(os.path.abspath(__file__))
     LOADED.update({f: os.stat(f).st_mtime for f in (getattr(m, "__file__", None) for m in list(sys.modules.values()))
                    if f and os.path.dirname(os.path.abspath(f)) == here})
+    LOADED.update({f: os.stat(f).st_mtime for f in (os.path.join(here, x) for x in HELPERS)})
     window_token = secrets.token_urlsafe(24)  # new each start: the window re-reads the file when it changes
     (core.db.path.parent / "window.token").write_text(window_token, encoding="utf-8")
     await core.start()

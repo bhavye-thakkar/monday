@@ -606,16 +606,19 @@ def own_words(found, most=12, chars=1500):
     return "\n\n".join(f"{s.get('heading') or ''}\n{s.get('text') or ''}".strip() for p in read for s in p.get("sections") or [])[:chars].strip()
 
 
-_ANY_LINK = re.compile(r"\[([^\]]*)\]\((https?://[^)\s]+)\)|<?(https?://[^\s<>()\]]+[^\s<>()\].,;:!?'\"])>?")
+_ANY_LINK = re.compile(r"\[([^\]]*)\]\((https?://[^)\s]+|L\d+)\)|\[(L\d+)\]|<?(https?://[^\s<>()\]]+[^\s<>()\].,;:!?'\"])>?")
 
 
-def known_links(text, allowed):
-    """`text` with every web address the page didn't offer taken out (a model's made-up link never reaches the owner); a Markdown link keeps its words."""
+def known_links(text, links):
+    """`text` with the page's own addresses behind the short names the writer used for them (`links`: {"L3": address}; 2026-12-23: Google News' are 358
+    characters each, and copying ten took Antigravity 14 s of its 50), and every other address taken out (a model's made-up link never reaches the
+    owner); a Markdown link keeps its words."""
     def keep(m):
-        url = m.group(2) or m.group(3)
-        if url in allowed:
-            return m.group(0)
-        return m.group(1) or ""
+        at = m.group(2) or m.group(3) or m.group(4)
+        url = links.get(at) or (at if at in links.values() else None)
+        if not url:
+            return m.group(1) or ""
+        return m.group(0) if m.group(4) else f"[{m.group(1) if m.group(2) else 'source'}]({url})"
     return _ANY_LINK.sub(keep, text or "")
 
 
@@ -900,7 +903,9 @@ def _check_links():
                                             "- [A lion seen near Mount Datar](https://ex.test/3)"], own_words(news)
     assert own_words({**news, "by": "jev"}) == "Top\nRain in Surat" and own_words({"pages": [{"access": "failed", "url": "https://ex.test/"}]}) == "", "a study of a site: its text"
     said = "1. Fire in Surat ([source](https://ex.test/a)). 2. Made up: https://fake.test/x, and [a story](https://fake.test/y). 3. Bare https://ex.test/a."
-    assert known_links(said, {"https://ex.test/a"}) == "1. Fire in Surat ([source](https://ex.test/a)). 2. Made up: , and a story. 3. Bare https://ex.test/a.", known_links(said, {"https://ex.test/a"})
+    assert known_links("Fire [source](L1), flood [L2] and [source](L9).", {"L1": "https://ex.test/a", "L2": "https://ex.test/b"}) == \
+        "Fire [source](https://ex.test/a), flood [source](https://ex.test/b) and source."
+    assert known_links(said, {"L1": "https://ex.test/a"}) == "1. Fire in Surat ([source](https://ex.test/a)). 2. Made up: , and a story. 3. Bare https://ex.test/a.", known_links(said, {"https://ex.test/a"})
 
 
 if __name__ == "__main__":

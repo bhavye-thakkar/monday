@@ -1306,6 +1306,41 @@ def after_opened(d, earlier):
     return {**d, "steps": steps}
 
 
+def rest_alone(text, rest, earlier, projects=(), coder="claude_code", name="Monday", agent="hermes"):
+    """May the rest of a sentence, after a clause that ran early, be read by itself? Only when it comes to the same steps, for the same browser, as in the
+    whole sentence: "write hello" does; "in that go to …", "send hi to mom" (after "open WhatsApp") and "search for cats" (after "open YouTube") don't,
+    and the whole sentence is the request then (2026-12-22)."""
+    whole, part = route(text, projects, coder, name, agent), after_opened(route(rest, projects, coder, name, agent), earlier)
+    if part["intent"] in ("TIME", "SYSTEM", "STATUS", "MODEL"):  # Monday's own closed questions ("tell me the time"): nothing in them points back
+        return True
+    steps = lambda d: [(s["tool"], s["action"], str(sorted(s["args"].items())).lower()) for s in d.get("steps") or []]  # noqa: E731
+    w, r = steps(whole), steps(part)
+    return whole["intent"] == part["intent"] == "TOOL" and bool(r) and w[-len(r):] == r and named_browser(text) == named_browser(rest)
+
+
+def write_now(text, rest, earlier, projects=(), coder="claude_code", name="Monday", agent="hermes"):
+    """The app that "… | write hello there" types into, when this sentence opened it and the rest is that and nothing else: its words can be typed at the
+    owner's pause, while they are still talking (Monday._early_now). None: not such a rest."""
+    steps = after_opened(route(rest, projects, coder, name, agent), earlier).get("steps") or [] if rest_alone(text, rest, earlier, projects, coder, name, agent) else []
+    one = steps[0] if len(steps) == 1 and (steps[0]["tool"], steps[0]["action"]) == ("computer", "type") else None
+    return one["args"].get("into") if one and not one["args"].get("enter") else None
+
+
+def goes_on(text, clause, steps):
+    """The words said after `clause`, whose own were typed at a pause ("… write hello there" | ", buddy"): the step that types them behind those, as they
+    stand. None when nothing was typed or said, or a new order begins ("and save it"): that is read as ever."""
+    last = steps[-1] if steps else None
+    if not last or (last["tool"], last["action"]) != ("computer", "type") or text[:len(clause)].lower() != clause.lower():
+        return None  # (a capital that came or went is the same words: they aren't typed twice)
+    tail = text[len(clause):].rstrip(" .,")
+    if not re.search(r"\w", tail) or _SPLIT.match(tail) or early_clause(tail.strip(" .,;"), whole=True):
+        return None
+    mark = re.search(r"[.,;:!?]*$", clause)[0]  # (the mark the last part ended on was left off it, as at the end of any request)
+    tail = ("" if last["args"]["text"].endswith(mark) else mark) + (tail if tail[0] in " ,.;:!?" else f" {tail}")
+    app = last["args"].get("into") or last["args"].get("field")
+    return step("computer", "type", f"Type “{tail.strip()[:60]}” into {app}", text=tail, field=app)
+
+
 def special_place(target):
     """A folder said by name ("downloads", "my documents"): opens Explorer, which is nowhere to type."""
     return bool(re.fullmatch(_FOLDER, target.strip(), re.I))
@@ -1507,7 +1542,7 @@ def after_early(text, clause, name="Monday"):
     longer begins with it (the recognizer revised the words, or the owner changed their mind): then the whole sentence stands.
     A list goes on with the clause's own verb: "open Spotify and | Chrome" leaves "open Chrome"."""
     t = _name_lead(name).sub("", text.strip(), count=1) or text.strip()
-    words = re.findall(r"[\w.'’-]+", clause)
+    words = re.findall(r"[\w.'’-]+", clause.rstrip(" .,;:!?"))  # (its own full stop isn't a word of it: with it nothing matched, and it all ran twice)
     m = re.match(r"^.{0,40}?\b" + r"\W+".join(map(re.escape, words)) + r"\b[\s,.;]*(?:(?:and\s+then|and|then)\b[\s,]*)?", t, re.I) if words else None
     if not m:
         return None
@@ -1515,6 +1550,8 @@ def after_early(text, clause, name="Monday"):
     if head and len(t) > head.end() and not re.match(r"[\s,;!?]|\.(?!\w)", t[head.end():]):
         return None  # "open Spotify" grew into "open Spotify's settings" (or "example" into "example.org"): another request, routed whole
     rest = t[m.end():].strip(" ,.")
+    if not re.search(r"\w", rest):
+        return ""
     if rest and not re.match(rf"{_CLAUSE_START}\b", rest, re.I):
         if re.search(r"\bplay$", clause, re.I):  # "…and play | Blinding Lights": the bare play ran; the words that followed name the song
             rest = f"play {rest}"
@@ -2115,12 +2152,23 @@ def _one_slip(a, b):
     return any(long_[:i] + long_[i + 1:] == short for i in range(len(long_)))
 
 
+_RIGHT_IS_WRITE = re.compile(
+    r"(\b(?:open|launch|start|go\s+to|switch\s+to|focus|click|tap)\s+[^\n]*?\b(?:and(?:\s+then)?|then)\s+)(?:right|rite)(\s+(?!(?:click|clicking|now|away|here|there|after|before|"
+    r"then|and|or|to|of|on|in|at|by|from|back|through|over|side|hand|arrow|mouse|button|key|corner|panel|pane|half|monitor|screen|one|foot|wing|is|was)\b)[\w\"'“])", re.I)
+
+
+def heard_write(text):
+    """"Open the Notepad and Right Hello there" (the ear, 2026-12-22): after "open … and", "right" and words that can't follow it is "write". Heard as it was,
+    the sentence was no command, and the screen agent worked on it for 80 s and failed."""
+    return _RIGHT_IS_WRITE.sub(r"\1write\2", text or "")
+
+
 def mend(text):
     """Slips in the words commands are made of ("opne notepad", "turn the volum up", "plya some music", "explian"): a word of 4 letters or
     more that isn't one of FIX_WORDS becomes the one it is a slip of, with the same first letter; never a word in KEEP_WORDS or one of
     them with an ending (opens, played), nor words in quotes or text to type. route() keeps the mended words only when they make an
     exact command."""
-    t = text or ""
+    t = heard_write(text)
     if _LITERAL.match(t.strip()) or _LITERAL_QUOTED.match(t.strip()):
         return t
 
@@ -2707,7 +2755,8 @@ def plan_words(steps):
         elif t == "computer" and act == "open":
             out.append(f"open “{a.get('target', '')}”" + (f" in {a['app']}" if a.get("app") else "") + " (the app, window, file or address by that name)")
         elif t == "computer" and act == "type":
-            out.append(f"type “{str(a.get('text', ''))[:80]}”" + (f" into {a['field']}" if a.get("field") else " into the window in front"))
+            to = a.get("field") or a.get("into")  # (2026-12-22: the app the plan opened was left out, "into the window in front": Jev read "write hello there"
+            out.append(f"type “{str(a.get('text', ''))[:80]}” into {to or 'the window in front'}")  # as not done, 0.27-0.35, and the screen agent got it, 80 s)
         elif t == "computer" and act == "key":
             out.append(f"press {'+'.join(a.get('keys') or [])} in the window in front")
         elif t == "coding_agents" and act == "delegate":
@@ -3441,6 +3490,26 @@ if __name__ == "__main__":  # python -m core.router  -> self-check of the routin
         "search my email for invoice": ("mail_find", {"query": "invoice"}),
         "find Sam's phone number": ("contact_find", {"query": "Sam"}),
     }
+    assert rest_alone("open Notepad and tell me the time", "tell me the time", opened := route("open Notepad", [])["steps"])
+    assert not rest_alone("open Notepad and tell me what it says", "tell me what it says", opened)
+    assert plan_words(after_opened(route("write hello there", []), route("open the Notepad", [])["steps"])["steps"]) == ["type “hello there” into Notepad"]
+    # 2026-12-22: words typed at the owner's pauses, while they talk
+    opened, said = route("open the Notepad", [])["steps"], "Open the Notepad and write hello there"
+    assert write_now(said, "write hello there", opened) == "Notepad" and write_now("Open the Notepad and save it", "save it", opened) is None
+    typed = opened + after_opened(route("write hello there", []), opened)["steps"]
+    for more, words in ((", buddy", ", buddy"), (". My name is Sam.", ". My name is Sam"), (" and goodbye", " and goodbye"), (" and save it", None), (". Open Chrome", None), (".", None)):
+        g = goes_on(said + more, said, typed)
+        assert (g and g["args"]["text"]) == words, (more, g)
+    g = goes_on(said.replace("hello", "Hello") + ". My name is Sam.", said + ".", typed)
+    assert g == {"tool": "computer", "action": "type", "label": "Type “. My name is Sam” into Notepad", "args": {"text": ". My name is Sam", "field": "Notepad"}}, g
+    assert [after_early(said + x, said + y) for x, y in ((".", "."), ("?", "?"), ("", "."), (".", ""), (". Save it.", "."))] == ["", "", "", "", "Save it"]
+    assert goes_on(said + ", buddy", said, opened) is None and goes_on("Open Notepad and write hello", said, typed) is None
+    # 2026-12-22, the owner's own sentence as the ear wrote it: 80 s with the screen agent, and failed. Read right it is two exact steps
+    r = route("Open the Notepad and Right Hello there, Buddy, this side.", [])
+    assert [(s["action"], s["args"].get("text")) for s in r["steps"]] == [("open", None), ("type", "Hello there, Buddy, this side")], r["steps"]
+    for x in ("open Notepad and right click on it", "open Settings and right now tell me", "go to the page and right after that stop", "turn left and right hand side",
+              "open Chrome and then right there", "Right, I was thinking", "you are right hello"):
+        assert heard_write(x) == x, x
     # the owner's own failed sentences (task log, 2026-10-05..09), as the recognizer heard them
     acts = lambda t: [(s["action"], s["args"].get("target")) for s in route(t, [])["steps"]]  # noqa: E731
     assert acts("Open me and Play any random song") == [("play", None)], "a half-heard 'open me' doesn't sink the song"
@@ -3607,6 +3676,13 @@ if __name__ == "__main__":  # python -m core.router  -> self-check of the routin
     assert early_clause("click the Save button", P, whole=True, held_ms=9000) is None and early_clause("click", P, whole=True, held_ms=EARLY_HOLD_MS)[1][0]["args"]["at"] == "cursor"
     assert early_clause("play Blinding Lights", P, whole=True, held_ms=9000) is None and route("play", P)["steps"][0]["args"] == {"op": "play"}, "a bare play is exact; a named song never starts early"
     assert early_clause("play", P, whole=True, held_ms=EARLY_HOLD_MS)[1][0]["action"] == "media" and early_clause("play", P, whole=True, held_ms=200) is None, "a bare play starts after the hold"
+    # 2026-12-22, a clause ran while the owner spoke: its rest stands alone only when that is what the whole sentence asks
+    for _t, _alone in (("open Notepad and write hello my name is Sam", True), ("open Notepad and Spotify", True), ("open Spotify and play Blinding Lights", True),
+                       ("open YouTube and play Blinding Lights", True), ("open YouTube and search for cats", False), ("open WhatsApp and send hi to mom", False),
+                       ("open downloads and tell me what is in it", False), ("open Chrome and in that go to example.com and search for cats", False)):
+        _c, _s = early_clause(_t.split(" and ")[0] + " and", whole=True)
+        assert rest_alone(_t, after_early(_t, _c), _s) == _alone, (_t, after_early(_t, _c))
+    assert not any(early_clause(_t, whole=True) for _t in ("don't open Notepad and", "did you open Chrome and", "when I say open Chrome and", "I will open Notepad and"))
     assert after_early("open spotify and play Blinding Lights", "open spotify and play") == "play Blinding Lights", "the song said after a bare play is played"
     assert after_early("open spotify and play", "open spotify and play") == "" and after_early("open spotify and play and pause", "open spotify and play") == "pause"
     assert route("And play", P)["steps"][0]["action"] == "media", "the owner's second sentence"

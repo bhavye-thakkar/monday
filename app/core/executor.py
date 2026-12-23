@@ -2899,9 +2899,9 @@ if __name__ == "__main__":  # python -m core.executor  -> offline check of the p
             live[0] -= 1
             return {"ok": target != "Missing", "text": f"Opened {target}." if target != "Missing" else "Missing isn't installed.", "verified": target != "Missing"}
         r.core.computer.open = slow_open
-        t0 = time.perf_counter()
         out = await run_plan(r, [S("computer", "open", "Open Spotify", target="Spotify"), S("computer", "open", "Open Notepad", target="Notepad")])
-        assert peak[0] == 2 and time.perf_counter() - t0 < 0.09 and out == "Opened Spotify.\nOpened Notepad.", (peak, out)
+        # (both under way at once is what `peak` says; a clock beside it failed on a PC short of memory, 2026-12-23)
+        assert peak[0] == 2 and out == "Opened Spotify.\nOpened Notepad.", (peak, out)
         assert r.done == [("Open Spotify", "done"), ("Open Notepad", "done")] and _together([S("computer", "open", "x", target="a", app="vs code")] * 2, 0) == 1
         peak[0] = 0
         await run_plan(r, [S("computer", "open", "Open Spotify", target="Spotify"), S("computer", "wait", "Wait", seconds=0), S("computer", "open", "Open Notepad", target="Notepad")])
@@ -3124,7 +3124,7 @@ if __name__ == "__main__":  # python -m core.executor  -> offline check of the p
     import inspect
 
     from .monday import Monday  # the step calls core.write_answer(...): the REAL method must have that shape (a same-named method once shadowed it)
-    assert list(inspect.signature(Monday.write_answer).parameters)[1:] == ["system", "user", "kind", "progress"], inspect.signature(Monday.write_answer)
+    assert list(inspect.signature(Monday.write_answer).parameters)[1:] == ["system", "user", "kind", "progress", "within"], inspect.signature(Monday.write_answer)
 
     # OBSERVE -> JEV -> ACT -> VERIFY: the words to type come from the goal, the actions from the screen
     assert goal_texts("open Notepad and write “Hello, I am Monday”") == ["Hello, I am Monday"]

@@ -148,6 +148,8 @@ class Local:
         self.on_barge = lambda: None       # Core's hook (Monday): speech over Monday's own voice: it stops at once
         self.voiceprint = lambda: None     # Core's: the owner's voice when the ear is to wake only for it
         self.is_locked = lambda: False     # Core's: the PC is locked, and the ear lets in only the owner's voice (docs/adr/0045)
+        self.on_ahead = lambda sid, text: None  # Core's hook (Monday.ahead): a part of a sentence still being said is whole ("open Notepad and")
+        self.on_pause = lambda sid, text: None  # Core's hook: the owner paused, and the words so far are read for good
         self.on_locked_out = lambda: None  # Core's hook: a voice that isn't the owner's asked while the PC is locked
         self.mine_sids = collections.OrderedDict()  # sid -> True: the ear compared this sentence's voice and it is the owner's
         self.sid, self.cur, self.queues, self.gone = None, None, {}, set()
@@ -276,6 +278,11 @@ class Local:
             while len(self.mine_sids) > QUEUE_MAX:
                 self.mine_sids.popitem(last=False)
             return
+        if t == "ahead":  # read carefully, in the owner's voice (core/hear.py _ahead)
+            if sid == self.sid and isinstance(ev.get("text"), str):
+                self.committed[sid] = self.fix_text(ev["text"]) if self.fix_text else ev["text"]
+                self.on_ahead(sid, self.committed[sid])
+            return
         if t == "locked_out":  # the PC is locked and a voice that isn't the owner's said the name: the window says to unlock first
             self.log("ear: the PC is locked and the voice isn't yours: not let in")
             self.on_locked_out()
@@ -284,6 +291,8 @@ class Local:
         if t in ("partial", "final") and isinstance(ev.get("text"), str) and self.fix_text:  # the owner's word list (2026-12-12, voice.fix_words)
             ev["text"] = self.fix_text(ev["text"])
         self._push(sid, {"type": t, **ev})
+        if t == "partial" and ev.get("committed") and sid == self.sid:
+            self.on_pause(sid, ev.get("text") or "")
         if t == "end" and sid == self.sid:
             self._close(None)
 
@@ -592,6 +601,11 @@ if __name__ == "__main__":  # python -m core.stt: the session bookkeeping, again
         await asyncio.sleep(0.3)
         assert loc.careful("careful1") == "Open Notepad", "only the careful reading counts, never a quick guess"
         assert "Notepad" not in repr(loc.status()) and "Node" not in repr(loc.status()), "status counts, never a word"
+        whole = []  # 2026-12-22: a part that is whole while the sentence goes on reaches Core, as careful words
+        loc.on_ahead = lambda sid, text: whole.append((sid, text))
+        for sid in ("careful1", "another"):
+            loc._on({"type": "ahead", "sid": sid, "text": "Open Notepad and"})
+        assert whole == [("careful1", "Open Notepad and")] and loc.careful("careful1") == "Open Notepad and", ("this sentence's only", whole)
         await loc.stop("careful1")
         assert loc.careful("careful1") == "", "a closed sentence keeps nothing"
         # the PC locked (docs/adr/0045, the owner: "for me only … for others it'll be like open first"): the ear is told, with the owner's voice even

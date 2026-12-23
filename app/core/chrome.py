@@ -67,6 +67,9 @@ BOTTOM_WAIT_S = 1.0     # at the bottom, this long for a feed that loads more on
 STEPS_MAX = 80          # scroll steps on one page, all its scroll areas together
 ENDLESS_SCREENS = 30    # an endless feed: this many screens past its first height, then stop and say so
 INSPECT_S = 45.0        # one page's whole inspection
+FILL_S = 12.0           # a page with hardly a headline on it that is still loading: wait this long for what it fetches itself (the owner's news page says "0 stories"
+                        # for its first 3-4 s, and was read then, 2026-12-23)
+HEADLINES_JS = "() => [...document.links].filter(a => (a.innerText || '').trim().length >= 18).length"  # (links with words of their own: research.PAGE_LINK_WORDS)
 SCROLLERS_MAX = 4       # large scroll areas read besides the page itself
 OPEN_MAX = 40           # folded sections opened on one page (<details>, accordions)
 TABS_MAX = 12           # tabs selected on one page
@@ -1317,6 +1320,10 @@ class Chrome:
         await p.evaluate("(t) => { window.__mondayRead = t; }", mark)  # isn't leaving it: going "back" from there left the page, live 10-30)
         cov = {"scrollers": [], "steps": 0, "opened": 0, "tabs": 0, "more": 0, "virtual": False, "stopped": None, "left_page": False}
         late = lambda: time.monotonic() - t0 > deadline_s  # noqa: E731
+        while time.monotonic() - t0 < min(FILL_S, deadline_s) and await p.evaluate(HEADLINES_JS) < 3:
+            with contextlib.suppress(Exception):
+                await p.wait_for_load_state("networkidle", timeout=500)
+                break  # (quiet: nothing more is on its way, a short page is just short)
         snaps = [await p.evaluate(SNAP_JS, PAGE_CHARS)]
         for sid in [0] + list(await p.evaluate(SCROLLERS_JS, SCROLLERS_MAX) or []):
             cov["scrollers"].append(await self._read_down(p, sid, cov, snaps, late))
@@ -1937,6 +1944,18 @@ if __name__ == "__main__":  # python -m core.chrome [--live]: offline checks; --
                 assert len(calls) >= 2 and c._cast is not None, ("attaching is tried again", calls)
                 await frames.aclose()
                 c.ctx.new_cdp_session = real
+                # (2026-12-23) a page that opens empty and fetches its own stories is read with them in it; a short page that is quiet isn't waited for
+                async def slowly(route):
+                    await asyncio.sleep(2.5)
+                    await route.fulfill(body="ok", headers={"access-control-allow-origin": "*"})
+                await c.page.route("https://feeds.test/**", slowly)
+                await c.page.set_content("<p id=n>0 stories</p><script>fetch('https://feeds.test/a').then(() => { n.innerHTML = [1, 2, 3, 4].map(i => "
+                                         "`<a href='https://a.test/${i}'>Story number ${i} of the day</a><br>`).join('') })</script>", wait_until="domcontentloaded")
+                pg = await c.inspect()
+                assert sum("Story number" in ln["text"] for ln in pg["links"]) == 4 and "0 stories" not in str(pg["sections"]), pg
+                await c.page.set_content("<h1>Closed</h1><p>We are closed today.</p>")
+                pg = await c.inspect()
+                assert pg["coverage"]["seconds"] < 6, pg["coverage"]
                 await c.close()
         asyncio.run(live())
     print("chrome self-check: OK")

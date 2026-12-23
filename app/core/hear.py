@@ -53,12 +53,14 @@ A sentence (Endpointer, pure: the self-check drives it with made-up speech):
 import json
 import os
 import re
+import subprocess
 import sys
 import threading
 import time
 from collections import deque
 from difflib import SequenceMatcher
 from pathlib import Path
+from types import SimpleNamespace
 
 os.environ.setdefault("CT2_USE_MKL", "0")  # before anything loads CTranslate2: oneDNN, not Intel MKL, as MOM's engine since 2026-11-16 (ADR-0036).
 #                                            MKL commits packed copies of the layers it barely touches: the live ear held 1.48 GB, 0.29 GB without it
@@ -93,6 +95,15 @@ MODEL_DIR = Path(os.environ.get("MONDAY_EAR_DIR", r"E:\monday\voice"))  # whispe
 # whisper-small.en folder is back on E: (unused, it went to the Recycle Bin on 2026-10-20: the owner, "remove which one is not in use").
 MODELS = tuple(m.strip() for m in os.environ.get("MONDAY_EAR_MODEL", "base.en").split(",") if m.strip())
 THREADS = 4                         # CTranslate2's CPU threads
+# The owner's own words on the NVIDIA card (2026-12-22: "it should be like … instantaneously"). Measured here: Whisper small, beam 5, reads a phrase in
+# 0.20-0.37 s there; base.en on the CPU takes 0.41-0.6 s and wrote their "write hello" as "Right hello". So a phrase said to Monday is read carefully every
+# FAST_EVERY_S while it is still being said. The wake phrase stays base.en's on the CPU: the room's talk never wakes the card.
+FAST_DIR = MODEL_DIR / "whisper-small"
+CUDA_DIR = MODEL_DIR / "cuda"       # NVIDIA's cublas64_12 + cublasLt64_12 (hard links to Ollama's copy: no space, and they stay when Ollama changes)
+FAST_EVERY_S = 0.3
+# The card's reader reserves 1.4 GB, so it is a process of its own (Card): it starts when FAST_ROOM_MB is left to hand out and ends when less than
+# FAST_KEEP_MB is, and all of it comes back (put away inside the ear, 0.3 GB did). 2026-12-23: with the owner's other apps 452 MB were left.
+FAST_ROOM_MB, FAST_KEEP_MB = 3000, 800
 BEAM_COMMIT, BEAM_PARTIAL = 5, 1
 NO_SPEECH = 0.6                     # a segment Whisper itself doubts is speech, read with low confidence: noise, dropped
 NAME_CLIP_S = 2.0                   # ...unless the clip is this short and the reading is the name: a half-second "Monday" (2026-10-27)
@@ -146,6 +157,11 @@ _ROOM_AFTER = r"(?:\W+(?:is|was|are|were|will|would|has|had|and|or|the|next|last
 FILLERS = re.compile(r"(?<![\w.])(?:u+m+|u+h+|e+r+m+|h+m+)\b[,.]?\s*", re.I)  # the sounds between words, not words ("mm" stays: 5 mm)
 LOOP = re.compile(r"\b((\w+(?:[\s,']+\w+){0,2})[\s,.!?]*)(?:\2\b[\s,.!?]*){3,}", re.I)  # a phrase of 1-3 words 4+ times in a row: Whisper looping, not a person
 DANGLING = re.compile(r"\b(?:and|then|or|but|to|so|with|the|a|an|of|for|by|in|on|from)\W*$", re.I)  # words that say more is coming
+OPENS = r"\b(?:open|launch|start|go\s+to|navigate\s+to|visit|switch\s+to|focus|bring\s+up|pull\s+up)\b"  # words that open something: read carefully from
+#                                     then on, which costs what a quick look does here (0.44 s and 0.42 s, 2026-12-22)
+CLOSED = re.compile(OPENS + r"\s+\S.*?\b(?:and|then)\b", re.I)  # a part that opens something, whole
+#                                     while the sentence goes on: the "and" after it says its name is over (Engine._ahead; the owner, 2026-12-22: "if i said open
+#                                     it and still saying then it should … opened it without completing the sentence")
 DANGLING_S = 5.0                    # a sentence that stops on one of them waits this long for the rest (2026-10-20: "open YouTube and")
 # -- the wake-check (python -m core.hear --wake-check, 2026-10-27): missed and false wakes measured on clips made here, repeatably ----
 WAKE_DIR = Path(__file__).resolve().parents[1] / "data" / "test" / "ear"  # the ear's fixtures; the clips are built once into wake/
@@ -336,7 +352,7 @@ class Endpointer:
     The chunks of every commit, in order, are all the audio from a phrase's pre-roll to its end: nothing is read twice or lost."""
 
     def __init__(self, end_s, dt=CHUNK / RATE):
-        self.end_s, self.dt = end_s, dt
+        self.end_s, self.dt, self.every = end_s, dt, PARTIAL_EVERY_S
         self.pre = deque(maxlen=round(PREROLL_S / dt))
         self.phrase, self.run, self.quiet, self.since, self.waited = [], 0, 0.0, 0.0, 0.0
         self.speaking = self.heard = self.over = False
@@ -362,7 +378,7 @@ class Endpointer:
         self.since += self.dt
         if self.quiet >= PAUSE_S or len(self.phrase) * self.dt >= PHRASE_MAX_S:
             return [("commit", self.take())]
-        if self.since >= PARTIAL_EVERY_S:
+        if self.since >= self.every:
             self.since = 0.0
             return [("partial", list(self.phrase))]
         return []
@@ -402,6 +418,114 @@ def load_model(names=None, threads=THREADS):
         except Exception as e:  # missing, or no memory for it (MKL's "failed to allocate"): the next one
             why.append(f"{name}: {str(e)[:160]}")
     raise RuntimeError("; ".join(why) or "no model named")
+
+
+def room():
+    """MB of memory Windows can still hand out before programs fail (its commit limit less what is taken), or None when it can't be told."""
+    import ctypes
+
+    class Status(ctypes.Structure):
+        _fields_ = [("size", ctypes.c_ulong), ("load", ctypes.c_ulong)] + [(x, ctypes.c_ulonglong) for x in ("ram", "ram_left", "limit", "left", "v", "v_left", "ext")]
+    m = Status()
+    m.size = ctypes.sizeof(m)
+    try:
+        return m.left >> 20 if ctypes.WinDLL("kernel32").GlobalMemoryStatusEx(ctypes.byref(m)) else None
+    except (AttributeError, OSError):
+        return None
+
+
+def serve_card():
+    """`--card`: Whisper small on the NVIDIA card (FAST_DIR), its first slow reading done, on its pipes: a JSON line {how, n} and n bytes of sound -> a JSON line of
+    segments. It ends when the ear closes its end, however the ear went."""
+    commands, sys.stdout = sys.stdin.buffer, sys.stderr
+    try:
+        import ctypes
+        import numpy as np
+        from faster_whisper import WhisperModel
+        for dll in ("cublasLt64_12.dll", "cublas64_12.dll"):
+            ctypes.WinDLL(str(CUDA_DIR / dll))
+        model = WhisperModel(str(FAST_DIR), device="cuda", compute_type="int8_float16")
+        list(model.transcribe(np.zeros(RATE, np.float32), language="en", beam_size=BEAM_COMMIT, without_timestamps=True)[0])
+    except Exception as e:  # no card, no library, no room on it
+        emit(why=str(e)[:160])
+        return 1
+    give_back()
+    emit(why=None)
+    for line in commands:
+        cmd = json.loads(line)
+        segs = model.transcribe(np.frombuffer(commands.read(cmd["n"]), np.float32), **cmd["how"])[0]
+        emit(segs=[{k: getattr(g, k) for k in ("text", "no_speech_prob", "avg_logprob", "compression_ratio")} for g in segs])
+    return 0
+
+
+class Card:
+    """The card's reader (serve_card), asked like a Whisper model."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.p = subprocess.Popen([sys.executable, "-m", "core.hear", "--card"], cwd=str(Path(__file__).resolve().parents[1]), stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=0x08000000 | 0x00004000 if sys.platform == "win32" else 0,
+                                  env={**os.environ, "OPENBLAS_NUM_THREADS": "1"})  # (no window, below normal, as the ear itself: stt.ENGINE_FLAGS; one thread's buffers)
+        self.why = self._answer(120).get("why")
+
+    def _answer(self, seconds):
+        late = threading.Timer(seconds, self.p.kill)  # a card that hangs must not take the ear with it
+        late.start()
+        try:
+            line = self.p.stdout.readline()
+        finally:
+            late.cancel()
+        if not line:
+            self.close()
+            raise RuntimeError("the card's reader ended")
+        return json.loads(line)
+
+    def transcribe(self, audio, **how):
+        with self.lock:
+            self.p.stdin.write(json.dumps({"n": audio.nbytes, "how": how}).encode() + b"\n" + audio.tobytes())
+            self.p.stdin.flush()
+            return [SimpleNamespace(**g) for g in self._answer(8)["segs"]], None
+
+    def close(self):
+        self.p.kill()  # (not waited for: on a PC short of memory it took over 5 s to go, and that wait's error ended mind_card for good, 2026-12-23)
+
+
+def load_fast():
+    """The card's reader, started when the PC has the memory for it -> (Card, None), or (None, why it isn't there): then the CPU's model reads all."""
+    if os.environ.get("MONDAY_EAR_GPU") == "0":
+        return None, "switched off (MONDAY_EAR_GPU=0)"
+    left = room()
+    if left is not None and left < FAST_ROOM_MB:
+        return None, f"the PC is short of memory ({left} MB left to hand out, {FAST_ROOM_MB} needed)"
+    try:
+        card = Card()
+        if card.why:
+            card.close()
+        return (None, card.why) if card.why else (card, None)
+    except (OSError, ValueError, RuntimeError) as e:
+        return None, str(e)[:160]
+
+
+def mind_card(eng, say, wait=time.sleep):
+    """The card's reader comes and goes with the PC's memory, for as long as the ear runs. `say` hears each change once."""
+    told = None
+    while True:
+        card, left, pause = eng.fast, room(), 30
+        if card is None:
+            t = time.monotonic()
+            eng.fast, why = load_fast()
+            now = f"not the graphics card: {why}" if why else f"{FAST_DIR.name} on the graphics card reads what is said to Monday now ({time.monotonic() - t:.1f} s to load)"
+            if now.split("(")[0] != told:
+                told = now.split("(")[0]
+                say(f"ear: {now}"[:200])
+        elif left is not None and left < FAST_KEEP_MB:
+            eng.fast = None
+            with card.lock:  # (the reading under way ends first)
+                card.close()
+            told, pause = None, 120  # (the PC is full: not loaded again and again while it swings; twice in a minute, 2026-12-23)
+            say(f"ear: {left} MB of memory left on the PC: the graphics card's reader is put away, the processor reads until there is room")
+        if wait(5 if eng.fast else pause):
+            return
 
 
 class Vad:
@@ -580,6 +704,9 @@ class Sentence:
         self.reader, self.lang, self.read_by, self.note = reader, lang, set(), None  # read_by: who read its phrases
         self.wake, self.awake = wake or None, not wake  # the name the wake phrase holds; heard yet (always, with no phrase asked)
         self.heard_phrase = False  # the wake phrase was heard in this sentence itself (not carried in by a clap or an earlier "okay Monday")
+        self.closed, self.look, self.opens = 0, 0, False  # Engine._ahead: how many parts of the open phrase Core was told of; how many more looks before the
+        #                                                    wake phrase it may have; its last reading opens something
+        self.last = self.told = ""  # (the open phrase, _ahead) its last reading; what Core was told of it
         self.named = False  # opened by the bare name alone, not "okay Monday" (`led`): what it lets in is asked about (Core, Jev)
         self.end_s, self.bare = end_s, False  # its own patience; waiting for the rest ("okay Monday" alone, or words that stop on "and")
         self.n = {"speech": 0, "partial": 0, "commit": 0, "room": 0}
@@ -589,9 +716,9 @@ class Engine:
     """Sentences over the microphone: the audio thread feeds the VAD and the Endpointer; one reader thread reads (the commits in
     order, and only the newest partial)."""
 
-    def __init__(self, model, vad, mic_factory):
+    def __init__(self, model, vad, mic_factory, fast=None):
         import numpy as np
-        self.np, self.model, self.vad = np, model, vad
+        self.np, self.model, self.vad, self.fast = np, model, vad, fast  # fast: Whisper on the graphics card, or None (load_fast)
         self.cur, self.jobs, self.partial, self.cv, self.reading = None, deque(), None, threading.Condition(), False
         self.finishing = None  # a sentence over at the microphone, waiting for its reader (its final): the microphone stays open meanwhile
         self.talking, self.barge_run, self.barged = False, 0, False  # Monday's own voice is playing; speech heard over it so far; said once per stretch
@@ -613,6 +740,8 @@ class Engine:
         s = self.cur = Sentence(sid, HOLD_END_S if hold else END_S.get(patience, END_S["normal"]), vocab,
                                 reader if reader == "google" else "whisper", lang or "en-US", None if hold else wake)
         s.voiceprint = voiceprint or None
+        if self.fast:
+            s.ep.every = FAST_EVERY_S
         s.locked = self.locked = bool(locked)
         err = self.mic.want()
         if err:
@@ -722,12 +851,13 @@ class Engine:
             k = act[0]
             if k == "speech":
                 s.n["speech"] += 1
+                s.look = 2
                 if s.bare:  # the owner goes on after "okay Monday": their usual patience again
                     s.bare, s.ep.end_s = False, s.end_s
                 emit(type="speech", sid=s.sid, **({} if s.awake else {"before_wake": True}))  # (counted by Core, not shown before the phrase)
             elif k == "partial":
-                if not s.awake:  # no words on screen before the wake phrase, and none read
-                    continue
+                if not s.awake and not (s.look and s.voiceprint and not s.locked and len(act[1]) * CHUNK >= VOICE_GATE_MIN_S * RATE):
+                    continue  # no words on screen before the wake phrase, and none read, but for a look when the voice may be the owner's (_look)
                 with self.cv:
                     self.partial = (s, act[1])
                     self.cv.notify()
@@ -894,24 +1024,91 @@ class Engine:
                 text = heard if heard is not None else self.careful(audio, s.vocab)
                 s.read_by.add("whisper")
             s.words.append(tidy(text))
+            self._ahead(s, audio, s.words[-1], s.words[:-1])
+            s.closed, s.opens, s.last, s.told = 0, False, "", ""  # (the next phrase's own)
             if DANGLING.search(s.words[-1]) and not s.ep.speaking:  # "open YouTube and": more is coming, the sentence waits for it
                 s.bare, s.ep.end_s = True, max(s.ep.end_s, DANGLING_S)
             text = ""
+        elif not s.awake:
+            return self._look(s, audio)
         else:
-            text = self.read(audio, BEAM_PARTIAL, s.vocab)
+            sure = s.opens or bool(self.fast)
+            text = self.careful(audio, s.vocab) if sure else self.read(audio, BEAM_PARTIAL, s.vocab)
             with self.cv:
                 if any(j[1] is s and j[0] == "commit" for j in self.jobs):
                     return  # a commit for this sentence came in meanwhile: this partial is stale
+            s.opens = bool(re.search(OPENS, text, re.I))
+            self._ahead(s, audio, text, s.words if sure else None, self._steady(s, text))
         said = fix_names(" ".join(w for w in [*s.words, text] if w).strip(), s.vocab)
         if has_words(said) and not s.gone:
             s.n["partial"] += 1
             emit(type="partial", sid=s.sid, text=said, committed=k == "commit")  # every word read carefully (beam 5), or a quick guess
 
-    def read(self, audio, beam, vocab=None, name=None):
+    def _look(self, s, audio):
+        """A phrase still being said, with no wake phrase heard yet: "Monday, open Notepad and …" in one breath. Its voice first (0.03 s): only what is clearly
+        the owner's is read, so the room costs nothing more; and unless it opens with Monday's name, it is left to its end, as before."""
+        said = self.careful(audio, s.vocab) if self._theirs(s, audio) else None
+        if not said or not opens_with_wake(said, s.wake):
+            s.look -= 1
+            return
+        self._ahead(s, audio, said, s.words, self._steady(s, said))
+        if s.told:  # (something of it runs now: its words show as they come, and Monday's answer waits for the end of them)
+            emit(type="partial", sid=s.sid, text=fix_names(after_wake(said, s.wake) or "", s.vocab), committed=False)
+
+    def _theirs(self, s, audio):
+        """Is this sound clearly the owner's voice (VOICE_LOCKED: 1.5 s of theirs scored .47-.82, the room and videos .18-.42)?"""
+        if not s.voiceprint or len(audio) < VOICE_GATE_MIN_S * RATE:
+            return False
+        if self.voices is None:
+            self.voices = Voices(self.np)
+        v = self.voices.of(audio)
+        return v is not None and similar(v, s.voiceprint) >= VOICE_LOCKED
+
+    def _steady(self, s, said):
+        """Did two readings in a row, FAST_EVERY_S apart, come to the same words? Then the last of them is over (only the card reads often enough to ask)."""
+        now, before = re.sub(r"\W+", " ", said).strip().lower(), s.last
+        s.last = now
+        return bool(self.fast) and bool(now) and now == before
+
+    def _ahead(self, s, audio, said, before=None, steady=False):
+        """The owner is still talking and a part of it is whole (CLOSED: "open Notepad and …"): Core is told now, and may start it (Monday.ahead). Only words
+        read carefully: `said` is a quick guess, read again here, unless `before` (the sentence's words before it) says it is a careful one. With the owner's
+        voice known, only in it. Never on a locked PC, nor with push-to-talk (it may be dictation). `steady`: these words were read twice running, so "open
+        Notepad" is whole before any "and" (Core still waits when a longer name begins like it: Monday._early_now)."""
+        parts = list(CLOSED.finditer(said))
+        steady = steady and bool(re.search(OPENS + r"\s+\w", said[parts[-1].end() if parts else 0:], re.I))
+        n = len(parts)
+        if (n <= s.closed and not steady) or s.locked or s.end_s == HOLD_END_S:
+            return
+        if before is None:
+            said, before = self.careful(audio, s.vocab), s.words
+        parts = list(CLOSED.finditer(said))
+        whole = said if steady else said[:parts[-1].end()] if parts else ""
+        if not whole or whole == s.told or (not s.awake and not opens_with_wake(said, s.wake)):
+            return
+        if s.voiceprint and not (s.awake and s.mine):
+            if not self._theirs(s, audio if s.voice_due is None else self.np.concatenate([s.voice_due, audio])):
+                return
+            s.mine = True
+            emit(type="voice", sid=s.sid, mine=True)
+        s.closed, s.told = n, whole
+        emit(type="ahead", sid=s.sid, text=fix_names(" ".join(w for w in [*before, whole] if w), s.vocab))
+
+    def read(self, audio, beam, vocab=None, name=None, fast=False):
         """One reading. `name`: a clip NAME_CLIP_S or shorter whose reading is the name is kept even when Whisper doubts it is speech
-        (NO_SPEECH): a half-second "Monday" was dropped as noise (2026-10-27)."""
-        segs, _ = self.model.transcribe(audio, language="en", beam_size=beam, vad_filter=False, condition_on_previous_text=False,
-                                        without_timestamps=True, hotwords=vocab, **({} if beam > 1 else {"temperature": 0.0}))
+        (NO_SPEECH): a half-second "Monday" was dropped as noise (2026-10-27). `fast`: on the graphics card, when Whisper is there."""
+        how = {"language": "en", "beam_size": beam, "vad_filter": False, "condition_on_previous_text": False, "without_timestamps": True, "hotwords": vocab,
+               **({} if beam > 1 else {"temperature": 0.0})}
+        segs = None
+        card = self.fast if fast else None  # (mind_card may take it away meanwhile)
+        if card:
+            try:
+                segs = list(card.transcribe(audio, **how)[0])
+            except Exception as e:  # the card is full or gone: the CPU reads until mind_card has it back
+                self.fast = None
+                emit(type="log", text=f"ear: the graphics card can't read ({str(e)[:120]}); the processor reads this")
+        if segs is None:
+            segs, _ = self.model.transcribe(audio, **how)
         short = bool(name) and len(audio) <= NAME_CLIP_S * RATE  # a half-second name is kept even when Whisper doubts it is speech (2026-10-27); anything else answers to `trust`
         return " ".join(w for w in (g.text.strip() if short and after_wake(g.text, name) is not None else trust([g], vocab)[0] for g in segs) if w).strip()
 
@@ -975,7 +1172,7 @@ class Engine:
     def careful(self, audio, vocab=None):
         """A phrase read carefully on this PC: Whisper with beam 5 and the names to expect (Parakeet, the careful reader until 2026-10-20
         night, went: Google reads the owner's sentences, and Whisper's live words and wake phrase are all this PC needs)."""
-        return self.read(audio, BEAM_COMMIT, vocab)
+        return self.read(audio, BEAM_COMMIT, vocab, fast=True)
 
     def _summary(self, s, why):
         emit(type="log", text=f"ear: session over after {time.monotonic() - s.t0:.0f} s ({why}): speech {s.n['speech']}, "
@@ -1101,6 +1298,17 @@ class WavMic:
             self.engine.feed(x[k * CHUNK:(k + 1) * CHUNK])
 
 
+def give_back():
+    """What only the loading needed goes back to Windows (the card's libraries: 770 MB held, 127 MB in use after a reading, 2026-12-23); what is used returns by itself."""
+    import ctypes
+    try:
+        k = ctypes.WinDLL("kernel32")
+        k.GetCurrentProcess.restype = ctypes.c_void_p
+        return bool(k.K32EmptyWorkingSet(ctypes.c_void_p(k.GetCurrentProcess())))
+    except (AttributeError, OSError):  # not Windows
+        return False
+
+
 def serve():
     """The engine on its pipes: stdout carries only the protocol (anything a library prints goes to stderr)."""
     sys.stdout = sys.stderr
@@ -1117,7 +1325,14 @@ def serve():
         Cleaner(eng.np, suppress=False)
     except Exception as e:
         emit(type="log", text=f"ear: the microphone's filter didn't load: {e!r}"[:200])
+    try:  # the speaker model too: loaded by the first sentence that needed it, it held that sentence's words back 0.6 s (2026-12-22)
+        eng.voices = Voices(eng.np)
+    except Exception as e:  # (tried again when a sentence needs it, as ever)
+        emit(type="log", text=f"ear: the speaker model didn't load: {e!r}"[:200])
     emit(type="ready", model=name, load_s=round(secs + time.monotonic() - t, 2), threads=THREADS)
+
+    # after "ready": on a PC short of memory it takes a minute, and Monday heard nothing for it (75 s, 2026-12-23); the CPU reads until it is there
+    threading.Thread(target=mind_card, args=(eng, lambda text: emit(type="log", text=text)), daemon=True).start()
     for line in sys.stdin:
         try:
             cmd = json.loads(line)
@@ -1143,7 +1358,7 @@ def serve():
     return 0
 
 
-def run_wav(path, patience, vocab=None, reader="whisper", wake=None, fast=False, tail_s=4.0, quiet=False, loaded=None, voiceprint=None, locked=False):
+def run_wav(path, patience, vocab=None, reader="whisper", wake=None, fast=False, tail_s=4.0, quiet=False, loaded=None, voiceprint=None, locked=False, card=None):
     """--wav: a WAV through the real VAD, endpointing and reader, as the window drives the ear: a session per sentence, the next
     opened when one ends with audio still to come -> (the final words, every event with its time `_t`). Prints each event unless
     `quiet`; `loaded`: (model, name, seconds) from load_model(), shared by many runs. voiceprint, locked: the voice gate, and the PC locked (docs/adr/0045)."""
@@ -1167,7 +1382,8 @@ def run_wav(path, patience, vocab=None, reader="whisper", wake=None, fast=False,
         def flush(self):
             pass
     OUT = Tee()
-    eng = Engine(model, Vad(), lambda e: WavMic(e, path, tail_s, fast))
+    eng = Engine(model, Vad(), lambda e: WavMic(e, path, tail_s, fast), card)
+    eng.voices = Voices(eng.np) if voiceprint else None  # (as serve has it)
     t1, n = time.monotonic(), 0
     while True:
         n += 1
@@ -1372,7 +1588,7 @@ if __name__ == "__main__":
         answers = iter([("open Notepad", None), (None, "Google's recognizer said HTTP 429")])
         google_read = lambda audio, lang="en-US": next(answers)  # noqa: E731  (the module's own name: _do looks it up there)
         eng = Engine(None, lambda x: 0.0, lambda e: type("M", (), {"want": lambda self: None})())
-        eng.read = lambda audio, beam, vocab=None: "and write hello" if beam == BEAM_COMMIT else "quick guess"
+        eng.read = lambda audio, beam, vocab=None, fast=False: "and write hello" if beam == BEAM_COMMIT else "quick guess"
         got.clear()
         eng.start("g1", "normal", None, "google")
         s, chunk = eng.cur, [np.zeros(int((PREROLL_S + 0.5) * RATE), np.float32)]  # a phrase long enough to be a word (WAKE_MIN_SPEECH_S, 2026-11-24)
@@ -1395,6 +1611,62 @@ if __name__ == "__main__":
         fin = next((e for e in got if e.get("sid") == "g2" and e["type"] == "final"), {})
         assert fin.get("text") == "and write hello" and "heard no words" in (fin.get("note") or ""), ("read on this PC instead, said so", got)
 
+        # 2026-12-22, a part that is whole starts while the owner goes on ("open Notepad and …"): read carefully, in their voice, told once
+        long, voice = [np.zeros(int(2.2 * RATE), np.float32)], [0.6]
+        eng = Engine(None, lambda x: 0.0, lambda e: type("M", (), {"want": lambda self: None})())
+        eng.voices = type("V", (), {"of": lambda self, a: [voice[0], (1 - voice[0] ** 2) ** 0.5]})()
+        quick, careful = ["Open note pad and wri"], ["Open Notepad and right"]
+        eng.read = lambda audio, beam, vocab=None, name=None, fast=False: (careful if beam == BEAM_COMMIT else quick)[0]
+        ahead = lambda sid: [e["text"] for e in got if e.get("sid") == sid and e["type"] == "ahead"]  # noqa: E731
+        eng.start("h1", "quick", voiceprint=[1.0, 0.0])
+        s = eng.cur
+        for _ in range(2):
+            eng._do(("partial", s, long))
+        assert ahead("h1") == ["Open Notepad and"] and any(e["type"] == "voice" and e["mine"] for e in got if e.get("sid") == "h1"), \
+            ("the careful words up to the “and”, once, and nothing of the half word after it", got)
+        quick[0] = careful[0] = "Open Notepad and open Word and"
+        eng._do(("partial", s, long))
+        eng._do(("commit", s, long))
+        assert ahead("h1")[1:] == ["Open Notepad and open Word and"], ("the next part when it is whole; not told again at the pause", ahead("h1"))
+        for sid, kw, score, words in (("h2", {}, 0.3, "Open Notepad and"), ("h3", {}, 0.6, "Open Notepad"), ("h4", {}, 0.6, "I told him and then"),
+                                      ("h5", {"patience": "hold"}, 0.6, "Open Notepad and"), ("h6", {"locked": True}, 0.6, "Open Notepad and"),
+                                      ("h7", {"wake": "Monday"}, 0.6, "Open Notepad and"), ("h8", {"wake": "Monday"}, 0.3, "Monday, open Notepad and")):
+            voice[0], quick[0], careful[0] = score, words, words
+            eng.start(sid, **{"patience": "quick", "voiceprint": [1.0, 0.0], **kw})
+            eng._do(("partial", eng.cur, long))
+            assert not ahead(sid), ("another voice, no “and” yet, nothing to open, push-to-talk, a locked PC, no name: nothing starts", sid, got[-3:])
+        voice[0], quick[0], careful[0] = 0.6, "never read quickly", "Monday, open Notepad and right"
+        eng.start("h9", "quick", voiceprint=[1.0, 0.0], wake="Monday")
+        s, eng.vad = eng.cur, lambda x: 0.9
+        for _ in range(round((START_S + VOICE_GATE_MIN_S + PARTIAL_EVERY_S) * RATE / CHUNK)):
+            eng.feed(np.zeros(CHUNK, np.float32))
+            if eng.partial:
+                job, eng.partial = eng.partial, None
+                assert len(job[1]) * CHUNK >= VOICE_GATE_MIN_S * RATE, "no look before there is enough to tell the voice on"
+                eng._do(("partial", *job))
+        time.sleep(0.05)  # (its reader thread may have taken one)
+        assert ahead("h9") == ["Monday, open Notepad and"] and not s.awake and [e["text"] for e in got if e.get("sid") == "h9" and e["type"] == "partial"][:1] \
+            == ["open Notepad and right"], ("in one breath with the name: told before the phrase is over; the wake itself is still heard at its end", got)
+        eng.cancel("h9")
+        # with Whisper small on the graphics card: every reading is careful and they come quicker, so the same words twice running are whole without an "and"
+        voice[0], reader = 0.6, eng.read
+        eng.fast = object()
+        eng.start("i1", "quick", voiceprint=[1.0, 0.0])
+        s = eng.cur
+        assert s.ep.every == FAST_EVERY_S
+        for words, told in (("Open the notebook", 0), ("Open Notepad", 0), ("Open Notepad", 1), ("Open Notepad", 1), ("Open Notepad and write", 2), ("Open Notepad and write", 2)):
+            quick[0], careful[0] = "never read quickly", words
+            eng._do(("partial", s, long))
+            assert len(ahead("i1")) == told, (words, ahead("i1"))
+        assert ahead("i1") == ["Open Notepad", "Open Notepad and"], ("each once, and never the first reading's “notebook”", ahead("i1"))
+        eng.cancel("i1")
+        del eng.read  # (the real one) a card that fails in the middle of a sentence: the CPU reads it, and every one after it
+        seg = type("S", (), {"text": " Open Notepad", "no_speech_prob": 0.0, "avg_logprob": -0.1, "compression_ratio": 1.0})()
+        eng.fast = type("F", (), {"transcribe": lambda self, *a, **k: 1 / 0})()
+        eng.model = type("C", (), {"transcribe": lambda self, *a, **k: ([seg], None)})()
+        assert eng.careful(long).strip() == "Open Notepad" and eng.fast is None, "the card failed: the CPU's words, and the card is left alone"
+        eng.read, eng.model = reader, None
+
         # 2026-10-20, "okay Monday" first: room talk is read on this PC and goes nowhere; the phrase wakes; what follows is the sentence
         for said, rest in (("Okay, Monday. What time is it?", "What time is it?"), ("OK Monday", ""), ("hey monday open chrome", "open chrome"),
                            ("so I told him okay Monday, open Notepad", "open Notepad"), ("Okay Mon-day play music", "play music"),
@@ -1415,7 +1687,7 @@ if __name__ == "__main__":
         eng = Engine(None, lambda x: 0.9, lambda e: type("M", (), {"want": lambda self: None})())
         heard = iter(["we should go out tonight", "okay Monday open Notepad"])
         eng.glance = lambda audio, vocab=None, name=None: next(heard)  # the quick look before the wake (beam 1, 2026-10-27)
-        eng.read = lambda audio, beam, vocab=None, name=None: "quick guess"
+        eng.read = lambda audio, beam, vocab=None, name=None, fast=False: "quick guess"
         got.clear()
         eng.start("w1", "normal", None, "google", "en-IN", "Monday")
         assert any("only after “Monday, …” or “okay Monday”" in e.get("text", "") for e in got if e["type"] == "log"), \
@@ -1477,7 +1749,7 @@ if __name__ == "__main__":
         got.clear()
         eng.awake_until = time.monotonic() + WAKE_S
         eng.start("n1", "normal", None, "whisper", "en-IN", "Monday")
-        s, eng.read = eng.cur, lambda audio, beam, vocab=None, name=None: "Monday."
+        s, eng.read = eng.cur, lambda audio, beam, vocab=None, name=None, fast=False: "Monday."
         eng._do(("commit", s, chunk))
         eng._do(("final", s))
         assert s.awake and not [e for e in got if e.get("sid") == "n1" and e["type"] == "final"] and eng.awake_until > time.monotonic(), got
@@ -1586,7 +1858,7 @@ if __name__ == "__main__":
         assert s.bare and s.ep.end_s == DANGLING_S, "“open YouTube and”, then a pause: the sentence waits for the rest"
         eng.cancel("d1")
         eng.glance = lambda audio, vocab=None, name=None: "Look came in day, what time it is?"  # the first reading misreads the phrase (live, 2026-10-20)
-        eng.read = lambda audio, beam, vocab=None, name=None: "Okay Monday, what time is it?" if beam == BEAM_COMMIT and "Okay Monday" in vocab else "x"
+        eng.read = lambda audio, beam, vocab=None, name=None, fast=False: "Okay Monday, what time is it?" if beam == BEAM_COMMIT and "Okay Monday" in vocab else "x"
         got.clear()
         eng.start("w5", "normal", None, "google", "en-IN", "Monday")
         s = eng.cur
@@ -1638,7 +1910,7 @@ if __name__ == "__main__":
         assert eng.cur.awake and not eng.cur.named and not any(e.get("named") for e in got), "“okay Monday”: said to Monday, no question"
         eng.cancel("n4")
         eng.glance = lambda audio, vocab=None, name=None: "so we go out tonight"
-        eng.read = lambda audio, beam, vocab=None, name=None: "Monday." if beam == BEAM_COMMIT and "Okay Monday" in (vocab or "") else "x"
+        eng.read = lambda audio, beam, vocab=None, name=None, fast=False: "Monday." if beam == BEAM_COMMIT and "Okay Monday" in (vocab or "") else "x"
         eng.start("n3", "normal", None, "whisper", "en-IN", "Monday")
         s = eng.cur
         eng._do(("commit", s, chunk))
@@ -1666,7 +1938,7 @@ if __name__ == "__main__":
             ("“Mandy.” at a glance, “Monday.” on the second look: let in, marked", got)
         eng.cancel("n5")
         heard = iter(["Mandy, open the door."])
-        eng.read = lambda audio, beam, vocab=None, name=None: "Monday, open the door." if beam == BEAM_COMMIT and "Okay Monday" in (vocab or "") else "x"
+        eng.read = lambda audio, beam, vocab=None, name=None, fast=False: "Monday, open the door." if beam == BEAM_COMMIT and "Okay Monday" in (vocab or "") else "x"
         got.clear()
         sent.clear()
         eng.start("n6", "normal", None, "google", "en-IN", "Monday")
@@ -1676,7 +1948,7 @@ if __name__ == "__main__":
         eng.cancel("n6")
         del eng.careful  # (the real careful reading again: it goes through read, stubbed below)
         eng.glance = lambda audio, vocab=None, name=None: "Monday open note pad"
-        eng.read = lambda audio, beam, vocab=None, name=None: "Monday, open Notepad." if beam == BEAM_COMMIT else "x"
+        eng.read = lambda audio, beam, vocab=None, name=None, fast=False: "Monday, open Notepad." if beam == BEAM_COMMIT else "x"
         got.clear()
         eng.start("n7", "normal", None, "whisper", "en-IN", "Monday")
         s = eng.cur
@@ -1685,7 +1957,7 @@ if __name__ == "__main__":
         fin = next((e for e in got if e.get("sid") == "n7" and e["type"] == "final"), {})
         assert not s.named and fin.get("text") == "Open Notepad.", ("one breath: woken at a glance, the request's words read carefully", got)
         eng.glance = lambda audio, vocab=None, name=None: "Monday play the latest video"  # the room's TV right after the name, at a glance
-        eng.read = lambda audio, beam, vocab=None, name=None: "Monday." if beam == BEAM_COMMIT else "x"  # ...and not on the careful reading
+        eng.read = lambda audio, beam, vocab=None, name=None, fast=False: "Monday." if beam == BEAM_COMMIT else "x"  # ...and not on the careful reading
         got.clear()
         eng.start("n8", "normal", None, "whisper", "en-IN", "Monday")
         s = eng.cur
@@ -1722,7 +1994,7 @@ if __name__ == "__main__":
         eng = Engine(None, lambda x: 0.9 if talking[0] else 0.0, lambda e: type("M", (), {"want": lambda self: None})())
         heard = iter(["we should go out tonight", "Monday, open Notepad"])
         eng.glance = lambda audio, vocab=None, name=None: (reading.wait(5), next(heard))[1]  # the room phrase is read as long as the test says
-        eng.read = lambda audio, beam, vocab=None, name=None: "x"
+        eng.read = lambda audio, beam, vocab=None, name=None, fast=False: "x"
         say = lambda secs: [eng.feed(np.zeros(CHUNK, np.float32)) for _ in range(round(secs * RATE / CHUNK))]  # noqa: E731
         got.clear()
         eng.start("g1", "quick", None, "whisper", "en-IN", "Monday")
@@ -1795,6 +2067,25 @@ if __name__ == "__main__":
         import inspect
         _srv = inspect.getsource(serve)
         assert _srv.index("Cleaner(eng.np") < _srv.index("for line in sys.stdin"), "the filter (scipy) loads before stdin is read: loaded meanwhile, it hung the ear for good"
+        # the card's reader comes and goes with the PC's memory
+        _g, _said, _closed, _left = dict(globals()), [], [], [2000, 5000, 5000, 700, 2100, 5000]
+        _fake = lambda: (None, f"short ({room()} MB)") if room() < FAST_ROOM_MB else (SimpleNamespace(lock=threading.Lock(), close=lambda: _closed.append(1)), None)
+        globals().update(room=lambda: _left[0], load_fast=_fake)
+        _eng, _had = SimpleNamespace(fast=None), []
+
+        _waits = []
+
+        def _next(_s):
+            _waits.append(_s)
+            _had.append(bool(_eng.fast))
+            _left.pop(0)
+            return not _left
+        mind_card(_eng, _said.append, _next)
+        globals().update(room=_g["room"], load_fast=_g["load_fast"])
+        assert _had == [False, True, True, False, False, True] and _closed == [1] and len(_said) == 5 and _waits == [30, 5, 5, 120, 30, 5], (_had, _closed, _said, _waits)
+        assert room() is None or room() > 0
+        Card.close(SimpleNamespace(p=SimpleNamespace(kill=lambda: _closed.append(2))))  # (kills, and waits for nothing)
+        assert _closed == [1, 2], _closed
         print("hear self-check: OK")
     elif "--wav" in sys.argv:
         f = sys.argv[sys.argv.index("--wav") + 1]
@@ -1806,5 +2097,7 @@ if __name__ == "__main__":
         sys.exit(wake_check(sys.argv[sys.argv.index("--wake-check") + 1] if len(sys.argv) > sys.argv.index("--wake-check") + 1
                             and not sys.argv[sys.argv.index("--wake-check") + 1].startswith("-") else None,
                             reader=sys.argv[sys.argv.index("--reader") + 1] if "--reader" in sys.argv else "whisper"))
+    elif "--card" in sys.argv:
+        sys.exit(serve_card())
     else:
         sys.exit(serve())

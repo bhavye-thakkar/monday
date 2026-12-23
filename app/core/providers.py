@@ -59,7 +59,7 @@ PROVIDERS = {
              "login": "run `kilo auth login` in a terminal once", "chat": ["--agent", "ask"], "install": "npm install -g @kilocode/cli"},
     # The owner's Antigravity agent CLI (`agy`: Google's successor to the Gemini CLI for individuals, whose own CLI said "no longer supported", 2026-11-10) and its Google
     # sign-in: print mode, plan mode, its sandbox; a tool that needs a permission is refused headless. The conversation goes in -p (cut to fit a command line).
-    "antigravity": {"label": "Antigravity", "style": "cli", "dialect": "agy", "exe": "agy", "prefer": "gemini-3.8-flash-low",
+    "antigravity": {"label": "Antigravity", "style": "cli", "dialect": "agy", "exe": "agy", "prefer": "gemini-helium-low",
                     "login": "run `agy` in a terminal once and sign in with Google", "chat": ["--mode", "plan", "--sandbox", "--disable-slash-commands"],
                     "install": "install Google's Antigravity and its agent CLI (`agy`)"},
     # The owner's Codex CLI and its ChatGPT sign-in (their plan; no API key): read-only, in the empty chat folder, nothing kept (--ephemeral). The conversation on stdin.
