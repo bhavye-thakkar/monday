@@ -16,10 +16,10 @@ import 'mjpeg.dart';
 import 'models.dart';
 
 const kRequestTimeout = Duration(seconds: 12);
-// this app's version and build number, given at build time (flutter build … --dart-define=APP_VERSION=… --dart-define=APP_BUILD=…):
-// the PC offers a newer build to install (2026-11-30)
-const kAppVersion = String.fromEnvironment('APP_VERSION', defaultValue: '0.3.6');
-const kAppBuild = int.fromEnvironment('APP_BUILD', defaultValue: 6012);
+// this app's version and build number: the PC offers a newer build to install (2026-11-30). The same as pubspec.yaml's, or
+// test/version_test.dart fails (2026-12-23: given by build flags until then, and 0.3.12, built without them, called itself 0.3.6)
+const kAppVersion = '0.3.13';
+const kAppBuild = 6024;
 const kNearWait = Duration(
     milliseconds:
         2500); // the PC's own addresses, tried together, get this long before ngrok
@@ -187,6 +187,7 @@ class RemoteApi {
   Map<String, String> get _headers => {
         'authorization': 'Bearer ${creds.bearer}',
         'content-type': 'application/json',
+        'x-monday-app': '$kAppVersion+$kAppBuild', // what Settings → Phone on the PC shows, after an update too
         ..._ngrokHeader
       };
   static const _ngrokHeader = {

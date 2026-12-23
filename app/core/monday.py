@@ -96,6 +96,8 @@ JUDGE_ASK = " If you want it done, say it as a command and I'll hand it to the r
 # automatically decide which is which like is this a chat question or the agentic one"), not left to the owner to say again
 JUDGE_HANDOFF = (" It needed doing, not just an answer, so it goes to the computer agent as a task now: anything that sends, deletes or "
                  "pays still waits for your OK.")
+NOW_THEY_SAY = "\n\nNow they say: "  # in an agent's prompt: between the message a follow-up follows and the follow-up itself (_dispatch); its
+#                                      task is named after what is asked now (ask_of), not "The owner's previous message: …" (2026-12-23)
 TEST = "preflight"  # the source of the preflight's own commands (its x-monday-test header) and Monday's replies: never the owner's chat
 REDO_CLEAR = 0.5    # Jev's "try again" heard by the open mic re-runs the last request only while it finds these words this clear or clearer (its `ambiguous`
 #                     under this): a re-run is a whole agent task again (2026-11-29: the room's Hindi talk, redo 0.76, ambiguous 0.67, re-ran the owner's last request)
@@ -174,6 +176,16 @@ SCREEN_LOOKS = {("vision", "look"), ("computer", "read_screen"), ("computer", "s
 STATS_SPANS = {"day": 1, "week": 7, "month": 30, "all": None}
 STATS_TOP = 8
 STATS_DAYS_MAX = 366
+
+
+def ask_of(prompt):
+    """What a prompt asks now, for its task's title: past the message it follows, its first paragraph (a note or a file list comes after a blank line)."""
+    return prompt.split(NOW_THEY_SAY)[-1].split("\n\n", 1)[0]
+
+
+def place(target):
+    """What Monday opened as Statistics counts it: a web address as its site, so "https://www.site.app/x" and "site.app" are one place."""
+    return re.sub(r"^(?:https?://)?(?:www\.)?([^/?#\s]+\.[^/?#\s.]+)(?:[/?#].*)?$", r"\1", target or "")
 
 
 def streak(dates, today):
@@ -553,7 +565,7 @@ MONDAY_SELF_CHECKS = ("python -m core.router && python -m core.probes && python 
                       "python -m core.qtoverlay --check && python -m core.power && python -m core.github && python -m core.island --check && "
                       "python -m core.office && python -m core.pictures && python -m core.remote && python -m core.notices && python -m core.update && python -m core.usage && "
                       "python -m core.meeting --check && python -m core.minutes --check && python -m core.uploads --check && python -m core.audio --check && python -m core.say --check && "
-                      "python -m core.screenshare && python -m core.engines")
+                      "python -m core.screenshare && python -m core.engines && python -m core.db")
 # Words that say "recall" rather than what to recall; memory search ignores them.
 _RECALL_NOISE = set("""a an the and or but if of to in on at for with about from by is are was were be been being do does
 did done i you we he she they it me my our your us what which who when where why how that this those these there then
@@ -3438,7 +3450,7 @@ class Monday:
                     if d["intent"] == "TASK" and prev.get("request") and prev["request"] != d["request"]:
                         # an agent gets what the follow-up follows (2026-11-29, TASK-2026-0641: "Yes write it in claude code's app" reached
                         # the agent alone, which answered "it has nothing to refer to"; with_context fills only a TOOL step's pronoun)
-                        d["prompt"] = f"The owner's previous message: {prev['request']}\n\nNow they say: {d.get('prompt') or d['request']}"
+                        d["prompt"] = f"The owner's previous message: {prev['request']}{NOW_THEY_SAY}{d.get('prompt') or d['request']}"
             if not (picked or (named and named[0] not in router.CODING_AGENTS) or whose or d.get("reflex")):  # the shared context engine (core/context.py, docs/adr/0026): what "this",
                 rest = getattr(self.context_manager, "_rest", None)  # (a dry run's slow resolver must not rest it for the owner's next requests)
                 d = await self.context_manager.resolve(text, d, j, msg) or d  # "the prompt", "add X" refer to; the route stands for a request of its own
@@ -4194,7 +4206,7 @@ class Monday:
             route = {**(route or {}), "project_assumed": why}  # (the owner, 2026-11-12: don't ask what can be found out; say what was assumed)
             self.reply(f"Working in {project['name']}: {why}. Name another project to switch.", kind="system", meta={"assumed": "project"})
         tid = self.db.new_task_id()
-        first = (route or {}).get("request") if (route or {}).get("bot") or (route or {}).get("then") else prompt.split("\n\n", 1)[0]  # a bot's persona
+        first = (route or {}).get("request") if (route or {}).get("bot") or (route or {}).get("then") else ask_of(prompt)  # a bot's persona
         # leads its prompt, and an agent's part of "…and then shut down my computer" is only part of it: the title is the ask
         self.db.insert("tasks", id=tid, title=router.title_for(first or prompt), prompt=prompt, agent=agent,  # (a note or a file list follows a blank line)
                        project_id=project["id"] if project else None, status="QUEUED",
@@ -4313,7 +4325,7 @@ class Monday:
         if p is None:
             return unchecked("Jev couldn't read the screen")
         if p >= executor.ACHIEVED_P:
-            return {"text": f" I can see it in {where}.", "speak": "Done. I can see it on screen.", "verified": True, "p": p}
+            return {"text": f" I can see it in {where}.", "speak": "Done. I saw it on screen.", "verified": True, "p": p}
         how = "the screen doesn't show it" if p < NOT_SEEN_P else "I can't confirm it on screen"  # (unsure is said as unsure)
         return {"text": f" I looked, and {how} ({where or 'no window in front'}; Jev {round(p * 100)}% that it does).",
                 "speak": f"My agent says it's done, but I can't {'see' if p < NOT_SEEN_P else 'confirm'} it on screen.",
@@ -4623,7 +4635,7 @@ class Monday:
                     run.seen = await self.seen_on_screen(self.db.task(tid))
                     if run.seen["p"] is not None and run.seen["p"] < NOT_SEEN_P:  # the screen plainly says otherwise: not done, whatever it said
                         self.evidence("false_completion", task_id=tid, project_id=task.get("project_id"), agent=run.agent, by="screen")
-                        raise WorkerError(f"My agent said it finished, but{run.seen['text'].replace(' I looked,', ' I looked and')} "
+                        raise WorkerError(f"My agent said it finished, but{run.seen['text'].replace(' I looked, and', ' I looked and')} "
                                           f"Its last words: {speech.brief(str(result or ''), 240) or 'none'}")
                 if run.agent in router.CODING_AGENTS and project and not run.stopping and not mine:  # a coding agent's word isn't evidence either:
                     self.set_status(run, "VERIFYING")                                              # the tests are (a self-repair has repair.verify)
@@ -4921,7 +4933,8 @@ class Monday:
                 what, tone, detail = "Remembered", "done", f"{d.get('note')}: {d.get('text')}"
             elif typ == "MEMORY_FORGOTTEN":
                 what, tone, detail = "Forgotten", "off", f"{d.get('note')}: {d.get('text')}"
-            out.append({"id": e["id"], "ts": e["ts"], "type": typ, "task_id": e["task_id"], "what": what, "detail": detail, "tone": tone})
+            out.append({"id": e["id"], "ts": e["ts"], "type": typ, "task_id": e["task_id"], "what": what, "detail": detail, "tone": tone,
+                        "test": t.get("source") == TEST})  # (the preflight's own: Home leaves them out)
             if len(out) >= limit:
                 break
         return out
@@ -7236,7 +7249,10 @@ class Monday:
         opened = self.db.all(
             "SELECT lower(json_extract(data, '$.step.target')) AS target, COUNT(*) AS n FROM events WHERE type='TASK_STEP' AND ts >= ? "
             "AND json_extract(data, '$.step.action') IN ('open', 'open_url') AND json_extract(data, '$.step.status')='done' "
-            "AND json_extract(data, '$.step.target') IS NOT NULL GROUP BY 1 ORDER BY n DESC LIMIT ?", since, STATS_TOP)
+            "AND json_extract(data, '$.step.target') IS NOT NULL GROUP BY 1", since)
+        places = Counter()
+        for r in opened:
+            places[place(r["target"])] += r["n"]
         perms = self.db.all("SELECT status, created_at, decided_at FROM permissions WHERE created_at >= ?", since)
         per_day = OrderedDict()
         start = datetime.strptime(day_of(since), "%Y-%m-%d")
@@ -7271,7 +7287,7 @@ class Monday:
                       "success_rate": round(done / (done + failed), 3) if done + failed else None,
                       "worked_s": round(sum(runs), 1), "median_run_s": round(statistics.median(runs), 1) if runs else None,
                       "by_agent": [{"agent": a, "n": n} for a, n in agents_.most_common(STATS_TOP)]},
-            "opened": [{"target": r["target"], "n": r["n"]} for r in opened],
+            "opened": [{"target": p, "n": n} for p, n in places.most_common(STATS_TOP)],
             "approvals": {"asked": len(perms), "granted": sum(p["status"] == "GRANTED" for p in perms),
                           "denied": sum(p["status"] == "DENIED" for p in perms), "expired": sum(p["status"] == "EXPIRED" for p in perms),
                           "median_answer_s": round(statistics.median(answered), 1) if answered else None},
@@ -8659,6 +8675,10 @@ def _jev_read(meta):
 if __name__ == "__main__":  # python -m core.monday: the pure rules here (the rest is checked live: preflight.py, demos.py)
     # days in a row (Statistics): up to today, or up to yesterday while today is still empty; a gap ends it
     assert streak({"2026-10-17", "2026-10-18", "2026-10-19"}, "2026-10-19") == 3
+    assert ask_of(f"The owner's previous message: Open the Notepad{NOW_THEY_SAY}Open it and write hello\n\nNote: x") == "Open it and write hello" \
+        and ask_of("Open Notepad\n\nFiles: a") == "Open Notepad", "a follow-up's task is named after what is asked now"
+    assert [place(x) for x in ("https://www.site.app/a?b=1", "site.app", "http://site.app", "notepad", "microsoft whiteboard", "e:\\a b\\c.txt", None)] == \
+        ["site.app", "site.app", "site.app", "notepad", "microsoft whiteboard", "e:\\a b\\c.txt", ""], "one site is one place; an app or a file as it is"
     assert streak({"2026-10-17", "2026-10-18"}, "2026-10-19") == 2, "today not asked yet: yesterday's run still counts"
     assert streak({"2026-10-16", "2026-10-18", "2026-10-19"}, "2026-10-19") == 2 and streak(set(), "2026-10-19") == 0
     assert streak({"2026-10-17"}, "2026-10-19") == 0, "two days without a request: no run"

@@ -1800,10 +1800,18 @@ def md_html(text):
 
 
 def md_start(text, n):
-    """The first n characters or so of a reply's markdown, to a line's end (a mark cut in two would show as itself), then "…"."""
+    """The first n characters or so of a reply's markdown as it reads, to a line's end (a mark cut in two would show as itself), then "…".
+    A link counts as its words: a news link's address alone is 300 characters, and one cut in two stood raw in the thread (2026-12-23)."""
     t = str(text or "").strip()
-    cut = t[:n].rfind("\n")
-    return t if len(t) <= n else t[:cut].rstrip() + "\n…" if cut > n // 2 else _head(t, n)
+    at = seen = 0
+    for ln in t.splitlines(True):
+        size = len(re.sub(r"\]\([^)\s]+\)", "", ln))
+        if seen + size > n:
+            break
+        at, seen = at + len(ln), seen + size
+    else:
+        return t
+    return t[:at].rstrip() + "\n…" if seen > n // 2 else re.sub(r"\[[^\]\n]*(?:\]\([^)\s]*)?…$", "…", _head(t, n))
 
 
 class CopyBar(Q.Progress):
@@ -6100,7 +6108,7 @@ class Notch(QWidget):
         if mine:
             lb.setStyleSheet(f"color: #F1F2F4; {BUBBLE_QSS % 33}")
             hug(lb)
-        if not mine and shown is words:
+        if not mine and shown == words:
             return lb, lb
         box = QWidget()
         col = QVBoxLayout(box)
@@ -6115,8 +6123,9 @@ class Notch(QWidget):
             col.addLayout(row)
         else:
             col.addWidget(lb)
-        if shown is not words:
-            more = Button(f"Show all · {len(words) - len(shown):,} more characters", "ghost", height=22, name="Show the whole of this turn")
+        if shown != words:
+            left = len(_plain(words)) - len(_plain(shown)) if rich else len(words) - len(shown)  # (as they read: a link's address isn't read)
+            more = Button(f"Show all · {left:,} more characters", "ghost", height=22, name="Show the whole of this turn")
             more.kind = "link"
             more.clicked.connect(lambda: (lb.setText(draw(words)), hug(lb) if mine else None, more.hide()))
             col.addWidget(more, 0, side)
@@ -12710,6 +12719,11 @@ def _check():
     check("Chat: a reply's words are never markup: escaped, no picture loaded, a link to a web address only; one without markdown stays plain",
           not re.search(r"<(img|script)|file:|<b>", bad) and re.findall(r'href="([^"]+)"', bad) == ["https://e.com/a.png", "https://e.com/?a=1&amp;b=2"]
           and "&lt;/td&gt;&lt;b&gt;" in bad and not marked("It's 9:41.") and marked("a `b`"), bad)
+    news = "Here is what the page says:\n\n" + "\n".join(f"- [Headline number {i} of the day](https://news.example.com/{'x' * 300}{i})" for i in range(40))
+    cut, long_line = md_start(news, 600), md_start("words " * 99 + f"[a link](https://e.com/{'y' * 300}) end", 600)
+    check("Chat: a long reply is shortened by what is read, never in the middle of a link (raw addresses stood in the thread, 2026-12-23)",
+          cut.count("](https://") == md_html(cut).count("<a href") and 12 <= cut.count("](https://") < 40 and cut.endswith("\n…")
+          and "](" not in long_line and long_line.endswith("…") and md_start("short [a](https://e.com/" + "z" * 900 + ")", 600).endswith(")"), (cut[-80:], long_line[-40:]))
     check("Chat: the model chip says Core's choice (automatic, and which model that is now)", "auto · gpt-oss" in n.model_chip.text(),
           n.model_chip.text())
     check("Chat: the voice chip says whose voice speaks (the owner's own), no row of provider chips over the thread (2026-10-20)",

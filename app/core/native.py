@@ -251,6 +251,9 @@ def voice_choices(data):
 BROWSER_WORDS = {"mine": "your own browser", "yours": "Monday's Chrome"}  # the answers to "my Chrome, or your browser?"
 
 
+MEMORY_MARKS = re.compile(r"\[\[(?:[^\]|]*\|)?([^\]]+)\]\]|\s*\((?:task:TASK-[\d-]+|message[: ]\d+)\)")  # Obsidian's [[link]] -> its words, Monday's own source mark -> gone
+
+
 def memory_rows(data):
     """GET /api/memory -> [(id, when, kind, words as shown, note, words)]: newest first; an old one says it may be out of date."""
     out = []
@@ -258,7 +261,8 @@ def memory_rows(data):
         at = it.get("at")
         when = time.strftime("%Y-%m-%d", time.localtime(at)) if isinstance(at, (int, float)) else str(at or "N/A")
         words = it.get("text") or ""
-        out.append((it.get("id"), when, it.get("kind") or "", words + (" (may be out of date)" if it.get("stale") else ""), it.get("note") or "", words))
+        shown = MEMORY_MARKS.sub(lambda m: m[1] or "", words)  # (Correct… still gets the words as they are kept)
+        out.append((it.get("id"), when, it.get("kind") or "", shown + (" (may be out of date)" if it.get("stale") else ""), it.get("note") or "", words))
     return out
 
 
@@ -1614,6 +1618,8 @@ if __name__ == "__main__":
                              "recipes": [{"goal": "click photo", "app": "camera", "steps": [{}, {}], "wins": 2}], "browser": {"default": "yours"}}}
         assert memory_rows(SAMPLE["/api/memory"])[1] == ("0f0e0d0c0b0a0908", "2026-06-01", "decision", "Uses Vite (may be out of date)",
                                                           "Decisions", "Uses Vite"), "an old memory says it may be out of date"
+        kept = "[[The news (2026-12-21)]]: read in [[a/b|Chrome]] (see it) (task:TASK-2026-0703)"
+        assert memory_rows({"items": [{"text": kept}]})[0][3::2] == ("The news (2026-12-21): read in Chrome (see it)", kept), "read as words, kept as written"
         assert learned_rows(SAMPLE["/api/learned"]) == [("“yputube” means YouTube", "you then opened YouTube; used 0 times since"),
                                                         ("“click photo” in camera", "2 steps, worked 2 times"),
                                                         ("A web address opens in", "Monday's Chrome (your same answer three times)")]

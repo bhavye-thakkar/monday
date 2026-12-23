@@ -43,6 +43,13 @@ class Device {
     }
   }
 
+  /// A web page in the phone's own browser. (Every phone has one; without it a tap does nothing.)
+  static Future<void> openLink(String url) async {
+    try {
+      await _ch.invokeMethod('openLink', {'url': url});
+    } catch (_) {}
+  }
+
   static Future<String?> share(String text) async {
     final cut = text.length > kShareMost;
     try {

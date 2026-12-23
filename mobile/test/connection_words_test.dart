@@ -40,7 +40,7 @@ void main() {
   });
 
   test('a typed address: https:// added, the end slash dropped, nonsense refused', () {
-    expect(cleanAddress(' viewpoint-quote-bucket.ngrok-free.dev/ '), 'https://viewpoint-quote-bucket.ngrok-free.dev');
+    expect(cleanAddress(' example-name.ngrok-free.dev/ '), 'https://example-name.ngrok-free.dev');
     expect(cleanAddress('https://100.101.102.103:8790'), 'https://100.101.102.103:8790');
     expect(cleanAddress('http://plain.example'), isNull, reason: 'the credential never goes over plain HTTP');
     expect(cleanAddress('   '), isNull);

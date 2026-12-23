@@ -30,10 +30,10 @@ Build (this PC: `E:\flutter`; Gradle needs IPv4 and its home on E:):
 
     set JAVA_TOOL_OPTIONS=-Djava.net.preferIPv4Stack=true
     set GRADLE_USER_HOME=E:\gradle-home
-    E:\flutter\bin\flutter build apk --release --split-per-abi --target-platform android-arm64 --build-name=0.3.6 --build-number=6014 --dart-define=APP_VERSION=0.3.6 --dart-define=APP_BUILD=6014
+    E:\flutter\bin\flutter build apk --release --split-per-abi --target-platform android-arm64
 
-`flutter analyze` and Gradle's lint come first, every build. The two `--dart-define`s repeat the name and number: they are what the app
-compares with the PC's channel. Release builds are signed with `E:\monday\keys\phone-release.jks` (`android/app/build.gradle` reads
+`flutter analyze` and Gradle's lint come first, every build. A new version is two lines, `version:` in `pubspec.yaml` and
+`kAppVersion` / `kAppBuild` in `lib/core/api.dart` (what the app compares with the PC's channel); `test/version_test.dart` fails when they differ. Release builds are signed with `E:\monday\keys\phone-release.jks` (`android/app/build.gradle` reads
 `phone-release.properties` beside it; never print or copy either, never make another key: Android installs an update only from the same
 one); without that file, the debug key. The APK lands in `build/app/outputs/flutter-apk/app-arm64-v8a-release.apk`; `adb install -r` puts
 it on a phone attached with adb. Publishing to the owner's phone is copying it into `E:\monday\releases\phone` as

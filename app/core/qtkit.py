@@ -1843,6 +1843,7 @@ class Button(_Keyed, QAbstractButton):
     """The recording's buttons. kind: primary (orange, the one action a page leads with), secondary (charcoal), light (white pill:
     Install…, Save key), ghost (words only), danger (Clear history), save (charcoal pill beside a field), glass (the notch's quiet pill
     beside a light one: Deny, Later, OK). dot draws its leading dot (Record a call's)."""
+    status = False  # its words say how something stands ("In use"): not to press, and read as clearly as any other words
     KINDS = {  # background, hover, text, pill
         "primary": (ORANGE, ORANGE_HOVER, ON_ORANGE, False),
         "secondary": (BUTTON, BUTTON_HOVER, TEXT, False),
@@ -1910,7 +1911,7 @@ class Button(_Keyed, QAbstractButton):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         r = QRectF(self.rect()).adjusted(1, 1, -1, -1)
-        if not self.isEnabled():
+        if not self.isEnabled() and not self.status:
             p.setOpacity(0.45)
         rad = r.height() / 2 if pill else 9
         fill = mix(bg, hover, self._hover.value) if self.isEnabled() else QColor(bg)

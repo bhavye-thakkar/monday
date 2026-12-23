@@ -807,7 +807,9 @@ class Remote:
             self._refuse(request, "rate", 429, "too many requests")
         if now - self._seen.get(row["id"], 0) >= SEEN_EVERY_S:
             self._seen[row["id"]] = now
-            self.core.db.update("devices", "id", row["id"], last_seen=now, last_address=self._addr(request))
+            app = request.headers.get("x-monday-app") or ""  # its version now (2026-12-23): only pairing said it, so an updated phone read as its first version
+            named = {"app_version": app} if re.fullmatch(r"\d{1,4}\.\d{1,4}\.\d{1,4}\+\d{1,9}", app) else {}
+            self.core.db.update("devices", "id", row["id"], last_seen=now, last_address=self._addr(request), **named)
         row["capabilities"] = self._caps(row)
         return row
 
@@ -1645,7 +1647,7 @@ def _selfcheck():
     from .db import DB
 
     # its own database: beside a harness's MONDAY_DB (preflight --selfchecks), else a temp folder; never the owner's
-    folder = Path(os.environ["MONDAY_DB"]).parent if os.environ.get("MONDAY_DB") else Path(tempfile.mkdtemp(prefix="monday-remote-"))
+    folder = Path(os.environ["MONDAY_DB"]).parent if os.environ.get("MONDAY_DB") else Path(tempfile.mkdtemp(prefix="monday-remote-", dir=Path(__file__).resolve().parents[1] / "data"))  # (as below: Windows' own TEMP is in AppData)
     (folder / "remote-check.db").unlink(missing_ok=True)
     db = DB(folder / "remote-check.db")
 
@@ -1799,6 +1801,12 @@ def _selfcheck():
     assert db.one("SELECT name, platform, capabilities FROM devices WHERE id=1") == {"name": "Bhavy's Pixel", "platform": "android", "capabilities": {"approve": True, "control": True}}
     secrets_seen += [code, p["secret"]]
     bearer1 = {"authorization": f"Bearer 1.{p['secret']}"}
+    said = []
+    for app in ("0.3.13+6024", "<b>9</b>", ""):  # the phone's version follows its updates; anything that isn't a version changes nothing
+        r._seen.clear()
+        assert c.get("/remote/approvals", headers={**bearer1, "x-monday-app": app}).status_code == 200
+        said.append(db.one("SELECT app_version FROM devices WHERE id=1")["app_version"])
+    assert said == ["0.3.13+6024"] * 3, said
     # the notices the phone rings with (core/notices.py): where the list stands, then what came after, oldest first
     n0 = c.get("/remote/notices", headers=bearer1).json()
     told = [core.bus.publish("NOTICE", {"key": f"T{i}", "kind": "task", "title": f"Done: {i}", "text": "ok", "task": None}) for i in range(NOTICES_MOST + 2)]
@@ -2229,8 +2237,8 @@ def _selfcheck():
     env_file.unlink()
 
     # ngrok as it has to run (2026-11-04): the HTTPS upstream, the fixed address by --url, the token picked up without a restart, its words
-    argv = ngrok_argv("ngrok", 8790, "https://viewpoint-quote-bucket.ngrok-free.dev/")
-    assert argv[-1] == "https://127.0.0.1:8790" and "--url=https://viewpoint-quote-bucket.ngrok-free.dev" in argv and not any("--domain" in a for a in argv), argv
+    argv = ngrok_argv("ngrok", 8790, "https://example-name.ngrok-free.dev/")
+    assert argv[-1] == "https://127.0.0.1:8790" and "--url=https://example-name.ngrok-free.dev" in argv and not any("--domain" in a for a in argv), argv
     assert ngrok_argv("ngrok", 1)[-2:] == ["--log-format=json", "https://127.0.0.1:1"], "no fixed address: ngrok names one"
     assert not any("tok" in a for a in argv), "the token never on the command line"
     kept = r.public, r.tunnel

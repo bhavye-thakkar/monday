@@ -15,6 +15,7 @@ import mimetypes
 import os
 import re
 import secrets
+import sqlite3
 import sys
 import time
 import uuid
@@ -30,6 +31,7 @@ from pydantic import BaseModel, Field
 from . import bots, chrome, google, memory, notes, probes, providers, router, side, speech, tools, webhooks
 from . import files as files_mod
 from .db import ACTIVE as TASK_ACTIVE
+from .db import copy_db, damaged
 from .voice import person_name
 from . import jev as jevmod  # app.py has an endpoint named jev
 from .monday import GUARD_MINUTES_MAX, GUARD_MINUTES_MIN, ROOT, TEST, TEST_REPAIRS_MAX, VERSION, Monday
@@ -52,6 +54,7 @@ def stale():
 UPLOADS = ROOT / "data" / "uploads"
 MAX_UPLOAD_BYTES = 100 * 1024 * 1024
 SSE_PING_S = 15
+COPY_LOOK_S = 3600  # how often the database's copy of the day is looked for (daily_copies)
 PROXY_HEADERS = ("x-forwarded-for", "forwarded", "cf-connecting-ip", "x-real-ip")
 ALLOWED_HOSTS = {"localhost", "127.0.0.1", "::1"}
 ACTIVITY_MAX = 200
@@ -96,6 +99,28 @@ def quiet_resets(loop, ctx):
     loop.default_exception_handler(ctx)
 
 
+async def daily_copies():
+    """The database's copy of the day (db.copy_db), looked at once an hour: this PC sleeps, and Core starts many times a day. A test Core
+    (MONDAY_DB) makes none. Damage is told once a day, never repaired unasked: the file still opens, and today's rows are in it."""
+    if core.db.rescued:
+        r = core.db.rescued
+        core.reply(f"My database was damaged and wouldn't open, so I went back to my copy of {time.strftime('%d %B, %H:%M', time.localtime(r['at']))}. "
+                   f"What came after that isn't in it; the damaged file is kept in {r['kept']}.", kind="error")
+    told = None
+    while not os.environ.get("MONDAY_DB"):
+        try:
+            made = await asyncio.to_thread(copy_db, core.db.path)
+            if made:
+                print(time.strftime("%H:%M:%S"), f"the database is copied: {made.name}", flush=True)
+        except (OSError, sqlite3.Error) as e:
+            print(time.strftime("%H:%M:%S"), f"the database could not be copied: {' '.join(str(e).split())}", flush=True)
+            if damaged(e) and told != time.strftime("%d"):
+                told = time.strftime("%d")
+                core.reply("Part of my database is damaged. I still work, but some of what I keep may not open, and I can't make today's copy of it. "
+                           f"My earlier copies are safe in {core.db.path.parent / 'backups'}.", kind="error")
+        await asyncio.sleep(COPY_LOOK_S)
+
+
 @asynccontextmanager
 async def lifespan(app):
     global core, window_token
@@ -108,6 +133,7 @@ async def lifespan(app):
     window_token = secrets.token_urlsafe(24)  # new each start: the window re-reads the file when it changes
     (core.db.path.parent / "window.token").write_text(window_token, encoding="utf-8")
     await core.start()
+    core.spawn(daily_copies())
     print(f"\n  {core.name} Core {VERSION} on http://127.0.0.1:{PORT} (for Monday's window, core/qtwindow.py; no pages, this computer only)")
     yield
     await core.shutdown()

@@ -127,6 +127,10 @@ class MainActivity : FlutterActivity() {
                         open(Uri.parse(call.argument<String>("uri")!!), call.argument<String>("mime") ?: "*/*")
                         result.success(null)
                     }
+                    "openLink" -> {
+                        openLink(Uri.parse(call.argument<String>("url")!!))
+                        result.success(null)
+                    }
                     "mayInstall" -> result.success(mayInstall())
                     "install" -> result.success(install(call.argument<String>("path")!!))
                     "takeOpened" -> result.success(takeOpened())
@@ -187,6 +191,12 @@ class MainActivity : FlutterActivity() {
     private fun open(uri: Uri, mime: String) {
         startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(uri, mime)
             .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK))
+    }
+
+    /** A web page only: an address in a reply never starts another app's screen (intent:, file:, tel:). */
+    private fun openLink(uri: Uri) {
+        require(uri.scheme == "https" || uri.scheme == "http") { "Only web pages open" }
+        startActivity(Intent(Intent.ACTION_VIEW, uri).addCategory(Intent.CATEGORY_BROWSABLE).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
     }
 
     /** May this app hand Android's installer a new version? When not yet, Android's page for that leave opens (the owner allows it there)

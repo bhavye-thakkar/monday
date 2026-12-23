@@ -2465,6 +2465,18 @@ def worked_in(steps):
     return out
 
 
+def left_as(steps):
+    """What Monday itself read in a window right after a screen agent's last act there (cua_proxy's "Now: …", not the agent's word), as an
+    observation; None when that act failed or left nothing to read."""
+    for s in reversed(steps or ()):
+        text = str((s or {}).get("text") or "")
+        if not s or str(s.get("label") or "").rsplit("__", 1)[-1] not in cua_proxy.ACTS or "Nothing was done in the window" in text:
+            continue
+        m = re.search(r'(?ms)^Now: "([^\n]*)" \(window_id \d+, pid \d+\)[^\n]*\n(.+)', text) if s.get("status") == "done" else None
+        return {"window": types.SimpleNamespace(title=m[1], process=""), "text": "Targets:\n" + m[2], "others": []} if m else None
+    return None
+
+
 def fields_first(text):
     """A window's reading with what its fields hold on top and no other windows' titles: on the same finished windows Jev's answer went from
     0.66-0.85 to 0.81-0.90, and with the wrong Chrome window from 0.45 to 0.41 at most (2026-12-22, eight looks)."""
@@ -2481,7 +2493,9 @@ async def achieved(core, goal, steps=()):
     A goal that names more apps ("open chrome and write X and same thing to the notepad too") is judged on all their windows: with Chrome's
     alone, Jev said 0.01 of that goal with both parts done (2026-12-22), and a finished task would have been stored FAILED.
     steps: the agent's own. Of an app's windows the one it acted in is looked at: another window of the owner's lay on top of the one it had
-    written in, and that done task was stored FAILED (TASK-2026-0730)."""
+    written in, and that done task was stored FAILED (TASK-2026-0730).
+    A window that shows something else by now (the owner went to another tab) is judged once more as the agent left it (`left_as`): the words stood
+    in Notepad, and the task was stored FAILED (TASK-2026-0758). Live 2026-12-23: done 0.86-0.98, wrong, missing or misplaced words 0.32 at most."""
     c, apps = core.computer, goal_apps(goal)  # ("my browser" is the default browser: goal_apps)
     if not apps:  # no app named: where Hermes worked can't be told, and the window in front is no evidence either way
         return None, None  # (2026-10-20: "i mean notepad" was judged on the Claude window and failed, with Notepad open)
@@ -2517,11 +2531,17 @@ async def achieved(core, goal, steps=()):
                                                                      .splitlines()[:40 // len(looks) - 1]) for o, _ in looks)}  # (loop_state shows 40 rows)
     else:
         seen = await core.jev.sees(goal, img, context=obs["text"][:1500]) if img is not None else None
-    if seen is not None:
-        return seen, title
-    j = await core.jev.ask(loop_state(goal, obs, [], None), {"achieved": loop_questions([], False)["achieved"]})
-    a = (j.get("answers") or {}).get("achieved") or {}
-    return (a.get("noul") if j["status"] == "ok" else None), title
+    async def judged(obs):
+        j = await core.jev.ask(loop_state(goal, obs, [], None), {"achieved": loop_questions([], False)["achieved"]})
+        return ((j.get("answers") or {}).get("achieved") or {}).get("noul") if j["status"] == "ok" else None
+    if seen is None:
+        seen = await judged(obs)
+    left = left_as(steps) if seen is not None and seen < ACHIEVED_P else None
+    if left and left["window"].title not in [cua_proxy.squash(x[0]["window"].title, 120) for x in looks if x[0].get("window")]:
+        was = await judged(left)
+        if was is not None and was >= ACHIEVED_P:
+            return was, f"{left['window'].title}, as I read it right after the last step (it shows something else now)"
+    return seen, title
 
 
 async def _in_browser(ch, s, target):
@@ -3025,6 +3045,16 @@ if __name__ == "__main__":  # python -m core.executor  -> offline check of the p
         r.core.computer.windows_named, r.core.jev.seen = (lambda words, worked=(): [mine] if 7 in worked else [calc]), [0.9, 0.9]
         assert (await achieved(r.core, "open Calculator and write 1", [did("click", 7)]))[1] == "Calculator 2", "the window the agent worked in"
         assert (await achieved(r.core, "open Calculator and write 1"))[1] == "Calculator"
+        # 2026-12-23, TASK-2026-0758: written, and the owner is on another tab by the time Monday looks
+        wrote = {**did("do_steps", 7), "text": 'Done: type “1”.\nNow: "*1 - Calculator 2" (window_id 7, pid 3), read s1: act.\n[0] page "Editor" holds "1"\n[2] tab "a"'}
+        todo, r.core.jev.images = {**did("do_steps", 7), "text": "Your to-do is on the owner's screen. Nothing was done in the window."}, False
+        ask1 = lambda steps, *p: (setattr(r.core.jev, "answers", [{"achieved": {"noul": x}} for x in p]), achieved(r.core, "open Calculator and write 1", steps))[1]  # noqa: E731
+        p, where = await ask1([wrote, todo], 0.1, 0.9)
+        assert p == 0.9 and where.startswith("*1 - Calculator 2, as I read it right after") and 'holds "1"' in str(r.core.jev.calls[-1]), (p, where)
+        assert await ask1([wrote], 0.1, 0.3) == (0.1, "Calculator 2"), "not done there either: the first look stands"
+        assert await ask1([wrote, did("click", 7, "failed")], 0.1) == (0.1, "Calculator 2"), "a later act that failed: how it was left isn't known"
+        assert await ask1([wrote], 0.8) == (0.8, "Calculator 2"), "seen at once: no second question"
+        assert await ask1([{**wrote, "text": wrote["text"].replace("*1 - Calc", "Calc")}], 0.1) == (0.1, "Calculator 2"), "the same window: nothing new to judge"
         r.core.computer.windows_named = lambda words, worked=(): [calc, pad]
         r.core.jev.images, r.core.jev.answers = False, [{"achieved": {"noul": 0.6}}]
         assert (await achieved(r.core, two))[0] == 0.6 and all(x in str(r.core.jev.calls[-1]) for x in ("in Calculator", "in 144 - Notepad")), \

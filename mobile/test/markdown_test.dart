@@ -1,5 +1,6 @@
 // The PC's replies are Markdown; the phone shows them as its window does, never with the markers (2026-10-31: raw "**" on the phone).
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monday_companion/theme.dart';
 import 'package:monday_companion/ui/chat_page.dart';
@@ -20,6 +21,29 @@ void main() {
 
   test('plain words stay as they are', () {
     expect(markdownSpan('2 * 3 = 6, nothing *odd* here', null).toPlainText(), '2 * 3 = 6, nothing *odd* here');
+  });
+
+  // 2026-12-23: the owner's 11:00 news on the phone, every headline followed by its whole address
+  test('a link is its words: in a list, a heading, bold, with brackets, or still being written', () {
+    const url = 'https://news.google.com/rss/articles/CBMi_a-b?oc=5';
+    expect(plainWords('- [Theft bid in Gondal]($url)\n- [[Video] Surat (2026)](https://a.in/b_(c)_d) today'), '• Theft bid in Gondal\n• [Video] Surat (2026) today');
+    expect(plainWords('### [One]($url)\n**[Two]($url) and more** _see [Three](https://a.in)_'), 'One\nTwo and more see Three');
+    expect(plainWords('Read [the page](https://news.goo'), 'Read the page');
+    expect(plainWords('a[0](x) and [ ] and [mail](mailto:a@b.c)'), 'a[0](x) and [ ] and [mail](mailto:a@b.c)', reason: 'only web pages');
+  });
+
+  testWidgets('a tap on a link opens its page, in a list and in bold, selectable or not', (tester) async {
+    final opened = <Object?>[];
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(const MethodChannel('monday/files'), (c) async {
+      opened.add((c.method, (c.arguments as Map)['url']));
+      return null;
+    });
+    await tester.pumpWidget(const MaterialApp(
+        home: Scaffold(body: SelectionArea(child: MarkdownBody('- [Theft bid](https://a.in/1_x)\n\n**[Second](https://a.in/2)**')))));
+    await tester.tapOnText(find.textRange.ofSubstring('Theft bid'));
+    await tester.tapOnText(find.textRange.ofSubstring('Second'));
+    await tester.pumpAndSettle();
+    expect(opened, [('openLink', 'https://a.in/1_x'), ('openLink', 'https://a.in/2')]);
   });
 
   testWidgets('fenced code stands in a block of its own, a fence still being written too; no words are lost', (tester) async {

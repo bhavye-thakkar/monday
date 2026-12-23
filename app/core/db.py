@@ -5,6 +5,8 @@ permissions, receipts, paired devices, uploaded files, settings, projects.
 All access happens on the asyncio thread, so one connection is enough.
 """
 import json
+import os
+import shutil
 import sqlite3
 import time
 from pathlib import Path
@@ -246,6 +248,79 @@ ENDED = ("COMPLETED", "FAILED", "CANCELLED", "INTERRUPTED")  # INTERRUPTED (2026
 INTERRUPTED_WHY = "Monday Core stopped while this task was under way."
 LATENCY_KEEP = 500
 REFLEX_KEEP = 5000  # reflex_calls rows kept (the newest)
+COPIES_KEEP = 7  # daily copies kept (about 45 MB each, 2026-12-23)
+
+
+# -- copies (2026-12-23: the owner's notes, meetings and tasks had no copy since 17 October) ------------------------------------
+def damaged(e):
+    """Is it the file itself (malformed, not a database)? sqlite3 raises DatabaseError itself for those; a lock, a full disk or a file it
+    can't open are its subclass OperationalError, and never a reason to put an older copy back."""
+    return type(e) is sqlite3.DatabaseError
+
+
+def sound(path):
+    """Read a copy back whole. -> "ok", or what is wrong with it."""
+    c = sqlite3.connect(path)
+    try:
+        return c.execute("PRAGMA quick_check(1)").fetchone()[0]
+    except sqlite3.DatabaseError as e:
+        return str(e)
+    finally:
+        c.close()
+
+
+def spare(copies):
+    """Which daily copies can go: `copies` are their paths, oldest first. -> the ones to delete."""
+    return copies[:-COPIES_KEEP]
+
+
+def copy_db(path, name=None):
+    """A copy of the database beside it (backups/monday-<today>.db), once a day, on a connection of its own: safe while Core writes, and with what is
+    still in the -wal file (a plain file copy misses that). Read back before it counts, so a damaged day never replaces a good one or
+    clears an old one away. Raises sqlite3.DatabaseError when the database is damaged (`damaged`). -> the copy, or None: there is one."""
+    folder = path.parent / "backups"
+    dest = folder / f"monday-{name or time.strftime('%Y-%m-%d')}.db"
+    if dest.exists():
+        return None
+    folder.mkdir(exist_ok=True)
+    part = dest.with_suffix(".part")
+    part.unlink(missing_ok=True)
+    try:
+        src, out = sqlite3.connect(path), sqlite3.connect(part)
+        try:
+            src.backup(out)
+        finally:
+            out.close()
+            src.close()
+        said = sound(part)
+        if said != "ok":
+            raise sqlite3.DatabaseError(said)
+        os.replace(part, dest)
+    finally:
+        part.unlink(missing_ok=True)
+    for old in spare(sorted(folder.glob("monday-????-??-??.db"))):  # (one made before a migration isn't a daily one: it stays)
+        old.unlink(missing_ok=True)
+    return dest
+
+
+def rescue(path):
+    """The database is damaged and won't open: the newest sound copy takes its place, and the damaged one is kept with its -wal (a stale one
+    beside the copy would damage that too). The file is never missing in between: a Core that starts then would make an empty one.
+    -> {"copy", "at", "kept"}, or None: no sound copy."""
+    folder = path.parent / "backups"
+    for copy in sorted(folder.glob("monday-*.db"), key=lambda p: p.stat().st_mtime, reverse=True):
+        if sound(copy) != "ok":
+            continue
+        kept, new = folder / time.strftime("damaged-%Y-%m-%d-%H%M%S"), path.with_suffix(".restored")
+        kept.mkdir()
+        shutil.copy2(copy, new)
+        shutil.copy2(path, kept / path.name)
+        for side in ("-wal", "-shm"):
+            if (f := path.with_name(path.name + side)).exists():
+                shutil.move(f, kept / f.name)
+        os.replace(new, path)
+        return {"copy": copy.name, "at": copy.stat().st_mtime, "kept": str(kept)}
+    return None
 
 
 def _row(r):
@@ -268,12 +343,25 @@ def _val(v):
 class DB:
     def __init__(self, path: Path):
         path.parent.mkdir(parents=True, exist_ok=True)
-        self.path = path
-        self.c = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
+        self.path, self.rescued = path, None  # rescued: it was damaged, and this is a copy (`rescue`): Core tells the owner
+        try:
+            self._open()
+        except sqlite3.DatabaseError as e:
+            self.c.close()
+            self.rescued = rescue(path) if damaged(e) else None
+            if not self.rescued:
+                raise
+            print(f"the database was damaged ({e}): back to {self.rescued['copy']}, the damaged one is in {self.rescued['kept']}", flush=True)
+            self._open()
+
+    def _open(self):
+        self.c = sqlite3.connect(self.path, isolation_level=None, check_same_thread=False)
         self.c.row_factory = sqlite3.Row
         self.c.execute("PRAGMA journal_mode=WAL")
         self.c.execute("PRAGMA foreign_keys=ON")
         ver = self.c.execute("PRAGMA user_version").fetchone()[0]
+        if 0 < ver < len(MIGRATIONS):  # the owner's rows are about to be changed: as they were, first
+            copy_db(self.path, f"before-migration-{ver + 1}")
         for i, sql in enumerate(MIGRATIONS[ver:], start=ver + 1):
             self.c.executescript(f"BEGIN;{sql};PRAGMA user_version={i};COMMIT;")
 
@@ -369,3 +457,66 @@ class DB:
     def task_events(self, task_id, after_id=0, limit=1000):
         return self.all("SELECT * FROM events WHERE task_id=? AND id>? ORDER BY id LIMIT ?",
                         task_id, after_id, limit)
+
+
+if __name__ == "__main__":  # python -m core.db
+    import tempfile
+    with tempfile.TemporaryDirectory() as _d:
+        _p = Path(_d) / "monday.db"
+        _b = _p.parent / "backups"
+        _names = lambda: sorted(f.name for f in _b.glob("*.db"))  # noqa: E731
+        _db = DB(_p)
+        assert _db.rescued is None and not _b.exists(), "a new database: no copy before its first tables"
+        _db.set_setting("kept", "yes")
+        assert _p.with_name("monday.db-wal").stat().st_size, "(the row is still only in the -wal file)"
+        _c = copy_db(_p)
+        assert _c.name == time.strftime("monday-%Y-%m-%d.db") and copy_db(_p) is None, "one copy a day"
+        assert [f.name for f in _b.iterdir()] == [_c.name], ("nothing half-made is left", list(_b.iterdir()))
+        _r = sqlite3.connect(_c)
+        assert _r.execute("SELECT value FROM settings WHERE key='kept'").fetchone() == ('"yes"',), "a copy has what is still in the -wal"
+        _r.close()
+        # the oldest daily copies go, one from before a migration stays
+        for _i in range(1, COPIES_KEEP + 3):
+            shutil.copy2(_c, _b / f"monday-2020-01-{_i:02d}.db")
+        shutil.copy2(_c, _b / "monday-before-migration-9.db")
+        _c.unlink()
+        copy_db(_p)
+        assert len(_names()) == COPIES_KEEP + 1 and "monday-before-migration-9.db" in _names() and _c.name in _names() \
+            and "monday-2020-01-01.db" not in _names(), _names()
+        # an older database is copied before its migrations run
+        _db.c.execute(f"PRAGMA user_version={len(MIGRATIONS)}")
+        _db.c.close()
+        MIGRATIONS.append("CREATE TABLE later (x)")
+        _db = DB(_p)
+        assert f"monday-before-migration-{len(MIGRATIONS)}.db" in _names() and _db.all("SELECT * FROM later") == [], _names()
+        # busy is not damaged: nothing is put back
+        _db.set_setting("today", 1)
+        assert not damaged(sqlite3.OperationalError("database is locked")) and damaged(sqlite3.DatabaseError("file is not a database"))
+        _db.c.close()
+        # damage inside the file (it still opens): the daily copy says so, and the copies there are stay
+        _whole, _had = _p.read_bytes(), _names()
+        _c.unlink()
+        _p.write_bytes(_whole[:4096] + b"\x55" * (len(_whole) - 4096))
+        try:
+            copy_db(_p)
+            raise SystemExit("a damaged database was copied as a good one")
+        except sqlite3.DatabaseError as _e:
+            assert damaged(_e), repr(_e)
+        assert _names() == [n for n in _had if n != _c.name] and not list(_b.glob("*.part")), _names()
+        # it won't open at all: the newest sound copy takes its place, the damaged one is kept
+        _p.write_bytes(b"not a database " * 1000)
+        _bad = _b / "monday-2099-01-01.db"
+        _bad.write_bytes(b"junk " * 1000)
+        _db = DB(_p)
+        assert _db.rescued and _db.rescued["copy"] != _bad.name and _db.setting("kept") == "yes", _db.rescued
+        assert (Path(_db.rescued["kept"]) / "monday.db").read_bytes().startswith(b"not a database"), "the damaged file is kept"
+        _db.c.close()
+        # no copy: it fails as before, and the file isn't touched
+        shutil.rmtree(_b)
+        _p.write_bytes(b"not a database " * 1000)
+        try:
+            DB(_p)
+            raise SystemExit("a damaged database with no copy opened")
+        except sqlite3.DatabaseError:
+            assert _p.read_bytes().startswith(b"not a database")
+    print("database self-check: OK")

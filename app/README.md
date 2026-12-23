@@ -642,6 +642,7 @@ workers, terminal, computer, voice, memory, agents, tools, providers, screen-con
 | Path | Contents |
 |---|---|
 | `data/monday.db` | Conversation, tasks, approvals, receipts, settings, Jev decisions |
+| `data/backups/` | A copy of the database for each of the last 7 days Monday ran. If the database is ever damaged, Monday goes back to the newest one and tells you |
 | `.env` | Your Jev key. Stays on this PC; git ignores it |
 | `data/uploads/` | Files attached to messages |
 | `graphify-out/` | Graphify's map of this project |

@@ -59,6 +59,7 @@ LOOK_VOICE_WAIT_MS = 12000  # a look's explanation not heard within this: its ma
 REFRESH_S = 10.0          # a page's numbers, at most this often when events say they changed
 SEARCH_MS = 300           # typing in a search box: Core is asked this long after the last key
 HISTORY_ROWS = 12         # Home's history: the newest this many
+HISTORY_ASK = 60          # ...from this many of Core's: a task's created, started, steps and end are one row there (told_once)
 FOUND = 30                # the rail's search: at most this many rows
 GREETINGS = ((12, "Good morning"), (18, "Good afternoon"), (24, "Good evening"))  # as the notch's brief (Notch._brief)
 READERS = (("flow", "Wispr Flow (your dictation app)", "After its name, Monday starts Flow listening with Flow's own shortcut and takes what Flow "
@@ -68,6 +69,18 @@ READERS = (("flow", "Wispr Flow (your dictation app)", "After its name, Monday s
            # (Whisper large on Groq and WhisperLiveKit went 2026-11-26, the owner: "remove the grok one", WhisperLiveKit too; docs/adr/0043)
            ("local", "Whisper, on this computer", "Heard and read on this PC: nothing leaves it."))  # (Windows dictation went 2026-11-20)
 TONES = {"done": "ok", "bad": "bad", "wait": "wait", "busy": "info", "off": "off"}  # an activity row's tone -> its dot
+
+
+def told_once(items):
+    """Home's history: each task once, by the newest thing said of it (Activity has every step); the preflight's own tests aren't the owner's."""
+    seen, out = set(), []
+    for it in items:
+        tid = it.get("task_id") if (it.get("type") or "").startswith("TASK_") else None
+        if not it.get("test") and tid not in seen and it.get("type") != "BROWSER_SESSION":  # (its Chrome opening and closing: not something asked)
+            out.append(it)
+        if tid:
+            seen.add(tid)
+    return out
 
 
 def fixes_words(fixes):
@@ -2132,7 +2145,7 @@ class HomeScreen(Screen):
     def load(self):
         super().load()
         self.hero.title_label.setText(greeting(name=self.win.owner))
-        self.bridge.get("/api/activity?limit=%d" % HISTORY_ROWS, self._got_history)
+        self.bridge.get("/api/activity?limit=%d" % HISTORY_ASK, self._got_history)
         self.bridge.get("/api/stats?span=day", self._got_stats)
         self.bridge.get("/api/settings", self._got_settings)
         self.bridge.get("/api/stt", self._got_stt)
@@ -2174,7 +2187,7 @@ class HomeScreen(Screen):
     def _got_history(self, d, err):
         if self.search.text().strip():
             return
-        self._fill([] if err else (d or {}).get("items") or [], err)
+        self._fill([] if err else told_once((d or {}).get("items") or []), err)
 
     def _fill(self, items, err=None):
         held, last = next((r for r in self.findChildren(ActivityRow) if r.copy == self.window().focusWidget()), None), self.search
@@ -2205,7 +2218,7 @@ class HomeScreen(Screen):
     def _search(self):
         q = self.search.text().strip()
         if not q:
-            return self.bridge.get("/api/activity?limit=%d" % HISTORY_ROWS, self._got_history)
+            return self.bridge.get("/api/activity?limit=%d" % HISTORY_ASK, self._got_history)
         from urllib.parse import quote
         self.bridge.get(f"/api/search?q={quote(q)}&limit={HISTORY_ROWS}", lambda d, err, q=q: self._found(q, d, err))
 
@@ -2466,7 +2479,7 @@ class StatsScreen(Screen):
             if w:
                 w.deleteLater()
         from .native import AGENT_NAMES
-        rows = [(o["target"].title(), o["n"], "opened") for o in d["opened"][:WHERE_OPENED]] + \
+        rows = [(o["target"] if "." in o["target"] else o["target"].title(), o["n"], "opened") for o in d["opened"][:WHERE_OPENED]] + \
             [(AGENT_NAMES.get(a["agent"], words(a["agent"]).title()), a["n"], "tasks") for a in t["by_agent"][:WHERE_AGENTS]]
         top = max([n for _t, n, _k in rows] + [1])
         for target, n, kind in rows:
@@ -3763,7 +3776,7 @@ class LooksCard(Card):
         self.win, self.looks = win, {}
         for k, (name, line) in I.MODES.items():
             use, reset = Button("Use", "light"), Button("Reset", "secondary")
-            use.setMinimumWidth(66)  # ("In use" is as wide: the Resets stand in one line)
+            use.setMinimumWidth(76)  # ("In use" and its check are as wide: the Resets stand in one line)
             use.clicked.connect(lambda _=False, k_=k: self.use(k_))
             reset.clicked.connect(lambda _=False, k_=k: self.reset(k_))
             reset.setAccessibleName(f"Reset the {name} look's layout and place")
@@ -3776,6 +3789,7 @@ class LooksCard(Card):
         from . import island as I
         mode = I.ui(self.win.store.get(I.UI_KEY))["mode"]
         for k, b in self.looks.items():
+            b.kind, b.icon_name, b.status = ("plain", "check", True) if k == mode else ("light", None, False)
             b.setText("In use" if k == mode else "Use")
             b.setEnabled(k != mode)
             b.setAccessibleName(f"{I.MODES[k][0]}: in use" if k == mode else f"Use the {I.MODES[k][0]} look")
@@ -6412,6 +6426,7 @@ class TaskCard(Card):
         super().__init__(pad=16)
         self.lay.setSpacing(4)
         self.verdict = None  # the owner's 👍 "good" / 👎 "bad" once Core kept it (2026-12-01)
+        self.reply = ""  # what the reply under it says: a result all in there isn't said twice (an agent's "Codex finished …" leaves it here)
         self.title = label("", 14, 700)
         self.state = label("", 12, 600, K.BLUE)
         self.steps = label("", 12, 400, "#c9ccd1", mono=True, wrap=True)
@@ -6447,16 +6462,17 @@ class TaskCard(Card):
             b.update()
 
     def fill(self, t):
-        from .chat import RUNNING, STATES as TASK_STATES, tests_line, took
+        from .chat import RUNNING, STATES as TASK_STATES, plain as chat_plain, tests_line, took
         words_, color = TASK_STATES.get(t.get("status"), ((t.get("status") or "N/A").replace("_", " ").title(), "MUTED"))
         self.title.setText(t.get("title") or t.get("id") or "")
         self.state.setText(f"●  {words_}")
         self.state.setStyleSheet(f"color: {self.COLORS.get(color, TEXT_3)}; background: transparent;")
         running = t.get("status") in RUNNING
         detail = t.get("current_action") if running else (t.get("error") if t.get("status") == "FAILED" else t.get("result"))
-        self.detail.setText(str(detail or "")[:600])
+        said = chat_plain(str(detail or "")[:4000])  # (its words, no marks: the reply below draws them, links too)
+        self.detail.setText(said if len(said) <= 600 else said[:599].rstrip() + "…")
         plan = [p for p in t.get("plan") or [] if isinstance(p, dict)]  # an agent's to-do (docs/adr/0029): shown whole, with what it does now
-        self.detail.setVisible(bool(detail) and not (running and self.lines and not plan))
+        self.detail.setVisible(bool(detail) and str(detail).strip() not in self.reply and not (running and self.lines and not plan))
         self.steps.setText("\n".join(f"{m}  {lb[:120]}" for m, lb in self.lines))
         self.steps.setVisible(bool(self.lines))
         n = max(len(t.get("steps") or []), len(self.lines))
@@ -7182,6 +7198,10 @@ class ChatScreen(Screen):
             w = self._bubble(m.get("text") or "", meta, m.get("id"))
             self._versioned(m, w)
             return w
+        card = self.cards.get(m.get("task_id"))
+        if card is not None:
+            card.reply = (meta.get("document") and meta.get("brief")) or m.get("text") or ""
+            card.fill(self.tasks[m["task_id"]])
         if m.get("kind") == "system" or meta.get("quiet"):
             w = self.note_line(m.get("text") or "")
             self._belongs(m, w)  # ("Stopped." goes with the version it was the answer to)
@@ -13983,6 +14003,10 @@ def _check():
     check("home: today's numbers from /api/stats", home.n_asked.num.text() == "3" and home.n_done.num.text() == "1"
           and home.n_streak.num.text() == "4", f"{home.n_asked.num.text()} / {home.n_done.num.text()} / {home.n_streak.num.text()}")
     check("home: the history row from /api/activity", home.rows.count() == 1 and not home.empty.isVisible())
+    ev = lambda i, typ, tid, **k: {"id": i, "type": typ, "task_id": tid, **k}  # noqa: E731
+    check("home: a task stands once, by the newest thing said of it; an approval and what has no task stay; the preflight's tests don't",
+          [x["id"] for x in told_once([ev(9, "TASK_COMPLETED", "T9", test=True), ev(8, "TASK_COMPLETED", "T1"), ev(7, "PERMISSION_GRANTED", "T1"), ev(6, "TASK_STEP", "T1"),
+                                       ev(5, "MEMORY_SAVED", None), ev(4, "BROWSER_SESSION", None), ev(1, "BROWSER_CONTROL", None), ev(3, "TASK_CREATED", "T1"), ev(2, "TASK_STARTED", "T2")])] == [8, 7, 5, 1, 2])
     row, clip = home.findChild(ActivityRow), []
     row._clip = clip.append
     row.copy.click()
@@ -14271,6 +14295,9 @@ def _check():
     check("chat: an empty box with a task running offers Stop", getattr(ch.send_btn, "stopping", False))
     ch.on_event({"type": "TASK_COMPLETED", "data": {"task": {**t, "status": "COMPLETED", "result": "Chrome is open."}}})
     check("chat: its end shows (Done, the result)", "Done" in ch.cards["t1"].state.text() and not ch._running())
+    alone = ch.cards["t1"].detail.isHidden()
+    ch.message({"id": 990001, "role": "assistant", "kind": "completion", "task_id": "t1", "text": "Chrome is open.", "meta": {"quiet": True}})
+    check("chat: ...until a reply says it, a quiet one too", (alone, ch.cards["t1"].detail.isHidden()) == (False, True))
     # the owner's 👍 / 👎 (2026-12-01): only on a finished card, lit only after Core kept it, a refusal said
     t1c = ch.cards["t1"]
     check("chat: a finished task offers 👍 / 👎 (Stop gone)", t1c.stop.isHidden() and not any(b.isHidden() for b in t1c.thumbs.values()))
@@ -14280,6 +14307,17 @@ def _check():
     bridge.settle()
     check("chat: 👎 posts the verdict, kept once Core answers", any(c[1] == "/api/feedback" and c[2] == {"task_id": "t1", "verdict": "bad"}
                                                                   for c in core.calls) and ch.tasks["t1"].get("verdict") == "bad")
+    t1n = TaskCard(t, ch._stop, ch._rate)
+    t1n.fill({**t, "status": "COMPLETED", "result": "**Done**:\n- [Head](https://e.com/" + "x" * 700 + ")\n" + "more words " * 90})
+    check("chat: a task card says its result in words: no marks, no raw address, a long one ends in …", t1n.detail.text().startswith("Done:\n• Head\nmore words")
+          and t1n.detail.text().endswith("…") and len(t1n.detail.text()) <= 600, t1n.detail.text()[:80])
+    said_ = t1n.detail.isHidden()
+    t1n.reply = "Codex finished it."
+    t1n.fill({**t, "status": "COMPLETED", "result": "**All** of it"})
+    short_ = t1n.detail.isHidden()
+    t1n.reply = "**All** of it\nand where"
+    t1n.fill({**t, "status": "COMPLETED", "result": "**All** of it"})
+    check("chat: a result the reply under the card says whole isn't said twice; one it doesn't say stays on the card", (said_, short_, t1n.detail.isHidden()) == (False, False, True))
     t1d = TaskCard({**t, "status": "COMPLETED", "verdict": "bad"}, ch._stop, ch._rate)
     t1d.fill({**t, "status": "COMPLETED", "verdict": "bad"})
     check("chat: a card drawn with Core's verdict shows its thumb lit", t1d.verdict == "bad" and t1d.thumbs["bad"].kind == "secondary"
@@ -15737,7 +15775,8 @@ def _check():
     from . import island as I
     lc = ge.looks_card
     check("general: Appearance & notch UI lists the three looks, Classic in use", list(lc.looks) == ["classic", "island", "limits"]
-          and lc.looks["classic"].text() == "In use" and not lc.looks["classic"].isEnabled() and lc.looks["island"].isEnabled())
+          and lc.looks["classic"].text() == "In use" and not lc.looks["classic"].isEnabled() and lc.looks["island"].isEnabled()
+          and lc.looks["classic"].status and not lc.looks["island"].status and len({b.sizeHint().width() <= b.minimumWidth() for b in lc.looks.values()}) == 1)
     check("settings: the same card first on the main Settings page (the owner: \"how can i change the ui?\")",
           isinstance(getattr(win.screens["settings"], "looks_card", None), LooksCard)
           and win.screens["settings"].page.lay.indexOf(win.screens["settings"].looks_card) == 2)  # (1: its heading, over the card)

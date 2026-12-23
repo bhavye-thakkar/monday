@@ -9,7 +9,7 @@ import 'package:provider/provider.dart';
 import '../core/models.dart';
 import '../core/session.dart';
 import '../theme.dart';
-import 'chat_page.dart' show OwnWords, WaitingDots, Writing, whenWords;
+import 'chat_page.dart' show OwnWords, WaitingDots, Writing, plainWords, whenWords;
 import 'pet.dart';
 import 'search.dart';
 import 'task_card.dart';
@@ -179,7 +179,7 @@ class _PromptRow extends StatelessWidget {
             if (st.line.isNotEmpty)
               Padding(
                 padding: const EdgeInsets.only(top: 6, right: 12),
-                child: Text(st.line.replaceAll('**', ''), maxLines: 2, overflow: TextOverflow.ellipsis,
+                child: Text(plainWords(st.line), maxLines: 2, overflow: TextOverflow.ellipsis,
                     style: t.bodySmall?.copyWith(color: st.word == 'RUNNING' || st.word == 'ANSWERING' ? st.color : null)),
               ),
           ],

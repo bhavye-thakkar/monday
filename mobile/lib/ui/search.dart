@@ -9,7 +9,7 @@ import '../core/api.dart';
 import '../core/models.dart';
 import '../core/session.dart';
 import '../theme.dart';
-import 'chat_page.dart' show MarkdownBody, whenWords;
+import 'chat_page.dart' show MarkdownBody, plainWords, whenWords;
 import 'pet.dart';
 import 'task_card.dart';
 import 'tasks_page.dart' show TaskScreen;
@@ -146,7 +146,7 @@ class _PcSearchState extends State<PcSearch> {
         _list(context, 'Messages on the PC', [
           for (final m in messages)
             ListTile(
-              title: Text(m.text.replaceAll('**', ''), maxLines: 2, overflow: TextOverflow.ellipsis),
+              title: Text(plainWords(m.text), maxLines: 2, overflow: TextOverflow.ellipsis),
               subtitle: Text('${_who(m)} · ${whenWords(m.ts)}'),
               onTap: () => _push(context, _MessageScreen(m)),
             ),

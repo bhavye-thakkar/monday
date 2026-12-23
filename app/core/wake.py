@@ -64,7 +64,13 @@ SNAP_DB = 22.0               # and well above the floor
 QUIET_AFTER_S = 0.6          # a gesture is judged once this long has passed after it (what follows it is known)...
 JUDGE_S = 0.5                # ...and within this much more: later, the sounds before it may have left the record (`events` keeps 4 s)
 WHISTLE_BAND = (600.0, 4000.0)
-WHISTLE_TONAL = 0.50         # share of the band's energy in the peak's few bins: a whistle is one tone
+WHISTLE_MIN = 950.0          # Hz: lower is a voice's vowel (2026-12-23: 309 of the 420 whistles Core's log had in five days were at 600-999 Hz, none
+#                              of them the owner's). A tone found under this still counts as the loudest one: it is never skipped for its overtone
+WHISTLE_FROM = 100.0         # Hz: how pure a tone is, is judged from here up. From WHISTLE_BAND up, a voice's own pitch was left out, and a vowel
+#                              looked like one tone (34 of 35 made vowels passed, now none; whistles from 1100 Hz up all still do)
+WHISTLE_TONAL = 0.75         # share of the energy from WHISTLE_FROM up in the peak's few bins: a whistle is one tone (made ones, breath and all,
+#                              0.90-0.99; vowels 0.47 and less). ponytail: a high "aa" sung so an overtone sits right on 1000 Hz reaches 0.88 and
+#                              passes; the owner's own whistle on this microphone isn't measured: `--listen`, then move this
 WHISTLE_DB = 12.0
 WHISTLE_S = 0.36
 WHISTLE_GLIDE = 0.30         # the tone may glide this much from one frame to the next
@@ -126,6 +132,7 @@ class Ears:
         self.freqs = np.fft.rfftfreq(FFT_N, 1 / RATE)
         self.window = np.hanning(FRAME)
         self.band = (self.freqs >= WHISTLE_BAND[0]) & (self.freqs <= WHISTLE_BAND[1])
+        self.whole = (self.freqs >= WHISTLE_FROM) & (self.freqs <= WHISTLE_BAND[1])
         self.floor, self.t, self.loud, self.events = None, 0.0, None, deque()  # the floor starts at the room's own level
         self.tail = None  # a sound's echo after it ended DECAY_DB under its peak: {"low", "frames"}
         self.tonal, self.tone_f, self.quiet_until, self.silent_for = 0, None, 0.0, 0.0
@@ -199,9 +206,9 @@ class Ears:
         # a whistle: one tone, held
         b = spec[self.band]
         i = int(b.argmax())
-        tonal = float(b[max(0, i - 2):i + 3].sum() / (b.sum() + 1e-12))
+        tonal = float(b[max(0, i - 2):i + 3].sum() / (spec[self.whole].sum() + 1e-12))
         f = float(self.freqs[self.band][i])
-        if tonal >= WHISTLE_TONAL and above >= WHISTLE_DB and (self.tone_f is None or abs(f - self.tone_f) <= WHISTLE_GLIDE * self.tone_f):
+        if tonal >= WHISTLE_TONAL and f >= WHISTLE_MIN and above >= WHISTLE_DB and (self.tone_f is None or abs(f - self.tone_f) <= WHISTLE_GLIDE * self.tone_f):
             self.tonal, self.tone_f = self.tonal + 1, f
             self.tone_db, self.tone_pure = max(self.tone_db, above), self.tone_pure + tonal
         else:
@@ -494,6 +501,20 @@ if __name__ == "__main__":  # python -m core.wake [--listen [seconds]] [--yawn]
     assert hear(room(1.5), clap(), room(0.3), clap(), room(0.3), clap(), room(1.2)) == [], "three in a row is a burst, not two claps"
     speech = np.concatenate([sum(tone(0.25, f0 * k, 0.08 / k) for k in range(1, 9)) for f0 in (140, 180, 160, 120, 150)])
     assert hear(room(1.5), speech, room(1.0)) == [], "talking is no whistle"
+
+    def vowel(f0, f1, seconds=0.8):  # a vowel held or sung: a buzz at the voice's pitch through the mouth's two formants
+        n = int(seconds * RATE)
+        buzz, out = 2 * ((np.arange(n) * f0 / RATE) % 1) - 1, np.zeros(n)
+        for f, bw, gain in ((f1, 60, 1.0), (1200, 90, 0.3)):
+            r = np.exp(-np.pi * bw / RATE)
+            out += gain * lfilter([1 - r], [1, -2 * r * np.cos(2 * np.pi * f / RATE), r * r], buzz)
+        return 0.2 * out / np.abs(out).max()
+    for f0 in (110, 150, 220, 330):
+        for f1 in (600, 660, 780, 860):  # (2026-12-23: 34 of 35 like these were "whistles")
+            assert hear(room(1.5), vowel(f0, f1), room(1.0)) == [], f"a vowel at {f0} Hz through {f1} Hz is no whistle"
+    for f in (1100, 1300, 2000, 3400):
+        breathy = tone(0.6, f, 0.2) + lfilter([0.5], [1, -0.5], room(0.6, 0.08))
+        assert hear(room(1.5), breathy, room(1.0)) == ["whistle"], f"a breathy whistle at {f} Hz is one"
     assert hear(room(1.5), burst(0.4, 0.4, 0.2), room(1.5)) == [], "a long noise is no clap"
 
     def syllable(f0, level=0.06, rise=0.04):  # a voiced syllable: harmonics of f0, rising to its vowel

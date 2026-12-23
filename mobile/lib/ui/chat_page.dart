@@ -4,6 +4,7 @@
 import 'dart:async';
 import 'dart:math' as math;
 
+import 'package:flutter/gestures.dart' show TapGestureRecognizer;
 import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
@@ -862,7 +863,8 @@ String whenWords(double ts) {
 }
 
 /// The PC's replies are Markdown, as its window renders them: **bold**, `code` and fenced code as such, headings as bold lines, list
-/// items with a bullet, the markers never shown (2026-10-31, on the owner's phone: "**“Install unknown apps”**" came through raw).
+/// items with a bullet, the markers never shown (2026-10-31, on the owner's phone: "**“Install unknown apps”**" came through raw). A link is
+/// its words, and a tap opens it (2026-12-23: every headline of the news came with its whole address behind it).
 TextSpan markdownSpan(String text, TextStyle? base) {
   final lines = text
       .replaceAllMapped(
@@ -871,24 +873,44 @@ TextSpan markdownSpan(String text, TextStyle? base) {
           RegExp(r'^#{1,6}\s+(.+)$', multiLine: true), (m) => '**${m[1]}**');
   final mono = TextStyle(
       fontFamily: 'monospace', fontSize: 13, backgroundColor: Tokens.chip);
+  return TextSpan(style: base, children: _marked(lines, mono));
+}
+
+// a fence, **bold**, `code`, _words_, and [a link](https://…): its words may hold a [bracket], its address one (pair); an address still being
+// written is a link already, so it never shows
+final _marks = RegExp(r'```[\w-]*\n?([\s\S]*?)```|\*\*(.+?)\*\*|`([^`\n]+)`|(?<!\w)_([^_\n]+)_(?!\w)'
+    r'|\[((?:[^\[\]\n]|\[[^\[\]\n]*\])+)\]\((https?://(?:[^\s()]|\([^\s()]*\))*)(?:\)|$)');
+
+List<TextSpan> _marked(String s, TextStyle mono) {
+  // what is inside bold or leaning words may be marked too ("### [a headline](https://…)" is bold)
+  TextSpan inside(String t, TextStyle style) =>
+      _marks.hasMatch(t) ? TextSpan(style: style, children: _marked(t, mono)) : TextSpan(text: t, style: style);
   final spans = <TextSpan>[];
   var at = 0;
-  for (final m in RegExp(r'```[\w-]*\n?([\s\S]*?)```|\*\*(.+?)\*\*|`([^`\n]+)`|(?<!\w)_([^_\n]+)_(?!\w)')
-      .allMatches(lines)) {
-    if (m.start > at) spans.add(TextSpan(text: lines.substring(at, m.start)));
+  for (final m in _marks.allMatches(s)) {
+    if (m.start > at) spans.add(TextSpan(text: s.substring(at, m.start)));
     spans.add(m[1] != null
         ? TextSpan(text: m[1]!.trimRight(), style: mono)
         : m[2] != null
-            ? TextSpan(
-                text: m[2], style: const TextStyle(fontWeight: FontWeight.w700))
+            ? inside(m[2]!, const TextStyle(fontWeight: FontWeight.w700))
             : m[4] != null
-                ? TextSpan(text: m[4], style: const TextStyle(fontStyle: FontStyle.italic))
-                : TextSpan(text: m[3], style: mono));
+                ? inside(m[4]!, const TextStyle(fontStyle: FontStyle.italic))
+                : m[5] != null
+                    // (the words in one piece: a tap counts on the span that holds them, never on a span inside it. The recognizer holds
+                    // nothing between taps, so it goes with its span)
+                    ? TextSpan(
+                        text: TextSpan(children: _marked(m[5]!, mono)).toPlainText(),
+                        style: TextStyle(color: Tokens.blue, decoration: TextDecoration.underline, decorationColor: Tokens.blue),
+                        recognizer: TapGestureRecognizer()..onTap = () => Device.openLink(m[6]!))
+                    : TextSpan(text: m[3], style: mono));
     at = m.end;
   }
-  if (at < lines.length) spans.add(TextSpan(text: lines.substring(at)));
-  return TextSpan(style: base, children: spans);
+  if (at < s.length) spans.add(TextSpan(text: s.substring(at)));
+  return spans;
 }
+
+/// Markdown as plain words, for a line too short to hold more.
+String plainWords(String text) => markdownSpan(text, null).toPlainText();
 
 class _Composer extends StatelessWidget {
   const _Composer(

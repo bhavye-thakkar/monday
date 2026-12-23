@@ -133,6 +133,7 @@ class Local:
         from .desktop import named_python  # (Windows: the ear runs as Monday.exe beside the voice environment's python.exe, 2026-10-21)
         self.python, self.argv = python or named_python(VOICE_PYTHON), argv
         self.log = log or (lambda text: None)
+        self.opened, self.unmeant = "", 0  # the last "session open" line written; sessions since the last line with nothing in them for Monday
         self.word_reader, self.lang = reader, lang  # who reads each sentence's words (asked per sentence: a change needs no restart), and in what language
         self.wake = wake                  # the name of "okay Monday" when the open mic waits for it (voice setting `wake`), else None
         self.woke = collections.OrderedDict()  # sid -> True: the ear heard the wake phrase in that sentence (Monday.for_me trusts it)
@@ -242,10 +243,26 @@ class Local:
         if self.proc is not None and self.proc.returncode is None:
             self._send({"op": "awake", "seconds": float(seconds)})
 
+    def _line(self, text):
+        """The engine's line for core.log. The room talks all day, and each sentence of it opened and closed a session: two lines, 78% of the
+        log, which rolled real errors out of it within days (2026-12-23). An opening is written when it differs from the last one written;
+        the sessions with nothing for Monday are counted, and the count is said before the next line that matters."""
+        if text.startswith("ear: session open"):
+            if text == self.opened:
+                return
+            self.opened = text
+        elif text.startswith("ear: session over") and any(f"({why}" in text for why in ("nothing for me", "no speech", "no words")):
+            self.unmeant += 1
+            return
+        if self.unmeant:
+            self.log(f"ear: {self.unmeant} session{'s' if self.unmeant > 1 else ''} with nothing for me")
+            self.unmeant = 0
+        self.log(text)
+
     def _on(self, ev):
         t, sid = ev.pop("type", None), ev.pop("sid", None)
         if t == "log":
-            self.log(ev.get("text", ""))
+            self._line(ev.get("text", ""))
             return
         if t == "barge":
             self.log("ear: speech over Monday's voice: it stops")  # (a line in core.log: how a barge-in is checked after the fact, 2026-11-10)
@@ -517,6 +534,8 @@ if __name__ == "__main__":  # python -m core.stt: the session bookkeeping, again
         reader, wake = ["google"], [None]
         loc = Local(python=sys.executable, log=said.append, patience=lambda: "relaxed", argv=("-c", engine), vocab=ear_vocab,
                     reader=lambda: reader[0], lang=lambda: "en-US", wake=lambda: wake[0])
+        told, line = [], loc._line  # every line the engine sent, before core.log's thinning (Local._line): what each sentence was told
+        loc._line = lambda text: (told.append(text), line(text))
         assert loc.status()["stage"] == "closed"
         assert [reader_for(c) for c in (None, "browser", "google", "local", "auto", "wlk", "groq", "flow")] == \
             ["google", "google", "google", "whisper", "google", "google", "google", "google"], \
@@ -537,6 +556,13 @@ if __name__ == "__main__":  # python -m core.stt: the session bookkeeping, again
         assert loc.sid is None and loc.recent[-1]["final"] == 1 and loc.recent[-1]["captured"], loc.recent
         assert any("patience relaxed" in s for s in said) and any("stand-in" in s for s in said), said
         assert any("read by google in en-US" in s for s in said), ("each sentence tells the ear who reads it", said)
+        room, quiet = [], Local(log=lambda text: room.append(text))
+        for text in ("ear: session open (quick)", "ear: session over after 3 s (nothing for me (no wake phrase)): speech 1", "ear: session open (quick)",
+                     "ear: session over after 120 s (no speech): speech 0", "ear: session open (quick)", "ear: session over after 4 s (the end of the sentence): speech 1",
+                     "ear: session open (relaxed)"):
+            quiet._on({"type": "log", "text": text})
+        assert room == ["ear: session open (quick)", "ear: 2 sessions with nothing for me", "ear: session over after 4 s (the end of the sentence): speech 1",
+                        "ear: session open (relaxed)"], ("the room's talk is counted, what matters is written", room)
         barged = []
         loc.on_barge = lambda: barged.append(1)
         loc.speaking(True)
@@ -558,7 +584,7 @@ if __name__ == "__main__":  # python -m core.stt: the session bookkeeping, again
         q, got = loc.queue("s1b"), []
         while not got or got[-1]["type"] != "end":
             got.append(await asyncio.wait_for(q.get(), 10))
-        assert sum("vocab Monday, Notepad, Kiro" in s for s in said) == 2, "the last names known, when they are slow to come"
+        assert sum("vocab Monday, Notepad, Kiro" in s for s in told) == 2, "the last names known, when they are slow to come"
         slow.clear()
 
         assert await loc.start("s9", hold=True)

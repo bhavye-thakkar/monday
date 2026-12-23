@@ -9,7 +9,7 @@ import '../core/models.dart';
 import '../core/session.dart';
 import '../theme.dart';
 import 'agents_page.dart';
-import 'chat_page.dart' show whenWords;
+import 'chat_page.dart' show plainWords, whenWords;
 import 'decisions_page.dart';
 import 'mcp_page.dart';
 import 'new_task_sheet.dart';
@@ -39,7 +39,7 @@ String agentLine(Session s, AgentRow a) {
   final ask = a.waitingForApproval && a.taskId != null ? s.approvals.where((x) => x.taskId == a.taskId).firstOrNull : null;
   if (ask != null) return ask.what;
   return switch (a.state) {
-    'done' => (a.result ?? '').trim().split('\n').first.replaceAll('**', ''),
+    'done' => plainWords((a.result ?? '').trim().split('\n').first),
     'failed' => a.error ?? '',
     'working' => a.step.isNotEmpty ? a.step : (s.tasks[a.taskId]?.now.isNotEmpty ?? false ? s.tasks[a.taskId]!.now : 'Working…'),
     _ => a.step,
