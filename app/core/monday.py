@@ -6369,7 +6369,8 @@ class Monday:
         await asyncio.wait({t}, timeout=QUIT_S)  # (wait_for would wait for a part that ignores its cancel)
         if not t.done() or t.exception():
             print(f"{time.strftime('%H:%M:%S')} quitting without a clean close: {t.exception()!r}" if t.done() else
-                  f"{time.strftime('%H:%M:%S')} quitting: something didn't close within {QUIT_S:g} s, so Monday left without it", flush=True)
+                  f"{time.strftime('%H:%M:%S')} quitting: something didn't close within {QUIT_S:g} s, so Monday left without it "
+                  f"(at line {next((f.f_lineno for f in t.get_stack(limit=1)), '?')})", flush=True)
 
     def last_request(self, mid):
         """The app or agent request "try again" would run again (setting last_request), when it is the owner's message right before `mid`; else None.
@@ -6571,8 +6572,7 @@ class Monday:
             text = (f"No AI answered to {'change' if old else 'draw'} “{title}” ({'; '.join(why)[:200] or 'none is set up'}), so the board is "
                     + ("as it was." if old else "just its subject: draw on it, or ask me again."))
         else:
-            said = " and ".join(next((providers.PROVIDERS.get(m.get("provider"), {}).get("label") for m in cands if m["name"] == x and x == "default"),
-                                     None) or x for x in by.split(" and "))  # (Codex's model is called "default": "what Codex knows", not "what default knows")
+            said = " and ".join(map(providers.writer, by.split(" and ")))  # ("what Codex knows", not "what default knows")
             src = f"{where} and what {said} knows" if facts else where or f"what {said} knows (no web search for this)"  # (it may add what it is sure of)
             text = (f"I {'changed' if old else 'drew'} “{title}”: {board.summary(b)}, from {src}. "
                     "It's open in Monday's window and kept in your notes under Whiteboards.")
@@ -7617,7 +7617,7 @@ class Monday:
                 text = t.result()
                 if text and not _TOOL_CALL.match(text) and not _GUARD_VERDICT.match(text):
                     if blind:
-                        text = (f"({m['name']} wrote this without the web: what isn't from the facts Monday gave it is from its memory, and may "
+                        text = (f"({providers.writer(m['name'])} wrote this without the web: what isn't from the facts Monday gave it is from its memory, and may "
                                 f"be wrong.)\n\n{text}")
                     self._said(m)
                     await turns.aclose()  # (the slower one, if there is one, stops here)
@@ -8634,12 +8634,12 @@ class Monday:
                         got = " and ".join(x for x in (f"{pages} page{'s' * (pages != 1)}" if pages else "",
                                                        f"{heads} dated headline{'s' * (heads != 1)}" if heads else "") if x)
                         text = (f"{text}\n\n{site_footer(pages_read, m['name'])}" if pages_read else
-                                f"{text}\n\n**Sources**{listed}\n\n_(I searched the web and read {got}; {m['name']} wrote this "
-                                f"from them.)_" if web else f"{FROM_MEMORY}\n\n{text}")
+                                f"{text}\n\n**Sources**{listed}\n\n_(I searched the web and read {got}; {providers.writer(m['name'])} wrote this "
+                                f"from {'it' if pages + heads == 1 else 'them'}.)_" if web else f"{FROM_MEMORY}\n\n{text}")
                         print(f"{time.strftime('%H:%M:%S')} research: no AI with its own web search answered ({why})"  # (the log's, not the owner's)
                               + ("" if web else f"; my own search: {web_why}"), flush=True)
                     if m.get("cut"):
-                        text += f"\n\n_({m['name']} takes only so much at once: {m['cut']:,} characters in the middle of this were left out.)_"
+                        text += f"\n\n_({providers.writer(m['name'])} takes only so much at once: {m['cut']:,} characters in the middle of this were left out.)_"
                     self.db.set_setting(f"latency:{m['name']}", round(time.time() - t0, 2))
                     self._said(m)
                     secs = round(time.time() - t0, 1)
@@ -11634,7 +11634,7 @@ if __name__ == "__main__":  # python -m core.monday: the pure rules here (the re
         assert answer and answer[0] == "Answered on this PC." and answer[1]["model"] == local["name"] and \
             answer[1]["fallback_from"] == [cloud["name"]], (answer, result)
         assert blind[0] == f"{FROM_MEMORY}\n\nAnswered on this PC." and read[0].endswith(
-            "**Sources**\n[1] [T](https://t.example)\n\n_(I searched the web and read 1 page; qwen3:4b wrote this from them.)_"), (blind[0], read[0])
+            "**Sources**\n[1] [T](https://t.example)\n\n_(I searched the web and read 1 page; qwen3:4b wrote this from it.)_"), (blind[0], read[0])
         assert "THE FILE" in sent[-1][1]["content"] and not any("THE FILE" in x["content"] for x in sent[-1][2:]) and \
             [r for r in read_again] == ["the file you attached"] and sent[0][1]["content"] == "question", \
             ("a second question about a file: its words go along with the message they came with (2026-12-23)", sent[-1], read_again)

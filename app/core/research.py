@@ -741,11 +741,12 @@ def site_footer(found, who=None):
     """What goes under an answer written from pages Monday read in its own Chrome: each page with how far it was read, the request's
     questions the pages didn't answer, why the reading stopped and what was left. Monday's own words, never a model's."""
     from .chrome import coverage_words
+    from .providers import writer
     read = [p for p in found["pages"] if p["access"] == "ok"]
     rows = "".join(f"\n{source_line(i + 1, p['title'], p['url'])} ({coverage_words(p)})" for i, p in enumerate(read))
     bad = [f"{short_url(p.get('asked') or p['url'])} ({coverage_words(p)})" for p in found["pages"] if p["access"] != "ok"]
     open_qs = [q for i, q in enumerate(found.get("questions") or []) if i not in (found.get("answers") or {})] if found.get("by") == "model" else []
-    said = (f"I read {len(read)} page{'s' * (len(read) != 1)} in my own Chrome" + (f"; {who} wrote this from them" if isinstance(who, str) else "")
+    said = (f"I read {len(read)} page{'s' * (len(read) != 1)} in my own Chrome" + (f"; {writer(who)} wrote this from {'it' if len(read) == 1 else 'them'}" if isinstance(who, str) else "")
             + "." + (f" Couldn't read: {'; '.join(bad)}." if bad else "") + (f" Not found on these pages: {'; '.join(open_qs)}." if open_qs else "")
             + f" {coverage_lines(found)[-1]}")
     return f"**Sources**{rows}\n\n_({said})_"
@@ -1072,7 +1073,7 @@ if __name__ == "__main__":
     _foot = site_footer(_fd, "gpt-x")
     assert source_line(2, "[Video] A\nB", "https://a.in/b_(c)") == "[2] [(Video) A B](https://a.in/b_%28c%29)" and source_line(1, "", "https://www.a.in/x") == "[1] [a.in/x](https://www.a.in/x)", \
         (source_line(2, "[Video] A\nB", "https://a.in/b_(c)"), source_line(1, "", "https://www.a.in/x"))
-    assert _foot.startswith("**Sources**\n[1] [Acme pricing](https://acme.test/pricing) (read to the bottom (5 screens))") and "gpt-x wrote this" in _foot \
+    assert _foot.startswith("**Sources**\n[1] [Acme pricing](https://acme.test/pricing) (read to the bottom (5 screens))") and "gpt-x wrote this from it." in _foot and "Codex wrote this" in site_footer(_fd, "default") \
         and "Couldn't read: acme.test/gone (it didn't load: net::ERR_CONNECTION_REFUSED)" in _foot and "Not found on these pages: Is there a free tier?" in _foot \
         and "I stopped because the pages answer it; 3 other links on the site I didn't open." in _foot, _foot
     assert "[1] Acme pricing\nhttps://acme.test/pricing\n(How it was read: read to the bottom (5 screens).)" in site_evidence(_fd) and \

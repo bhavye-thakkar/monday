@@ -1443,6 +1443,8 @@ def serve():
             eng.awake(cmd.get("seconds"))
         elif op == "quit":
             break
+    if eng.fast:  # the card's reader (1.3 GB) goes first: it waited for this process to end, up to 2 minutes after Core had gone (2026-12-24)
+        eng.fast.close()
     return 0
 
 
@@ -2206,6 +2208,7 @@ if __name__ == "__main__":
         import inspect
         _srv = inspect.getsource(serve)
         assert _srv.index("Cleaner(eng.np") < _srv.index("for line in sys.stdin"), "the filter (scipy) loads before stdin is read: loaded meanwhile, it hung the ear for good"
+        assert _srv.index("eng.fast.close()") > _srv.index("for line in sys.stdin"), "Core gone: the card's reader (1.3 GB) ends first, not once the ear has"
         # the card's reader comes and goes with the PC's memory
         _g, _said, _closed, _left = dict(globals()), [], [], [2000, 5000, 5000, 700, 2100, 5000]
         _fake = lambda: (None, f"short ({room()} MB)") if room() < FAST_ROOM_MB else (SimpleNamespace(lock=threading.Lock(), close=lambda: _closed.append(1)), None)

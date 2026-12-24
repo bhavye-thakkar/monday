@@ -348,7 +348,7 @@ def _trace_safe(value, key="", depth=0):
 
 def _trace_result(content, raw):
     """Actual ACP result text for the trace, with structured and binary data summarized safely."""
-    txt = _text(content)
+    txt = re.sub(r"^<path>(.*?)</path>\s*<type>\w+</type>\s*<content>\s*", r"\1\n", _text(content) or "")  # (dsh's "read": the file, then its lines)
     if txt:
         safe = evidence.redact(txt)
         return safe if len(safe) <= 1200 else safe[:1200] + "… [truncated]"
@@ -2537,6 +2537,7 @@ for line in sys.stdin:
             details = json.dumps(dsh_steps[2]["result"]["details"], ensure_ascii=False)
             assert "[REDACTED]" in details and "sk-test-very-long-secret123" not in details, details
             assert "Created notes.txt" in dsh_steps[3]["result"]["text"], dsh_steps
+            assert _trace_result([{"type": "text", "text": "<path>a.py</path>\n<type>file</type>\n<content>\n1: x"}], None) == "a.py\n1: x"
             cut = Path(d) / "cut.py"
             cut.write_text(CUT_ACP, encoding="utf-8")
             for how, eyes in (("room", False), ("error", True), ("hang", True), ("hang", False), ("busy", False), ("error", False), ("full", False)):

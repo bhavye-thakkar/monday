@@ -727,7 +727,7 @@ def brief(text, limit=140):
     """What to say out loud about a long result: its first sentence (or clause), never more than `limit` characters.
     The whole text stays on screen."""
     t = re.sub(r"```[\s\S]*?```", " ", str(text or ""))
-    t = re.sub(r"[`*_#>•]|\bTASK-\d{4}-\d{4}\b:?", "", t)
+    t = re.sub(r"[`*_#>•]|\bTASK-\d{4}-\d{4}\b:?|(?m:^[ \t]*-[ \t]+)", "", t)  # (a list's dash isn't read out)
     t = re.sub(r"\s*\(\d(?:\s*,\s*\d)*\)", "", t)  # a look at the screen's "(1)", "(2, 3)": numbers marked on the screen, never read out
     t = re.sub(r"\s+", " ", t).strip()
     first = re.match(r"(.+?[.!?])(?=\s|$)", t)
@@ -870,6 +870,7 @@ if __name__ == "__main__":  # python -m core.speech: parsing, ordering and hones
     assert brief("Claude Code finished TASK-2026-0012: Fix the login redirect. 4 files changed, tests pass.") == "Claude Code finished Fix the login redirect."
     assert brief("x " * 200).endswith("…") and len(brief("x " * 200)) <= 141
     assert brief("Done.") == "Done." and brief("") == ""
+    assert brief("- Rain today. [source](x)\n- Sun later.") == "Rain today." and brief("It is -5 - cold.") == "It is -5 - cold."
     assert brief("You're looking at a ChatGPT conversation (1) about Sarvam AI (2, 3). Then more.") == \
         "You're looking at a ChatGPT conversation about Sarvam AI.", "the numbers marked on the screen aren't read out"
     assert brief("Python (3.14) and port (8765) stay.") == "Python (3.14) and port (8765) stay.", "only a lone mark number goes"

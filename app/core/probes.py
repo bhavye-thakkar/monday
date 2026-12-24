@@ -779,6 +779,7 @@ def _startup_link_here(root, fix):
         try:
             link = win32com.client.Dispatch("WScript.Shell").CreateShortcut(str(p))
             wd, runs = link.WorkingDirectory, link.TargetPath
+            link = None  # released before COM is, as in remote.firewall: let go of on return, it was an access violation (4 starts, 2026-12-23/24)
         finally:
             pythoncom.CoUninitialize()
         if wd and os.path.normcase(os.path.realpath(wd)) == os.path.normcase(os.path.realpath(root)):
@@ -993,6 +994,12 @@ if __name__ == "__main__":  # python -m core.probes: the checks that need no ser
     _db = os.environ.get("MONDAY_DB")
     try:
         os.environ["MONDAY_DB"] = "test.db"
+        if sys.platform == "win32":  # the shortcut only read, on a thread of its own as in Core.start: it must not fault (2026-12-24)
+            import subprocess
+            _r = subprocess.run([sys.executable, "-c", "import faulthandler, sys, threading; faulthandler.enable(); sys.path.insert(0, sys.argv[1]); from core import probes; "
+                                 "t = threading.Thread(target=probes._startup_link_here, args=(sys.argv[1], False)); t.start(); t.join(); print('done')", str(ROOT)],
+                                env={k: v for k, v in os.environ.items() if k != "MONDAY_DB"}, capture_output=True, text=True, timeout=60)
+            assert "done" in _r.stdout and "access violation" not in _r.stderr, _r.stderr[-400:]
         assert _startup_link_here("D:/a copy under test", False) is None, "a test Core has no say in what Windows starts"
     finally:
         os.environ.pop("MONDAY_DB") if _db is None else os.environ.__setitem__("MONDAY_DB", _db)

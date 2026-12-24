@@ -47,6 +47,7 @@ WINDOW_MODE = os.environ.get("MONDAY_CHROME_WINDOW", "panel")  # where Chrome's 
 #   shows its pages; the owner, 2026-10-09: "Chrome popping up" over their work) or "screen" (on the desktop, comes forward, as before)
 PANEL_SIZE = (1280, 820)  # Chrome's window while out of sight (logical px): the size the pages are laid out for in the panel
 FOCUS_WATCH_S = 1.0         # after an action, this long the keyboard is watched (Chrome activates its window asynchronously)
+CLOSE_S = 4.0               # Monday's Chrome closing: this long, whatever its processes still do
 FOCUS_WATCH_LAUNCH_S = 4.0  # after a launch: measured 2026-10-09, Chrome took the keyboard later than 0.2 s after launching
 FOCUS_POLL_S = 0.1
 FRAME_STALL_S = 1.5    # no new frame this long while the page in front isn't the one last shown: one screenshot of it instead
@@ -730,10 +731,12 @@ class Chrome:
         self.changed()
 
     async def close(self):
-        if self.ctx:
-            await self.ctx.close()
-        if self.pw:
-            await self.pw.stop()
+        # not until its last process is gone: Chrome says "closed" at once, but on this PC its processes took 8-40 s to end, and a quit or a restart waited for them
+        # (2026-12-24: 30 s in the middle, 122 s once). Playwright's helper hears of its end when it is asked, and ends what is left by itself.
+        for part, step, limit in ((self.ctx, "close", CLOSE_S), (self.pw, "stop", 1.0)):
+            with contextlib.suppress(Exception):  # (closed by the owner meanwhile, or not done in time)
+                if part:
+                    await asyncio.wait_for(getattr(part, step)(), limit)
         self.pw = None
         self._closed()
 
@@ -1845,6 +1848,21 @@ if __name__ == "__main__":  # python -m core.chrome [--live]: offline checks; --
     assert page_view({**_f, "url": "https://x.example/login", "text": "Log in"})["access"] == "signin"
     assert page_view({**_f, "url": "https://docs.example/auth/overview", "text": "API keys\n" + "How to authenticate. " * 100})["access"] == "ok"
     assert coverage_words(page_view({**_f, "status": 404})) == "HTTP 404: an error page"
+
+    async def hung_close():  # a Chrome whose processes don't end holds no quit up (2026-12-24)
+        global CLOSE_S
+        c, asked, CLOSE_S = Chrome(), [], 0.2
+
+        async def never(what):
+            asked.append(what)
+            await asyncio.sleep(60)
+        c.ctx, c.pw = type("Ctx", (), {"close": lambda s: never("ctx")})(), type("Pw", (), {"stop": lambda s: never("pw")})()
+        t = time.monotonic()
+        await c.close()
+        assert asked == ["ctx", "pw"] and time.monotonic() - t < 5 and c.pw is None and c.ctx is None, (asked, time.monotonic() - t)
+    _limit = CLOSE_S
+    asyncio.run(hung_close())
+    CLOSE_S = _limit
 
     async def offline_search():  # Google asks an automated Chrome to prove it's human every time: a general or image search goes to Bing
         c, went = Chrome(), []  # at once; one naming Google still goes there, and to Bing when it asks (2026-11-01)

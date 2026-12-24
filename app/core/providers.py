@@ -356,6 +356,12 @@ def registry(ollama=None):
     return rows
 
 
+def writer(name):
+    """The AI that wrote an answer, as the owner knows it: three models are only called "whichever" by their maker
+    (2026-12-24: "default wrote this from them" under the news)."""
+    return {"default": "Codex", "auto": "FreeLLMAPI", "kilo-auto/free": "Kilo (free)"}.get(name, name)
+
+
 def transcript(messages):
     """Ollama-style messages as one prompt for a CLI: the system text, then the conversation, the owner's turn last."""
     system = "\n\n".join(m["content"] for m in messages if m["role"] == "system")

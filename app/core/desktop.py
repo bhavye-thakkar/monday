@@ -916,18 +916,25 @@ def monday_copy(src, dst, dlls=(), home=None):
                 cfg.write_text(words, encoding="utf-8")
         except OSError as e:
             print(f"{cfg} wasn't written: {e}", file=sys.stderr)
+    dlls = [d for d in map(Path, dlls) if d.exists()]
     if not (dst.exists() and dst.stat().st_mtime >= src.stat().st_mtime):
         tmp = dst.with_name(dst.stem + ".partial")
         try:
             dst.parent.mkdir(parents=True, exist_ok=True)
-            for d in map(Path, dlls):
-                if d.exists():
-                    shutil.copy2(d, dst.parent / d.name)
+            for d in dlls:
+                shutil.copy2(d, dst.parent / d.name)
             shutil.copy2(src, tmp)
             name_exe(tmp)
             os.replace(tmp, dst)
         except Exception as e:  # (no pywin32, a copy refused, or the old copy is running: it stays)
             print(f"{dst} wasn't made: {e}", file=sys.stderr)
+    else:  # kept: a DLL it never had still comes (2026-12-24: updated from 0.3.5, it had no msvcp140, which the browser's greenlet needs on a PC without Microsoft's own)
+        for d in dlls:
+            if not (dst.parent / d.name).exists():
+                try:
+                    shutil.copy2(d, dst.parent / d.name)
+                except OSError as e:
+                    print(f"{d.name} wasn't copied beside {dst}: {e}", file=sys.stderr)
     return dst if dst.exists() else None
 
 
@@ -1175,6 +1182,9 @@ if __name__ == "__main__":
                 cfg = app.parent.parent / "pyvenv.cfg"  # an update that brings Monday its own Python: the copy names the new one, and isn't made again
                 monday_copy(Path(sys.base_exec_prefix) / "pythonw.exe", app, home="D:/another/python")
                 assert "D:/another/python" in cfg.read_text(encoding="utf-8") and app.stat().st_mtime == stamp, cfg.read_text(encoding="utf-8")
+                (more := Path(d) / "more.dll").write_bytes(b"new")  # ...and a DLL the update brings goes beside the kept copy
+                monday_copy(Path(sys.base_exec_prefix) / "pythonw.exe", app, [more, Path(d) / "none.dll"], home=sys.base_exec_prefix)
+                assert (app.parent / "more.dll").read_bytes() == b"new" and app.stat().st_mtime == stamp, "a DLL it never had still comes"
                 assert uninstall() == [], "the source folder is never uninstalled"
                 py = Path(d) / "voice" / "bin" / "python.exe"  # another Python, its DLLs beside it: Monday.exe beside them (the ear)
                 py.parent.mkdir(parents=True)
