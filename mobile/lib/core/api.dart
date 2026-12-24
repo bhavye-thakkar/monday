@@ -18,8 +18,8 @@ import 'models.dart';
 const kRequestTimeout = Duration(seconds: 12);
 // this app's version and build number: the PC offers a newer build to install (2026-11-30). The same as pubspec.yaml's, or
 // test/version_test.dart fails (2026-12-23: given by build flags until then, and 0.3.12, built without them, called itself 0.3.6)
-const kAppVersion = '0.4.0';
-const kAppBuild = 6030;
+const kAppVersion = '0.4.1';
+const kAppBuild = 6031;
 const kNearWait = Duration(
     milliseconds:
         2500); // the PC's own addresses, tried together, get this long before ngrok
@@ -30,6 +30,8 @@ class ApiException implements Exception {
   const ApiException(this.status, this.reason);
   bool get unreachable => status == 0;
   bool get unauthorized => status == 401;
+  /// Not a refusal: a message that met this can go again later (no connection, too many at once, the PC stumbled over it).
+  bool get waits => status == 0 || status == 429 || status >= 500;
   @override
   String toString() => status == 0 ? reason : '$status: $reason';
 }
@@ -287,8 +289,9 @@ class RemoteApi {
         }
         final r = await http.Response.fromStream(
             await _client.send(req).timeout(wait));
+        final j = _decode(r);
         _good = base;
-        return _decode(r);
+        return j;
       } on SocketException catch (e) {
         last = ApiException(0, offlineWords(base, e));
       } on TimeoutException catch (e) {
@@ -486,7 +489,7 @@ class RemoteApi {
         final r = await _client.send(req).timeout(kRequestTimeout);
         if (r.statusCode != 200) {
           final body = await r.stream.bytesToString();
-          throw ApiException(r.statusCode, _reason(r.statusCode, body));
+          throw _fault(r.statusCode, body);
         }
         _good = base;
         return r;
@@ -753,29 +756,21 @@ Map<String, dynamic> _decode(http.Response r) {
     final j = jsonDecode(r.body);
     return j is Map ? Map<String, dynamic>.from(j) : {'value': j};
   }
-  throw ApiException(r.statusCode, _reason(r.statusCode, r.body));
+  throw _fault(r.statusCode, r.body);
 }
 
-String _reason(int status, String body) {
+/// An answer that isn't a yes. The PC's own says why, in JSON (`detail` or `reason`); any other page isn't the PC's: ngrok's when the laptop is
+/// off or asleep, a proxy's. That is no connection (status 0), so a message stays waiting (2026-12-23: it was "refused" and gone).
+ApiException _fault(int status, String body) {
+  final why = _reason(body);
+  return why != null ? ApiException(status, why) : ApiException(0, 'The PC did not answer ($status). Is it on and awake?');
+}
+
+String? _reason(String body) {
   try {
     final j = jsonDecode(body);
     if (j is Map && j['detail'] != null) return j['detail'].toString();
     if (j is Map && j['reason'] != null) return j['reason'].toString();
   } catch (_) {}
-  switch (status) {
-    case 401:
-      return 'Not authorized';
-    case 403:
-      return 'Refused';
-    case 404:
-      return 'Not found';
-    case 409:
-      return 'Conflict';
-    case 429:
-      return 'Too many requests';
-    default:
-      return body.isEmpty
-          ? 'HTTP $status'
-          : body.substring(0, body.length.clamp(0, 200));
-  }
+  return null;
 }

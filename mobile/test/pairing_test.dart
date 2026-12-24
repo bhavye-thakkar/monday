@@ -7,6 +7,8 @@ import 'dart:io';
 import 'package:crypto/crypto.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monday_companion/core/api.dart';
+import 'package:monday_companion/core/credentials.dart';
+import 'package:monday_companion/core/models.dart';
 
 // Two throwaway self-signed certificates (made for this test only): Monday's on the PC, and someone in between.
 const _pcCert = '''-----BEGIN CERTIFICATE-----
@@ -182,6 +184,46 @@ void main() {
     await expectLater(PairingClient.pair(address: old.address, code: code, deviceName: 'Test'),
         throwsA(isA<ApiException>().having((e) => e.reason, 'reason', contains('update Monday on the PC'))));
     expect(old.gotPair, isFalse);
+  });
+
+  // (2026-12-23) away from home with the laptop asleep, ngrok answers with a page of its own: that was "The PC refused it", and the message was gone
+  test('an answer that is not the PC\'s own words is no answer: the message can wait', () async {
+    final ctx = SecurityContext()
+      ..useCertificateChainBytes(utf8.encode(_pcCert))
+      ..usePrivateKeyBytes(utf8.encode(_pcKey));
+    var status = 502, body = '<html>ERR_NGROK_8012</html>';
+    final server = await HttpServer.bindSecure('127.0.0.1', 0, ctx);
+    server.listen((req) async {
+      await req.drain<void>();
+      req.response.statusCode = status;
+      req.response.write(body);
+      await req.response.close();
+    });
+    addTearDown(() => server.close(force: true));
+    final api = RemoteApi(Credentials(
+        deviceId: '1',
+        secret: 's',
+        pc: const PcInfo(id: 'pc', name: 'Test PC', version: 't'),
+        fingerprint: _fp(_pcCert),
+        publicUrl: 'https://127.0.0.1:${server.port}'));
+    addTearDown(api.close);
+    Future<ApiException> asked() async {
+      try {
+        await api.command('hello', 'c1');
+      } on ApiException catch (e) {
+        return e;
+      }
+      throw 'it was taken';
+    }
+
+    expect((await asked()).unreachable, isTrue);
+    status = 404;
+    expect((await asked()).unreachable, isTrue, reason: 'ngrok: the tunnel is offline');
+    (status, body) = (403, '{"detail": "this phone may not send commands"}');
+    final no = await asked();
+    expect((no.status, no.reason, no.waits), (403, 'this phone may not send commands', false));
+    (status, body) = (429, '{"detail": "Too many requests"}');
+    expect((await asked()).waits, isTrue);
   });
 
   test('11 digits: refused before any connection', () async {

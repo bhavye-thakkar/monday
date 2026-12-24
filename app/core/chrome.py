@@ -498,6 +498,10 @@ class Chrome:
         self.pids = {}          # window process id -> is it Monday's Chrome (its command line names Monday's profile)
         self.bing_reloaded = False  # Bing reloads the first search of each browser session (~0.8 s after load, &rdr=1)
         self.reading = None     # the tab Monday reads the web in (reading_tab): whatever else plays (a video) keeps its own
+        self.fetching = False   # the download step is waiting for its file (download)
+        self.given = None       # the name of a file a page gave to another step of Monday's: not saved, said in that step's result (_did)
+        self.on_saved = None    # callback(ok, words): a file the owner's own click gave was saved, or couldn't be (_dropped)
+        self.downloads = None   # where files go: the owner's Downloads folder (a check names its own)
 
     # -- the browser ------------------------------------------------------------------------------------------------
     async def ensure(self):
@@ -715,6 +719,7 @@ class Chrome:
             if page is self._page and self.ctx:  # the owner closed the tab in front: the next one is in front now
                 self.page = self.ctx.pages[-1] if self.ctx.pages else None
             self.changed()
+        page.on("download", self._dropped)
         page.on("request", started)
         page.on("domcontentloaded", loaded)
         page.on("load", loaded)
@@ -755,7 +760,41 @@ class Chrome:
         except Exception:  # answered meanwhile, or its page is gone
             pass
 
+    def _dropped(self, dl):
+        """A file a page gives outside the download step (2026-12-23: Playwright keeps it in a temporary folder and deletes it when Chrome
+        closes, and nobody was told). From the owner's own click while they have control: saved in their Downloads folder, and said. From a
+        step of Monday's: not saved unasked, every download asks first (router.permit); that step's result says so."""
+        if self.fetching:
+            return
+        if self.control != "owner":
+            self.given = dl.suggested_filename
+            return
+
+        async def keep():
+            try:
+                target = await self._save(dl)
+                ok, text = True, f"Saved {target.name} in {target.parent}."
+            except Exception as e:
+                ok, text = False, f"I couldn't save {dl.suggested_filename} from my Chrome: {short(e)}"
+            if self.on_saved:
+                self.on_saved(ok, text)
+        self._spawn(keep())
+
+    async def _save(self, dl, folder=None):
+        """A page's file in the owner's Downloads folder (or `folder`), never over an existing one: "report (1).pdf". -> its path."""
+        from .files import known_folder
+        dest = Path(folder or self.downloads or known_folder("downloads"))
+        name = Path(dl.suggested_filename)
+        target, n = dest / name.name, 1
+        while target.exists():
+            target, n = dest / f"{name.stem} ({n}){name.suffix}", n + 1
+        await dl.save_as(str(target))
+        return target
+
     def _did(self, action, r):
+        if self.given:
+            r = {**r, "text": f"{r['text'].rstrip()} The page gave a file, {self.given}. I haven't saved it: say “download it” and I will, once you allow it."}
+            self.given = None
         if self.box and r["ok"]:
             no = self.box["type"] in ("confirm", "prompt")
             r = {**r, "ok": not no, "verified": False if no else r.get("verified"), "text": r["text"].rstrip() + (
@@ -1288,21 +1327,19 @@ class Chrome:
         what = name or ref or "a download link"
         if loc is None:
             return self._did(f"download {what}", failed(f"I couldn't find {what!r} to download on {await self._where()}. Say which link."))
-        from .files import known_folder
-        dest = Path(folder) if folder else known_folder("downloads")
+        self.fetching = True
         try:
             async with self.page.expect_download(timeout=NAV_TIMEOUT_MS) as info:
                 await loc.click(timeout=ACT_TIMEOUT_MS)
             dl = await info.value
         except Exception as e:
             return self._did(f"download {what}", failed(f"No download started from {what!r}: {short(e)}"))
-        target, n = dest / dl.suggested_filename, 1
-        while target.exists():  # never over an existing file: "report (1).pdf"
-            target, n = dest / f"{Path(dl.suggested_filename).stem} ({n}){Path(dl.suggested_filename).suffix}", n + 1
-        await dl.save_as(str(target))
+        finally:
+            self.fetching = False
+        target = await self._save(dl, folder)
         ok = target.exists() and target.stat().st_size > 0
         size = f"{target.stat().st_size / 1024:.0f} KB" if target.exists() else "nothing saved"
-        return self._did(f"download {what}", done(f"Downloaded {target.name} ({size}). It's in {dest}.", verified=ok, path=str(target))
+        return self._did(f"download {what}", done(f"Downloaded {target.name} ({size}). It's in {target.parent}.", verified=ok, path=str(target))
                          if ok else failed(f"The download of {target.name} came out empty."))
 
     @_acts
@@ -1963,6 +2000,23 @@ if __name__ == "__main__":  # python -m core.chrome [--live]: offline checks; --
                 assert r["ok"] and r["verified"] and Path(r["path"]).read_text() == "Monday download", r
                 r = await c.download(name="Get the notes", folder=d)
                 assert r["ok"] and Path(r["path"]).name == "notes (1).txt", ("never over an existing file", r)
+                # (2026-12-23) a file given outside the download step: Monday's own click says so and saves nothing unasked; the owner's click
+                # while they have control is theirs: saved in their Downloads folder, and said
+                saved, c.on_saved, c.downloads = [], lambda ok, text: saved.append((ok, text)), Path(d) / "dl"
+                c.downloads.mkdir()
+                await c.page.set_content("<a style='position:fixed;left:0;top:0;width:100vw;height:50vh' "
+                                         "href='data:text/plain;base64,TW9uZGF5IGRvd25sb2Fk' download='list.csv'>Export</a>")
+                r = await c.click(name="Export")
+                assert r["ok"] and "list.csv" in r["text"] and "haven't saved" in r["text"] and not list(c.downloads.iterdir()), r
+                await c.take("test")
+                await c.owner_input({"type": "click", "x": 0.5, "y": 0.25})
+                for _ in range(40):
+                    if saved:
+                        break
+                    await asyncio.sleep(0.1)
+                assert saved and saved[0][0] and "list.csv" in saved[0][1] and (c.downloads / "list.csv").read_text() == "Monday download", saved
+                c.give_back()
+                c.on_saved = c.downloads = None
                 await c.page.set_content(page)
                 await c.page.set_content("<a href='https://a.example/1'><h3>First result</h3></a><a href='https://a.example/2'><h3>Second one</h3></a>"
                                          "<a href='https://a.example/1'><h3>First result</h3></a><h3>Not a link</h3>")

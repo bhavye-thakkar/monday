@@ -1905,6 +1905,7 @@ class Prompt(QPlainTextEdit):
 
     def resizeEvent(self, e):
         super().resizeEvent(e)
+        self._grow()
         self.resized.emit()
 
     def __init__(self):
@@ -1920,7 +1921,7 @@ class Prompt(QPlainTextEdit):
         self._grow()
 
     def _grow(self):
-        lines = min(5, max(1, self.document().blockCount()))  # one line per paragraph, up to five, then it scrolls
+        lines = min(5, max(1, round(self.document().size().height())))  # (QPlainTextEdit's height is in lines, a wrapped one's too) up to five, then it scrolls
         self.setFixedHeight(int(22 * lines + 18))
 
     def mousePressEvent(self, e):
@@ -4581,6 +4582,10 @@ class Notch(QWidget):
             if nid:
                 self.note_view.open_note(nid)
             return
+        if page in ("notch_clip", "notch_focus", "notch_music"):
+            return self.open(page[6:])
+        if page in ("focus_on", "focus_off", "timer_on", "timer_off", "timer_pause"):
+            return self.focus_said(page, (d or {}).get("minutes"))
         if page == "pet":
             if not self.p["visible"]:
                 self.set_pref("visible", True)
@@ -6532,6 +6537,10 @@ class Notch(QWidget):
                 b = Button("Stop", "danger", icon_name="stop", height=26, name="Stop Monday's work")
                 b.clicked.connect(self.stop_all)
                 self.buttons.addWidget(b)
+            elif st == "asked":  # (an answer being worked out or written: until 2026-12-23 only a task had a Stop)
+                b = Button("Stop", "danger", icon_name="stop", height=26, name="Stop Monday's answer")
+                b.clicked.connect(lambda: self.bridge.post("/api/answers/stop", None, lambda _d, err: self._toast("Not stopped", err) if err else None))
+                self.buttons.addWidget(b)
             self.buttons.addStretch(1)
         self.attached.set(self._attached, len(self.attach))
         self._fill_thread()
@@ -6726,6 +6735,25 @@ class Notch(QWidget):
 
     def focus_reset(self):
         self._focus_keep(I.focus_reset(self.island.get("focus")))
+
+    def focus_said(self, page, minutes=None):
+        """The timer and focus mode asked for in words (Monday.cmd_focus): what their buttons do. `minutes`: a length of the Focus page's; the timer starts anew."""
+        if page in ("focus_on", "focus_off"):
+            QTimer.singleShot(0, lambda: self.focus_block(page == "focus_on"))  # (with no app chosen yet its list is a dialog: never inside an event)
+        if page == "timer_off":
+            self.focus_reset()
+        elif page == "timer_pause":
+            st = I.focus_now(self.island.get("focus"))
+            if st["kind"] == "focus" and st["phase"] == "running":
+                self.focus_tap()
+        elif page == "timer_on" or minutes:
+            st = I.focus_now(self.island.get("focus"))
+            if minutes or st["kind"] != "focus" or st["phase"] == "ended":
+                self.focus_reset()
+            if minutes:
+                self.focus_length(minutes * 60)
+            if I.focus_now(self.island.get("focus"))["phase"] != "running":
+                self.focus_tap()
 
     def focus_length(self, secs):
         """The island's Focus page: a pomodoro's length (5 / 15 / 25 / 50 min)."""
@@ -9253,6 +9281,17 @@ def _check_ai_view(check, n, bridge, core):
     n.state.result = None
     tap()
     check("nothing at work: the tile opens Monday's chat, as before", n.view == "chat", n.view)
+    n.state.asked_text, n.state.file = ("How many days?", time.monotonic()), None
+    n.refresh()
+    core.answers["/api/answers/stop"], n_was = {"stopped": 1}, len(core.calls)
+    stop_ = next((b for b in n.views.widget(1).findChildren(Button) if b.accessibleName() == "Stop Monday's answer"), None)
+    if stop_:
+        stop_.click()
+    bridge.settle()
+    check("Chat: an answer being worked out has a Stop, and it reaches Core (2026-12-23)", stop_ is not None and any(
+        c[:2] == ("POST", "/api/answers/stop") for c in core.calls[n_was:]), f"{n.shown} {n.view} {core.calls[n_was:]}"[:300])
+    n.state.asked_text = n.state.result = None
+    n.refresh()
     n.on_event({"type": "MESSAGE_THINKING", "data": {"stream_id": "c1", "delta": "Let me count the days.", "model": "qwen3"}})
     n.on_event({"type": "MESSAGE_DELTA", "data": {"stream_id": "c1", "delta": "Three days.", "model": "qwen3"}})
     n.on_event({"type": "MESSAGE_THINKING", "data": {"stream_id": "room", "delta": "Room talk.", "model": "qwen3", "chatroom": 3}})
@@ -11826,6 +11865,22 @@ def _check_island(check, n, bridge, core, win):
     keep_, asked_ = (n.open_window, getattr(n.win, "go_to", None)), []
     n.open_window, n.win.go_to = (lambda page="home", *a, **k: asked_.append(page)), asked_.append
     n.win.current = getattr(n.win, "current", "settings")
+    pr_ = Prompt()  # (its own box: a long sentence is several lines high though it is one paragraph, 2026-12-23)
+    pr_.resize(300, 40)
+    pr_.show()
+    pr_.setPlainText("one two three four five six seven eight nine ten " * 4)
+    QApplication.processEvents()
+    tall_ = [pr_.height()]
+    pr_.resize(1600, pr_.height())
+    QApplication.processEvents()
+    tall_ += [pr_.height()]
+    pr_.setPlainText("hi")
+    QApplication.processEvents()
+    tall_ += [pr_.height()]
+    pr_.setPlainText("a\nb\nc\nd\ne\nf\ng")
+    QApplication.processEvents()
+    check("the box grows with the lines seen, to five, and fits again when it is wider or emptier", tall_ == [128, 40, 40] and pr_.height() == 128, f"{tall_} {pr_.height()}")
+    pr_.close()
     n.on_event({"type": "UI_NAVIGATE", "data": {"page": "find", "q": "voice"}})
     n.open_window = keep_[0]
     check("a setting asked for by its words (UI_NAVIGATE find): the window looks for it and comes forward", asked_ == ["voice", n.win.current], str(asked_))
@@ -12542,6 +12597,20 @@ def _check_looks(check, n, bridge, core, win):
     n._block_keep({"on": True, "apps": [{"key": "no-such-app-xyz.exe", "name": "Nothing open"}]})  # (an app that isn't open: nothing on screen is grayed)
     check("island: focus mode on: its switch, what it blocks, the windows watched", fv.block.isChecked() and fv.block_line.text() == "Blocking Nothing open"
           and (n._block_t.isActive() or sys.platform != "win32") and not n.shields and n.win.store[ISLAND_KEY]["block"]["on"])
+    n.focus_block(False)
+    _said = lambda page, **k: (n.on_event({"type": "UI_NAVIGATE", "data": {"page": page, **k}}), QTest.qWait(30), I.focus_now(n.island.get("focus")))[2]  # noqa: E731
+    _st = [_said("timer_on", minutes=15), _said("timer_pause"), _said("timer_on"), _said("timer_on", minutes=50), _said("timer_off")]
+    check("“start a 15 minute focus session”, “pause the focus timer”, “start a pomodoro” (it goes on), “… for 50 minutes” (anew), “stop the pomodoro”",
+          [(s["phase"], round(s["total"] / 60)) for s in _st] == [("running", 15), ("paused", 15), ("running", 15), ("running", 50), ("ready", 50)], str(_st))
+    _said("focus_on", minutes=25)
+    _on = I.block_state(n.island["block"])["on"], I.focus_now(n.island["focus"])
+    _said("focus_off")
+    check("“turn on focus mode for 25 minutes”: its apps blocked and the timer started; “stop focus mode”: blocked no more, the timer goes on",
+          _on[0] and _on[1]["phase"] == "running" and _on[1]["total"] == 1500 and not I.block_state(n.island["block"])["on"] and I.focus_now(n.island["focus"])["phase"] == "running", str(_on))
+    _said("timer_off")
+    _said("notch_clip")
+    check("“show my clipboard history”: the notch open on it", n.opened and n.view == "clip")
+    n.show_view("focus")
     n.focus_block(False)
     check("island: focus mode off: kept off, nothing watched, its apps remembered", not fv.block.isChecked() and not n._block_t.isActive()
           and fv.block_line.text() == "Blocks Nothing open" and not n.win.store[ISLAND_KEY]["block"]["on"])

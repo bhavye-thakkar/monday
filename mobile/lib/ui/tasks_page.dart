@@ -8,6 +8,7 @@ import '../core/session.dart';
 import '../theme.dart';
 import 'chat_page.dart' show MarkdownBody, whenWords;
 import 'pet.dart';
+import 'prompts_page.dart' show fromWords;
 import 'search.dart';
 import 'task_card.dart';
 
@@ -30,7 +31,7 @@ class _TasksPageState extends State<TasksPage> {
   Widget build(BuildContext context) {
     final s = context.watch<Session>();
     final q = _search.text.trim().toLowerCase();
-    bool hit(Task x) => found(q, [x.prompt, x.id, x.agent, x.result, x.error]);
+    bool hit(Task x) => found(q, [x.prompt, x.id, x.who, x.result, x.error]);
     final live = s.liveTasks.where(hit).toList();
     final recent = s.recentTasks.where((t) => !t.live && hit(t)).toList();
     final t = Theme.of(context).textTheme;
@@ -119,7 +120,7 @@ class _TaskScreenState extends State<TaskScreen> {
                   if (task.source.isNotEmpty || task.started != null)
                     Padding(
                       padding: const EdgeInsets.only(top: 6),
-                      child: Text([if (task.source.isNotEmpty) 'from ${task.source}', if (task.started != null) whenWords(task.started!)].join(' · '),
+                      child: Text([if (task.source.isNotEmpty) fromWords(task.source), if (task.started != null) whenWords(task.started!)].join(' · '),
                           textAlign: TextAlign.right, style: Theme.of(context).textTheme.labelSmall?.copyWith(fontWeight: FontWeight.w400)),
                     ),
                   if (task.steps.isNotEmpty)
@@ -135,7 +136,7 @@ class _TaskScreenState extends State<TaskScreen> {
                         ),
                     ]),
                   if (task.result?.isNotEmpty ?? false) _part("${_who(context, task).name}'s answer", [MarkdownBody(task.result!)]),
-                  if (task.error?.isNotEmpty ?? false) ...[const SizedBox(height: 16), TaskError(task.error!)],
+                  if (task.error?.isNotEmpty ?? false) ...[const SizedBox(height: 16), TaskError(task)],
                   TaskEnd(task),
                 ],
               ),
@@ -146,7 +147,7 @@ class _TaskScreenState extends State<TaskScreen> {
   /// Who runs it: the PC's own row for it has the agent's name and kind.
   ({String name, String kind}) _who(BuildContext context, Task task) {
     final row = context.read<Session>().agents.where((a) => a.taskId == task.id).firstOrNull;
-    return (name: row != null && row.name.isNotEmpty ? row.name : (task.agent.isEmpty ? 'Monday' : said(task.agent)), kind: row?.kind ?? task.agent);
+    return (name: row != null && row.name.isNotEmpty ? row.name : (task.who.isEmpty ? 'Monday' : task.who), kind: row?.kind ?? task.agent);
   }
 
   /// Who runs it and how it stands, on the page itself (Coucou 0.9.1, MIT: SessionDetailView.swift header).
@@ -232,19 +233,13 @@ class _StepRow extends StatelessWidget {
   Widget build(BuildContext context) {
     final t = Theme.of(context).textTheme;
     final (sign, color) = stepSign(step);
-    final what = [step.tool, step.action].where((w) => w.isNotEmpty).join(' › ');
     final command = step.tool == 'terminal' || step.tool == 'command';
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 6),
       child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
         SizedBox(width: 18, child: Icon(_icon(step.tool), size: 18, color: Tokens.textMuted)),
         const SizedBox(width: 12),
-        Expanded(
-          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            Text(what.isEmpty ? 'step ${step.n}' : what, style: t.labelSmall),
-            if (step.target.isNotEmpty) Text(step.target, style: command ? Tokens.mono : t.bodySmall?.copyWith(color: Tokens.text)),
-          ]),
-        ),
+        Expanded(child: Text(step.words, style: command ? Tokens.mono : t.bodySmall?.copyWith(color: Tokens.text))),
         if (step.took != null) Padding(padding: const EdgeInsets.only(left: 8), child: Text('${step.took!.toStringAsFixed(1)} s', style: t.bodySmall)),
         SizedBox(width: 22, child: Text(sign, textAlign: TextAlign.right, style: t.bodySmall?.copyWith(color: color, fontWeight: FontWeight.w700))),
       ]),

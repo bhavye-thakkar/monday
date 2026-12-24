@@ -16,6 +16,7 @@ send the test file to the Recycle Bin)
 import os
 import re
 import sys
+import time
 from pathlib import Path
 
 WIN = sys.platform == "win32"
@@ -147,6 +148,39 @@ def listing(folder):
     return done(head + ("\n" + "\n".join(f"• {l}" for l in lines) if lines else "") + more, verified=True, path=str(p), items=rows)
 
 
+# "open the last pdf I downloaded", "what's new in my downloads" (2026-12-23: Monday looked for an app of that name). Only what these endings open is opened:
+# the newest download may be an installer, and its place in a list is no order to run it
+KINDS = {"PDF": ".pdf", "document": ".pdf .doc .docx .odt .rtf .txt .md", "Word document": ".doc .docx", "spreadsheet": ".xls .xlsx .csv .ods", "presentation": ".ppt .pptx",
+         "picture": ".jpg .jpeg .png .webp .gif .heic .bmp", "video": ".mp4 .mkv .mov .avi .webm", "song": ".mp3 .m4a .aac .wav .flac .ogg", "zip file": ".zip .rar .7z"}
+_OPENS = {e for v in KINDS.values() for e in v.split()}
+_UNFINISHED = re.compile(r"\.(?:crdownload|part|partial|tmp|download|opdownload)$|^desktop\.ini$|^~\$", re.I)
+
+
+def newest(folder, kind=None, today=False, to_open=False, n=8):
+    """The files that came into a folder last (by when they were made there), newest first; `to_open`: the one to open, or why not."""
+    p, rows = Path(folder), []
+    try:
+        for x in os.scandir(p):
+            if x.is_file() and not _UNFINISHED.search(x.name) and not secret(x.path) and (not kind or Path(x.name).suffix.lower() in KINDS[kind].split()):
+                st = x.stat()
+                rows.append((getattr(st, "st_birthtime", st.st_ctime), x.name, st.st_size))
+    except OSError as e:
+        return failed(f"I couldn't open {p}: {e.strerror or e}.")
+    day = time.strftime("%Y%m%d")
+    rows = sorted((r for r in rows if not today or time.strftime("%Y%m%d", time.localtime(r[0])) == day), reverse=True)
+    when = lambda t: time.strftime("today at %H:%M" if time.strftime("%Y%m%d", time.localtime(t)) == day else "%d %b at %H:%M", time.localtime(t)).lstrip("0")  # noqa: E731
+    if not rows:
+        none = f"There's no {kind or 'file'} in {p}" + (" from today." if today else ".")
+        return failed(none) if to_open else done(none, verified=True, path=str(p))
+    if to_open:
+        at, name, _ = rows[0]
+        if Path(name).suffix.lower() not in _OPENS:
+            return failed(f"The newest file in {p} is {name} ({when(at)}). I don't start programs or unknown files that way: say “open {name}” if you want it.")
+        return done(f"Opened {name}, the newest {kind or 'file'} in {p} ({when(at)}).", path=str(p / name))
+    return done(f"The newest in {p}" + (" today" if today else "") + ":\n" + "\n".join(f"• {name} · {_size(size)} · {when(at)}" for at, name, size in rows[:n]) +
+                (f"\n…and {len(rows) - n} more." if today and len(rows) > n else ""), verified=True, path=str(p))
+
+
 def read(path):
     p = Path(path)
     if secret(p):
@@ -206,6 +240,17 @@ def _office(p):
     return "\n".join(x for x in out if x.strip())
 
 
+def write_whole(path, text):
+    """A file of Monday's own written whole or not at all: beside it first, then swapped in, so a power cut or a full disk leaves the old one."""
+    p = Path(path)
+    tmp = p.with_name(p.name + ".tmp")
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, p)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
 def text_of(path, limit=TEXT_MAX):
     """A file's words for a model to read: text as it is; Word, PowerPoint and Excel through their XML; a PDF's text when pypdf is
     installed. -> (text, None) or (None, why not). Never a credential file, and nothing in it is run: it is data."""
@@ -223,7 +268,10 @@ def text_of(path, limit=TEXT_MAX):
                 from pypdf import PdfReader
             except ImportError:
                 return None, "reading a PDF's text needs the pypdf package, which isn't installed for Monday Core"
-            text = "\n".join((pg.extract_text() or "") for pg in PdfReader(str(p)).pages[:PDF_PAGES])
+            pages = PdfReader(str(p)).pages
+            text = "\n".join(f"[page {i}]\n{t}" for i, pg in enumerate(pages[:PDF_PAGES], 1) if (t := (pg.extract_text() or "").strip()))
+            if text and len(pages) > PDF_PAGES:
+                text = f"[only the first {PDF_PAGES} of {len(pages)} pages are here]\n{text}"
         else:
             raw = p.read_bytes()[:limit * 4]
             if b"\x00" in raw[:4096]:
@@ -281,13 +329,13 @@ def rename(path, new_name, roots=()):
     if re.search(r"[\\/:*?\"<>|]", new_name):
         return failed(f"“{new_name}” can't be a file name on Windows.")
     q = p.with_name(new_name)
-    if q.exists():
+    if q.exists() and q.name.lower() != p.name.lower():  # (only its capitals change: what is there is the file itself)
         return failed(f"{q.name} already exists in {p.parent}, so I didn't rename anything.")
     try:
         p.rename(q)
     except OSError as e:
         return failed(f"I couldn't rename {p.name}: {e.strerror or e}.")
-    return done(f"Renamed {p.name} to {q.name}.", verified=q.exists() and not p.exists(), path=str(q), was=str(p))
+    return done(f"Renamed {p.name} to {q.name}.", verified=q.name in os.listdir(q.parent) and p.name not in os.listdir(p.parent), path=str(q), was=str(p))
 
 
 def move(path, dest_folder, roots=()):
@@ -303,9 +351,13 @@ def move(path, dest_folder, roots=()):
     if q.exists():
         return failed(f"{d} already has a {p.name}, so I didn't move anything.")
     try:
+        # Its own name again: changes nothing, and Windows refuses when it, or a file in it, is open. shutil.move answers that refusal with a copy, and leaves both,
+        # or a folder half emptied (2026-12-23)
+        os.rename(p, p)
         shutil.move(str(p), str(q))
     except OSError as e:
-        return failed(f"I couldn't move {p.name}: {e.strerror or e}.")
+        busy = getattr(e, "winerror", None) in (5, 32)
+        return failed(f"I couldn't move {p.name}: " + (f"{'something in it' if p.is_dir() else 'it'} is open in a program, or Windows keeps it. Nothing was moved." if busy else f"{e.strerror or e}."))
     return done(f"Moved {p.name} to {d}.", verified=q.exists() and not p.exists(), path=str(q), was=str(p))
 
 
@@ -415,6 +467,25 @@ if __name__ == "__main__":  # python -m core.files: everything in a throwaway fo
         r = rename(tmp / "notes.txt", "todo.txt")
         assert r["verified"] and (tmp / "todo.txt").exists()
         assert not rename(tmp / "todo.txt", "a/b.txt")["ok"], "no path separators in a new name"
+        r = rename(tmp / "todo.txt", "ToDo.txt")  # (only its capitals: "already exists" was the file itself, 2026-12-23)
+        assert r["verified"] and "ToDo.txt" in os.listdir(tmp), r
+        rename(tmp / "ToDo.txt", "todo.txt")
+        if os.name == "nt":  # open in a program: nothing is moved and nothing copied, not even by the copying move (2026-12-23: two copies, or a folder half emptied)
+            import ctypes
+            import shutil
+            from ctypes import wintypes
+            k32, real = ctypes.WinDLL("kernel32"), os.rename
+            k32.CreateFileW.restype = wintypes.HANDLE
+            (tmp / "trip").mkdir(), (tmp / "trip" / "a.txt").write_text("a"), (tmp / "trip" / "b.txt").write_text("b")
+            h = k32.CreateFileW(str(tmp / "trip" / "b.txt"), 0x80000000, 1, None, 3, 0, None)  # (as Word holds a document: others may read it)
+            try:
+                for what in ("trip", "trip/b.txt"):
+                    r = move(tmp / what, tmp / "sub")
+                    assert not r["ok"] and "is open in a program" in r["text"] and os.listdir(tmp / "sub") == [], (what, r, os.listdir(tmp / "sub"))
+            finally:
+                k32.CloseHandle(wintypes.HANDLE(h))
+            assert sorted(os.listdir(tmp / "trip")) == ["a.txt", "b.txt"]
+            shutil.rmtree(tmp / "trip")
         r = move(tmp / "todo.txt", tmp / "sub")
         assert r["verified"] and (tmp / "sub" / "todo.txt").exists()
         assert write(tmp / "new.txt", "milk")["verified"] and not write(tmp / ".env", "x")["ok"]
@@ -446,6 +517,28 @@ if __name__ == "__main__":  # python -m core.files: everything in a throwaway fo
         (tmp / "long.txt").write_text("x" * 50)
         assert text_of(tmp / "long.txt", limit=10)[0] == "x" * 10 + "\n…(cut: only the first 10 characters are here; the file goes on)", \
             "a cut is said, never hidden"
+        import pypdf  # a PDF's pages keep their numbers, and what isn't here is said first (a stand-in reader: 65 pages)
+        real_, pypdf.PdfReader = pypdf.PdfReader, lambda p: type("R", (), {"pages": [type("P", (), {
+            "extract_text": lambda self, i=i: "" if i == 2 else f"words {i}"})() for i in range(1, PDF_PAGES + 6)]})()
+        try:
+            (tmp / "book.pdf").write_bytes(b"%PDF")
+            text = text_of(tmp / "book.pdf")[0]
+        finally:
+            pypdf.PdfReader = real_
+        assert text.startswith(f"[only the first {PDF_PAGES} of {PDF_PAGES + 5} pages are here]\n[page 1]\nwords 1\n[page 3]\nwords 3") and \
+            f"words {PDF_PAGES + 1}" not in text, text[:200]
+        (tmp / "keep.txt").write_text("old")  # written whole or not at all (2026-12-23: a power cut left half a file)
+        swap, os.replace = os.replace, lambda *a: (_ for _ in ()).throw(OSError("the disk is full"))
+        try:
+            write_whole(tmp / "keep.txt", "new")
+            raise AssertionError("a failed write must say so")
+        except OSError:
+            pass
+        finally:
+            os.replace = swap
+        assert (tmp / "keep.txt").read_text() == "old" and not list(tmp.glob("*.tmp"))
+        write_whole(tmp / "keep.txt", "new")
+        assert (tmp / "keep.txt").read_text() == "new"
         (tmp / "blob.bin").write_bytes(b"\x00\x01" * 20)
         assert text_of(tmp / "blob.bin")[0] is None and text_of(tmp / ".env")[1].endswith("never reads those.")
         assert text_of(tmp / "broken.docx")[0] is None and text_of(tmp / "none.pdf")[0] is None
@@ -453,6 +546,17 @@ if __name__ == "__main__":  # python -m core.files: everything in a throwaway fo
         if WIN and "--recycle" in sys.argv:  # a real delete puts the test file in the owner's Recycle Bin: only on request
             r = delete(tmp / "sub" / "todo.txt")
             assert r["ok"] and r["verified"] and "Recycle Bin" in r["text"], r
+        nd = tmp / "newest"
+        nd.mkdir()
+        assert "no file" in newest(nd)["text"] and newest(nd)["ok"] and not newest(nd, "PDF", to_open=True)["ok"]
+        for nm in ("old.pdf", "new.PDF", "pic.png", ".env", "setup.exe", "half.pdf.crdownload"):
+            (nd / nm).write_text("x", encoding="utf-8")
+            time.sleep(0.02)
+        assert newest(nd, "PDF", to_open=True)["path"] == str(nd / "new.PDF") and newest(nd, "picture", to_open=True)["path"].endswith("pic.png")
+        nr = newest(nd, to_open=True)
+        assert not nr["ok"] and "setup.exe" in nr["text"] and "path" not in nr, ("the newest is a program: named, never started", nr)
+        nl = newest(nd, today=True)["text"]
+        assert nl.index("setup.exe") < nl.index("pic.png") < nl.index("new.PDF") < nl.index("old.pdf") and ".env" not in nl and "crdownload" not in nl, nl
     finally:
         import shutil
         shutil.rmtree(tmp, ignore_errors=True)

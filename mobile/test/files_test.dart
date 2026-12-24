@@ -16,11 +16,14 @@ import 'package:provider/provider.dart';
 class _FakePc extends RemoteApi {
   _FakePc() : super(const Credentials(deviceId: '1', secret: 's', pc: PcInfo(id: 'pc', name: 'Test PC', version: 't'), fingerprint: ''));
   final downloads = <String>[];
+  ApiException? away; // the PC isn't there now
   Map<String, dynamic> app = {'version': '0.3.7', 'build': kAppBuild + 1, 'size': 3};
   int appDownloads = 0;
 
   @override
-  Future<Map<String, dynamic>> files([String? path]) async => path == null
+  Future<Map<String, dynamic>> files([String? path]) async => away != null
+      ? throw away!
+      : path == null
       ? {
           'roots': [
             {'name': "Monday's files", 'path': r'E:\.monday'},
@@ -93,6 +96,21 @@ void main() {
     expect(find.text('Saved to Downloads/Monday: report.docx'), findsOneWidget);
     await tester.pumpWidget(const SizedBox());
     await tester.pump(const Duration(seconds: 5)); // (the snack bar's timer)
+    session.dispose();
+  });
+
+  // 2026-12-23: once the PC had been away, its old refusal stayed over the files that came afterwards
+  testWidgets("files that come after a refusal take the refusal's place", (tester) async {
+    final pc = _FakePc()..away = const ApiException(0, "The PC didn't answer.");
+    final session = Session()..api = pc;
+    await tester.pumpWidget(ChangeNotifierProvider.value(value: session, child: const MaterialApp(home: FilesPage())));
+    await tester.pumpAndSettle();
+    expect(find.textContaining("The PC didn't answer."), findsOneWidget);
+    pc.away = null;
+    await tester.fling(find.byType(Scrollable).first, const Offset(0, 400), 1200);
+    await tester.pumpAndSettle();
+    expect(find.text("Monday's files"), findsOneWidget);
+    expect(find.textContaining("The PC didn't answer."), findsNothing);
     session.dispose();
   });
 

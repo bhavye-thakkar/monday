@@ -49,9 +49,10 @@ import 'task_card.dart';
   return recent ? (word: 'WAITING', color: Tokens.amber, line: '') : (word: 'NO REPLY', color: Tokens.textMuted, line: '');
 }
 
-String _from(Message p) => p.source.startsWith('phone')
+/// Where it was asked, in words.
+String fromWords(String source) => source.startsWith('phone')
     ? 'from a phone'
-    : switch (p.source) { 'desktop' || 'window' || '' => 'on the PC', 'voice' => 'spoken', _ => p.source };
+    : switch (source) { 'desktop' || 'window' || '' => 'on the PC', 'voice' => 'spoken', 'routine' => 'by a routine', _ => source };
 
 /// The day a row stands under: Today, Yesterday, Monday 24 November (with its year when it isn't this one).
 String dayWords(double ts, [DateTime? now]) {
@@ -165,7 +166,7 @@ class _PromptRow extends StatelessWidget {
               Text(said(st.word), style: t.bodySmall?.copyWith(color: st.color, fontWeight: FontWeight.w600)),
               const SizedBox(width: 8),
               // (the day stands over the rows: here the time alone)
-              Expanded(child: Text('${_from(prompt)} · ${whenWords(prompt.ts).split(' ').last}', style: t.bodySmall, overflow: TextOverflow.ellipsis)),
+              Expanded(child: Text('${fromWords(prompt.source)} · ${whenWords(prompt.ts).split(' ').last}', style: t.bodySmall, overflow: TextOverflow.ellipsis)),
               IconButton(
                 tooltip: 'Send again',
                 icon: Icon(Icons.replay_rounded, size: 20, color: Tokens.icon),
@@ -225,7 +226,7 @@ class PromptScreen extends StatelessWidget {
           Row(children: [
             Text(said(st.word), style: t.bodySmall?.copyWith(color: st.color, fontWeight: FontWeight.w600)),
             const SizedBox(width: 8),
-            Expanded(child: Text('${_from(p)} · ${whenWords(p.ts)}', style: t.bodySmall)),
+            Expanded(child: Text('${fromWords(p.source)} · ${whenWords(p.ts)}', style: t.bodySmall)),
           ]),
           if (task != null && task.live) ...[
             const SizedBox(height: 16),

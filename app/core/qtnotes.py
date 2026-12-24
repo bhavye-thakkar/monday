@@ -104,6 +104,26 @@ def _inline(block, heading=False, raw=False):
     return "".join(out)
 
 
+def _table(t):
+    """A table as Markdown's rows, its first the header; a cell's own lines go on one (a Markdown cell is one line)."""
+    rows, side = [], ""
+    for r in range(t.rows()):
+        cells, side = [], []
+        for c in range(t.columns()):
+            cell = t.cellAt(r, c)
+            b, last, words = cell.firstCursorPosition().block(), cell.lastCursorPosition().block(), []
+            side.append("--:" if b.blockFormat().alignment() & Qt.AlignmentFlag.AlignRight else
+                        ":-:" if b.blockFormat().alignment() & Qt.AlignmentFlag.AlignHCenter else "---")
+            while b.isValid():
+                words.append(_inline(b, heading=r == 0))  # (Qt draws a header bold by itself)
+                if b == last:
+                    break
+                b = b.next()
+            cells.append(" ".join(" ".join(words).split()).replace("|", "\\|"))
+        rows.append(f"| {' | '.join(cells)} |")
+    return "\n".join([rows[0], f"| {' | '.join(side)} |", *rows[1:]])
+
+
 def md_of(doc):
     """The document as Markdown (GitHub's dialect, plus <u> and a background span): what the note keeps."""
     parts, code, lang = [], None, ""
@@ -119,6 +139,11 @@ def md_of(doc):
         if code is not None:
             parts.append(("code", f"```{lang}\n" + "\n".join(code) + "\n```"))
             code = None
+        table = QTextCursor(b).currentTable()
+        if table is not None:  # (2026-12-23: its cells were written as paragraphs, and the table was gone at the note's next save)
+            parts.append(("table", _table(table)))
+            b = table.lastCursorPosition().block().next()
+            continue
         if bf.hasProperty(QTextFormat.Property.BlockTrailingHorizontalRulerWidth):
             parts.append(("hr", "---"))
         elif lst is not None:
@@ -155,7 +180,7 @@ def load_md(doc, md):
 
 
 # -- the editor ------------------------------------------------------------------------------------------------------------------------
-class NoteEditor(QTextEdit):
+class NoteEditor(K.NoFetch, QTextEdit):
     """The note's words with their formatting (a QTextDocument): the keys above, the toolbar's buttons, checkboxes that toggle on a click
     (Qt's own list markers), a link opened with Ctrl and a click."""
     escape = Signal()
@@ -518,7 +543,7 @@ class NoteEditor(QTextEdit):
         if e.modifiers() & Qt.KeyboardModifier.ControlModifier:
             href = self.anchorAt(e.position().toPoint())
             if href:
-                QDesktopServices.openUrl(QUrl(href))
+                K.open_link(href)
                 return
         super().mousePressEvent(e)
 
@@ -1107,6 +1132,10 @@ if __name__ == "__main__":  # python -m core.qtnotes --check: the Markdown round
     d2 = QTextDocument()
     load_md(d2, out)
     check("…and the same again is the same text (stable)", md_of(d2) == out)
+    bills = "Before\n\n| Name | Due |\n| --- | --: |\n| **Gas** bill | 5 Jan |\n| a\\|b |  |\n\nAfter\n"
+    dt = QTextDocument()
+    load_md(dt, bills)
+    check("a table stays a table when its note is saved, its bold, its right side, a | in a cell and an empty cell too (2026-12-23)", md_of(dt) == bills, repr(md_of(dt)))
     d3 = QTextDocument()
     load_md(d3, "a <mark>hi</mark> b\n")
     check("<mark> reads as the highlighter's span", f'<span style="background-color:{HIGHLIGHT}">hi</span>' in md_of(d3), md_of(d3))
@@ -1169,6 +1198,31 @@ if __name__ == "__main__":  # python -m core.qtnotes --check: the Markdown round
     ed.selectAll()
     ed.link("https://x.y")
     check("a link on the selection", "](https://x.y)" in ed.markdown(), repr(ed.markdown()))
+    # words made from a page or by a model fetch nothing and open no program (2026-12-23: a picture's address on another computer was asked for)
+    import tempfile
+    from PySide6.QtGui import QImage
+    from PySide6.QtWidgets import QTextBrowser
+    with tempfile.TemporaryDirectory() as pd_:
+        im_, at_ = QImage(40, 30, QImage.Format.Format_RGB32), f"{pd_}/a.png"
+        im_.save(at_)
+        url_ = QUrl.fromLocalFile(at_)
+        seen_ = []
+        for box_ in (NoteEditor(), K.Words(), QTextBrowser()):  # (the last: Qt's own, to see that this check sees a picture)
+            wide_ = []
+            for name_ in (url_.toString(), at_.replace("\\", "/")):  # (an address, and a bare path as "//computer/share/a.png" is one)
+                box_.document().setHtml(f'<img src="{name_}">')
+                box_.document().setTextWidth(300)  # (laid out: only then is a picture asked for)
+                wide_.append(round(box_.document().idealWidth()) >= 40)
+            seen_.append(wide_)
+        check("a note's and a preview's pictures are not fetched", seen_ == [[False, False], [False, False], [True, True]], str(seen_))
+    went_, was_open = [], QDesktopServices.openUrl
+    QDesktopServices.openUrl = staticmethod(lambda u: went_.append(u.toString()))
+    try:
+        for href_ in ("https://x.y/a", "file:///C:/Windows/notepad.exe", "\\\\host\\share\\a.exe", "mailto:a@example.com"):
+            K.open_link(href_)
+    finally:
+        QDesktopServices.openUrl = was_open
+    check("a link in a note opens a web or a mail address only", went_ == ["https://x.y/a", "mailto:a@example.com"], str(went_))
     # the checkbox toggles on a click at its box (Qt's own list markers)
     ed.set_markdown("- [ ] task\n")
     blk = ed.document().findBlockByNumber(0)

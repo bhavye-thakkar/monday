@@ -16,6 +16,7 @@ from pathlib import Path
 
 CATCH_UP_S = 12 * 3600   # due longer ago than this when Monday next looks (it was off): missed, not run late
 MAX_RUNS = 500           # receipts kept
+COPIES = 7               # days' copies of the file kept (copy_day)
 TICK_S = 10.0            # how often Monday looks for a routine that's due
 ALL_DAYS = [0, 1, 2, 3, 4, 5, 6]  # weekdays as OpenMausBot counts them: 0 is Sunday
 DAY_NAMES = ("Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat")
@@ -95,10 +96,7 @@ class Routines:
 
     def __init__(self, path, now=time.time):
         self.path, self.now = Path(path), now
-        try:
-            disk = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            disk = {}
+        disk, self.lost = self._read()  # lost: the file couldn't be read, and what was done about it, in words (Core tells the owner)
         self.routines, self.runs = list(disk.get("routines") or []), list(disk.get("runs") or [])
         lost = [r for r in self.runs if r["status"] in ACTIVE + ("queued",)]
         for r in lost:  # Monday stopped while these were going: nothing of this process still runs them
@@ -106,6 +104,44 @@ class Routines:
                      else "Monday restarted before this run started")
         if lost:
             self.save()
+
+    def _read(self):
+        """-> (what the file holds, None), or ({} or the newest day's copy, what happened). Only a file that isn't there is "no routines":
+        one that can't be read is kept under another name (2026-12-23: it was taken for empty, and the next save wrote over it)."""
+        for wait in (0.2, 0.5, 1, 2, None):
+            try:
+                return json.loads(self.path.read_text(encoding="utf-8")), None
+            except FileNotFoundError:
+                return {}, None
+            except OSError:  # (held by a scanner for a moment)
+                if wait:
+                    time.sleep(wait)
+            except ValueError:
+                break
+        bad = self.path.with_name(f"{self.path.stem}.bad-{time.strftime('%Y%m%d-%H%M%S')}.json")
+        try:
+            self.path.replace(bad)
+        except OSError:
+            bad = self.path
+        for copy in sorted((self.path.parent / "backups").glob(f"{self.path.stem}-????-??-??.json"), reverse=True):
+            try:
+                return json.loads(copy.read_text(encoding="utf-8")), (f"The list of your routines couldn't be read, so I went back to my copy of "
+                                                                      f"{copy.stem[-10:]}. The damaged file is kept: {bad}.")
+            except (OSError, ValueError):
+                continue
+        return {}, f"The list of your routines couldn't be read, and I have no copy of it, so there are none now. The file is kept: {bad}."
+
+    def copy_day(self, day=None):
+        """The file's copy of the day beside the database's (backups/routines-<day>.json), once a day, the newest COPIES kept. -> made one?"""
+        folder = self.path.parent / "backups"
+        dest = folder / f"{self.path.stem}-{day or time.strftime('%Y-%m-%d')}.json"
+        if dest.exists() or not self.path.exists():
+            return False
+        folder.mkdir(exist_ok=True)
+        dest.write_text(json.dumps({"version": 1, "routines": self.routines, "runs": self.runs}, ensure_ascii=False), encoding="utf-8")
+        for old in sorted(folder.glob(f"{self.path.stem}-????-??-??.json"))[:-COPIES]:
+            old.unlink(missing_ok=True)
+        return True
 
     def save(self):
         del self.runs[:-MAX_RUNS]
@@ -352,5 +388,19 @@ if __name__ == "__main__":
         assert [r["id"] for r in paused] == [brief["id"]] and not R2.get(brief["id"])["enabled"] and R2.find(queued["id"])["status"] == "cancelled"
         assert R2.pause_bot("Scout") == [] and R2.get(once["id"])["bot"] == "Forge", "already paused: nothing more; another bot's untouched"
         assert R2.remove(brief["id"]) and not R2.remove(brief["id"]) and R2.get(brief["id"]) is None
+        # a file that can't be read is never taken for "no routines" and written over (2026-12-23): it is kept, the day's copy takes its place
+        f = Path(d) / "routines.json"
+        assert R2.lost is None and R2.copy_day("2026-10-21") and not R2.copy_day("2026-10-21"), "one copy a day"
+        f.write_text('{"version": 1, "routines": [{"id"', encoding="utf-8")
+        R3 = Routines(f, now=lambda: clock[0])
+        assert [r["id"] for r in R3.routines] == [once["id"]] and "2026-10-21" in R3.lost, (R3.routines, R3.lost)
+        R3.save()
+        assert len(list(Path(d).glob("routines.bad-*.json"))) == 1 and Routines(f).lost is None
+        for c in (Path(d) / "backups").glob("*"):
+            c.unlink()
+        f.write_text("half a fi", encoding="utf-8")
+        R4 = Routines(f, now=lambda: clock[0])
+        assert R4.routines == [] and "kept" in R4.lost, "no copy: said, and the file is still there"
+        assert Routines(Path(d) / "none.json").lost is None, "no file yet: nothing lost"
     print("routines self-check: OK (checked on the way in; once and every day on chosen weekdays; due, one run at a time per bot, waiting, done, "
           "cancelled; missed when Monday was off; lost to a restart; paused, changed, deleted; the week's calendar)")

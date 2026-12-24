@@ -33,6 +33,7 @@ from PySide6.QtCore import (QByteArray, QEasingCurve, QEvent, QObject, QPointF, 
 from PySide6.QtGui import (QBrush, QColor, QCursor, QFont, QFontDatabase, QFontMetricsF, QGuiApplication, QIcon, QImage,  # noqa: E402
                            QLinearGradient, QPainter, QPainterPath, QPalette, QPen, QPixmap, QPolygonF, QRadialGradient, QTransform)
 from PySide6.QtSvg import QSvgRenderer  # noqa: E402
+from PySide6.QtWidgets import QTextBrowser  # noqa: E402
 from PySide6.QtWidgets import (QAbstractButton, QApplication, QComboBox, QDialog, QFrame, QHBoxLayout, QLabel,  # noqa: E402
                                QLineEdit, QPlainTextEdit, QSlider, QStyle, QStyleOptionComboBox, QStylePainter, QVBoxLayout, QWidget)
 
@@ -3397,6 +3398,30 @@ def make_app(argv=None) -> QApplication:
     if os.path.isfile(png):
         app.setWindowIcon(QIcon(png))
     return app
+
+
+class NoFetch:
+    """Before a text box's class: a picture named in its words (a page's, a copy's, a model's) is not fetched, for its address may be a file or another
+    computer (2026-12-23). One clear dot stands in for it: for an empty picture Qt opens the name itself."""
+
+    def loadResource(self, kind, url):
+        dot = QImage(1, 1, QImage.Format.Format_ARGB32)
+        dot.fill(0)
+        return dot
+
+
+class Words(NoFetch, QTextBrowser):
+    """Words to read that Monday didn't write itself."""
+
+
+def open_link(href):
+    """A link in the owner's notes or copies, opened: a web or a mail address only, never a file or a program."""
+    from PySide6.QtCore import QUrl
+    from PySide6.QtGui import QDesktopServices
+    from .chat import web_link
+    href = str(href or "").strip()
+    if web_link(href) or re.fullmatch(r"mailto:[^\s\"'<>]+", href, re.I):
+        QDesktopServices.openUrl(QUrl(href))
 
 
 def named(root: QWidget) -> list[str]:

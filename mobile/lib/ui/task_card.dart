@@ -37,8 +37,8 @@ class TaskCard extends StatelessWidget {
                   const SizedBox(width: 8),
                   Text(said(word(task.status)), style: t.bodySmall?.copyWith(color: c, fontWeight: FontWeight.w600)),
                   const SizedBox(width: 8),
-                  Expanded(child: Text(big && task.agent.isNotEmpty ? '${task.id} · ${task.agent}' : task.id, style: t.bodySmall, overflow: big ? null : TextOverflow.ellipsis)),
-                  if (task.agent.isNotEmpty && !big) Text(task.agent, style: t.bodySmall),
+                  Expanded(child: Text(big && task.who.isNotEmpty ? '${task.id} · ${task.who}' : task.id, style: t.bodySmall, overflow: big ? null : TextOverflow.ellipsis)),
+                  if (task.who.isNotEmpty && !big) Text(task.who, style: t.bodySmall),
                 ],
               ),
               if (!compact) ...[
@@ -66,7 +66,7 @@ class TaskCard extends StatelessWidget {
               ],
               if (task.error != null && task.error!.isNotEmpty) ...[
                 const SizedBox(height: 10),
-                TaskError(task.error!),
+                TaskError(task),
               ],
               TaskEnd(task),
             ],
@@ -104,7 +104,7 @@ class TaskProgress extends StatelessWidget {
           const SizedBox(height: 12),
           FillBar((task.progressDone ?? 0) / total, color: stateColor('running')),
           const SizedBox(height: 4),
-          Text('${task.progressDone ?? 0} of $total steps', style: t.bodySmall?.copyWith(color: Tokens.textNav)), // (readable on a light, too)
+          Text('${task.progressDone ?? 0} of $total ${total == 1 ? 'step' : 'steps'}', style: t.bodySmall?.copyWith(color: Tokens.textNav)), // (readable on a light, too)
         ],
         if (task.live && (task.now.isNotEmpty || total <= 0)) ...[
           SizedBox(height: total > 0 ? 4 : 8),
@@ -116,13 +116,15 @@ class TaskProgress extends StatelessWidget {
 }
 
 class TaskError extends StatelessWidget {
-  const TaskError(this.text, {super.key});
-  final String text;
+  const TaskError(this.task, {super.key});
+  final Task task;
   @override
-  Widget build(BuildContext context) => Container(
+  Widget build(BuildContext context) => task.status == 'cancelled'
+    ? Text(task.error!, style: Theme.of(context).textTheme.bodySmall) // (stopped by the owner: told, not alarmed)
+    : Container(
         padding: const EdgeInsets.all(12),
         decoration: BoxDecoration(color: Tokens.redBg, borderRadius: BorderRadius.circular(Tokens.radiusField)),
-        child: Text(text, style: Theme.of(context).textTheme.bodySmall?.copyWith(color: Tokens.redText)),
+        child: Text(task.error!, style: Theme.of(context).textTheme.bodySmall?.copyWith(color: Tokens.redText)),
       );
 }
 
@@ -241,14 +243,13 @@ class _StepLine extends StatelessWidget {
   Widget build(BuildContext context) {
     final (glyph, color) = stepSign(step);
     final t = Theme.of(context).textTheme;
-    final words = [step.tool, step.action, step.target].where((w) => w.isNotEmpty).join(' › ');
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 2),
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           SizedBox(width: 16, child: Text(glyph, style: TextStyle(color: color, fontWeight: FontWeight.w700))),
-          Expanded(child: Text(words.isEmpty ? 'step ${step.n}' : words, style: t.bodySmall?.copyWith(color: Tokens.textNav))),
+          Expanded(child: Text(step.words, style: t.bodySmall?.copyWith(color: Tokens.textNav))),
           if (step.took != null) Text('${step.took!.toStringAsFixed(1)} s', style: t.bodySmall),
         ],
       ),

@@ -25,7 +25,7 @@ import zlib
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from . import evidence
+from . import evidence, probes
 
 HOME = Path(os.path.expanduser("~"))
 ACTIVE_S = 90.0          # a log written this recently, with no end since the last request: the agent is at work
@@ -1345,11 +1345,11 @@ def git_now(cwd, run=subprocess.run):
         return None
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     try:
-        st = run(["git", "-C", str(cwd), "status", "--porcelain=v1", "-b", "--untracked-files=normal"], capture_output=True, text=True,
+        st = run([*probes.GIT, "-C", str(cwd), "status", "--porcelain=v1", "-b", "--untracked-files=normal"], capture_output=True, text=True,
                  encoding="utf-8", errors="replace", timeout=GIT_TIMEOUT_S, creationflags=flags)
         if st.returncode:
             return None
-        head = run(["git", "-C", str(cwd), "rev-parse", "--short", "HEAD"], capture_output=True, text=True, timeout=GIT_TIMEOUT_S, creationflags=flags)
+        head = run([*probes.GIT, "-C", str(cwd), "rev-parse", "--short", "HEAD"], capture_output=True, text=True, timeout=GIT_TIMEOUT_S, creationflags=flags)
     except (OSError, subprocess.SubprocessError):
         return None
     lines = st.stdout.splitlines()
@@ -2614,14 +2614,24 @@ def ask_full(tool, inp):
     """All of what ask_words' detail shortens (a command's other lines, the whole plan, a tool's whole input), so the owner sees what they
     allow; "" when the detail already has it all."""
     tool, inp = str(tool or ""), inp if isinstance(inp, dict) else {}
-    if tool in ("Edit", "MultiEdit", "Write", "NotebookEdit", "WebFetch", "AskUserQuestion"):
-        return ""  # (a path or an address is always whole; a question is shown with its options)
+    if tool in ("WebFetch", "AskUserQuestion"):
+        return ""  # (an address is always whole; a question is shown with its options)
+    if tool == "Write":
+        return shown(str(inp.get("content") or "").strip("\n"))
+    if tool in ("Edit", "MultiEdit", "NotebookEdit"):  # what it takes out and puts in: the detail has only the path
+        return shown("\n\n".join(filter(None, ("\n".join([f"- {x}" for x in str(e.get("old_string") or "").splitlines()] +
+                                                         [f"+ {x}" for x in str(e.get("new_string") or e.get("new_source") or "").splitlines()])
+                                               for e in inp.get("edits") or [inp] if isinstance(e, dict)))))
     text = {"Bash": "command", "PowerShell": "command", "WebSearch": "query", "ExitPlanMode": "plan", "apply_patch": "command"}.get(tool)
     text = str(inp.get(text) or "").strip() if text else json.dumps(inp, ensure_ascii=False)
     if net_target(tool, inp):
         text = f"{net_target(tool, inp)} · {text}"
     if " ".join(text.split()) == " ".join(ask_words(tool, inp)[1].split()):
         return ""
+    return shown(text)
+
+
+def shown(text):
     return text if len(text) <= ASK_FULL else f"{text[:ASK_FULL]}\n… {len(text) - ASK_FULL:,} more characters, not shown here: read them in the agent's own window."
 
 
@@ -3395,6 +3405,11 @@ if __name__ == "__main__":
     assert ask_full("PowerShell", {"command": "x " * 200}).endswith("x") and ask_full("ExitPlanMode", {"plan": "# Fix\n\nsteps"}) == "# Fix\n\nsteps"
     assert ask_full("mcp__m__t", {"a": "b " * 200}).startswith('{"a": "b b') and ask_full("mcp__m__t", {"a": 1}) == "" == ask_full("Edit", {"file_path": "x"}) == ask_full(None, None)
     assert (_f := ask_full("Bash", {"command": "a" * 5000})).startswith("a" * ASK_FULL + "\n… 1,000 more characters"), _f[-90:]
+    # an edit is allowed for what it changes, not only for where (2026-12-23: the card had the path alone)
+    assert ask_full("Edit", {"file_path": "x", "old_string": "a = 1\nb = 2", "new_string": "a = 3"}) == "- a = 1\n- b = 2\n+ a = 3"
+    assert ask_full("MultiEdit", {"file_path": "x", "edits": [{"old_string": "a", "new_string": "b"}, {"old_string": "c", "new_string": ""}]}) == "- a\n+ b\n\n- c"
+    assert ask_full("Write", {"file_path": "x", "content": "one\ntwo\n"}) == "one\ntwo" and ask_full("NotebookEdit", {"notebook_path": "x", "new_source": "print(1)"}) == "+ print(1)"
+    assert ask_full("Write", {"file_path": "x", "content": "a" * 5000}).endswith("in the agent's own window.") and ask_full("WebFetch", {"url": "x"}) == ""
     assert ask_words("Edit", {"file_path": r"C:\shop\billing.ts"}) == ("edit a file", r"C:\shop\billing.ts")
     p1 = {"command": "*** Begin Patch\n*** Update File: src/a.ts\n@@\n-x\n+y\n*** End Patch"}  # Codex's edits (docs/adr/0055)
     p3 = {"command": "*** Begin Patch\n*** Update File: src/a.ts\n*** Move to: ../out/a.ts\n@@\n+y\n  *** Add File: .env\n+KEY=1\n*** End Patch"}
@@ -3648,8 +3663,8 @@ if __name__ == "__main__":
     ran = []
 
     def fake_git(cmd, **k):
-        ran.append(cmd[3])
-        out = "## feat/vat...origin/feat/vat [ahead 1]\n M src/billing.ts\n?? notes.md\nR  a.ts -> b.ts\n" if cmd[3] == "status" else "abc1234\n"
+        ran.append(next(x for x in cmd if x in ("status", "rev-parse")))
+        out = "## feat/vat...origin/feat/vat [ahead 1]\n M src/billing.ts\n?? notes.md\nR  a.ts -> b.ts\n" if ran[-1] == "status" else "abc1234\n"
         return type("R", (), {"returncode": 0, "stdout": out})()
     with _tf.TemporaryDirectory() as d:
         g = git_now(d, fake_git)

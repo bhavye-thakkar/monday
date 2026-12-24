@@ -8,6 +8,7 @@ import 'package:monday_companion/core/api.dart';
 import 'package:monday_companion/core/credentials.dart';
 import 'package:monday_companion/core/models.dart';
 import 'package:monday_companion/core/session.dart';
+import 'package:monday_companion/theme.dart';
 import 'package:monday_companion/ui/approvals.dart';
 import 'package:monday_companion/ui/task_card.dart';
 import 'package:monday_companion/ui/tasks_page.dart';
@@ -59,6 +60,20 @@ void main() {
     expect(find.textContaining('+9', findRichText: true), findsNothing, reason: 'not surely this one\'s');
     expect(find.textContaining('+7', findRichText: true), findsNothing, reason: 'the PC counted one of the two and left the other out: which, nobody here knows');
     expect(find.textContaining('against the last commit'), findsOneWidget);
+  });
+
+  testWidgets('a task the owner stopped is grey, a failed one red; one step is "1 step"', (tester) async {
+    final session = Session();
+    addTearDown(session.dispose);
+    Future<void> show(String status, String error) => tester.pumpWidget(ChangeNotifierProvider.value(
+        value: session,
+        child: MaterialApp(theme: mondayTheme(), home: Scaffold(body: TaskCard(task: Task.fromJson({
+          'id': 'T5', 'prompt': 'which apps are open', 'status': status, 'agent': 'hermes', 'error': error, 'progress': {'done': 1, 'total': 1}}))))));
+    await show('cancelled', 'You stopped it.');
+    expect(tester.widget<Text>(find.text('You stopped it.')).style?.color, Tokens.textMuted);
+    expect(find.text('1 of 1 step'), findsOneWidget);
+    await show('failed', 'No such window.');
+    expect(tester.widget<Text>(find.text('No such window.')).style?.color, Tokens.redText);
   });
 
   // the owner's 👍 / 👎 (2026-12-01): on finished tasks only, the PC's verdict lit, a failed send said, never a silent "noted"

@@ -21,6 +21,7 @@ import sys
 import time
 
 from . import clips as C
+from .files import write_whole
 
 COLS, ROWS = 4, 2
 GRID = (COLS, ROWS)                   # classic's Home; a look may have its own (dims: the floating island's ISLAND_GRID)
@@ -548,8 +549,7 @@ def clips_load(path, boot):
 def clips_save(path, boot, clips):
     """The copies, marked with this boot, for clips_load (never a private one: clip_private kept those out before they were added)."""
     try:
-        with open(path, "w", encoding="utf-8") as f:
-            f.write(json.dumps({"boot": boot, "clips": clips}))
+        write_whole(path, json.dumps({"boot": boot, "clips": clips}))
     except OSError:
         pass
 
@@ -965,6 +965,9 @@ def _check():
     with tempfile.TemporaryDirectory() as d:
         f = os.path.join(d, "clips.json")
         clips_save(f, 1000.0, [{"text": "a", "at": 1.0}, {"kind": "text", "text": "p", "at": 2.0, "id": "x", "hash": "hp", "pinned": True}])
+        swap, os.replace = os.replace, lambda *a: (_ for _ in ()).throw(OSError("the disk is full"))
+        clips_save(f, 1000.0, [])
+        os.replace = swap  # (a save that fails half-way leaves the last one, 2026-12-23)
         back = clips_load(f, 1030.0)
         check("the copies until the PC shuts down: back after a restart of Monday (the same boot; an old-shape entry becomes a text entry), "
               "only the pinned one after the PC's own restart, none from a file that isn't there",

@@ -114,6 +114,7 @@ def delete(db, kind, ref):
         _upsert(db, "task", ref, deleted_at=time.time(), pinned_at=None, group_id=None)
     else:
         db.c.execute("DELETE FROM todos WHERE id=?", (int(ref),))
+        db.c.execute("UPDATE meeting_items SET todo_id=NULL WHERE todo_id=?", (int(ref),))  # (it can be added again; and a new to-do may get this id)
         db.c.execute("DELETE FROM side WHERE kind='todo' AND ref=?", (str(ref),))
 
 
@@ -142,6 +143,7 @@ def group_delete(db, gid):
     if not db.one("SELECT id FROM groups WHERE id=?", gid):
         raise KeyError("No such group.")
     db.c.execute("UPDATE side SET group_id=NULL WHERE group_id=?", (gid,))
+    db.c.execute("UPDATE goals SET group_id=0, step_id=NULL, status=CASE status WHEN 'done' THEN 'done' ELSE 'stopped' END WHERE group_id=?", (gid,))
     db.c.execute("DELETE FROM groups WHERE id=?", (gid,))
 
 
@@ -235,12 +237,19 @@ if __name__ == "__main__":  # python -m core.side
         assert todo_create(db, "pay the rent")["money"] == 1, "the money words are checked here too, not taken from the page"
         delete(db, "todo", str(db.one("SELECT id FROM todos WHERE title='pay the rent'")["id"]))
         td = todo_create(db, "Call the bank", money=True, group_id=g)
+        # (2026-12-23: a meeting's item stayed "In Tasks" when its to-do was deleted, and a goal lived on without its steps)
+        mt = "MTG-1"
+        db.insert("meetings", id=mt, title="m", started_at=1.0, status="done", updated_at=1.0)
+        it = db.insert("meeting_items", meeting_id=mt, kind="action", text="Call the bank", todo_id=td["id"], created_at=1.0, updated_at=1.0)
+        gl = db.insert("goals", title="Bank", text="x", status="paused", group_id=g, created_at=1.0)
         todo_done(db, td["id"], True)
         assert db.one("SELECT done_at FROM todos WHERE id=?", td["id"])["done_at"] and td["money"] == 1
         group_delete(db, g)
         assert not state(db)["groups"] and all(m["group_id"] is None for m in state(db)["meta"]), "the group goes, its items stay"
         delete(db, "todo", str(td["id"]))
         assert not state(db)["todos"] and not db.one("SELECT 1 AS x FROM side WHERE kind='todo'"), "a deleted to-do is gone"
+        assert db.one("SELECT todo_id FROM meeting_items WHERE id=?", it)["todo_id"] is None, "its meeting's item can be added again"
+        assert db.one("SELECT status, group_id FROM goals WHERE id=?", gl) == {"status": "stopped", "group_id": 0}, "a goal without its steps is stopped"
         db.c.close()  # Windows keeps an open database file
 
     class FakeJev:

@@ -35,7 +35,12 @@ class _FilesPageState extends State<FilesPage> {
     if (api == null) return setState(() => _error = 'Not connected to the PC.');
     try {
       final d = await api.files(widget.path);
-      if (mounted) setState(() => _data = d);
+      if (mounted) {
+        setState(() {
+          _data = d;
+          _error = null;
+        });
+      }
     } on ApiException catch (e) {
       if (mounted) setState(() => _error = e.reason);
     }

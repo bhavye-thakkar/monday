@@ -1,7 +1,7 @@
 name: monday_companion
 description: "A new Flutter project."
 publish_to: 'none'
-version: 0.4.0+6030
+version: 0.4.1+6031
 
 environment:
   sdk: ^3.6.0

@@ -20,6 +20,8 @@ import re
 import time
 from pathlib import Path
 
+from .files import write_whole
+
 ROOT = Path(__file__).resolve().parent.parent
 VAULT = Path(os.environ["MONDAY_VAULT"]).resolve() if os.environ.get("MONDAY_VAULT") else ROOT / "Monday"  # a test Core must not write into the owner's vault
 NOTES = {"decision": "Decisions.md", "preference": "Preferences.md", "long_term": "Memories.md", "project": "Memories.md", "research": "Memories.md"}
@@ -202,21 +204,31 @@ def context(question, session=(), limit=4, chars=CONTEXT_CHARS):
             "complete record, and never claim a memory that is not listed:\n" + out) if out else ""
 
 
+# words any question has: they pick no memory (2026-12-23: "the" and "what" chose which private notes went to a cloud AI, and it found "the" in "other")
+COMMON = frozenset("""a an the and or but if of to in on at for with about from by is are was were be been being do does
+did done i you we he she they it me my our your us what which who when where why how that this those these there then
+tell told say said says remember recall recalled decide decided decision earlier before last time again please can could
+would should will monday any anything something ever have has had not get got give show just now want wanna need let make know also only here than too into one""".split())
+
+
 def search(query, limit=8):
-    """Lines in the vault that mention every word of the query (for "what did we decide about X")."""
-    words = [w for w in re.findall(r"[a-z0-9][a-z0-9'_-]{2,}", (query or "").lower())]
+    """Lines in the vault that share words with the query (a word whole or from its start), the most words first, then the newest."""
+    words = [w for w in dict.fromkeys(re.findall(r"[a-z0-9][a-z0-9'_-]{2,}", (query or "").lower())) if w not in COMMON]
+    words = [re.compile(rf"(?<![a-z0-9]){re.escape(w)}" + ("" if len(w) > 3 else "(?![a-z0-9])")) for w in words]
     if not words or not VAULT.exists():
         return []
     hits = []
     for p in VAULT.rglob("*.md"):
         if ".obsidian" in p.parts or p.name == FORGOTTEN:
             continue
+        kept = time.strftime("%Y-%m-%d %H:%M", time.localtime(p.stat().st_mtime))  # (a line with no date of its own: its note's)
         for line in p.read_text(encoding="utf-8", errors="ignore").splitlines():
             low = line.lower()
-            score = sum(w in low for w in words)
+            score = sum(bool(w.search(low)) for w in words)
             if line.startswith(("- ", "• ")) and score:
-                hits.append((score, p.stem, line[2:].strip()))
-    return [{"note": n, "text": t} for _, n, t in sorted(hits, key=lambda h: -h[0])[:limit]]
+                at = re.match(r"\d{4}-\d\d-\d\d \d\d:\d\d", line[2:].strip())
+                hits.append((score, at[0] if at else kept, p.stem, line[2:].strip()))
+    return [{"note": n, "text": t} for _, _, n, t in sorted(hits, key=lambda h: h[:2], reverse=True)[:limit]]
 
 
 # -- what Monday remembers, for the owner to inspect, correct and forget -----------------------------------------
@@ -259,13 +271,13 @@ def forget(item_id):
     hand), and Forgotten.md is never searched or shown to a model."""
     p, lines, i = _find(item_id)
     line = lines.pop(i).rstrip("\r\n")
-    p.write_text("".join(lines), encoding="utf-8")
-    bin_ = VAULT / FORGOTTEN
+    bin_ = VAULT / FORGOTTEN  # (kept there first, then out of its note: a failure in between never loses it)
     if not bin_.exists():
         bin_.write_text("# Forgotten\n\nWhat the owner told [[Monday]] to forget. Never searched, never shown to a model; move a line back to "
                         "put it back.\n\n", encoding="utf-8")
     with bin_.open("a", encoding="utf-8") as f:
         f.write(f"- {time.strftime('%Y-%m-%d %H:%M')} · forgot, from {p.relative_to(VAULT).with_suffix('').as_posix()}: {line[2:]}\n")
+    write_whole(p, "".join(lines))
     return {"note": p.stem, "line": line}
 
 
@@ -277,7 +289,7 @@ def correct(item_id, text):
     p, lines, i = _find(item_id)
     m = _ITEM.match(lines[i].rstrip("\r\n"))
     lines[i] = f"- {m['at']} · {text} (corrected {time.strftime('%Y-%m-%d')})" + (f" #{m['kind']}" if m["kind"] else "") + "\n"
-    p.write_text("".join(lines), encoding="utf-8")
+    write_whole(p, "".join(lines))
     return {"id": _item_id(p, lines[i].rstrip("\n")), "note": p.stem}
 
 
@@ -505,6 +517,18 @@ if __name__ == "__main__":  # python -m core.memory
                                                  ["Use FastAPI for the backend", "Dark mode everywhere (message 3)"]), rows
         dec = next(r for r in rows if r["kind"] == "decision")
         assert dec["note"] == "Decisions" and not dec["stale"] and items(now=dec["at"] + (STALE_DAYS + 1) * 86400)[0]["stale"]
+        swap, os.replace = os.replace, lambda *a: (_ for _ in ()).throw(OSError("the disk is full"))
+        kept_ = (_sv / "Decisions.md").read_bytes()
+        try:  # a change that can't be written leaves the note as it was (2026-12-23: it was written in place, half of it at a power cut)
+            for change in (lambda: correct(dec["id"], "x"), lambda: forget(dec["id"])):
+                try:
+                    change()
+                    raise AssertionError("a failed write must say so")
+                except OSError:
+                    assert (_sv / "Decisions.md").read_bytes() == kept_
+        finally:
+            os.replace = swap
+        (_sv / FORGOTTEN).unlink(missing_ok=True)
         new = correct(dec["id"], "Use FastAPI and SQLite for the backend")
         assert any("SQLite" in r["text"] and "corrected" in r["text"] for r in items()) and new["id"] != dec["id"]
         try:
@@ -512,6 +536,18 @@ if __name__ == "__main__":  # python -m core.memory
             raise AssertionError("an id from before the correction still matched")
         except KeyError:
             pass
+        remember("decision", "The other invoices go out on Friday")
+        assert not search("what is the time and can you tell me about that"), "words any question has pick no private note for a cloud AI (2026-12-23)"
+        assert not search("start the oven") and [h["text"] for h in search("which day do invoices go out")][0].count("Friday") == 1, search("start the oven")
+        remember("preference", "Start the smart meter reading at noon")
+        assert not search("art") and search("meters") == [] and search("read meter"), "a word counts whole or from its start, never inside another one"
+        (_sv / "Old.md").write_text("- 2020-01-01 10:00 · The backend is Flask #decision\n", encoding="utf-8")
+        (_sv / "Zed.md").write_text("- 2030-01-01 10:00 · The backend is Go #decision\n", encoding="utf-8")
+        assert [h["text"][:4] for h in search("backend")][0::2] == ["2030", "2020"], ("as many words each: the newest first", search("backend"))
+        for gone_ in ("The other invoices", "Start the smart"):
+            forget(next(r["id"] for r in items() if gone_ in r["text"]))
+        (_sv / "Old.md").unlink()
+        (_sv / "Zed.md").unlink()
         forget(new["id"])
         assert not search("FastAPI") and len(items()) == 1, "a forgotten line is never searched"
         assert "FastAPI and SQLite" in (_sv / FORGOTTEN).read_text(encoding="utf-8"), "…but it is kept, not deleted"

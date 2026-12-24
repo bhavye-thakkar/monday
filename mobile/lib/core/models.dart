@@ -133,6 +133,7 @@ class Step {
   final String status; // running | done | failed | pending
   final String? verified; // true | false | unknown | null
   final double? took;
+  final String label; // the step in the PC's words; '' from a PC not updated yet
   const Step({
     required this.n,
     required this.tool,
@@ -141,7 +142,19 @@ class Step {
     required this.status,
     this.verified,
     this.took,
+    this.label = '',
   });
+
+  /// The step as a line says it: "Open Notepad"; a bare tool name ("mcp__computer__launch_app") as words, "Launch app".
+  String get words {
+    if (label.isEmpty) {
+      final inner = [tool, action, target].where((w) => w.isNotEmpty).join(' › ');
+      return inner.isEmpty ? 'step $n' : inner;
+    }
+    final bare = label.split('__').last.replaceAll('_', ' ').trim();
+    return label.contains(RegExp(r'\W')) || bare.isEmpty ? label : bare[0].toUpperCase() + bare.substring(1);
+  }
+
   factory Step.fromJson(Map<String, dynamic> j) => Step(
         n: _i(j['n']) ?? 0,
         tool: _s(j['tool']),
@@ -150,6 +163,7 @@ class Step {
         status: _s(j['status']),
         verified: j['verified'] == null ? null : _s(j['verified']),
         took: _d(j['took']),
+        label: _s(j['label']),
       );
 }
 
@@ -157,7 +171,8 @@ class Task {
   final String id;
   final String prompt;
   String status; // queued | running | waiting | verifying | done | failed | cancelled | interrupted
-  final String agent;
+  final String agent; // the PC's key for it (its colour); `who` is the name shown
+  final String who;
   final double? started;
   double? ended;
   String? result;
@@ -175,6 +190,7 @@ class Task {
     required this.prompt,
     required this.status,
     required this.agent,
+    this.who = '',
     this.started,
     this.ended,
     this.result,
@@ -194,6 +210,7 @@ class Task {
       prompt: _s(j['prompt']),
       status: _s(j['status']),
       agent: _s(j['agent']),
+      who: _s(j['who'] ?? j['agent']),
       started: _d(j['started']),
       ended: _d(j['ended']),
       result: j['result'] == null ? null : _s(j['result']),

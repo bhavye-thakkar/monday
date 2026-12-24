@@ -451,9 +451,9 @@ class Canvas(QWidget):
         at, w = self.cam.at(x, y - .5, .70), max(90.0, 2.9 * self.cam.px(x, y - .5, .7))
         f1, f2, cut = K.font(12, 600), K.font(11.5), Qt.TextElideMode.ElideRight
         a, b = QFontMetricsF(f1).elidedText(q.get("project") or who(q), cut, w - 26), QFontMetricsF(f2).elidedText(step(q), cut, w - 14)
-        tight = w == 90  # (a desk narrower than its tag, in a small window: one line, what a worker does or a quiet one's name; the list has both)
+        tight = w == 90  # (a desk narrower than its tag, in a small window: one line, what a worker does, or a quiet or finished one's name; the list has both)
         if tight:
-            a, b = QFontMetricsF(f2).elidedText((q.get("project") or who(q)) if q["state"] == "quiet" else step(q), cut, w - 26), ""
+            a, b = QFontMetricsF(f2).elidedText((q.get("project") or who(q)) if q["state"] in ("quiet", "done") else step(q), cut, w - 26), ""
             f1 = f2
         wide = max(QFontMetricsF(f1).horizontalAdvance(a) + 12, QFontMetricsF(f2).horizontalAdvance(b)) + 14
         box = QRectF(at.x() - wide / 2, at.y(), wide, 21 if tight else 35)

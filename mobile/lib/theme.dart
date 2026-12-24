@@ -385,7 +385,6 @@ Color stateColor(String state) {
       return Tokens.greenText;
     case 'failed':
     case 'error':
-    case 'cancelled':
     case 'disconnected':
     case 'offline':
     case 'revoked':
@@ -398,7 +397,7 @@ Color stateColor(String state) {
     case 'authentication required':
     case 'degraded':
       return Tokens.amber;
-    default:
+    default: // (cancelled too: the owner stopped it, that is no failure; the window's grey)
       return Tokens.textMuted;
   }
 }

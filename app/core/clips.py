@@ -31,9 +31,12 @@ AUDIO_EXT = {".mp3", ".wav", ".flac", ".m4a", ".aac", ".ogg", ".wma", ".opus"}
 DOC_EXT = {".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".txt", ".md", ".rtf", ".odt", ".csv", ".json"}
 _URL = re.compile(r"^(?:https?|ftp)://\S+$", re.I)
 # computer._SECRETISH's patterns (core/computer.py): card numbers, API keys, tokens, private keys; and one long mixed word with nothing else
-_SECRETISH = re.compile(r"\b(?:\d[ -]?){13,19}\b|\b(?:sk|pk|rk)-[A-Za-z0-9_-]{16,}|\bAKIA[0-9A-Z]{16}\b|\bgh[pousr]_[A-Za-z0-9]{20,}|"
+_SECRETISH = re.compile(r"\b(?:sk|pk|rk)-[A-Za-z0-9_-]{16,}|\bAKIA[0-9A-Z]{16}\b|\bgh[pousr]_[A-Za-z0-9]{20,}|"
                         r"\bxox[abprs]-[A-Za-z0-9-]{10,}|\bAIza[0-9A-Za-z_-]{30,}|-----BEGIN [A-Z ]*PRIVATE KEY-----", re.I)
-_MIXED = re.compile(r"^\S{12,128}$")
+_CARD = re.compile(r"\b[2-6](?:[ -]?\d){12,18}\b")  # (its last digit is a check on the others: `_luhn`; two dates or an order's number fail it)
+_MIXED = re.compile(r"^\S{8,128}$")
+_CALL = re.compile(r"^[A-Za-z_]\w*(?:\.\w+)*\([^()\s]*\)$")  # getUserById(42): code
+_WORDS = re.compile(r"^(?:[A-Za-z]+|\d+)(?:[-._:,](?:[A-Za-z]+|\d+))*[.,:;!?]?$")  # Covid-19, iPhone-15: plain words and numbers, joined
 # ...and what has such a mix and is none: a web address, an e-mail address, an id, a date (a path, and a file by its ending, are told in looks_secret)
 _PLAIN = re.compile(r"^(?:[a-z][a-z0-9+.-]*://\S+|www\.\S+|(?-i:(?:[a-z0-9-]+\.)+[a-z]{2,})(?::\d+)?(?:[/?#]\S*)?|(?:mailto:)?[\w.+-]+@[\w-]+(?:\.[\w-]+)+|"
                     r"\{?[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\}?|\d{4}-\d\d-\d\d(?:[T_]\S*)?)$", re.I)
@@ -44,18 +47,24 @@ def new_id():
     return uuid.uuid4().hex[:ID_CHARS]
 
 
+def _luhn(digits):
+    d = [int(c) for c in digits if c.isdigit()][::-1]
+    return sum(d[0::2]) % 10 == -sum(sum(divmod(2 * x, 10)) for x in d[1::2]) % 10
+
+
 def looks_secret(text):
-    """A key, a card number, a token, a private key, or one long word of mixed classes with nothing else (a pasted password): never kept."""
+    """A key, a card number, a token, a private key, or one long word of mixed classes with nothing else (a pasted password; a short one,
+    8 to 11 characters, when it has all four classes): never kept."""
     t = str(text or "").strip()
     if not t:
         return False
-    if _SECRETISH.search(t):
+    if _SECRETISH.search(t) or any(_luhn(m.group()) for m in _CARD.finditer(t)):
         return True
-    if _PLAIN.match(t) or ("/" in t or "\\" in t) and not _TOKEN.match(t) or Path(t).suffix.lower() in IMAGE_EXT | VIDEO_EXT | AUDIO_EXT | DOC_EXT:
+    if _PLAIN.match(t) or _CALL.match(t) or ("/" in t or "\\" in t) and not _TOKEN.match(t) or Path(t).suffix.lower() in IMAGE_EXT | VIDEO_EXT | AUDIO_EXT | DOC_EXT:
         return False  # (a path, a file or an address copied is no password)
     if " " not in t and "\n" not in t and _MIXED.match(t):
         classes = sum(bool(re.search(p, t)) for p in (r"[a-z]", r"[A-Z]", r"\d", r"[^A-Za-z0-9]"))
-        return classes >= 3
+        return classes >= 3 if len(t) >= 12 else classes == 4 and not _WORDS.match(t)
     return False
 
 
@@ -305,6 +314,10 @@ if __name__ == "__main__":  # python -m core.clips: entries of each kind on file
         assert not looks_secret(_t), (_t, "is an address, a file, a date or an id")
     for _t in ("P@ssw0rd2026!", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", "Tr0ub4dor&3xyz", "https://x.com/?key=sk-abcdefghijklmnopqrstuvwxyz", "Hunter2.Hunter2"):
         assert looks_secret(_t), (_t, "is a password or a key")
+    for _t in ("2026-12-23 2026-12-24", "Order 1234567890123", "4111 1111 1111 1112", "getUserById(42)", "Covid-19", "iPhone-15", "Dec-23-26"):
+        assert not looks_secret(_t), (_t, "is dates, an order's number, code or plain words (2026-12-23: never kept)")
+    for _t in ("P@ssw0rd", "Hunt3r!x9", "card: 4111-1111-1111-1111", "5555555555554444"):
+        assert looks_secret(_t), (_t, "is a short password of all four kinds, or a card's number")
     assert text_entry("  ") is None and text_entry("sk-abcdefghijklmnopqrstuvwxyz") is None
     t = text_entry("buy milk\nand eggs")
     assert t["kind"] == "text" and t["text"] == "buy milk\nand eggs" and len(t["id"]) == ID_CHARS and words_of(t) == "buy milk"

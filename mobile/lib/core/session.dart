@@ -83,6 +83,7 @@ class Session extends ChangeNotifier {
   bool _closing = false;
   void Function()? _cancelStream;
   Timer? _retry;
+  Timer? _again; // a message the PC was too busy for goes again
   Timer? _silence;
   DateTime _lastLine = DateTime.now(); // the stream's last line (a ping counts): the PC pings every 15 s
   final _rng = Random.secure();
@@ -116,6 +117,7 @@ class Session extends ChangeNotifier {
     _closing = true;
     _homeSoon?.cancel();
     _retry?.cancel();
+    _again?.cancel();
     _silence?.cancel();
     _cancelStream?.call();
     _api?.close();
@@ -128,29 +130,47 @@ class Session extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> connect({bool quiet = false}) async {
-    if (_api == null) return;
+  Future<void>? _connecting; // the connecting under way, and to which PC (or address of it)
+  RemoteApi? _connectingTo;
+
+  /// One at a time, whoever asks: the app coming back, the retry's clock, a tap (2026-12-23: each opened a stream of its own).
+  Future<void> connect({bool quiet = false}) {
+    final api = _api;
+    if (api == null) return Future.value();
+    if (_connecting != null && identical(api, _connectingTo)) return _connecting!;
+    _connectingTo = api;
+    return _connecting = _connect(api, quiet).whenComplete(() => _connected(api));
+  }
+
+  void _connected(RemoteApi to) {
+    if (identical(to, _connectingTo)) _connecting = null;
+  }
+
+  Future<void> _connect(RemoteApi api, bool quiet) async {
     _retry?.cancel();
     if (!quiet) {
       _set(_tries == 0 ? Connection.connecting : Connection.reconnecting);
     }
     try {
-      if (!await _api!.pick()) {
+      if (!await api.pick()) {
         final c = creds!;
         throw ApiException(
             0,
             unreachableWords(c.pc.name.isNotEmpty ? c.pc.name : 'The PC',
                 hasPublic: c.publicUrl?.isNotEmpty == true));
       }
-      hello = await _api!.hello();
+      final said = await api.hello();
+      if (!identical(api, _api)) return; // (another address, another PC or none by now)
+      hello = said;
       await _learnAddresses(hello!);
       final loaded = await Future.wait([
-        _api!.messages(limit: 50),
-        _api!.tasks(),
-        _api!.approvals(),
-        _api!.agents(),
-        _api!.asks(),
+        api.messages(limit: 50),
+        api.tasks(),
+        api.approvals(),
+        api.agents(),
+        api.asks(),
       ]);
+      if (!identical(api, _api)) return;
       _mergeMessages(loaded[0] as List<Message>);
       for (final t in loaded[1] as List<Task>) {
         tasks[t.id] = t;
@@ -167,15 +187,17 @@ class Session extends ChangeNotifier {
       unawaited(refreshModels());
       unawaited(refreshHome());
       await _openStream();
+      _connected(api); // (from here on a stream that breaks connects again, also while the waiting messages go)
       await _flushPending();
     } on ApiException catch (e) {
+      if (!identical(api, _api)) return;
       if (e.unauthorized) {
         _set(Connection.authRequired, e.reason);
         return; // no retry: the credential is revoked or unknown; the owner pairs again
       }
       _scheduleRetry(e.reason);
     } catch (e) {
-      _scheduleRetry('$e');
+      if (identical(api, _api)) _scheduleRetry('$e');
     }
   }
 
@@ -459,7 +481,8 @@ class Session extends ChangeNotifier {
     messages.sort((a, b) => a.id.compareTo(b.id));
   }
 
-  /// Older history, on demand (the thread never caps itself; it loads back in pages).
+  /// Older history, on demand (the thread never caps itself; it loads back in pages) -> whether there may be more: true too when the PC didn't
+  /// answer just now, so that it is asked again (2026-12-23: "loading" stayed for good).
   Future<bool> loadOlder() async {
     if (_api == null) return false;
     final oldest = messages
@@ -467,7 +490,12 @@ class Session extends ChangeNotifier {
         .map((m) => m.id)
         .fold<int?>(null, (a, b) => a == null ? b : min(a, b));
     if (oldest == null) return false;
-    final older = await _api!.messages(before: oldest, limit: 50);
+    final List<Message> older;
+    try {
+      older = await _api!.messages(before: oldest, limit: 50);
+    } on ApiException {
+      return true;
+    }
     if (older.isEmpty) return false;
     _mergeMessages(older);
     notifyListeners();
@@ -513,8 +541,14 @@ class Session extends ChangeNotifier {
     } on ApiException catch (e) {
       p.error = e.unreachable
           ? 'Not sent: the PC is unreachable. It will be sent when the PC is back.'
-          : 'The PC refused it: ${e.reason}';
-      p.refused = !e.unreachable; // a refusal is final; the owner can send again
+          : e.waits
+              ? 'Not sent yet: the PC is busy (${e.reason}). It goes again in a moment.'
+              : 'The PC refused it: ${e.reason}';
+      p.refused = !e.waits; // a refusal is final; the owner can send again
+      if (e.waits && !e.unreachable) {
+        _again?.cancel();
+        _again = Timer(const Duration(seconds: 20), _flushPending);
+      }
       unawaited(_store.setWaiting(_waiting));
       notifyListeners();
       if (e.unauthorized) _set(Connection.authRequired, e.reason);

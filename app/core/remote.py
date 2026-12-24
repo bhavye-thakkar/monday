@@ -62,7 +62,7 @@ from pathlib import Path
 from typing import Literal
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
 from . import asks as asks_mod
@@ -424,8 +424,13 @@ def mcp_view(v):
     return {k: v.get(k) for k in MCP_SHOWN} | {"runs_on": "this PC" if v.get("runs_on") == "this PC" else "remote (reached by this PC)"}
 
 
+BODY_MAX = 2_000_000             # bytes of one request from the phone: a recording (1 MB) or the longest message, never more
+TOO_BIG = f"One request from the phone is at most {BODY_MAX // 1_000_000} MB."
+
+
 class _Nosniff:
-    """X-Content-Type-Options on every answer (a pure ASGI middleware: it leaves the event stream alone)."""
+    """X-Content-Type-Options on every answer, and no body over BODY_MAX read into Core (2026-12-23: any size was, before the device was known, from
+    anyone on the Wi-Fi). A pure ASGI middleware: it leaves the event stream alone."""
 
     def __init__(self, app):
         self.app = app
@@ -438,7 +443,18 @@ class _Nosniff:
             if msg["type"] == "http.response.start":
                 msg["headers"] = [*msg.get("headers", []), (b"x-content-type-options", b"nosniff")]
             await send(msg)
-        await self.app(scope, receive, send2)
+        got, size = 0, dict(scope.get("headers") or ()).get(b"content-length", b"")
+        if size.isdigit() and int(size) > BODY_MAX:
+            return await JSONResponse({"detail": TOO_BIG}, 413)(scope, receive, send2)
+
+        async def receive2():  # (one that doesn't say its length, or says it wrong)
+            nonlocal got
+            msg = await receive()
+            got += len(msg.get("body") or b"")
+            if got > BODY_MAX:
+                raise HTTPException(413, TOO_BIG)
+            return msg
+        await self.app(scope, receive2, send2)
 
 
 class Remote:
@@ -898,14 +914,15 @@ class Remote:
         v = s.get("verified")
         verified = ("true" if v is True else "false" if v is False else "unknown") if status in ("done", "failed") else None
         ms = s.get("ms")
-        return {"n": s.get("index"), "tool": s.get("tool"), "action": s.get("action"), "target": s.get("target"), "status": status,
+        return {"n": s.get("index"), "tool": s.get("tool"), "action": s.get("action"), "target": s.get("target"), "label": s.get("label"), "status": status,
                 "verified": verified, "took": round(ms / 1000, 3) if isinstance(ms, (int, float)) else None}
 
     def _task(self, t):
         steps = [s for s in (t.get("steps") or []) if isinstance(s, dict)]
+        from .router import AGENT_NAMES
         plan = [p for p in (t.get("plan") or []) if isinstance(p, dict)]  # an agent's to-do (docs/adr/0029): its rows, and the count from it
         return {"id": t["id"], "prompt": t.get("prompt") or t.get("title") or "", "status": STATUS_WORDS.get(t.get("status"), str(t.get("status") or "").lower()),
-                "agent": t.get("agent") or "", "started": t.get("started_at"), "ended": t.get("finished_at"), "result": _text(t.get("result")),
+                "agent": t.get("agent") or "", "who": AGENT_NAMES.get(t.get("agent"), t.get("agent")) or "", "started": t.get("started_at"), "ended": t.get("finished_at"), "result": _text(t.get("result")),
                 "error": t.get("error"), "steps": [self._step(s) for s in steps], "source": t.get("source") or "",
                 "plan": [{"n": p.get("index"), "label": p.get("label"), "status": p.get("status")} for p in plan],
                 "progress": {"done": sum(1 for p in plan if p.get("status") == "done"), "total": len(plan)} if plan else self._progress(steps),
@@ -979,7 +996,7 @@ class Remote:
             ask = asking.get(w.get("key"))
             rows.append({"id": f"watched:{w.get('key')}", "name": w.get("name") or w.get("agent") or "Session", "kind": "watched", "task_id": None,
                          "state": "waiting" if ask else w.get("state") if w.get("state") in ("working", "done", "idle") else "idle",
-                         "step": asks_mod.phone_view(ask)["what"] if ask else w.get("title") or "",
+                         "step": asks_mod.phone_view(ask)["what"] if ask else (w.get("title") or "").removeprefix(f"{w.get('name')} · "),  # (its name stands above)
                          "tool": w.get("agent") or "", "waiting": bool(ask), "progress": None, "result": None, "error": None})
         return rows
 
@@ -2090,6 +2107,12 @@ def _selfcheck():
     assert c.post("/remote/messages/999999/react", json={"emoji": "👍"}, headers=bearer1).status_code == 404
     assert c.post("/remote/command", json={"text": "   "}, headers=bearer1).status_code == 400
     assert c.post("/remote/command", json={"text": "x" * (TEXT_MAX + 1)}, headers=bearer1).status_code == 413
+    from . import pocket
+    # nobody fills Core's memory before saying who they are: a body too long is refused by its stated length, or as soon as it has come that far (2026-12-23)
+    big = c.post("/remote/pair", content=b"{" + b" " * BODY_MAX + b"}", headers={"content-type": "application/json"})
+    slow = c.post("/remote/pair", content=(b" " * 100_000 for _i in range(30)), headers={"content-type": "application/json"})
+    assert (big.status_code, slow.status_code) == (413, 413) and "at most" in big.json()["detail"], (big.status_code, slow.status_code, big.text[:200], slow.text[:200])
+    assert BODY_MAX >= pocket.VOICE_MAX + 100_000 and BODY_MAX >= TEXT_MAX * 6 + 1000, "a recording and the longest message (every letter as \\uXXXX) still fit"
     assert TEXT_MAX == 200_000 and SCREEN_TEXT_MAX == 4000, ("a command takes the owner's 43,741-character brief (2026-11-12); the screen's "
                                                               "typing limit is its own name (it shadowed TEXT_MAX for a few hours, 2026-11-29)")
 
@@ -2128,9 +2151,9 @@ def _selfcheck():
     ts = c.get("/remote/tasks", headers=bearer1).json()["tasks"]
     assert [t["id"] for t in ts] == ["TASK-1", "TASK-2", "TASK-3"] and [t["status"] for t in ts] == ["running", "done", "cancelled"]
     t1 = c.get("/remote/tasks/TASK-1", headers=bearer1).json()
-    assert t1["progress"] == {"done": 1, "total": 2} and t1["started"] == now and t1["ended"] is None and t1["agent"] == "hermes"
+    assert t1["progress"] == {"done": 1, "total": 2} and t1["started"] == now and t1["ended"] is None and t1["agent"] == "hermes" and t1["who"] == "Monday's agent"  # (what the phone shows, never "hermes": the owner, 2026-10-20)
     assert t1["now"] == "Typing hello", "what Monday is doing now (adr/0023)"
-    assert t1["steps"][0] == {"n": 1, "tool": "computer", "action": "open", "target": None, "status": "done", "verified": "true", "took": 1.5}
+    assert t1["steps"][0] == {"n": 1, "tool": "computer", "action": "open", "target": None, "label": "Open Notepad", "status": "done", "verified": "true", "took": 1.5}
     assert t1["steps"][1]["status"] == "running" and t1["steps"][1]["verified"] is None and t1["steps"][1]["took"] is None
     t2 = c.get("/remote/tasks/TASK-2", headers=bearer1).json()
     assert t2["progress"] is None and t2["result"] == "Done: two lines" and t2["steps"][0]["verified"] == "unknown" and t2["prompt"] == "summarize the page"
@@ -2224,9 +2247,13 @@ def _selfcheck():
     an_ask("a1")
     row = c.get("/remote/asks", headers=bearer1).json()["pending"]
     assert len(row) == 1 and long_cmd in row[0]["what"] and not {"input", "log", "key"} & set(row[0]) and "raw" not in json.dumps(row), row
-    was, core.watched = getattr(core, "watched", None), [{"key": "S1", "name": "shop", "agent": "Codex", "state": "working", "title": "Fix the cart"}]
+    was, core.watched = getattr(core, "watched", None), [{"key": "S1", "name": "shop", "agent": "Codex", "state": "working", "title": "shop · Fix the cart"}]
     mine = next(a for a in c.get("/remote/agents", headers=bearer1).json()["agents"] if a["id"] == "watched:S1")
     assert mine["state"] == "waiting" and mine["waiting"] is True and "git push" in mine["step"], mine
+    asked_, core.asks = core.asks, {}
+    mine = next(a for a in c.get("/remote/agents", headers=bearer1).json()["agents"] if a["id"] == "watched:S1")
+    assert (mine["name"], mine["step"]) == ("shop", "Fix the cart"), mine
+    core.asks = asked_
     core.watched = was
     fr = r._frames({"type": "AGENT_ASK", "data": {"ask": {"id": "a1"}}})
     assert fr and "ASK" in json.dumps(fr[0]) and long_cmd in json.dumps(fr), fr
@@ -2685,6 +2712,43 @@ def _selfcheck():
     ask = lambda headers=win, **b: pc.post("/api/remote/watching", json=b, headers=headers)  # noqa: E731
     assert ask({}, on=False).status_code == 403 and ask({}, on=True, device=p3["device_id"]).status_code == 403, "Stop, and letting it back: the window's only"
     assert ask(on=True).status_code == 400 and ask(on=False, device="x").status_code == 400, "which phone?"
+    for k in ("jev_images", "gemini_pictures", "vision_cloud", "restore_points", "keep_files"):  # (2026-12-23: any program could turn these)
+        assert pc.post("/api/settings", json={k: 30 if k == "keep_files" else True}).status_code == 403, (k, "the window's only: pictures leave with it, or work is lost")
+    for path in ("/api/vision/stream", "/api/stt?level=1", "/api/status"):  # (2026-12-23: a web page's plain GET opened the camera, or the microphone)
+        assert pc.get(path, headers={"Sec-Fetch-Site": "cross-site"}).status_code == 403, path
+    assert pc.get("/", headers={"Sec-Fetch-Site": "cross-site"}).status_code == 200, "Google's sign-in comes back here from its own page"
+    from types import SimpleNamespace as _NS
+    was_db = os.environ.pop("MONDAY_DB", None)
+    try:  # the preflight's header alone hides nothing on the owner's own Monday: it comes with the window's token, or it is a test Core
+        said = lambda **h: _app.source_of(_NS(headers={k.replace("_", "-"): v for k, v in h.items()}))  # noqa: E731
+        assert said(x_monday_test="preflight") == "desktop" and said(x_monday_test="preflight", x_monday_window="the window") == "preflight" and said() == "desktop"
+        assert pc.post("/api/command", json={"text": "x"}, headers={"x-monday-test": "preflight"}).status_code == 403, "said, and nothing is done"
+        os.environ["MONDAY_DB"] = "x"
+        assert said(x_monday_test="preflight") == "preflight", "a test Core"
+    finally:
+        os.environ.pop("MONDAY_DB", None)
+        if was_db is not None:
+            os.environ["MONDAY_DB"] = was_db
+    # Settings → Files you attach: the copies older than the days chosen go; never one an unfinished task came with, nor a file that isn't a copy
+    import tempfile as _tf
+    from pathlib import Path as _P
+    from .monday import Monday as _M
+    with _tf.TemporaryDirectory() as up_:
+        up, old = _P(up_) / "uploads", time.time() - 40 * 86400
+        up.mkdir()
+        paths = {n: (up if n != "made" else _P(up_)) / f"{n}.txt" for n in ("old", "busy", "new", "made")}
+        for n, p_ in paths.items():
+            p_.write_text("x")
+            db.insert("files", id=f"kf-{n}", name=p_.name, path=str(p_), size=1, mime="text/plain", created_at=time.time() if n == "new" else old)
+        mid = db.insert("messages", role="user", kind="text", text="use it", meta={"attachments": [{"id": "kf-busy"}]}, created_at=old)
+        db.insert("tasks", id="TASK-KF", title="t", prompt="p", agent="codex", status="RUNNING", created_at=old, route={"message_id": mid})
+        kept = dict(days=None)
+        m_ = _NS(db=_NS(setting=lambda k, d=None: kept["days"], all=db.all, one=db.one))
+        m_.files_of = lambda i: _M.files_of(m_, i)
+        assert _M.old_files(m_, up) == 0 and all(p_.exists() for p_ in paths.values()), "kept for good until the owner says otherwise"
+        kept["days"] = 30
+        assert _M.old_files(m_, up) == 1 and [n for n, p_ in paths.items() if not p_.exists()] == ["old"], [n for n, p_ in paths.items() if not p_.exists()]
+        db.c.execute("DELETE FROM tasks WHERE id='TASK-KF'")
     assert [x["name"] for x in ask(on=False, device=p3["device_id"]).json()["held"]] == ["MCP phone"] == [x["name"] for x in pc.get("/api/remote/watching").json()["held"]]
     assert ask(on=True, device=p3["device_id"]).json() == {"phones": [], "held": []}
 

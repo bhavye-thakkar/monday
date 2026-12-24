@@ -1061,6 +1061,7 @@ class Window(QMainWindow):
         self.pet_prefs = (self.store.get("pet") if hasattr(self.store, "get") else None) or {}
         K.PAL_MOTION = self.pet_prefs.get("idle") != "still"  # (and keep: the banners' pals, the rail's logo)
         self.status, self.ptt_ok, self.stt = {}, None, {}
+        self.core_state = ""              # what Core is at (CORE_STATE): "THINKING" while an answer is worked out or written
         self.voice: dict = {}             # Core's voice settings (GET /api/voice; VOICE_CHANGED): who speaks, when, filming, debug mode
         self.rx_want, self.rx_turn, self.rx_shown, self.rx_totals, self.rx_view = None, 0, None, None, None  # the reflex strip's sentence
         self.rx_wake, self._rx_thread = threading.Event(), None
@@ -1189,7 +1190,8 @@ class Window(QMainWindow):
         return [(cls.section, cls.key, cls.icon, cls.name) for cls in SCREENS]
 
     def show_page(self, key):
-        key = {"voice": "settings"}.get(key, key)  # (the old window's Voice page, which the voice menus still ask for: its card is on Settings)
+        if key == "voice":
+            return self.reveal("settings", "Voice")  # (the old window's Voice page, which the voice menus still ask for: its card is on Settings)
         s = self.screens[key]
         if self.current not in (None, key):
             self.screens[self.current].leave()
@@ -1397,6 +1399,8 @@ class Window(QMainWindow):
 
     def on_event(self, ev):
         t, d = ev.get("type"), ev.get("data") or {}
+        if t in ("HELLO", "CORE_STATE") and d.get("state"):
+            self.core_state = d["state"]
         if t in ("AGENT_ASK", "AGENT_ASK_DONE"):
             self.ask_bar.on_event(t, d)
         if self.call is not None:
@@ -1442,6 +1446,8 @@ class Window(QMainWindow):
             self._clear_for_look()
         elif t == "SCREEN_EXPLAIN" and self.notch is not None:  # its explanation, said while each mark is drawn as its part is said
             self._explain(d)
+        elif t == "VOICE_PANEL" and d.get("open") and self.isVisible():  # "change your voice": the choices, where this window is open anyway
+            self.show_page("voice")
         elif t == "VOICE_CONTROL" and self.speaker:
             self.speaker.control(d.get("op"))
             if d.get("op") == "stop_speaking" and self.notch is not None:  # ("stop talking": the marks it was explaining go too)
@@ -1900,12 +1906,12 @@ class Window(QMainWindow):
         if self.notch is not None:
             self.notch.marks_fade()  # (and what it was showing on the screen)
 
-        def got(d, err):
+        def got(d, err, answers):
             if err:
                 return self.rail.pill.set("bad", f"Couldn't stop: {err}")
             tids = [t.get("id") for t in (d or {}).get("tasks") or []]
             if not tids:
-                return self.rail.pill.set("off", "Nothing was running")
+                return self.rail.pill.set("off", "Stopped" if answers else "Nothing was running")
             done = []
 
             def one(_d, e, tid):
@@ -1916,7 +1922,9 @@ class Window(QMainWindow):
                         f": {next(x for x in done if x)}" if ok < len(tids) else ""))
             for tid in tids:
                 self.bridge.post(f"/api/tasks/{tid}/stop", None, lambda d_, e, tid=tid: one(d_, e, tid))
-        self.bridge.get("/api/tasks?status=RUNNING,PLANNING,QUEUED,STARTING,WAITING,WAITING_FOR_PERMISSION,WAITING_FOR_USER", got)
+        self.bridge.post("/api/answers/stop", None, lambda a, _e: self.bridge.get(  # (an answer being written first, and what its request started)
+            "/api/tasks?status=RUNNING,PLANNING,QUEUED,STARTING,WAITING,WAITING_FOR_PERMISSION,WAITING_FOR_USER",
+            lambda d, err: got(d, err, (a or {}).get("stopped"))))
 
     def moveEvent(self, e):
         if self.persist and self.isVisible():
@@ -3590,6 +3598,9 @@ class SettingsScreen(Screen):
         self.repairs.activated.connect(lambda _i: self._set("test_repairs", int(self.repairs.currentData()), None))
         c.row("Failing tests go back", self.repairs, "When a coding task's change breaks its tests, the same agent gets the failure to fix, at "
               "most this many times.")
+        self.keep = dropdown([("0", "For good"), ("30", "30 days"), ("90", "90 days"), ("365", "A year")], None, "How long the files you attach are kept")
+        self.keep.activated.connect(lambda _i: self._set("keep_files", int(self.keep.currentData()), None))
+        c.row("Files you attach", self.keep, "Monday keeps its own copy of each file you give it. Older copies than this are deleted; your own files never are.")
         self.double = K.Toggle("Jev double-checks unclear test runs: on or off")
         self.double.toggled.connect(lambda on: self._set("tests_double_check", on, self.double))
         c.row("Jev double-checks unclear tests", self.double, "A test run Monday can't read (cut short, piped, its exit code unknown) is "
@@ -3652,6 +3663,20 @@ class SettingsScreen(Screen):
         self.provider = dropdown([], None, "Whose voice")
         self.provider.activated.connect(lambda _i: self._voice({"tts_provider": self.provider.currentData()}))
         v.row("Whose voice", self.provider)
+        self.voice = dropdown([], None, "Which of its voices")
+        self.voice.activated.connect(lambda _i: self._voice({"voice_id": self.voice.currentData()}))
+        self.sample = Button("Hear it", "secondary", name="Hear this voice say a sentence")
+        self.sample.clicked.connect(self._sample)
+        vb = QWidget()
+        vh = QHBoxLayout(vb)
+        vh.setContentsMargins(0, 0, 0, 0)
+        vh.setSpacing(8)
+        vh.addWidget(self.voice)
+        vh.addWidget(self.sample)
+        v.row("Which of its voices", vb)
+        self.speed = dropdown([(f"{x:g}", f"{x:g}×") for x in (0.7, 0.85, 1, 1.15, 1.3, 1.5, 1.75, 2)], None, "How fast Monday speaks")
+        self.speed.activated.connect(lambda _i: self._voice({"speed": float(self.speed.currentData())}))
+        v.row("How fast", self.speed)
         self.custom_voice = Button("Custom voice…", "secondary", name="Custom voice: pick a recording of about 30 seconds to clone")
         self.custom_voice.clicked.connect(self._custom_voice)
         v.row("Custom voice", self.custom_voice, "A recording of about 30 seconds becomes Monday's voice: cloned on Fish Audio when its key "
@@ -3752,6 +3777,7 @@ class SettingsScreen(Screen):
         self.can_look.set_quiet(d.get("can_look") is not False)
         self.cloud_eyes.set_quiet(bool(d.get("vision_cloud")))
         self.repairs.setCurrentIndex(self.repairs.findData(str(d.get("test_repairs", 2))))
+        self.keep.setCurrentIndex(self.keep.findData(str(d.get("keep_files", 0))))
         self.double.set_quiet(d.get("tests_double_check") is not False)
         self.bridge.get("/api/agents/checks", self._got_checks)
         choice = d.get("default_stt") or "browser"
@@ -3899,6 +3925,29 @@ class SettingsScreen(Screen):
         for pid, words_ in provider_choices(d):
             self.provider.addItem(words_, pid)
         self.provider.setCurrentIndex(self.provider.findData(s.get("tts_provider")))
+        x = f"{s.get('speed') or 1:g}"
+        if self.speed.findData(x) < 0:  # (said out loud it goes by its own steps: "speak faster")
+            self.speed.addItem(f"{x}×", x)
+        self.speed.setCurrentIndex(self.speed.findData(x))
+        self.voice_now = ((s.get("choices") or {}).get(s.get("tts_provider")) or {}).get("voice_id") or s.get("voice_id")
+        self.bridge.get("/api/voices", self._got_voices)
+
+    def _got_voices(self, d, err):
+        from .native import voice_rows
+        self.voice.clear()
+        for vid, words_ in voice_rows(d):
+            self.voice.addItem(words_, vid)
+        self.voice.setCurrentIndex(self.voice.findData(getattr(self, "voice_now", None)))
+        self.voice.setEnabled(self.voice.count() > 0)
+        self.sample.setEnabled(self.voice.count() > 0)
+        why = err or (d or {}).get("error")
+        self.voice.setToolTip(f"Its voices couldn't be read: {why}" if why else "")
+
+    def _sample(self):
+        """This voice, heard before it is chosen: the words come from the one shown, not from another that stands in for it."""
+        if self.win.speaker is None:
+            return self.voice_note.say("This window has no way to speak here.")
+        self.win.speaker.say("This is how I sound.", preview={"provider": self.provider.currentData() or None, "voice_id": self.voice.currentData()})
 
     def _voice(self, body):
         self.bridge.post("/api/voice/settings", body, lambda _d, err: (self.voice_note.say(f"Not changed: {err}"),
@@ -4732,7 +4781,8 @@ def paper_document(doc, text, rule=EDGE, px=13.5):
     table is a table, not rows of bars). Its words take the colour of what shows it: the page's own (Paper's style), or black on a PDF's white."""
     from PySide6.QtGui import QBrush, QTextCharFormat, QTextCursor, QTextDocument, QTextFrameFormat, QTextLength, QTextTable
     doc.setDefaultFont(font(px))
-    doc.setMarkdown(text or "", QTextDocument.MarkdownFeature.MarkdownDialectGitHub)
+    doc.setMarkdown(re.sub(r"!\[|<img\b", lambda m: "[" if m[0] == "![" else "&lt;img", text or "", flags=re.I),  # (a picture's address is a link to click,
+                    QTextDocument.MarkdownFeature.MarkdownDialectGitHub)                                      # never fetched: a PDF is made without the view)
     b = doc.begin()
     while b.isValid():  # its headings at the page's own sizes (Qt's are a browser's: a title twice the size of its words)
         level = b.blockFormat().headingLevel()
@@ -6668,8 +6718,7 @@ class Prose(QFrame):
 
     def __init__(self, text="", color=TEXT, name="Monday's reply"):
         super().__init__()
-        from PySide6.QtWidgets import QTextBrowser
-        self.view = QTextBrowser(self)
+        self.view = K.Words(self)
         self.view.setOpenLinks(False)
         self.view.setFrameShape(QFrame.Shape.NoFrame)
         self.view.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -6747,7 +6796,7 @@ class TaskCard(Card):
     as it stands was tested (Core's line), "N steps · took", Stop while it runs."""
     COLORS = {"AZURE": K.BLUE, "AMBER": K.AMBER, "GOOD": GREEN_TEXT, "BAD": K.RED_TEXT, "GREY": TEXT_3, "MUTED": TEXT_3}
 
-    def __init__(self, t, stop, rate=None, pr=None):
+    def __init__(self, t, stop, rate=None, pr=None, rewind=None):
         super().__init__(pad=16)
         self.lay.setSpacing(4)
         self.verdict = None  # the owner's 👍 "good" / 👎 "bad" once Core kept it (2026-12-01)
@@ -6777,6 +6826,11 @@ class TaskCard(Card):
         self.pr.clicked.connect(lambda: pr and pr(t["id"]))
         self.pr.setVisible(False)
         row.addWidget(self.pr)
+        # a coding task's files put back as they were before it (2026-12-23; Settings → Restore points): what goes back first, then the owner's click
+        self.rewind = Button("Rewind…", "secondary", icon_name="undo", height=28, name=f"Put back the files this task changed: {t.get('title') or ''}")
+        self.rewind.clicked.connect(lambda: rewind and rewind(t["id"]))
+        self.rewind.setVisible(False)
+        row.addWidget(self.rewind)
         self.lay.addLayout(row)
         self.lines: list = []
 
@@ -6813,6 +6867,7 @@ class TaskCard(Card):
         for b in self.thumbs.values():
             b.setVisible(not running and bool(t.get("status")))
         self.pr.setVisible(t.get("status") == "COMPLETED" and bool(t.get("files_changed")) and bool(t.get("project_id")))
+        self.rewind.setVisible(not running and bool(t.get("rewind")))
         if t.get("verdict") != self.verdict:
             self.rated(t.get("verdict"))
         self.setAccessibleName(f"Task: {self.title.text()}, {words_}")
@@ -7314,6 +7369,8 @@ class ChatScreen(Screen):
     key, icon, name, section = "chat", "chat", "Chat", "Monday"
     also = "conversation talk earlier chats"
     MESSAGES_MAX = 300
+    PAGE, OLDER_AT = 40, 60  # messages asked for at a time; scrolled this close to the top (px), the page before is
+    held, older, loading_older, hold, most, floor, _moving = (), False, False, None, MESSAGES_MAX, 0, False
     FRAME_MS = 50  # a streamed reply is drawn at most this often (per delta, the whole reply and the column were laid out again: the chat lagged)
 
     def build(self):
@@ -7378,6 +7435,7 @@ class ChatScreen(Screen):
         sb.valueChanged.connect(lambda v: self.jump.setVisible(sb.maximum() - v > 400))
         self.was_end = 0
         sb.rangeChanged.connect(self._follow)
+        sb.valueChanged.connect(self._near_top)
         self.perms = QVBoxLayout()
         self.perms.setSpacing(8)
         self.page.lay.addLayout(self.perms)
@@ -7394,6 +7452,7 @@ class ChatScreen(Screen):
         self.voice_state: dict = {}
         self.shown: set = set()
         self.said: dict = {}
+        self.said_files: dict = {}        # ...and the ids of the files that came with it (Try again sends them too)
         # versions of the owner's last message (an edit, Regenerate: 2026-12-18, Phase 6): each version's bubble and Monday's replies to it,
         # the versions of each first one, which is shown, its ‹ n/N ›; each message's reactions line; the message being edited
         self.by_id, self.reply_ws, self.versions, self.vroot, self.vshown, self.switchers, self.react_lbls = {}, {}, {}, {}, {}, {}, {}
@@ -7480,7 +7539,7 @@ class ChatScreen(Screen):
         super().load()
         self.mic_changed(bool(self.win.ear and self.win.ear.on))
         if self.viewing is None:  # this chat's start first, then its newest messages (the old view's order)
-            self.bridge.get("/api/chats", lambda d, e: (self._got_chats(d, e), self.bridge.get("/api/messages?limit=40", self._got_messages)))
+            self.bridge.get("/api/chats", lambda d, e: (self._got_chats(d, e), self.bridge.get(f"/api/messages?limit={self.PAGE}", self._got_messages)))
         self.bridge.get("/api/status", self._got_status)
         self.bridge.get("/api/settings", lambda d, e: setattr(self, "settings", d or {}) or self._who_words())
         self.bridge.get("/api/models", self._got_models)
@@ -7494,19 +7553,52 @@ class ChatScreen(Screen):
 
     def _got_messages(self, d, err):
         self._clear()
-        start = getattr(self, "chat_start", 0)
-        rows = [m for m in (d or {}).get("messages") or [] if (m.get("id") or 0) > start]
-        for m in rows:
-            self.message(m)
+        self.floor = getattr(self, "chat_start", 0)
+        self._page(d)
         if err:
             self.note_line(f"Messages couldn't be loaded: {err}", K.RED_TEXT)
-        if not rows and not err:
+        if not self.held and not err:
             self._greet()
         self._to_end()
+
+    def _page(self, d, after=()):
+        """A page of messages as Core sent it, only what belongs to this chat, drawn; then `after`, what was there already."""
+        got = (d or {}).get("messages") or []
+        rows = [m for m in got if (m.get("id") or 0) > self.floor]
+        begin = max((i for i, m in enumerate(rows) if (m.get("meta") or {}).get("chat_start")), default=-1)
+        rows = rows[begin + 1:]
+        for m in (*rows, *after):
+            self.message(m)
+        self.older = bool((d or {}).get("has_more")) and len(rows) == len(got) > 0
+
+    def _near_top(self, v):
+        """The owner scrolled: near the top, the page before is asked for (2026-12-23: only the newest 40 could be read here)."""
+        if self._moving:
+            return
+        self.hold = None
+        if v <= self.OLDER_AT and v < self.scroll.verticalScrollBar().maximum() - 48 and self.older and not self.loading_older and not self.streams:
+            self.loading_older, first = True, self.held[0]["id"]
+            self.bridge.get(f"/api/messages?before={first}&limit={self.PAGE}", lambda d, err: self._got_older(d, err, first))
+
+    def _got_older(self, d, err, first):
+        """The page before what is shown, above it, with the view staying on what was being read.
+        ponytail: everything is drawn again (the versions, days and cards link up by themselves); insert above if chats of many hundreds feel slow."""
+        self.loading_older = False
+        if err or self.streams or not self.held or self.held[0]["id"] != first:  # (another chat by now, or an answer being written: scrolled up again, it is asked again)
+            return
+        was = [{**m, "task": self.tasks.get(m["task"].get("id"), m["task"])} if m.get("task") else m for m in self.held]
+        bar, viewing, most = self.scroll.verticalScrollBar(), self.viewing, self.most + 3 * self.PAGE
+        left = bar.maximum() - bar.value()
+        self.viewing = None
+        self._clear()
+        self.most = most
+        self._page(d, was)
+        self.viewing, self.hold = viewing, left
 
     def _got_status(self, d, err):
         for p in (d or {}).get("pending_permissions") or []:
             self._perm(p)
+        self._busy()  # (back on this page: what runs may have ended, or begun, meanwhile)
 
     # its tasks and its bots, from the banner (they give the menu back, so the check reads it unopened)
     def _tasks_items(self):
@@ -7554,10 +7646,12 @@ class ChatScreen(Screen):
         for d in (self.by_id, self.reply_ws, self.versions, self.vroot, self.vshown, self.switchers, self.react_lbls, self.thinks, self.widgets, self.branch_of):
             d.clear()
         self.last_user, self.last_day = None, None
+        self.held, self.older, self.hold, self.most = [], False, None, self.MESSAGES_MAX
 
     def _add(self, w):
+        self.hold = None
         self.rows.insertWidget(self.rows.count() - 1, w)
-        while self.rows.count() - 1 > self.MESSAGES_MAX:
+        while self.rows.count() - 1 > self.most:
             old = self.rows.takeAt(0).widget()
             if old:
                 old.deleteLater()
@@ -7567,8 +7661,12 @@ class ChatScreen(Screen):
         """The view stays at the end while it stood at the end before: messages take their height some time after they are added (a hidden window's only when
         it is shown), so no fixed wait can know when. Read back up, it stays put."""
         was, self.was_end = self.was_end, end
-        if self.scroll.verticalScrollBar().value() >= was - 48:
-            self.scroll.verticalScrollBar().setValue(end)
+        bar, self._moving = self.scroll.verticalScrollBar(), True
+        if self.hold is not None:  # older messages came in above: the same distance from the end
+            bar.setValue(max(0, end - self.hold))
+        elif bar.value() >= was - 48:
+            bar.setValue(end)
+        self._moving = False
 
     def _to_end(self):
         self.scroll.verticalScrollBar().setValue(self.scroll.verticalScrollBar().maximum())
@@ -7585,6 +7683,7 @@ class ChatScreen(Screen):
             if m["id"] in self.shown:
                 return None
             self.shown.add(m["id"])
+            self.held.append(m)
         if getattr(self, "greeting", None) is not None:
             self._ungreet()
         day = time.strftime("%Y-%m-%d", time.localtime(m.get("created_at") or time.time()))
@@ -7598,6 +7697,7 @@ class ChatScreen(Screen):
             return self.task(m["task"], new=True)
         if m.get("role") == "user":
             self.said[m.get("id")] = m.get("text") or ""
+            self.said_files[m.get("id")] = [f["id"] for f in meta.get("attachments") or [] if f.get("id")]
             if m.get("source") == "goal":
                 return self.note_line(f"Goal step: {m.get('text') or ''}", K.BLUE)
             if m.get("source") == "webhook":
@@ -7939,7 +8039,8 @@ class ChatScreen(Screen):
             foot.addWidget(go)
         elif err and asked:
             again = Button("Try again", "link", height=22, name=f"Send it again: {asked[:80]}")
-            again.clicked.connect(lambda: self.send(asked))
+            again.clicked.connect(lambda: self.win.command(asked, self.said_files.get(meta["reply_to"]) or (),
+                                                           done=lambda _m, e: self._say(not_sent(e) if e else "")))
             foot.addWidget(again)
         if meta.get("model"):
             fb = meta.get("fallback_from")
@@ -7998,7 +8099,7 @@ class ChatScreen(Screen):
         self.tasks[t["id"]] = t
         card = self.cards.get(t["id"])
         if card is None and new and self.viewing is None:
-            card = self.cards[t["id"]] = self._add(TaskCard(t, self._stop, self._rate, self._pr))
+            card = self.cards[t["id"]] = self._add(TaskCard(t, self._stop, self._rate, self._pr, self._rewind))
             from .chat import plan_lines, step_lines
             card.lines = plan_lines(t["plan"]) if t.get("plan") else step_lines(t.get("steps"))
         if card is not None:
@@ -8054,6 +8155,17 @@ class ChatScreen(Screen):
             if K.confirm(self, "Open a pull request?", text, "Open the PR"):
                 self.bridge.post(f"/api/tasks/{tid}/pr", {}, opened, timeout=240)
         self.bridge.get(f"/api/tasks/{tid}/pr", previewed)
+
+    rewinder = None
+
+    def _rewind(self, tid):
+        """"Rewind…" on a coding task's card: the notch's own window for it (RewindDialog), over this page's bridge."""
+        from .qtnotch import RewindDialog
+        rw = (self.tasks.get(tid) or {}).get("rewind")
+        if rw:
+            self.rewinder = RewindDialog(self, rw)
+            self.rewinder.show()
+            self.rewinder.load()
 
     def _rate(self, tid, v):
         """The owner's 👍 / 👎 on a task's card: the thumb lights only once Core kept it (the lit thumb is the answer; a failure is said)."""
@@ -8115,6 +8227,8 @@ class ChatScreen(Screen):
     # live
     def on_event(self, ev):
         t, d = ev.get("type"), ev.get("data") or {}
+        if t in ("HELLO", "CORE_STATE"):
+            self._busy()
         if t == "MESSAGE_DELTA" and d.get("stream_id") and not d.get("chatroom") and self.viewing is None:
             sid = d["stream_id"]
             if self._live_model.get(sid, d.get("model")) != d.get("model"):  # another model took the reply over (the first refused, called
@@ -8141,10 +8255,14 @@ class ChatScreen(Screen):
             got = self.streams.pop((m.get("meta") or {}).get("stream_id"), None)
             if got is not None:
                 got.deleteLater()
+            sb = self.scroll.verticalScrollBar()  # what the owner sends brings the view to it; what comes in leaves it where they read (2026-12-23)
+            go = sb.value() >= sb.maximum() - 48 or m.get("role") == "user" and not str(m.get("source") or "").startswith(("goal", "webhook", "bot:"))
             self.message(m)
-            self._to_end()
+            if go:
+                self._to_end()
         elif t == "MESSAGE_UPDATED" and d.get("message") and d["message"].get("id") in self.react_lbls:  # (its reactions, 2026-12-18)
             got = (d["message"].get("meta") or {}).get("reactions") or []
+            self.held = [d["message"] if m["id"] == d["message"]["id"] else m for m in self.held]
             try:
                 self.react_lbls[d["message"]["id"]].setText(" ".join(got))
                 self.react_lbls[d["message"]["id"]].setVisible(bool(got))
@@ -8217,6 +8335,9 @@ class ChatScreen(Screen):
         pid = p.get("id")
         card = self.perm_cards.get(pid)
         if p.get("status") != "PENDING":
+            for m in self.held:  # (drawn again with older messages, it doesn't ask again)
+                if (m.get("permission") or {}).get("id") == pid:
+                    m["permission"] = p
             if card is not None:
                 card.deleteLater()
                 del self.perm_cards[pid]
@@ -8261,9 +8382,10 @@ class ChatScreen(Screen):
         return [tid for tid, t in self.tasks.items() if t.get("status") in RUNNING]
 
     def _busy(self):
-        """Send while there are words (or nothing runs); Stop while a task of this chat runs and the box is empty (chat.py's)."""
-        stop = bool(self._running()) and not self.box.toPlainText().strip()
-        self.send_btn.setAccessibleName("Stop what this chat's task is doing" if stop else "Send")
+        """Send while there are words (or nothing runs); Stop while a task of this chat runs, or an answer is worked out or written, and the box is empty."""
+        answer = self.win.core_state == "THINKING"
+        stop = (answer or bool(self._running())) and not self.box.toPlainText().strip()
+        self.send_btn.setAccessibleName(("Stop Monday's answer" if answer else "Stop what this chat's task is doing") if stop else "Send")
         self.send_btn.setToolTip("Stop" if stop else "Send (Enter)")
         self.send_btn.stopping = stop
         self.send_btn.update()
@@ -8273,6 +8395,8 @@ class ChatScreen(Screen):
         if getattr(self.send_btn, "stopping", False):
             for tid in self._running():
                 self._stop(tid)
+            if self.win.core_state == "THINKING":
+                self.bridge.post("/api/answers/stop", None, lambda _d, err: self._say(f"Couldn't stop: {err}" if err else ""))
         else:
             self.send()
 
@@ -8455,17 +8579,15 @@ class ChatScreen(Screen):
 
         def got(d, err):
             self._clear()
-            self.viewing = None
-            for m in (d or {}).get("messages") or []:
-                if not (m.get("meta") or {}).get("chat_start"):
-                    self.message(m)
+            self.viewing, self.floor = None, c["start"]
+            self._page(d)
             if err:
                 self.note_line(f"This chat couldn't be loaded: {err}", K.RED_TEXT)
             self.viewing = c
             self.banner.say(f"An earlier chat, read only: {c.get('title') or 'New chat'} · {when(c.get('at'))}", "plain")
             self.banner.show()
             self._to_end()
-        self.bridge.get(f"/api/messages?after={c['start']}&before={c.get('end') or 2 ** 62}&limit=200", got)
+        self.bridge.get(f"/api/messages?before={c.get('end') or 2 ** 62}&limit={self.PAGE}", got)  # (its newest; scrolled up, what came before)
 
     def _back(self):
         self.viewing = None
@@ -15306,6 +15428,17 @@ def _check():
     shown_pr = not t1p.pr.isHidden()
     t1p.fill({**t, "status": "COMPLETED", "files_changed": [], "project_id": "p1"})
     check("chat: Open a PR… only on a finished task with changed files in a project (2026-12-12)", shown_pr and t1p.pr.isHidden())
+    t1r = TaskCard(t, ch._stop, ch._rate, ch._pr, ch._rewind)
+    t1r.fill({**t, "status": "COMPLETED", "rewind": {"id": "r9", "files": 2, "rewound": False}})
+    shown_rw = not t1r.rewind.isHidden()
+    ch.tasks["t1"] = {**ch.tasks["t1"], "rewind": {"id": "r9", "files": 2, "rewound": False}}
+    t1r.rewind.click()
+    bridge.settle()
+    t1r.fill({**t, "status": "COMPLETED"})
+    check("chat: Rewind… on a coding task with a restore point opens its window on Core's preview (2026-12-23)", shown_rw and t1r.rewind.isHidden()
+          and any(c[1] == "/api/rewind/preview" and c[2] == {"id": "r9"} for c in core.calls), str(core.calls[-2:]))
+    if ch.rewinder:
+        ch.rewinder.close()
     core.answers = {"/api/tasks/t1/pr": ({"ok": False, "why": "The project isn't a git repository."}, None), **core.answers}  # (before "/api/tasks")
     t1p.pr.setVisible(True)
     t1p.pr.click()
@@ -15319,6 +15452,28 @@ def _check():
     check("chat: a 👍 Core didn't keep stays dark and says why", t1d.verdict == "bad" and "No such task" in ch.note.text(), ch.note.text())
     core.answers.pop("/api/feedback")
     ch.cards.pop("t1")
+    at_ = lambda s: [w.on_event({"type": "CORE_STATE", "data": {"state": s}}) for w in (win, ch)]  # noqa: E731
+    at_("THINKING")
+    stops_ = getattr(ch.send_btn, "stopping", False)
+    core.answers["/api/answers/stop"] = {"stopped": 1}
+    ch.send_btn.click()
+    bridge.settle()
+    check("chat: an answer being worked out or written offers Stop too, and it reaches Core (2026-12-23: it reached tasks only)",
+          stops_ and any(c[:2] == ("POST", "/api/answers/stop") for c in core.calls), str(stops_))
+    at_("IDLE")
+    check("…and Send is back once it ended", not ch.send_btn.stopping)
+    core.answers["/api/tasks?status"], n_was = {"tasks": []}, len(core.calls)
+    win.stop_all()
+    bridge.settle()
+    check("Esc: an answer being written stops as well, and what is said is so", any(c[:2] == ("POST", "/api/answers/stop") for c in core.calls[n_was:])
+          and win.rail.pill.words == "Stopped", win.rail.pill.words)
+    ch.message({"id": 880, "role": "user", "kind": "text", "text": "summarize this", "meta": {"attachments": [{"id": "f7", "name": "lease.txt"}]}})
+    failed_ = ch.message({"id": 881, "role": "monday", "kind": "error", "text": "No AI answered.", "meta": {"reply_to": 880}})
+    n_was = len(core.calls)
+    next(b for b in ch.findChildren(Button) if b.accessibleName() == "Send it again: summarize this").click()
+    bridge.settle()
+    check("chat: Try again sends the file along again (2026-12-23)", any(c[1] == "/api/command" and c[2].get("attachments") == ["f7"] for c in core.calls[n_was:]),
+          str([c for c in core.calls[n_was:] if c[1] == "/api/command"]))
     ch.on_event({"type": "PERMISSION_REQUIRED", "data": {"permission": {"id": 4, "status": "PENDING", "title": "Hermes wants to run a command",
                                                                          "risk": "medium", "always": True}}})
     check("chat: an approval waits above the box with Approve / Always allow / Deny", 4 in ch.perm_cards
@@ -16627,6 +16782,39 @@ def _check():
     se._pick_mode("auto")
     bridge.settle()
     check("settings: a mode change posts approval_mode", ("POST", "/api/settings", {"approval_mode": "auto"}) in core.calls)
+    # the voices, how fast, and a sample (2026-12-23: two menus promised them and the card had none)
+    were_ = core.answers
+    core.answers = {"/api/voices": {"voices": [{"id": "ava", "name": "Ava", "number": 1}, {"id": "mia", "name": "Mia", "number": 2}], "others": [{"id": "leo", "name": "Leo", "gender": "male"}]}, **were_}
+    se._got_voice({"settings": {"tts_provider": "browser", "speed": 1.2, "choices": {"browser": {"voice_id": "mia"}}},
+                   "providers": [{"id": "browser", "label": "This computer's voices", "status": "available"}]}, None)
+    bridge.settle()
+    voice_ = ([se.voice.itemText(i) for i in range(se.voice.count())], se.voice.currentData(), se.speed.currentData())
+    se.voice.setCurrentIndex(0)
+    se.voice.activated.emit(0)
+    se.speed.setCurrentIndex(se.speed.findData("0.85"))
+    se.speed.activated.emit(se.speed.currentIndex())
+    said_, was_speaker = [], win.speaker
+    win.speaker = type("S", (), {"say": lambda self, text, **k: said_.append(k.get("preview"))})()
+    se.sample.click()
+    win.speaker = was_speaker
+    bridge.settle()
+    check("settings: the Voice card has the voices, the speed and a sample", voice_ == (["1. Ava", "2. Mia", "Leo (male)"], "mia", "1.2")
+          and ("POST", "/api/voice/settings", {"voice_id": "ava"}) in core.calls and ("POST", "/api/voice/settings", {"speed": 0.85}) in core.calls
+          and said_ == [{"provider": "browser", "voice_id": "ava"}], f"{voice_} {said_}")
+    core.answers = were_
+    went_, was_reveal, was_visible = [], win.reveal, win.isVisible
+    win.reveal = lambda *a, **k: went_.append(a)
+    for win.isVisible in (lambda: False, lambda: True):
+        win.on_event({"type": "VOICE_PANEL", "data": {"open": True}})
+        went_.append("·")
+    win.reveal, win.isVisible = was_reveal, was_visible
+    check("settings: “change your voice” brings the Voice card, in a window that is open", went_ == ["·", ("settings", "Voice"), "·"], str(went_))
+    se._got_settings({"keep_files": 90}, None)
+    kept_ = se.keep.currentData()
+    se.keep.setCurrentIndex(se.keep.findData("30"))
+    se.keep.activated.emit(se.keep.currentIndex())
+    bridge.settle()
+    check("settings: how long the files you attach are kept", kept_ == "90" and ("POST", "/api/settings", {"keep_files": 30}) in core.calls, str(kept_))
     se._got_settings({"test_repairs": 3, "tests_double_check": False}, None)
     shown_tests = (se.repairs.currentData(), se.double.isChecked())
     se.repairs.setCurrentIndex(se.repairs.findData("1"))
@@ -17498,6 +17686,46 @@ def _check():
     ends += [bar_.value() == bar_.maximum()]
     check("chat: it opens on its newest message however late the messages take their height; reading back up, it stays put; Jump to latest follows again",
           ends == [True] * 3, f"{ends} {bar_.value()} {bar_.maximum()}")
+    # (2026-12-23) a finished reply never moves an owner who reads further up; their own words do
+    say_c2 = lambda i, role: c2.on_event({"type": "MESSAGE_CREATED", "data": {"message": {"id": i, "role": role, "kind": "text", "text": "And this. " * 40, "meta": {}}}})  # noqa: E731
+    bar_.setValue(bar_.maximum() // 2)
+    held_ = bar_.value()
+    say_c2(550, "monday")
+    calm()
+    stays_ = [bar_.value() == held_]
+    say_c2(551, "user")
+    calm()
+    stays_ += [bar_.value() == bar_.maximum()]
+    check("chat: a reply that lands leaves the view where the owner reads; what they send themselves brings it to the end", stays_ == [True, True], str(stays_))
+    # (2026-12-23) the page before comes when the owner scrolls to the top: the window showed the newest 40 messages and no more
+    page_ = lambda a, b, more=True: {"messages": [{"id": i, "role": "monday", "kind": "text", "text": f"Turn {i}. " * 30, "meta": {}} for i in range(a, b)], "has_more": more}  # noqa: E731
+    c2.chat_start = 100
+    c2._got_messages(page_(200, 240), None)
+    calm()
+    core2.answers["/api/messages?before=200&limit=40"], core2.answers["/api/messages?before=160&limit=40"] = page_(160, 200), page_(95, 135)
+    asked_ = lambda: [c[1] for c in core2.calls if c[0] == "GET" and c[1].startswith("/api/messages")]  # noqa: E731
+    core2.calls.clear()
+    old_ = []
+    for _ in range(3):
+        up_ = bar_.maximum() - 30
+        bar_.setValue(30)
+        two_.bridge.settle()
+        for _w in range(12):
+            calm()
+        old_.append((c2.held[0]["id"], len(c2.held), abs(bar_.maximum() - bar_.value() - up_) < 60))  # (a line or two: the first draw may still settle)
+        bar_.setValue(bar_.maximum())
+    check("chat: scrolled to the top, the page before joins it, the view staying on what was read, until where this chat began",
+          asked_() == ["/api/messages?before=200&limit=40", "/api/messages?before=160&limit=40"] and [o[:2] for o in old_] == [(160, 80), (101, 114), (101, 114)]
+          and old_[0][2] and old_[1][2], f"{asked_()} {old_}")
+    core2.answers["/api/messages?before=60&limit=40"] = page_(10, 50)
+    c2._open_chat({"start": 20, "end": 60, "title": "Before", "at": 1.0})
+    two_.bridge.settle()
+    calm()
+    check("chat: an earlier chat opens on its newest messages, not on its first 200", c2.held[-1]["id"] == 49 and c2.held[0]["id"] == 21 and not c2.older, f"{len(c2.held)}")
+    c2.viewing = None
+    c2.banner.hide()
+    c2._got_messages(page_(500, 520, False), None)
+    calm()
     lines_ = c2.rows.count()
     for n_ in (1, 2):
         c2.message({"id": 900 + n_, "role": "monday", "kind": "system", "text": f"Restarted to load my latest code · {n_} times today.", "meta": {"quiet": True, "restart": True}})

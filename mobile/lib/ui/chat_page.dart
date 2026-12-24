@@ -668,9 +668,9 @@ class _Row extends StatelessWidget {
                     }
                   }),
                 if (Device.android)
-                  _small(Icons.volume_up_rounded, 'Read aloud',
+                  _small(Icons.volume_up_rounded, 'Read aloud, or stop',
                       () async {
-                    final words = await Device.speak(m.text);
+                    final words = await Device.speak(spokenWords(m.text));
                     if (context.mounted) _say(context, words);
                   }),
                 if (m.id > 0) _small(Icons.add_reaction_outlined, 'React', () => _react(context)),
@@ -847,10 +847,20 @@ class MarkdownBody extends StatelessWidget {
   Widget build(BuildContext context) {
     final style = Theme.of(context).textTheme.bodyMedium;
     final parts = <Widget>[];
-    void prose(String p) {
+    void words(String p) {
       if (p.trim().isNotEmpty) {
         parts.add(Text.rich(markdownSpan(p.trim(), style)));
       }
+    }
+
+    void prose(String p) {
+      var from = 0;
+      for (final m in _tables.allMatches(p)) {
+        words(p.substring(from, m.start));
+        from = m.end;
+        parts.add(_table(m[0]!, style));
+      }
+      words(p.substring(from));
     }
 
     var at = 0;
@@ -884,6 +894,34 @@ class MarkdownBody extends StatelessWidget {
       ],
     );
   }
+}
+
+// a line with bars, the line of dashes under it, and every line with bars after that (2026-12-23: a table came as raw "| slow | fast |" lines)
+final _tables = RegExp(r'^[^\n]*\|[^\n]*\n[ \t]*\|?[ \t]*:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \t]*)+\|?[ \t]*$(?:\n[^\n]*\|[^\n]*$)*', multiLine: true);
+
+/// A Markdown table: as wide as its words, and moved sideways when that is wider than the phone.
+Widget _table(String text, TextStyle? style) {
+  List<String> cells(String line) => line.trim().replaceAll(RegExp(r'^\||(?<!\\)\|$'), '').split(RegExp(r'(?<!\\)\|')).map((c) => c.trim().replaceAll(r'\|', '|')).toList();
+  final lines = text.split('\n'), head = cells(lines.first);
+  final line = BorderSide(color: Tokens.edge);
+  return SingleChildScrollView(
+    scrollDirection: Axis.horizontal,
+    child: Table(
+      defaultColumnWidth: const IntrinsicColumnWidth(),
+      border: TableBorder(horizontalInside: line, top: line, bottom: line),
+      children: [
+        for (final (i, row) in [head, ...lines.skip(2).map(cells)].indexed)
+          TableRow(children: [
+            for (var c = 0; c < head.length; c++)
+              Container(
+                constraints: const BoxConstraints(maxWidth: 220),
+                padding: const EdgeInsets.fromLTRB(0, 8, 20, 8),
+                child: Text.rich(markdownSpan(c < row.length ? row[c] : '', i == 0 ? style?.copyWith(fontWeight: FontWeight.w700) : style)),
+              ),
+          ]),
+      ],
+    ),
+  );
 }
 
 /// A row's time: 14:05 today, 31/10 14:05 before (History says it the same way).
@@ -946,6 +984,13 @@ List<TextSpan> _marked(String s, TextStyle mono) {
 
 /// Markdown as plain words, for a line too short to hold more.
 String plainWords(String text) => markdownSpan(text, null).toPlainText();
+
+/// An answer as it is read aloud: its words, never its list of sources, how it was found, or the [1] marks (as the PC says it: native.speakable).
+String spokenWords(String text) => plainWords(text
+        .replaceFirst(
+            RegExp(r'^[ \t]*(?:#+[ \t]*)?(?:\*\*)?Sources:?(?:\*\*)?:?[ \t]*$[\s\S]*?(?:\n\n_\(.*\)_|(?![\s\S]))', multiLine: true), '')
+        .replaceAll(RegExp(r'[ \t]?(?:\[\d+(?:,\s*\d+)*\](?:\([^)\s]*\))?|【[^】]*】)'), ''))
+    .trim();
 
 class _Composer extends StatelessWidget {
   const _Composer(

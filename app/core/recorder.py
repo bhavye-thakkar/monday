@@ -32,8 +32,7 @@ from . import router
 from .computer import looks_secret
 
 CAPTURE_EVERY_S = 0.5     # how often the foreground state is sampled while recording
-TYPE_COALESCE = True      # continuous typing into one field becomes one step (the final text), not one per keystroke
-MAX_STEPS = 200           # a recording never grows unbounded
+MAX_STEPS = 200           # a workflow's most steps; what came after them is counted (workflow["cut"]) and said when it is saved
 SECRET_FIELDS = re.compile(r"password|passcode|pin|secret|token|cvv|card\s*number", re.I)
 
 
@@ -83,8 +82,20 @@ def _open_step(index, ev):
             "expect": {"type": "window", "app": ev["name"], "desc": f"{ev['name']} is open"}}
 
 
+def join(events, ev):
+    """A transition added to the ones so far. Typing on in the same field is still the same one, from what the field showed before it: until
+    2026-12-23 each half second of typing was one of its own, and 200 of those were the whole recording."""
+    last = events[-1] if events else None
+    if last and ev["kind"] == last["kind"] == "type" and (last["app"], last["field"]) == (ev["app"], ev["field"]):
+        events[-1] = {**ev, "before": last.get("before", "")}
+    else:
+        events.append(ev)
+
+
 def _type_step(index, ev):
-    text = ev["value"]
+    text, before = ev["value"], ev.get("before") or ""
+    if before and text.startswith(before):  # added to what was there: only that is typed, not the whole document again
+        text = text[len(before):]
     return {"index": index, "kind": "type", "essential": True, "_app": ev["app"], "_field": ev["field"],
             "plan": router.step("computer", "type", f'Type “{text[:60]}” into {ev["name"]}', text=text, into=ev["name"]),
             "expect": {"type": "text", "app": ev["name"], "contains": text, "desc": f'the text “{text[:40]}” appears in {ev["name"]}'}}
@@ -107,8 +118,10 @@ def goal_of(said):
 def build_workflow(events, name, target_app=None, goal=None):
     """Raw transitions -> a structured, replayable workflow. Continuous typing into one field is coalesced to one step with the
     final text (the brief: don't blindly replay every keystroke); every step carries the assertion that proves its real outcome."""
-    steps, opened = [], set()
-    for ev in events[:MAX_STEPS]:
+    steps, opened, joined = [], set(), []
+    for ev in events:
+        join(joined, ev)
+    for ev in joined:
         if ev["kind"] == "open":
             steps.append(_open_step(len(steps) + 1, ev))
             opened.add(ev["app"])
@@ -116,15 +129,10 @@ def build_workflow(events, name, target_app=None, goal=None):
             if ev["app"] not in opened:  # typed in the app that was in front at Start: the replay opens it first
                 steps.append(_open_step(len(steps) + 1, ev))
                 opened.add(ev["app"])
-            if TYPE_COALESCE and steps and steps[-1]["kind"] == "type" and steps[-1]["_app"] == ev["app"] \
-                    and steps[-1]["_field"] == ev["field"]:
-                keep = steps[-1]["index"]
-                steps[-1] = _type_step(keep, ev)  # the newer value replaces the in-progress one, same position
-            else:
-                steps.append(_type_step(len(steps) + 1, ev))
+            steps.append(_type_step(len(steps) + 1, ev))
     app = target_app or (steps[0]["_app"] if steps else None)
-    clean = [{k: v for k, v in s.items() if not k.startswith("_")} for s in steps]
-    return {"name": name, "created_at": time.time(), "target_app": app, "goal": goal,
+    clean = [{k: v for k, v in s.items() if not k.startswith("_")} for s in steps[:MAX_STEPS]]
+    return {"name": name, "created_at": time.time(), "target_app": app, "goal": goal, "cut": max(0, len(steps) - MAX_STEPS),
             "initial_state": {"note": "recorded from the foreground app's UI Automation state"}, "steps": clean}
 
 
@@ -321,7 +329,7 @@ class Recorder:
                     cur = await snapshot(self.c)
                     if cur.get("app"):
                         for ev in diff(self.snap, cur):
-                            self.events.append(ev)
+                            join(self.events, ev)
                             if self.on_event:
                                 try:
                                     self.on_event(ev)
@@ -412,6 +420,21 @@ if __name__ == "__main__":
         assert all(r["status"] == "failed" for r in res3) and summarize(res3, 10)["status"] == "FAILED"
         assert summarize([], 10, blocked_reason="Notepad isn't installed")["status"] == "BLOCKED"
         assert summarize(res, 10, cancelled=True)["status"] == "CANCELLED"
+
+        # 5b) (2026-12-23) ten minutes of typing are one step and what came after them is kept (200 raw looks were the whole recording); a line
+        # added to a document is that line, not the document typed anew; past MAX_STEPS it says how many are missing
+        o = lambda app, at: {"kind": "open", "app": app, "name": app, "title": app, "at": at}  # noqa: E731
+        long = [o("notepad", 0)] + [{"kind": "type", "app": "notepad", "name": "notepad", "field": "Text editor", "value": "Old report." + "x" * n,
+                                     "before": "Old report." + "x" * (n - 1), "at": n} for n in range(1, 1200)] + [o("chrome", 1300)]
+        lw = build_workflow(long, "long")
+        assert [s["kind"] for s in lw["steps"]] == ["open", "type", "open"] and not lw.get("cut"), [s["kind"] for s in lw["steps"]]
+        assert lw["steps"][1]["plan"]["args"]["text"] == lw["steps"][1]["expect"]["contains"] == "x" * 1199, "only what was added"
+        kept = []
+        for ev in long:
+            join(kept, ev)
+        assert len(kept) == 3, ("the document isn't kept twice a second", len(kept))
+        many = build_workflow([o("ab"[n % 2], n) for n in range(MAX_STEPS + 5)], "many")
+        assert len(many["steps"]) == MAX_STEPS and many["cut"] == 5, (len(many["steps"]), many.get("cut"))
 
         # 6) a step the owner unticked in the workspace (essential: false) is neither replayed nor checked, and the run says so
         wf3 = build_workflow(events, "Notepad Text Entry Test")

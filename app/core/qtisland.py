@@ -2773,7 +2773,6 @@ class ClipPreview(QWidget):
 
     def __init__(self, item, pixmap=None, parent=None):
         super().__init__(parent, Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.Tool)
-        from PySide6.QtWidgets import QTextBrowser
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         self.setAccessibleName("Preview of the copy; Esc closes it")
         self.setStyleSheet(f"background: {TILE_BG}; border: 1px solid #2A2D31; border-radius: 12px;")
@@ -2788,9 +2787,10 @@ class ClipPreview(QWidget):
             lb.setPixmap(pm)
             v.addWidget(lb)
         else:
-            tb = QTextBrowser()
+            tb = K.Words()
             tb.setAccessibleName("The words")
-            tb.setOpenExternalLinks(True)
+            tb.setOpenLinks(False)
+            tb.anchorClicked.connect(lambda u: K.open_link(u.toString()))
             tb.setStyleSheet(f"background: transparent; border: none; color: {TEXT};")
             tb.setFont(font(12.5))
             if item.get("kind") == "html" and item.get("html"):

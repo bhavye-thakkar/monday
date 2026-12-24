@@ -186,6 +186,11 @@ class MainActivity : FlutterActivity() {
                         speak(call.argument<String>("text")!!)
                         result.success(null)
                     }
+                    "speaking" -> result.success(tts?.isSpeaking == true)
+                    "hush" -> {
+                        tts?.stop()
+                        result.success(null)
+                    }
                     "notice" -> {
                         notice(this, call.argument<String>("key")!!, call.argument<String>("title")!!, call.argument<String>("text") ?: "",
                             call.argument<String>("page") ?: "chat")

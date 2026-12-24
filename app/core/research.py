@@ -731,12 +731,18 @@ def page_text_for(page, wants, most):
     return "\n\n".join((f"## {s['heading']}\n" if s["heading"] else "") + s["text"] for s in secs)
 
 
+def source_line(n, title, url):
+    """A source under an answer, a link on every screen: "[1] [Its title](address)" (until 2026-12-23 the address stood there as plain words)."""
+    said = " ".join(str(title or "").replace("[", "(").replace("]", ")").split()) or short_url(url)
+    return f"[{n}] [{said}]({str(url).replace('(', '%28').replace(')', '%29').replace(' ', '%20')})"
+
+
 def site_footer(found, who=None):
     """What goes under an answer written from pages Monday read in its own Chrome: each page with how far it was read, the request's
     questions the pages didn't answer, why the reading stopped and what was left. Monday's own words, never a model's."""
     from .chrome import coverage_words
     read = [p for p in found["pages"] if p["access"] == "ok"]
-    rows = "".join(f"\n[{i + 1}] {p['title'] or short_url(p['url'])}: {p['url']} ({coverage_words(p)})" for i, p in enumerate(read))
+    rows = "".join(f"\n{source_line(i + 1, p['title'], p['url'])} ({coverage_words(p)})" for i, p in enumerate(read))
     bad = [f"{short_url(p.get('asked') or p['url'])} ({coverage_words(p)})" for p in found["pages"] if p["access"] != "ok"]
     open_qs = [q for i, q in enumerate(found.get("questions") or []) if i not in (found.get("answers") or {})] if found.get("by") == "model" else []
     said = (f"I read {len(read)} page{'s' * (len(read) != 1)} in my own Chrome" + (f"; {who} wrote this from them" if isinstance(who, str) else "")
@@ -1064,7 +1070,9 @@ if __name__ == "__main__":
                       "sections": [{"heading": "Pro", "level": 2, "text": "Pro costs $29"}], "coverage": {"scrollers": [{"screens": 5, "bottom": True}]}},
                      {"url": "https://acme.test/gone", "title": "", "access": "failed", "why": "net::ERR_CONNECTION_REFUSED", "sections": []}]}
     _foot = site_footer(_fd, "gpt-x")
-    assert _foot.startswith("**Sources**\n[1] Acme pricing: https://acme.test/pricing (read to the bottom (5 screens))") and "gpt-x wrote this" in _foot \
+    assert source_line(2, "[Video] A\nB", "https://a.in/b_(c)") == "[2] [(Video) A B](https://a.in/b_%28c%29)" and source_line(1, "", "https://www.a.in/x") == "[1] [a.in/x](https://www.a.in/x)", \
+        (source_line(2, "[Video] A\nB", "https://a.in/b_(c)"), source_line(1, "", "https://www.a.in/x"))
+    assert _foot.startswith("**Sources**\n[1] [Acme pricing](https://acme.test/pricing) (read to the bottom (5 screens))") and "gpt-x wrote this" in _foot \
         and "Couldn't read: acme.test/gone (it didn't load: net::ERR_CONNECTION_REFUSED)" in _foot and "Not found on these pages: Is there a free tier?" in _foot \
         and "I stopped because the pages answer it; 3 other links on the site I didn't open." in _foot, _foot
     assert "[1] Acme pricing\nhttps://acme.test/pricing\n(How it was read: read to the bottom (5 screens).)" in site_evidence(_fd) and \

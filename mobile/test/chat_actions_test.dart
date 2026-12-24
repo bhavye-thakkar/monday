@@ -19,6 +19,19 @@ class _Pc extends RemoteApi {
   _Pc() : super(const Credentials(deviceId: '1', secret: 's', pc: PcInfo(id: 'pc', name: 'Test PC', version: 't'), fingerprint: ''));
   final sent = <String>[];
   ApiException? refuse;
+  int hellos = 0;
+  @override
+  Future<bool> pick() async => true;
+
+  @override
+  Future<Hello> hello() async {
+    hellos++;
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+    throw const ApiException(0, "The PC didn't answer.");
+  }
+
+  @override
+  Future<List<Message>> messages({int? after, int? before, int limit = 50}) async => throw const ApiException(0, "The PC didn't answer.");
   @override
   Future<({int messageId, String? taskId, bool duplicate})> command(String text, String clientId, {int? editOf}) async {
     if (refuse != null) throw refuse!;
@@ -47,6 +60,48 @@ Future<(Session, _Pc)> _pump(WidgetTester tester, Widget page, {bool control = t
 }
 
 void main() {
+  // 2026-12-23: the app coming back, the retry's own clock and "Retry" could each open a stream of their own
+  testWidgets('one connection at a time, however many ask for it', (tester) async {
+    final (s, pc) = await _pump(tester, const SizedBox());
+    await tester.runAsync(() => Future.wait([s.connect(), s.connect(quiet: true), s.connect()]));
+    expect(pc.hellos, 1);
+    await tester.runAsync(() => s.connect());
+    expect(pc.hellos, 2, reason: 'the next one asks again');
+  });
+
+  // 2026-12-23: the PC away just then, "loading" stayed for good and the older messages could never be asked for again
+  testWidgets('older messages that do not come can be asked for again', (tester) async {
+    final (s, _) = await _pump(tester, const Scaffold(body: ChatPage()));
+    s.messages.addAll([for (var i = 1; i < 60; i++) Message(id: i, role: 'assistant', text: 'Turn $i. ' * 20, ts: 1.0 * i)]);
+    s.apply(RemoteEvent.fromJson({'type': 'MCP_CHANGED', 'data': <String, dynamic>{}}));
+    await tester.pump(const Duration(seconds: 1));
+    final list = tester.state<ScrollableState>(find.byType(Scrollable).first).position;
+    list.jumpTo(list.maxScrollExtent);
+    await tester.pump(const Duration(seconds: 1));
+    expect(tester.takeException(), isNull);
+    expect(find.byType(CircularProgressIndicator), findsNothing);
+  });
+
+  // 2026-12-23: a long answer read aloud could not be stopped
+  testWidgets('Read aloud, tapped again while it reads, stops', (tester) async {
+    final calls = <String>[];
+    final phone = tester.binding.defaultBinaryMessenger;
+    phone.setMockMethodCallHandler(const MethodChannel('monday/files'), (c) async {
+      calls.add(c.method);
+      return c.method == 'speaking' ? calls.where((m) => m == 'speak').length > calls.where((m) => m == 'hush').length : null;
+    });
+    addTearDown(() => phone.setMockMethodCallHandler(const MethodChannel('monday/files'), null));
+    final (s, _) = await _pump(tester, const Scaffold(body: ChatPage()));
+    s.messages.add(Message(id: 3, role: 'assistant', text: 'A long answer.', ts: 3));
+    s.apply(RemoteEvent.fromJson({'type': 'MCP_CHANGED', 'data': <String, dynamic>{}}));
+    await tester.pump(const Duration(seconds: 1));
+    for (var i = 0; i < 3; i++) {
+      await tester.tap(find.byTooltip('Read aloud, or stop'));
+      await tester.pump(const Duration(milliseconds: 50));
+    }
+    expect(calls.where((m) => m == 'speak' || m == 'hush'), ['speak', 'hush', 'speak']);
+  });
+
   testWidgets('Copy and Share: a finished reply only', (tester) async {
     final calls = <MethodCall>[];
     final phone = tester.binding.defaultBinaryMessenger;
@@ -89,6 +144,19 @@ void main() {
     expect(find.textContaining('The PC refused it: this phone may not send commands'), findsOneWidget);
     expect(promptState(s, s.messages.single).word, 'NOT SENT');
     expect(s.pending.where((p) => !p.refused), isEmpty, reason: 'nothing of it waits for the PC');
+  });
+
+  testWidgets('a PC that is busy, or stumbled, takes the words a little later (2026-12-23)', (tester) async {
+    final (s, pc) = await _pump(tester, const Scaffold(body: ChatPage()));
+    pc.refuse = const ApiException(429, 'Too many requests');
+    await s.send('fix the login test');
+    await tester.pump(const Duration(seconds: 1));
+    expect(find.textContaining('refused'), findsNothing);
+    expect(s.pending.single.refused, isFalse, reason: 'it waits');
+    pc.refuse = null;
+    await tester.pump(const Duration(seconds: 30));
+    expect(pc.sent, ['fix the login test']);
+    expect(s.pending, isEmpty);
   });
 
   testWidgets('New chat: only for a phone that may send; an older PC is said', (tester) async {

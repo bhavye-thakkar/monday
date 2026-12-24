@@ -696,6 +696,15 @@ def step_act(s, pid, wid, sid):
     raise ValueError(f"“{do}” isn't one of click, double_click, right_click, type, paste, key, scroll, drag, set_value, menu, wait")
 
 
+def read_steps(text):
+    """A list an AI sent as text. The free ones leave out its last bracket (2026-12-23: twice in a row, and the owner's words were never typed); a list cut off
+    inside a step still fails. What is read here is what Core rules on and what is done."""
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        return json.loads(text.rstrip().rstrip(",") + "]")
+
+
 def acts_of(steps, pid, wid, sid, els, at=None, field=""):
     """What do_steps would do, as Core rules on it (caution.steps_of): each act with the words of the control it is on. `at`: the window's corner on the
     screen, to know what a click by x, y lands on; `field`: where the keyboard is now. A step that says too little ends the list, as it ends the steps."""
@@ -1132,7 +1141,7 @@ def main():
         """STEPS_TOOL: each step past the same guards as an act on its own; it stops at the first that fails, and always ends with a look."""
         pid, wid, _ = address(args)
         steps = args.get("steps")
-        steps = json.loads(steps) if isinstance(steps, str) else steps
+        steps = read_steps(steps) if isinstance(steps, str) else steps
         if pid is None or wid is None or not isinstance(steps, list) or not steps:
             return words("do_steps needs pid, window_id and steps, a list of at least one.", True)
         why = moved(wid)
@@ -1709,6 +1718,13 @@ for line in sys.stdin:
         import http.server
         els = [{"element_index": 5, "element_token": "s1:5", "role": "Button", "label": "Send", "frame": {"x": 110, "y": 220, "w": 40, "h": 20}},
                {"element_index": 6, "element_token": "s1:6", "role": "Edit", "label": "Password", "frame": {"x": 100, "y": 200, "w": 400, "h": 400}}]
+        one = '[{"do": "type", "text": "a ] b"}'
+        assert read_steps(one + ']') == read_steps(one) == read_steps(one + ', ') == [{"do": "type", "text": "a ] b"}], "the last bracket left out"
+        for bad in ('[{"do": "type", "te', '{"do": "key"', 'click 5'):
+            try:
+                raise AssertionError((bad, read_steps(bad)))
+            except json.JSONDecodeError:
+                pass
         assert acts_of([{"do": "click", "element": 5}, {"do": "click", "x": 20, "y": 25}, {"do": "click", "name": "password"}, {"do": "type", "text": "hi"}, {"do": "key", "keys": ["enter"]},
                         {"do": "paste"}, {"do": "menu", "path": ["File", "Delete"]}, {"do": "wait"}, {"do": "click", "name": "Yes"}, {"do": "what"}, {"do": "click", "element": 5}],
                        1, 2, "s1", els, (100, 200)) == [

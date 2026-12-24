@@ -31,9 +31,15 @@ class Device {
         });
 
   /// A reply's text to another app, through Android's own sheet -> what to say, if anything.
-  /// Read aloud on this phone, in Android's own voice (2026-12-18): null when it spoke, else why not.
+  /// Read aloud on this phone, in Android's own voice (2026-12-18): null when it spoke, else why not. Asked again for what it is reading, it stops.
+  static String? _reading;
   static Future<String?> speak(String text) async {
     try {
+      if (_reading == text && await _ch.invokeMethod('speaking') == true) {
+        await _ch.invokeMethod('hush');
+        return null;
+      }
+      _reading = text;
       await _ch.invokeMethod('speak', {'text': text.length > 3900 ? text.substring(0, 3900) : text});
       return null;
     } on PlatformException catch (e) {

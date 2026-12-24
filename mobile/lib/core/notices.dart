@@ -34,7 +34,7 @@ Future<void> checkPc(CredentialStore store, RemoteApi api) async {
         try {
           await api.command(p.text, p.clientId, editOf: p.editOf);
         } on ApiException catch (e) {
-          if (e.unreachable) return; // (gone again: it stays for the next check)
+          if (e.waits) return; // (gone again, or too busy: it stays for the next check)
           no = 'The PC refused it: ${e.reason}';
         }
       }

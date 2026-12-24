@@ -24,6 +24,7 @@ from pathlib import Path
 import httpx
 
 from . import BUNDLED, PLACE
+from .files import write_whole
 
 ROOT = Path(__file__).resolve().parent.parent
 PORT = int(os.environ.get("MONDAY_PORT", "8765"))
@@ -137,7 +138,7 @@ def load_state(path=None):
 def save_state(st, path=None):
     try:
         Path(path or STATE).parent.mkdir(parents=True, exist_ok=True)
-        Path(path or STATE).write_text(json.dumps(st), encoding="utf-8")
+        write_whole(path or STATE, json.dumps(st))
     except OSError:  # the choice is only remembered, never needed
         pass
 
@@ -996,6 +997,10 @@ if __name__ == "__main__":
             assert load_state(f) == {}, "first start: nothing kept yet"
             save_state({"qrect": [1, 2, 300, 400]}, f)
             assert load_state(f) == {"qrect": [1, 2, 300, 400]}
+            swap, os.replace = os.replace, lambda *a: (_ for _ in ()).throw(OSError("the disk is full"))
+            save_state({}, f)
+            os.replace = swap
+            assert load_state(f) == {"qrect": [1, 2, 300, 400]}, "a save that fails leaves the last one"
             save_state({**load_state(f), "pet": {"kind": "fox"}, "notch_at": {"cx": 5, "y": 6}}, f)
             save_state({**load_state(f), "qrect": [3, 4, 500, 600]}, f)
             assert load_state(f)["pet"] == {"kind": "fox"} and load_state(f)["notch_at"] == {"cx": 5, "y": 6}, "one part saving keeps the others'"

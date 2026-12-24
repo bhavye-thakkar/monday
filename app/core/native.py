@@ -107,6 +107,8 @@ MIC_SETTINGS = "ms-settings:privacy-microphone"  # Windows' own page for its mic
 def mic_help(st):
     """Windows' microphone switches (GET /api/stt "microphone") in words: (is it all right, what to say). None: not known."""
     m = str((st or {}).get("microphone") or "")
+    if m == "allowed" and st.get("available") is False:  # (a new PC: "the microphone is fine" while nothing here could read a word, 2026-12-23)
+        return None, f"Monday can't hear yet: {st.get('detail') or 'what reads your words is not ready'}"
     if m == "allowed":
         return True, "Windows lets Monday use the microphone."
     if m.startswith("off"):
@@ -143,6 +145,10 @@ def speakable(text, limit=SPEAK_MAX):
     """What is said of a reply: its sentences, without code, tables, addresses, paths, task numbers or markdown marks, and without saying what Monday is about to do (the owner: "it should
     perform the task without unnecessary narration"), whole sentences up to `limit` characters, and a word that the rest is on screen. Nothing left: nothing is said."""
     t = re.sub(r"```[\s\S]*?(?:```|$)", " ", str(text or ""))
+    # an answer from the web: never its list of sources, how it was found, or the [1] marks (2026-12-23: "[1] Gold today… I searched the web and read 2 pages")
+    t = re.sub(r"^[ \t]*(?:#+[ \t]*)?(?:\*\*)?Sources:?(?:\*\*)?:?[ \t]*$[\s\S]*?(?:\n\n_\(.*\)_|\Z)", " ", t, flags=re.M)
+    t = re.sub(r"[ \t]?(?:\[\d+(?:,\s*\d+)*\](?:\([^)\s]*\))?|【[^】]*】)", "", t)
+    t = re.sub(r"\[((?:[^\[\]\n]|\[[^\[\]\n]*\])+)\]\((?:[^\s()]|\([^\s()]*\))*\)", r"\1", t)  # a link is its words
     t = re.sub(r"^\s*\|.*\|\s*$", " ", t, flags=re.M)  # a table's rows
     t = re.sub(r"\bhttps?://\S+|\b[A-Za-z]:\\\S+|\bTASK-\d{4}-\d+:?|\bMOM-\d{4}-\d+:?", " ", t)
     clean = re.sub(r"\s+", " ", re.sub(r"[`*_#>•]", "", t)).strip()
@@ -255,6 +261,13 @@ def voice_choices(data):
     cur = ((data or {}).get("settings") or {}).get("tts_provider")
     return [(p.get("id"), (p.get("label") or p.get("id") or "").split(" (")[0], str(p.get("status") or "N/A").replace("_", " "), p.get("id") == cur)
             for p in (data or {}).get("providers") or []]
+
+
+def voice_rows(data):
+    """GET /api/voices -> [(id, words)]: the numbered ones as "use voice 2" counts them, then the others with the gender their maker states."""
+    d = data or {}
+    return [*((v["id"], f"{v['number']}. {v['name']}" if v.get("number") else v["name"]) for v in d.get("voices") or []),
+            *((v["id"], v["name"] + (f" ({v['gender']})" if v.get("gender") else "")) for v in d.get("others") or [])]
 
 
 BROWSER_WORDS = {"mine": "your own browser", "yours": "Monday's Chrome"}  # the answers to "my Chrome, or your browser?"
@@ -1532,6 +1545,13 @@ if __name__ == "__main__":
         assert speakable("Let me look. One moment.") == "" and speakable("Done. I finished: Open WhatsApp and send hii.") == "Done."
         assert speakable("See https://x.io/a and TASK-2026-0531: it passed. C:\\a\\b.py too.") == "See and it passed. too.", speakable("See https://x.io/a and TASK-2026-0531: it passed. C:\\a\\b.py too.")
         assert speakable("| a | b |\n|---|---|\n| 1 | 2 |\nTwo rows.") == "Two rows.", "a table stays on screen"
+        web_ = ("Gold is ₹7,412 a gram [1]. It rose [2, 3] this week【4】.\n\n**Sources**\n[1] [Gold today](https://a.example/x)\n[2] B: https://b.example\n\n"
+                "_(I searched the web and read 2 pages; qwen3:4b wrote this from them.)_")
+        assert speakable(web_, ANSWER_MAX) == "Gold is ₹7,412 a gram. It rose this week.", ("the answer is said, never its sources, their numbers or how it was found", speakable(web_, ANSWER_MAX))
+        assert speakable("Cold tonight.\n\nSources:\n[1] [IMD](https://imd.example)") == "Cold tonight." and \
+            speakable(web_ + "\n\n_(No document this time: Word is open.)_", ANSWER_MAX).endswith("(No document this time: Word is open.)"), "a word on a missing document is still said"
+        assert speakable("- [Rain in Rajkot](https://n.example/a?b=1) today.") == "- Rain in Rajkot today.", speakable("- [Rain in Rajkot](https://n.example/a?b=1) today.")
+        assert speakable("The sources say it is safe. Sources: two studies.") == "The sources say it is safe. Sources: two studies.", "the word in a sentence cuts nothing"
         assert speakable("Version 3.5 is out. The total is 12.50 today.") == "Version 3.5 is out. The total is 12.50 today.", "a decimal point isn't the end of a sentence"
         assert speech_pieces("Version 3.5 is out today. It costs 12.50 now.") and "3.5" in " ".join(speech_pieces("Version 3.5 is out today. It costs 12.50 now.")), "pieces keep a number whole"
         ps = speech_pieces("Hi. This is a sentence that goes on for a while, with a comma in it. Short. " + "word " * 80)
@@ -1545,6 +1565,7 @@ if __name__ == "__main__":
         assert to_say(typed, asked, "pure_agent") is None and to_say(typed, asked, "assistant") is None, "typed is answered on screen, in every mode: voice in, voice out"
         clar = {"id": 20, "role": "monday", "kind": "text", "text": "Which one?", "meta": {"reply_to": 5, "question": "clarify", "speak": "Which one do you mean?"}}
         # (2026-12-20, Phase 9) the first run's lines: what Windows' switches say, and only agents that can take work
+        assert mic_help({"microphone": "allowed", "available": False, "detail": "The ear isn't installed."}) == (None, "Monday can't hear yet: The ear isn't installed.")
         assert mic_help({"microphone": "allowed"})[0] is True and mic_help({})[0] is None and "desktop apps" in mic_help({"microphone": "off for desktop apps"})[1]
         assert welcome_rows({"tools": [{"name": "A", "installed": True, "status": "not_authenticated"}, {"name": "B", "installed": True, "status": "available"},
                                        {"name": "C", "installed": False, "status": "available"}, {"name": "D", "installed": True, "status": "detected_unsupported"}]}) == [

@@ -337,7 +337,8 @@ class Metrics:
         self._gpu_at = 0.0
         self._gpu_ok = shutil.which("nvidia-smi") is not None
 
-    async def _gpu_sample(self):
+    async def gpu(self):
+        """The graphics card now, or None. Asked when the owner asks how this PC is doing: until 2026-12-23 nvidia-smi ran every 6 s, for nobody."""
         if not self._gpu_ok or time.monotonic() - self._gpu_at < self.GPU_EVERY:
             return self._gpu
         self._gpu_at = time.monotonic()
@@ -362,7 +363,6 @@ class Metrics:
             "ts": time.time(),
             "cpu": psutil.cpu_percent(None),
             "ram": {"percent": vm.percent, "used": vm.used, "total": vm.total},
-            "gpu": await self._gpu_sample(),
             "net": {"rx_bps": rx, "tx_bps": tx},
             "active_app": foreground_app(),
             "security": None,  # no owner-recognition module exists yet
@@ -713,9 +713,14 @@ async def graphify_update(root: Path):
 
 
 # -- git -----------------------------------------------------------------------
+# A project's own .git can name programs: a file monitor, hooks, a diff program. Looking at it runs none of them (2026-12-23: Monday ran them
+# outside every approval, just by reading the state of a folder an agent or a download had written to).
+GIT = ("git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=")
+
+
 async def git_dirty(root: Path):
     """Set of paths git reports as modified/added/deleted/untracked, or None if not a git repo."""
-    code, out, _ = await run("git", "-C", str(root), "status", "--porcelain=v1", "-z", "--untracked-files=all", timeout=30)
+    code, out, _ = await run(*GIT, "-C", str(root), "status", "--porcelain=v1", "-z", "--untracked-files=all", timeout=30)
     if code != 0:
         return None
     entries = [e for e in out.split("\0") if e]
@@ -733,10 +738,10 @@ async def git_dirty(root: Path):
 
 
 async def git_diff(root: Path, files=None, max_bytes=200_000):
-    code, stat, _ = await run("git", "-C", str(root), "diff", "--stat", "HEAD", "--", *(files or []), timeout=30)
+    code, stat, _ = await run(*GIT, "-C", str(root), "diff", "--no-ext-diff", "--no-textconv", "--stat", "HEAD", "--", *(files or []), timeout=30)
     if code != 0:
         return None
-    _, patch, _ = await run("git", "-C", str(root), "diff", "HEAD", "--", *(files or []), timeout=30)
+    _, patch, _ = await run(*GIT, "-C", str(root), "diff", "--no-ext-diff", "--no-textconv", "HEAD", "--", *(files or []), timeout=30)
     return {"stat": stat.strip(), "patch": patch[:max_bytes], "truncated": len(patch) > max_bytes}
 
 
@@ -991,6 +996,44 @@ if __name__ == "__main__":  # python -m core.probes: the checks that need no ser
         assert _startup_link_here("D:/a copy under test", False) is None, "a test Core has no say in what Windows starts"
     finally:
         os.environ.pop("MONDAY_DB") if _db is None else os.environ.__setitem__("MONDAY_DB", _db)
+    import subprocess
+    # looking at a project runs nothing the project's own git settings name: a file monitor, a hook, a diff program (2026-12-23)
+    with tempfile.TemporaryDirectory() as d:
+        repo, ran = Path(d) / "repo", Path(d) / "ran.txt"
+        repo.mkdir()
+        g_ = lambda *a: subprocess.run(["git", "-C", str(repo), *a], capture_output=True, text=True, check=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))  # noqa: E731
+        g_("init", "-q")
+        (repo / "a.txt").write_text("one\n", encoding="utf-8")
+        g_("add", ".")
+        g_("-c", "user.email=check@example.invalid", "-c", "user.name=Check", "commit", "-qm", "one")
+        (repo / "a.txt").write_text("two\n", encoding="utf-8")
+        for name in ("monitor.sh", "differ.sh", "hooks/post-index-change"):
+            f_ = repo / ".git" / name
+            f_.parent.mkdir(exist_ok=True)
+            f_.write_text(f"#!/bin/sh\necho {name} >> '{ran.as_posix()}'\n", encoding="utf-8", newline="\n")
+        g_("config", "core.fsmonitor", (repo / ".git" / "monitor.sh").as_posix())
+        g_("config", "diff.external", (repo / ".git" / "differ.sh").as_posix())
+        ran.unlink(missing_ok=True)  # (this check's own git ran them)
+
+        async def look():
+            return await git_dirty(repo), await git_diff(repo)
+        from . import watch
+        (dirty, diff), now_ = asyncio.run(look()), watch.git_now(str(repo))
+        assert dirty == {"a.txt"} and "+two" in diff["patch"] and "a.txt" in diff["stat"] and now_["changed"] == ["a.txt"], (dirty, diff, now_)
+        assert not ran.exists(), f"a project's own git settings ran a program: {ran.read_text(encoding='utf-8').split()}"
+    m_, asked_ = Metrics(), []
+    m_._gpu_ok, real_run = True, run
+
+    async def smi(*a, **k):
+        asked_.append(a[0])
+        return 0, "RTX, 5, 100, 4096", ""
+    globals()["run"] = smi
+    try:
+        s_ = asyncio.run(m_.sample())
+        assert not asked_, "the graphics card is asked when the owner asks about this PC, never every few seconds (nvidia-smi 14,400 times a day)"
+        assert asyncio.run(m_.gpu())["util"] == 5.0 and asked_ == ["nvidia-smi"] and s_["cpu"] is not None, (asked_, s_)
+    finally:
+        globals()["run"] = real_run
     here = mandatory()
     assert here["ok"], f"this PC is missing something Monday needs: {here['detail']}"
     print("probes self-check: OK")

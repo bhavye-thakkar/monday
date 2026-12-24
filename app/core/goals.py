@@ -220,6 +220,10 @@ class Goals:
                 return
             steps = self.steps(g)
             todo = [s for s in steps if s["state"] != "done"]
+            if not steps:  # (each of its to-dos deleted: "all 0 steps" is no goal done)
+                self.db.update("goals", "id", goal_id, status="stopped", step_id=None)
+                self.say(g, f"{g['title']} has no steps left in your to-dos, so I stopped it.")
+                return
             if not todo:
                 self.db.update("goals", "id", goal_id, status="done", step_id=None, progress_at=time.time())
                 self.say(g, f"Goal done: {g['title']}: all {len(steps)} steps.")

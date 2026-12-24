@@ -296,6 +296,17 @@ def serve(folder, port, fake=False):
             self.end_headers()
             self.wfile.write(body)
 
+        def parse_request(self):
+            """Every request: only this PC's own programs. A web page's (another Host by DNS rebinding, an Origin, a browser's cross-site mark) is refused."""
+            if not super().parse_request():
+                return False
+            h = self.headers
+            if (h.get("Host") or "").rsplit(":", 1)[0].lower() in ("127.0.0.1", "localhost") and not h.get("Origin") and \
+                    h.get("Sec-Fetch-Site", "none") in ("none", "same-origin"):
+                return True
+            self._json(403, {"error": "this computer's programs only"})
+            return False
+
         def _body(self):
             n = int(self.headers.get("Content-Length") or 0)
             try:
@@ -389,6 +400,14 @@ def check():
         data = r.read()
         assert r.headers["Content-Type"] == "audio/wav" and data[:4] == b"RIFF" and int(r.headers["X-TTS-Ms"]) >= 0, "a WAV, with its time"
         req = urllib.request.Request(f"http://127.0.0.1:{port}/tts", data=json.dumps({"text": ""}).encode(), headers={"Content-Type": "application/json"})
+        for bad in ({"Host": "evil.example"}, {"Origin": "https://evil.example"}, {"Sec-Fetch-Site": "cross-site"}):  # (2026-12-23: any page could ask)
+            for url in ("health", "tts"):
+                try:
+                    urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{port}/{url}", headers=bad,
+                                                                  data=b'{"text": "Hello."}' if url == "tts" else None), timeout=5)
+                    raise AssertionError(f"a web page's request must be refused: {bad}")
+                except urllib.error.HTTPError as e:
+                    assert e.code == 403, (bad, e.code)
         try:
             urllib.request.urlopen(req, timeout=5)
             raise AssertionError("nothing to say must fail")

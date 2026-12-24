@@ -32,6 +32,14 @@ void main() {
     expect(plainWords('a[0](x) and [ ] and [mail](mailto:a@b.c)'), 'a[0](x) and [ ] and [mail](mailto:a@b.c)', reason: 'only web pages');
   });
 
+  // 2026-12-23: Read aloud went on to the sources' titles and "(I searched the web and read 2 pages; …)"
+  test('read aloud: the answer, never its sources, their numbers or the marks', () {
+    expect(spokenWords('Gold is **up** [1]. It rose [2, 3] today.\n\n**Sources**\n[1] [Gold today](https://a.in/x)\n\n_(I searched the web.)_'),
+        'Gold is up. It rose today.');
+    expect(spokenWords('Cold tonight.\n\nSources:\n[1] [IMD](https://imd.in)'), 'Cold tonight.');
+    expect(spokenWords('Sources: two studies say so.'), 'Sources: two studies say so.');
+  });
+
   testWidgets('a tap on a link opens its page, in a list and in bold, selectable or not', (tester) async {
     final opened = <Object?>[];
     tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(const MethodChannel('monday/files'), (c) async {
@@ -57,6 +65,22 @@ void main() {
   });
 
   // what shows of a reply that grows: all of it when it first shows and when it is done, never a letter ahead while it runs
+  testWidgets('a table is a table: its bars and dashes gone, a short row filled up, the words around it kept, wider than the phone or not', (tester) async {
+    tester.view
+      ..devicePixelRatio = 1
+      ..physicalSize = const Size(320, 640);
+    addTearDown(tester.view.reset);
+    await tester.pumpWidget(const MaterialApp(home: Scaffold(body: MarkdownBody('Two ways:\n\n| Way | **Read** | a \\| b |\n|:--|---|:-:|\n| No index, so every row is looked at one by one | slow |\n| Index | `fast` | yes |\n\nThat is all.'))));
+    expect(tester.takeException(), isNull);
+    final table = tester.widget<Table>(find.byType(Table));
+    expect(table.children.map((r) => r.children.length), [3, 3, 3]);
+    final words = [for (final t in tester.widgetList<Text>(find.byType(Text))) t.textSpan?.toPlainText() ?? t.data];
+    expect(words, containsAll(['Two ways:', 'Way', 'Read', 'a | b', 'slow', 'fast', 'That is all.']));
+    expect(words.where((w) => w!.contains('---') || w.startsWith('|')), isEmpty);
+    await tester.pumpWidget(const MaterialApp(home: MarkdownBody('either a | b\nor c | d')));
+    expect(find.byType(Table), findsNothing, reason: 'bars alone are words');
+  });
+
   testWidgets('a reply being written runs on to its end', (tester) async {
     Widget at(String text, bool going) => MaterialApp(home: Writing(text, going: going));
     await tester.pumpWidget(at('Hello', true));

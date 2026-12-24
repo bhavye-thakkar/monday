@@ -32,7 +32,7 @@ class DecisionRow extends StatelessWidget {
           const SizedBox(width: 12),
           Expanded(
             child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-              Text(d.ask.what, style: t.bodyMedium, maxLines: whole ? null : 1, overflow: whole ? null : TextOverflow.ellipsis),
+              Text(d.ask.what, style: t.bodyMedium, maxLines: whole ? null : 2, overflow: whole ? null : TextOverflow.ellipsis),
               Text([d.word, whenWords(d.at), if (d.byWords.isNotEmpty) d.byWords, if (whole && d.ask.agent != null) d.ask.agent!].join(' · '), style: t.bodySmall),
             ]),
           ),

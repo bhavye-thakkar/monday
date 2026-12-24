@@ -47,7 +47,8 @@ PRODUCT = arg("--as") or "Monday"
 UPGRADE = "F00BE406-18F5-4A5B-A30B-1541E4891B38" if PRODUCT == "Monday" else str(uuid.uuid5(uuid.NAMESPACE_DNS, PRODUCT)).upper()
 WIX = Path(os.environ.get("USERPROFILE", "")) / ".dotnet" / "tools" / "wix.exe"
 SIGNING_KEY = ROOT.parent / "keys" / "update-signing.key"  # the owner's update key (docs/adr/0010): outside the app, never packaged
-APP = ["core", "static", "Start Monday.cmd", "preflight.py", "README.md", "LICENSE.md", "THIRD_PARTY_NOTICES.md"]
+# (preflight.py stays out: the owner's test cases stay on this computer, 2026-10-29; the app never runs it)
+APP = ["core", "static", "Start Monday.cmd", "README.md", "LICENSE.md", "THIRD_PARTY_NOTICES.md"]
 NEVER = re.compile(r"\.env$|window\.token$|\.db(-journal|-wal)?$|(^|[\\/])__pycache__([\\/]|$)|\.pyc$|\.key$|update-signing", re.I)  # anywhere: keys, tokens (not .pem: certifi's cacert.pem is HTTPS itself)
 PRIVATE = re.compile(r"^app[\\/](.+[\\/])?(data|Monday|\.claude|graphify-out)([\\/]|$)", re.I)  # the app's own data and the vault
 WEB = re.compile(r"\.(html?|css|js|chm)$", re.I)  # packages' docs and web parts: a Windows app only (preflight's rule); nothing Monday runs

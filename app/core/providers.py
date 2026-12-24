@@ -395,17 +395,21 @@ REPLY_AS = "Reply to the owner's latest message as Monday."
 AGY_PROMPT_MAX = 24_000  # characters of the conversation Antigravity is given on its command line (Windows takes 32,767): its head (the system text) and its end
 
 
-def fit_prompt(text, limit=AGY_PROMPT_MAX):
-    """A conversation cut to fit a command line: the start (the system text) and the end (the owner's latest words), the middle left out. ponytail: a cut, not a summary."""
-    return text if len(text) <= limit else text[:limit // 4] + "\n\n[…the middle of the conversation is left out…]\n\n" + text[-(limit * 3 // 4):]
+def fit_prompt(text, limit=AGY_PROMPT_MAX, last=""):
+    """A conversation cut to fit a command line: the start (the system text) and the end, the middle left out and said so, then how the owner's
+    latest message (`last`) began: a file or web pages after it may have put the question itself in the gap (2026-12-23). ponytail: a cut, not a summary."""
+    if len(text) <= limit:
+        return text
+    out = f"{text[:limit // 4]}\n\n[…{len(text) - limit:,} characters in the middle are left out here…]\n\n{text[-(limit * 3 // 4):]}"
+    return out + (f"\n\nThe owner's latest message began: “{last.strip()[:1500]}”. Answer that. If what it asks may be in the part left out, say so." if last.strip() else "")
 
 
-def cli_argv(provider, entry, model, research, prompt_file=None, prompt=None):
+def cli_argv(provider, entry, model, research, prompt_file=None, prompt=None, last=""):
     """The command line for one headless answer. Gemini reads the conversation on stdin; Grok and Kilo from a prompt file; Antigravity on its command line."""
     c = PROVIDERS[provider]
     mode = c["research"] if research and c.get("research") else c["chat"]
     if c["dialect"] == "agy":
-        return [*entry, "-p", fit_prompt(prompt or REPLY_AS), "--output-format", "stream-json", *mode, "--model", model]
+        return [*entry, "-p", fit_prompt(prompt or REPLY_AS, last=last), "--output-format", "stream-json", *mode, "--model", model]
     if c["dialect"] == "grok":
         return [*entry, "--prompt-file", str(prompt_file), "--output-format", "streaming-json", "-m", model, *mode, "--cwd", str(CLI_DIR)]
     if c["dialect"] == "kilo":  # (the message first: -f takes a list, and a message after it was read as a file, "File not found", 2026-11-10)
@@ -509,9 +513,12 @@ async def _cli_stream(provider, model, messages, timeout, info, research=False):
         pf.write_text(f"{prompt}\n\n{REPLY_AS}", encoding="utf-8")
     whole = f"{prompt}\n\n{REPLY_AS}"
     stdin = None if pf or c["dialect"] == "agy" else whole if c["dialect"] == "codex" else prompt
+    last = next((m["content"] for m in reversed(messages) if m["role"] == "user"), "")
+    if c["dialect"] == "agy" and len(whole) > AGY_PROMPT_MAX:
+        info["cut"] = len(whole) - AGY_PROMPT_MAX  # (the reply says so: monday.chat)
     try:
         got = False
-        async for piece in _cli_run(provider, cli_argv(provider, entry, model, research, pf, whole if c["dialect"] == "agy" else None), stdin, timeout, info):
+        async for piece in _cli_run(provider, cli_argv(provider, entry, model, research, pf, whole if c["dialect"] == "agy" else None, last), stdin, timeout, info):
             got = got or bool(piece.strip())
             yield piece
         if not got and c["dialect"] in ("kilo", "codex", "agy"):  # (its stream said nothing Monday can read: the next AI answers, not an empty reply)
@@ -586,6 +593,12 @@ def plain_error(error, most=160):
     return (out + e[at:]).strip().rstrip(":")
 
 
+# Where a router of free tiers may have sent a question and the answer isn't one for the owner (FreeLLMAPI names the route in x-routed-via): a safety filter
+# ("Safety: Safe / Categories: None" was a reply, 2026-11-29) or AI Horde, strangers' own computers with tiny and role-play models (its "auto" goes there
+# once Kilo's and OVH's limits are used up, 2026-12-23). ponytail: by then the question was sent; AI Horde switched off in the router itself is what keeps it home
+_NOT_AN_ANSWER = re.compile(r"^aihorde/|guard", re.I)
+
+
 async def stream(provider, model, messages, timeout=180, info=None, research=False, json_mode=False):
     """Yield text pieces of one streamed reply. `messages` are Ollama-style dicts (system/user/assistant). `info`, when
     given, receives what the provider reports about the reply (a CLI: its model, token usage and cost). `research`: a
@@ -607,6 +620,9 @@ async def stream(provider, model, messages, timeout=180, info=None, research=Fal
             body.update(json_parameters(provider))
         url = f"{c['base']}/messages"
     else:
+        n = next((i for i, m in enumerate(messages) if m["role"] != "system"), len(messages))
+        if n > 1:  # the notes behind the first, in one: some models take one system message only (OVH's Qwen3.8 answered HTTP 400 seven times on 2026-12-23)
+            messages = [{"role": "system", "content": "\n\n".join(m["content"] for m in messages[:n])}] + messages[n:]
         body = {"model": model, "stream": True, "messages": messages}
         if provider == "openrouter" and model.endswith(":free"):  # busy or gone: OpenRouter goes on to its router over the free ones by itself
             body["models"] = [model, "openrouter/free"]
@@ -618,6 +634,9 @@ async def stream(provider, model, messages, timeout=180, info=None, research=Fal
             if r.status_code != 200:
                 detail = plain_error((await r.aread())[:4000].decode(errors="replace"))[:200]
                 raise RuntimeError(f"{c['label']} HTTP {r.status_code}: {detail}")
+            via = r.headers.get("x-routed-via") or ""
+            if _NOT_AN_ANSWER.search(via):  # (before any word: the next AI is asked)
+                raise RuntimeError(f"{c['label']} sent it to {via}, which isn't for chat")
             said = time.monotonic()
             async for line in r.aiter_lines():
                 # ponytail: keep-alives and reasoning-only chunks reset httpx's read timeout while no words come (2026-11-30: a reply
@@ -760,6 +779,10 @@ if __name__ == "__main__":  # python -m core.providers  -> offline self-check
     assert a[:2] == ["agy.exe", "-p"] and a[2].endswith(REPLY_AS) and "stream-json" in a and "plan" in a and "--sandbox" in a and a[-2:] == ["--model", "gemini-3.8-flash-low"], a
     big = fit_prompt("S" * 30_000 + "THE END")
     assert len(big) < AGY_PROMPT_MAX + 100 and big.startswith("S") and big.endswith("THE END"), "a long conversation fits a command line: its start and its end"
+    long = transcript([{"role": "system", "content": "S" * 9_000}, {"role": "user", "content": "hi"}, {"role": "assistant", "content": "hello"},
+                       {"role": "user", "content": "What does clause 7 say?\n\n" + "file " * 10_000}])
+    big = fit_prompt(long, last="What does clause 7 say?\n\n" + "file " * 10_000)  # (2026-12-23: the question itself fell in the gap)
+    assert len(big) < AGY_PROMPT_MAX + 3_000 and "What does clause 7 say?" in big[-2_500:] and f"{len(long) - AGY_PROMPT_MAX:,} characters" in big, big[-400:]
     info = {}
     assert cli_event("agy", {"event": "step_update", "step_update": {"step_type": "agent_response", "state": "ACTIVE", "text_delta": "hello from"}}, info) == ("hello from", None)
     assert cli_event("agy", {"event": "result", "result": {"status": "SUCCESS", "response": "hello\n", "usage": {"input_tokens": 15169, "output_tokens": 4}}}, info) == (None, None)
@@ -833,8 +856,11 @@ if __name__ == "__main__":  # python -m core.providers  -> offline self-check
         assert next(r for r in registry() if r["key"] == "anthropic")["last_ok_at"] == LAST_OK["anthropic"]
         seen = []
 
+        sent = []
+
         async def _oai(request):  # Groq's answer, OpenAI's stream format, to its own address with the owner's key
             seen.append((str(request.url), request.headers.get("authorization")))
+            sent.append(json.loads(request.content)["messages"])
             return httpx.Response(200, text='data: {"choices":[{"delta":{"content":"Hi"}}]}\n\ndata: [DONE]\n')
         httpx.AsyncClient = lambda **k: _real_client(transport=httpx.MockTransport(_oai))
 
@@ -845,6 +871,19 @@ if __name__ == "__main__":  # python -m core.providers  -> offline self-check
         async def _free():  # the owner's router on this PC: plain http on loopback, the same stream
             return [p async for p in stream("freellmapi", "auto", [{"role": "user", "content": "hi"}])]
         assert asyncio.run(_free()) == ["Hi"] and seen[-1] == ("http://127.0.0.1:3001/v1/chat/completions", "Bearer k"), seen
+
+        async def _noted():
+            return [p async for p in stream("groq", "m", [{"role": "system", "content": "a"}, {"role": "system", "content": "b"}, {"role": "user", "content": "q"}])]
+        assert asyncio.run(_noted()) == ["Hi"] and sent[-1] == [{"role": "system", "content": "a\n\nb"}, {"role": "user", "content": "q"}] and \
+            sent[0] == [{"role": "user", "content": "hi"}], ("one system message, whatever notes ride along", sent[-1])
+
+        for _via, _ok in (("ovh/Qwen3Guard-Gen-8B", False), ("aihorde/koboldcpp/Llama-3.2-1B-Instruct", False), ("kilo/kilo-auto/free", True), ("ovh/gpt-oss-120b", True)):
+            httpx.AsyncClient = lambda **k: _real_client(transport=httpx.MockTransport(lambda request: httpx.Response(  # noqa: B023
+                200, headers={"x-routed-via": _via}, text='data: {"choices":[{"delta":{"content":"Safety: Safe"}}]}\n\ndata: [DONE]\n')))
+            try:
+                assert asyncio.run(_free()) == ["Safety: Safe"] and _ok, _via
+            except RuntimeError as e:
+                assert not _ok and _via in str(e), (_via, e)
 
         async def _thinking(request):  # lines, but no words (reasoning-only chunks, keep-alives): cut, never waited on for 20 min
             return httpx.Response(200, text='data: {"choices":[{"delta":{"reasoning_content":"hmm"}}]}\n\n' * 3 + "data: [DONE]\n")

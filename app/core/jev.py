@@ -137,7 +137,12 @@ CLAIM_WORDS = re.compile(
     r"schedul(?:ed)|post(?:ed)?|publish(?:ed)?|paid|pay|purchas(?:ed)|bought|order(?:ed)|transferr?ed|delet(?:ed)|remov(?:ed)|"
     r"eras(?:ed)|(?:un)?install(?:ed)|creat(?:ed)|sav(?:ed)|renam(?:ed)|moved|open(?:ed)|clos(?:ed)|launch(?:ed)|start(?:ed)|ran|"
     r"execut(?:ed)|submit(?:ted)|upload(?:ed)|download(?:ed)|forward(?:ed)|cancel(?:l?ed)|done|complete[d]?|finished|all set|"
-    r"taken care|handled|sorted)\b", re.I)
+    r"taken care|handled|sorted)\b|"
+    # ...and the everyday ones, only where they are said of Monday itself (2026-12-23: "Added milk to your list", "I've turned off the Wi-Fi" went by unjudged)
+    r"(?:\b(?:i|we)(?:['’]ve|\s+have)?\s+(?:(?:just|now|already|also)\s+)*|(?:^|[.!?\n]\s*)(?:(?:ok(?:ay)?|sure|alright|right)[,!.]?\s+)?)"
+    r"(?:added|put|turned|switched|changed|updated|set|wrote|written|typed|replied|(?:un)?muted|copied|fixed|paused|playing|pinned|locked)\b|"
+    r"\b(?:alarm|timer|reminder|volume|brightness|wi-?fi|bluetooth|sound|music|lights?)\s+(?:is|are|has\s+been|have\s+been)\s+(?:now\s+)?(?:set|on|off|added|turned|muted|playing)\b",
+    re.I)
 # Monday's own agents, named in the state so Jev can tell "is hermes still running?" is about an agent (measured:
 # without them it read that as chat at 0.35).
 AGENTS = ["Computer (Monday's own hands on this PC)", "Monday's agent, DeepSeek Harness (operates this computer)","Claude Code (writes code)",
@@ -1545,6 +1550,15 @@ PLAN_EXPECT = {
     "make the music quieter": True,
     "open chrome and search for TypeSafe JEV": True,
     "search the web for the weather in Mumbai": True,
+    "Close all the apps": True,
+    "minimise everything": True,
+    "take a screenshot and save it to desktop": True,
+    "take a selfie": True,
+    "summarise this page": True,
+    "make a ppt on ai in healthcare": True,
+    "make an excel sheet of my monthly expenses": True,
+    "write a 5 page report on climate change in word": True,
+    "add a meeting with sam tomorrow at 4": True,
 }
 
 
@@ -1751,6 +1765,13 @@ if __name__ == "__main__":
     assert gate({"addressed": .9, "narrating": .1})[0] == "answer" and gate({"addressed": .17, "narrating": .8})[0] == "quiet"
     assert gate({"addressed": .75, "narrating": .65})[0] == "quiet" and gate({"addressed": .5, "narrating": .1})[0] == "quiet" and gate({})[0] == "quiet"
     assert CLAIM_WORDS.search("Done. I've sent it.") and CLAIM_WORDS.search("Email sent") and not CLAIM_WORDS.search("I'm fine, thanks. What do you need?")
+    for said in ("Added milk to your shopping list.", "I've put the meeting on your calendar.", "I've turned off the Wi-Fi.", "I've replied to Rahul.", "Your alarm is set for 7.",
+                 "I've set the volume to 50.", "I've updated the file.", "I've just changed your wallpaper.", "Sure! I have muted it.", "Playing Kesariya now.", "I’ve written it to notes.txt.",
+                 "Okay, turned it off.", "The reminder is set.", "I set a timer for 10 minutes."):  # (2026-12-23: these passed unjudged)
+        assert CLAIM_WORDS.search(said), said
+    for said in ("The capital of France is Paris.", "A set is a collection of things.", "He put the cup down and changed his mind.", "You can turn it off in Settings.",
+                 "Rust was changed a lot over the years.", "It is set in Mumbai in 1975."):
+        assert not CLAIM_WORDS.search(said), ("not a claim: no call for it", said)
     assert usd(1_000_000) == USD_PER_MTOK_IN and usd(None) is None
     mq = memory_questions()
     assert set(mq) == {"keep"} and set(mq["keep"].criteria) == set(MEMORY_CLASSES) >= {"ignore", "session", "long_term", "project", "decision", "research", "preference"}

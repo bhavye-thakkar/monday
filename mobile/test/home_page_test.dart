@@ -2,7 +2,7 @@
 // task sends exactly the sentence it showed; History is the prompts by day, its search asks the PC once and drops an older answer.
 import 'dart:async';
 
-import 'package:flutter/material.dart';
+import 'package:flutter/material.dart' hide Step;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monday_companion/core/api.dart';
 import 'package:monday_companion/core/credentials.dart';
@@ -65,6 +65,24 @@ Future<(Session, _Pc)> _pump(WidgetTester tester, Widget page, {void Function(Se
 }
 
 void main() {
+  test("who does a task is the PC's name for it, its key kept for the colour; an older PC's key as it came", () {
+    final t = Task.fromJson({'agent': 'hermes', 'who': "Monday's agent"});
+    expect([t.agent, t.who, Task.fromJson({'agent': 'codex'}).who], ['hermes', "Monday's agent", 'codex']);
+  });
+
+  test("a step is told in the PC's words, a bare tool name as words, an older PC's step as before", () {
+    String say(Map<String, dynamic> j) => Step.fromJson({'n': 2, ...j}).words;
+    expect([
+      say({'tool': 'computer', 'action': 'windows', 'label': 'List the open windows'}),
+      say({'tool': 'agent', 'action': 'other', 'target': 'mcp__computer__launch_app', 'label': 'mcp__computer__launch_app'}),
+      say({'label': 'glob'}), say({'label': r'$ npm test'}), say({'tool': 'computer', 'action': 'open', 'target': 'Notepad'}), say({}),
+    ], ['List the open windows', 'Launch app', 'Glob', r'$ npm test', 'computer › open › Notepad', 'step 2']);
+  });
+
+  test('where a prompt or a task came from is told in words, never by its inner name', () {
+    expect(['phone:Pixel', 'window', 'desktop', 'voice', 'routine'].map(fromWords), ['from a phone', 'on the PC', 'on the PC', 'spoken', 'by a routine']);
+  });
+
   test('the hero is the one picked, else the most urgent', () {
     final rows = [_agent('idle', 'idle'), _agent('done', 'done'), _agent('failed', 'failed'), _agent('work', 'working'), _agent('ask', 'working', waiting: true)];
     expect(heroOf(rows, null)!.id, 'ask');

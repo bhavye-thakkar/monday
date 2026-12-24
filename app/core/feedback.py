@@ -32,7 +32,7 @@ ERROR_CLASSES = (  # (class, pattern on the error's words), first match wins
     ("not seen on screen", r"the screen doesn'?t show it|i looked and|didn'?t see"),
     ("tests failed", r"tests? (?:fail|that fail)|failing"),
     ("permission denied", r"denied|refused|not allowed"),
-    ("stopped", r"stopped by the owner|cancelled|paused by the owner"),
+    ("stopped", r"you (?:stopped|paused) it|stopped by the owner|cancelled|paused by the owner"),
     ("timeout", r"didn'?t answer within|timed out|no answer within|hadn'?t started answering"),
     ("crash", r"traceback|internal error|exception|\berror:\s"),
 )
@@ -134,7 +134,7 @@ if __name__ == "__main__":
     from .db import DB
     with tempfile.TemporaryDirectory() as d:
         db = DB(Path(d) / "f.db")
-        assert mask("my password is Bhavye@1234 and pin 4321") == "my password is «hidden» and pin «hidden»"
+        assert mask("my password is Kite7-Lamp3 and pin 4321") == "my password is «hidden» and pin «hidden»"
         assert all(CORRECTION.match(x) for x in ("No you haven't closed all the apps yet", "And why didn't you send hii", "that's not done",
                                                   "You didn't close it", "I said file manager"))
         assert not any(CORRECTION.match(x) for x in ("open notepad", "now lock the pc", "nothing else", "nobody asked"))

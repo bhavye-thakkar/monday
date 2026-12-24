@@ -72,7 +72,7 @@ def owner_only(request: Request, what):
     # ponytail: the token is a file the owner's account can read, so a process that goes looking for window.token gets past this; it stops
     # an agent's own curl and anything that doesn't know Monday. Upgrade path: map the request's source port to its process
     # (GetExtendedTcpTable) and accept only the desktop app's.
-    if not window_token or not hmac.compare_digest(request.headers.get(WINDOW_HEADER) or "", window_token):
+    if not from_window(request):
         test = request.headers.get("x-monday-test") == "preflight"  # (preflight.py asks on purpose and expects this refusal: core.log says so, 2026-11-29)
         print(time.strftime("%H:%M:%S"), f"refused{' (the preflight checking that it is)' if test else ''}: a request to {what} without Monday's window token",
               flush=True)
@@ -87,8 +87,20 @@ def is_local(request: Request):
 
 def source_of(request: Request):
     """The guard lets nothing but this computer in: Monday's window, or the preflight's tests (its header), which stay out of the
-    owner's chat (Monday.TEST)."""
-    return "preflight" if request.headers.get("x-monday-test") == "preflight" else "desktop"
+    owner's chat (Monday.TEST). The header alone hides nothing on the owner's own Monday (2026-12-23: any program could have a request
+    carried out unseen): it comes with the window's token, or this is a test Core."""
+    test = request.headers.get("x-monday-test") == "preflight" and (from_window(request) or bool(os.environ.get("MONDAY_DB")))
+    return "preflight" if test else "desktop"
+
+
+def from_window(request):
+    return bool(window_token) and hmac.compare_digest(request.headers.get(WINDOW_HEADER) or "", window_token)
+
+
+def hidden_only_with_token(request):
+    """A request that calls itself a test without the right to: refused, neither done unseen nor put into the owner's chat."""
+    if request.headers.get("x-monday-test") and source_of(request) != TEST:
+        raise HTTPException(403, "A test on the owner's own Monday sends its window token too (preflight.py does).")
 
 
 def quiet_resets(loop, ctx):
@@ -106,8 +118,17 @@ async def daily_copies():
         r = core.db.rescued
         core.reply(f"My database was damaged and wouldn't open, so I went back to my copy of {time.strftime('%d %B, %H:%M', time.localtime(r['at']))}. "
                    f"What came after that isn't in it; the damaged file is kept in {r['kept']}.", kind="error")
+    if core.routines.lost:
+        core.reply(core.routines.lost, kind="error")
     told = None
     while not os.environ.get("MONDAY_DB"):
+        try:
+            core.routines.copy_day()
+            gone = core.old_files(UPLOADS)
+            if gone:
+                print(time.strftime("%H:%M:%S"), f"{gone} attached files older than Settings keeps them: their copies are gone", flush=True)
+        except OSError as e:
+            print(time.strftime("%H:%M:%S"), f"the day's housekeeping failed: {e}", flush=True)
         try:
             made = await asyncio.to_thread(copy_db, core.db.path)
             if made:
@@ -154,8 +175,9 @@ async def guard(request: Request, call_next):
         origin = request.headers.get("origin")
         if origin and urlsplit(origin).netloc.lower() != host:
             return JSONResponse({"error": "cross_origin"}, 403)
-        if request.headers.get("sec-fetch-site", "same-origin") not in ("same-origin", "none"):
-            return JSONResponse({"error": "cross_site"}, 403)
+    # a web page's request, a plain GET too (2026-12-23: the camera's stream and the microphone's level are GETs), but for where a sign-in comes back
+    if request.url.path not in ("/", "/mcp/oauth") and request.headers.get("sec-fetch-site", "same-origin") not in ("same-origin", "none"):
+        return JSONResponse({"error": "cross_site"}, 403)
     resp = await call_next(request)
     resp.headers.setdefault("X-Content-Type-Options", "nosniff")
     resp.headers.setdefault("Referrer-Policy", "no-referrer")
@@ -270,6 +292,7 @@ class SettingsIn(BaseModel):
     vision_cloud: bool | None = None  # a camera picture OpenCV can't name goes to a model that can see (Ollama's cloud): off by default
     save_folder: str | None = None  # where Monday keeps what it makes: its .monday folder goes inside (a drive or folder; the owner's E:\\)
     remote_access: bool | None = None  # the phone companion's listener (core/remote.py, docs/adr/0009): off by default; the window only
+    keep_files: Literal[0, 30, 90, 365] | None = None  # days the copies of attached files are kept (0: for good); the window only
     test_repairs: int | None = None  # times a coding task's failing tests go back to its agent (0 to TEST_REPAIRS_MAX); the window only
     tests_double_check: bool | None = None  # Jev double-checks a test run that can't be read (when Jev is configured); the window only
     # the owner's own coding agents (2026-12-05, Dotpals'): the fix loop, the two-agents guard (ask / tell / off, and its window in minutes),
@@ -322,6 +345,8 @@ async def settings(body: SettingsIn, request: Request):
         body.confirm_launch = {"always": True, "never": False}.get(body.confirm_launch, "spoken")
     if body.remote_access is not None:  # a way in: the owner's window only, like approvals
         owner_only(request, "turn phone access on or off")
+    if any(getattr(body, k) is not None for k in ("jev_images", "gemini_pictures", "vision_cloud", "restore_points", "keep_files")):
+        owner_only(request, "change where pictures go or what is kept")  # (2026-12-23: any program on this PC could send pictures to a cloud AI)
     if body.can_act is not None or body.can_look is not None:  # what Monday may do here: the owner's window only, like approvals
         owner_only(request, "change what Monday may do on this PC")
     if body.owner_name is not None or body.welcomed is not None:  # (the name goes into what the AI is told: only the owner writes it)
@@ -382,7 +407,7 @@ async def settings(body: SettingsIn, request: Request):
         from . import watch
         if body.agents_off is not None and not set(body.agents_off) <= set(watch.AGENTS):
             raise HTTPException(400, f"Monday watches only these agents: {', '.join(watch.AGENTS)}.")
-    for key in ("confirm_launch", "can_act", "can_look", "jev_images", "gemini_pictures", "approval_mode", "restore_points", "vision_cloud", "test_repairs", "tests_double_check", "fix_loop", "guard_mode",
+    for key in ("confirm_launch", "can_act", "can_look", "jev_images", "gemini_pictures", "approval_mode", "restore_points", "vision_cloud", "keep_files", "test_repairs", "tests_double_check", "fix_loop", "guard_mode",
                 "guard_minutes", "share_agents", "agents_off"):
         if getattr(body, key) is not None:
             core.db.set_setting(key, getattr(body, key))
@@ -2449,6 +2474,12 @@ async def react(mid: int, body: ReactIn):
         raise HTTPException(400, str(e))
 
 
+@app.post("/api/answers/stop")
+async def stop_answers(request: Request):
+    """The answer being worked out or written, stopped (Monday.stop_answers): the window's Stop and Esc, the notch's Stop. -> how many."""
+    return {"stopped": await core.stop_answers(source_of(request))}
+
+
 @app.post("/api/command")
 async def command(body: CommandIn, request: Request):
     from .remote import TEXT_MAX  # (one limit for the window and the phone: 200,000 characters, said with what to do, 2026-11-12)
@@ -2456,8 +2487,9 @@ async def command(body: CommandIn, request: Request):
         raise HTTPException(413, f"This message is {len(body.text):,} characters; Monday takes up to {TEXT_MAX:,} at once. Nothing was "
                                  "sent: split it into parts, or put the long part in a file and attach it.")
     from .monday import FROM_OWNER
-    FROM_OWNER.set(bool(window_token) and hmac.compare_digest(request.headers.get(WINDOW_HEADER) or "", window_token))  # (Monday's own window and notch: what may start a recording)
+    hidden_only_with_token(request)
     source = source_of(request)
+    FROM_OWNER.set(from_window(request) and source != TEST)  # (Monday's own window and notch: what may start a recording)
     dry = source == TEST and request.headers.get("x-monday-dry") == "route"  # (the routing benchmark, tests/bench/route.py: Jev and every rule decide, nothing runs)
     try:
         return await core.command(body.text, source, body.client_id, body.attachments, body.timing, (body.utterance or "")[:64] or None, dry=dry,
@@ -2478,6 +2510,7 @@ async def early(body: EarlyIn, request: Request):
     what it opens exists (Monday.early). Everything else waits for the whole sentence."""
     if len(body.text) > 2000:
         raise HTTPException(413, "Sentence too long.")
+    hidden_only_with_token(request)
     return await core.early(body.text, body.utterance[:64], source_of(request), max(0, min(int(body.held), 60000)))
 
 
@@ -3365,6 +3398,8 @@ async def group_rename(gid: int, body: NameIn):
 
 @app.delete("/api/groups/{gid}")
 async def group_delete(gid: int):
+    for g in core.db.all("SELECT id FROM goals WHERE group_id=? AND status='active'", gid):  # (its goal ends with it, and the step under way too)
+        await core.goals._end_step(g["id"])
     return _side(side.group_delete, gid)
 
 

@@ -250,7 +250,8 @@ def parse(c, now=None):
     else:
         said, c = c, _said(_SET.sub("remind me ", c))
         i, m = next(((i, m) for i, m in enumerate(rx.match(c) for rx in _ASKS) if m), (0, None))
-        if i == 1 and _LEFT.search(m["what"]):  # (the time stands last: what is left before it holds more of it)
+        # the time stands last: what is left before it holds more of it; it stands first: "on the 5th of every month to …" goes on with it (rang once until 2026-12-23)
+        if i == 1 and _LEFT.search(m["what"]) or m and re.match(r"(?:every|each)\b", m.groupdict().get("what") or "", re.I):
             return {"op": "cant", "why": _SAYS_WHEN}
         if not m and re.match(r"remind\s+me\s+(?:to|about|that)\b", c, re.I) and _UNREAD.search(c):
             return {"op": "cant", "why": _SAYS_WHEN}
@@ -472,7 +473,7 @@ def _selfcheck():
         d = parse(said, now)
         assert d["op"] == "cant" and word in d["why"], (said, d)
     # what it can't do is said, never set for another time (2026-12-23: these rang once, or on the wrong day, or became a Google Task that never rings)
-    for said in ("remind me to pay EMI on 5th of every month at 9 am", "remind me to submit the form before Friday", "remind me to take medicine every other day at 9 am",
+    for said in ("remind me on the 5th of every month to pay rent", "remind me on the 5th of each month to pay rent", "remind me to pay EMI on 5th of every month at 9 am", "remind me to submit the form before Friday", "remind me to take medicine every other day at 9 am",
                  "remind me to pay rent every month at 9 am", "remind me to take medicine every day until Sunday", "remind me to drink water every hour until 6 pm",
                  "remind me to take my medicine at 9 am and 9 pm", "remind me to call Sam at 5 and to email Neha at 6", "remind me to call Ravi between 5 and 6 pm",
                  "remind me to water the plants every 2 days at 9 am", "remind me to stretch twice a day", "remind me to call mom after lunch",

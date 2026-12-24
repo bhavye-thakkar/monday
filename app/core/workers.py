@@ -18,7 +18,7 @@ import time
 import types
 from pathlib import Path
 
-from . import caution, evidence, probes
+from . import caution, evidence, probes, watch
 from .agents import EDITORS, HANDOFF, HEADLESS
 
 STREAM_LIMIT = 1 << 24  # tool results can be large single JSON lines
@@ -420,8 +420,9 @@ class ClaudeCode(Worker):
         if not exe:
             raise WorkerError("Claude Code is not installed.")
         # acceptEdits: file edits inside the project proceed (the owner asked for the work);
-        # commands, network and anything else still come back to the owner as permission requests.
-        args = [exe, "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
+        # commands, network and anything else still come back to the owner as permission requests: only with --permission-prompt-tool
+        # stdio (2026-12-23, read in claude.exe 2.1.336). Without it they were refused, and its questions went unanswered, with no card.
+        args = [exe, "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--permission-prompt-tool", "stdio",
                 "--permission-mode", "acceptEdits", "--append-system-prompt", WORKER_NOTE]
         route = getattr(run, "route", None) or {}
         resume = route.get("acp_session") if route.get("resumed_from") else None
@@ -457,8 +458,10 @@ class ClaudeCode(Worker):
                 return await proc.stdin.drain()
             target = inp.get("file_path") or inp.get("path") or inp.get("notebook_path")
             outside = bool(target) and not _under(target, run.cwd)
-            ok = await run.ask(CLAUDE_KIND.get(tool, "OTHER"), f"Claude Code wants to use {tool}",
-                               _brief(tool, inp), outside_project=outside)
+            # all of it: its risk is read from these words, and the owner allows what they say (2026-12-23: the first 160 characters, "&& rm -rf" after them unseen)
+            change = watch.ask_full(tool, inp) if CLAUDE_KIND.get(tool) == "WRITE" else ""
+            detail = str(inp.get("command") or "") or (f"{target}\n\nWhat it changes:\n{change}" if target and change else _brief(tool, inp))
+            ok = await run.ask(CLAUDE_KIND.get(tool, "OTHER"), f"Claude Code wants to use {tool}", detail, outside_project=outside)
             resp = ({"behavior": "allow", "updatedInput": inp} if ok
                     else {"behavior": "deny", "message": "The owner denied this in Monday."})
             send({"type": "control_response", "response": {"subtype": "success", "request_id": ev["request_id"], "response": resp}})
@@ -1076,7 +1079,7 @@ class Acp(Worker):
             if mode == "danger-full-access":  # (what the owner is really asked: a command unconfined, as Monday's own terminal runs one)
                 detail = f"{detail}\n\nAccess asked: full (run as Monday's own terminal would)"
             if target and isinstance(raw.get("content"), str):
-                detail = f"{detail}\n\nWhat it writes: {raw['content'][:160]}"
+                detail = f"{detail}\n\nWhat it writes: {watch.shown(raw['content'])}"
             if raw.get("justification"):
                 detail = f"{detail}\n\nIts reason: {str(raw['justification'])[:300]}"
             verb = {"RUN_COMMAND": "run a command", "WRITE": "change a file", "DELETE": "delete something",
@@ -1811,6 +1814,25 @@ class KiloCode(Acp):
 GROK_TOOLS = "read_file,write,search_replace,list_dir,grep,todo_write"  # Grok Build's file tools; run_terminal_command left out
 
 
+PROMPT_ARG = 24_000  # characters of a prompt on a command line (Windows takes 32,767 of everything together)
+
+
+def prompt_file(text):
+    """A prompt too long for a command line, whole, in a file under data/tmp -> its path (yesterday's go). Until 2026-12-23 it was cut at 24,000
+    characters without a word: the memory, then the exact text it was about, then the end of the owner's own brief."""
+    folder = probes.ROOT / "data" / "tmp" / "prompts"
+    folder.mkdir(parents=True, exist_ok=True)
+    for old in folder.glob("*.md"):
+        try:
+            if time.time() - old.stat().st_mtime > 86400:
+                old.unlink()
+        except OSError:
+            pass  # (still open in an editor)
+    path = folder / f"prompt-{time.time_ns()}.md"
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
 class GrokBuild(JsonCli):
     """xAI's Grok Build CLI, headless, signed in with the owner's grok.com account: `grok -p … --output-format
     streaming-json --permission-mode acceptEdits --allow write` in the project. Edits and new files yes; a terminal
@@ -1827,7 +1849,8 @@ class GrokBuild(JsonCli):
         # Headless, acceptEdits (and "--allow write") still cancelled `write`, a new file. So only the file tools exist
         # (--tools; no terminal-command tool at all) and those are approved (--always-approve): edits and new files, never
         # a command. The owner approved the launch itself in Monday.
-        return [*entry, "-p", f"{WORKER_NOTE}\n\n{run.prompt}"[:24000], "--output-format", "streaming-json",
+        text = f"{WORKER_NOTE}\n\n{run.prompt}"
+        return [*entry, *(["-p", text] if len(text) <= PROMPT_ARG else ["--prompt-file", str(prompt_file(text))]), "--output-format", "streaming-json",
                 "--tools", GROK_TOOLS, "--always-approve", "--cwd", run.cwd]
 
     def event(self, run, ev, state):
@@ -1905,7 +1928,11 @@ class EditorAgent(Worker):
         before = last = await asyncio.to_thread(repair.stamps, root)
         run.started(model=f"{self.name}'s own agent")
         run.action(f"Handing the prompt to {self.name}")
-        self.proc = proc = await spawn([*entry, "chat", "--mode", "agent", f"{WORKER_NOTE}\n\n{run.prompt}"[:24000]], run.cwd,
+        text = f"{WORKER_NOTE}\n\n{run.prompt}"
+        if len(text) > PROMPT_ARG:
+            text = (f"This request is longer than a command line takes. It is whole in this file: {prompt_file(text)}\nIt begins below; "
+                    f"read it to its end before you start.\n\n{text[:20_000]}")
+        self.proc = proc = await spawn([*entry, "chat", "--mode", "agent", text], run.cwd,
                                        env={**probes.worker_env(), "ELECTRON_RUN_AS_NODE": "1"})
         proc.stdin.close()
         try:  # waited for, not read to its end: the editor it starts may hold the pipes open for as long as it runs
@@ -1926,7 +1953,7 @@ class EditorAgent(Worker):
         while True:
             await asyncio.sleep(HANDOFF_POLL_S)
             if run.stopping:
-                raise WorkerError(f"Stopped by the owner. {self.name}'s agent isn't stopped by that: stop it in its own window.")
+                raise WorkerError(f"You stopped it. {self.name}'s agent isn't stopped by that: stop it in its own window.")
             now = await asyncio.to_thread(repair.stamps, root)
             if now != last:
                 last, t_change = now, time.monotonic()
@@ -2003,6 +2030,11 @@ if __name__ == "__main__":  # python -m core.workers  -> JSON-lines adapters aga
                 head, _, prompt = got.read_text(encoding="utf-8").partition("\n")
                 assert head == "chat|--mode|agent" and prompt.endswith('Fix a fault: it says "x" & 100% of %PATH%\nsecond line') and prompt.startswith(WORKER_NOTE), (
                     "the prompt arrives whole: its quotes, percent signs and line break", head, prompt[-80:])
+                await Some().run(a_run(prompt="word " * 9000 + "THE LAST LINE"))
+                told = got.read_text(encoding="utf-8")
+                where = Path(re.search(r"whole in this file: (.+?\.md)", told)[1])
+                assert len(told) < 24_500 and "read it to its end before you start" in told and where.read_text(encoding="utf-8").endswith("THE LAST LINE"), (len(told), told[:300])
+                where.unlink()
                 HANDOFF_START_S = 1.5
                 for mode, want in (("nothing", "Some IDE's agent changed nothing in 0.0 minutes. It may be waiting for you in its window"),  # (this check's own, shortened wait)
                                    ("refuse", "Some IDE didn't take the prompt: not signed in")):
@@ -2017,7 +2049,7 @@ if __name__ == "__main__":  # python -m core.workers  -> JSON-lines adapters aga
                     await Some().run(a_run(stopping=True))
                     raise AssertionError("a stop ends the wait")
                 except WorkerError as e:
-                    assert str(e) == "Stopped by the owner. Some IDE's agent isn't stopped by that: stop it in its own window.", e
+                    assert str(e) == "You stopped it. Some IDE's agent isn't stopped by that: stop it in its own window.", e
                 try:
                     await type("NoAgent", (EditorAgent,), {"key": "no", "name": "No IDE", "cmd": "no-ide"})().run(a_run())
                     raise AssertionError("an editor without the command can't take a prompt")
@@ -2148,10 +2180,15 @@ import json, sys
 def send(o): sys.stdout.write(json.dumps(o) + "\n"); sys.stdout.flush()
 sys.stdin.readline(); sys.stdin.readline()
 send({"type": "system", "subtype": "init", "model": "m", "session_id": sys.argv[sys.argv.index("--resume") + 1] if "--resume" in sys.argv else "s1"})
+# (2026-12-23, read in claude.exe 2.1.336) without this flag it asks nobody: what needs a yes is refused, its questions go unanswered
+assert "--permission-prompt-tool" in sys.argv and sys.argv[sys.argv.index("--permission-prompt-tool") + 1] == "stdio", "Claude Code would refuse instead of asking"
 send({"type": "control_request", "request_id": "q1", "request": {"subtype": "can_use_tool", "tool_name": "AskUserQuestion", "input": {"questions": [
     {"question": "Which file?", "header": "File", "options": [{"label": "a.js", "description": ""}, {"label": "b.js", "description": ""}], "multiSelect": False}]}}})
 ans = json.loads(sys.stdin.readline())["response"]["response"]
 picked = (ans.get("updatedInput") or {}).get("answers", {}).get("Which file?") if ans["behavior"] == "allow" else "none"
+for tool, inp in (("Bash", {"command": "echo " + "building the shop, " * 12 + "&& rm -rf C:/shop"}), ("Edit", {"file_path": "../x/a.js", "old_string": "a - b", "new_string": "a + b"})):
+    send({"type": "control_request", "request_id": tool, "request": {"subtype": "can_use_tool", "tool_name": tool, "input": inp}})
+    sys.stdin.readline()
 send({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "t1", "name": "Edit", "input": {"file_path": "src/a.js", "old_string": "a - b", "new_string": "a + b"}}]}})
 send({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t1", "content": "edited"}]}})
 send({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "t2", "name": "Bash", "input": {"command": "npm test"}}]}})
@@ -2219,6 +2256,10 @@ sys.stdin.readline()  # (an app-server never ends by itself: Monday ends it)
                 assert [t[:2] for t in run.tools] == want_tools and run.dones == want_dones, (name, run.tools, run.dones)
                 if name == "claude":  # (2026-12-08) no Core to ask (this stand-in): its question declined, said so; its session kept as resumable
                     assert out == "done, picked none" and began[-1]["session"] == "s1" and began[-1]["resumable"], (out, began)
+                    # what decides how risky a command is, and what the owner allows, is all of it (2026-12-23: its first 160 characters, "rm -rf" after them unseen)
+                    from .router import classify
+                    assert [a[0] for a in asked] == ["RUN_COMMAND", "WRITE"] and classify(asked[0][0], asked[0][2]) == ("DELETE", "HIGH") and asked[0][2].startswith("echo building"), asked
+                    assert asked[1][2] == "../x/a.js\n\nWhat it changes:\n- a - b\n+ a + b", asked[1]
                 if name == "codex":  # (2026-12-08) its app-server: the approval asked of the owner mid-run and its answer sent; the question answered
                     assert asked == [("RUN_COMMAND", "Codex wants to run a command", "pytest -q\n\nIts reason: it needs the network")] and \
                         out == "Fixed, decision=accept" and began[-1]["session"] == "th1" and began[-1]["resumable"], (asked, out, began)
@@ -2240,12 +2281,15 @@ sys.stdin.readline()  # (an app-server never ends by itself: Monday ends it)
 
                 def ask_answer(self, aid, decision):
                     pass
+
+            async def yes(*_a, **_k):
+                return True
             (Path(d) / "claude.py").write_text(FAKE_CLAUDE, encoding="utf-8")
             spawn = lambda args, cwd, env=None, limit=STREAM_LIMIT, s=Path(d) / "claude.py": real_spawn([sys.executable, str(s), *args[1:]], cwd)  # noqa: E731
             probes.claude_exe = lambda: sys.executable
             began = []
             try:
-                r = types.SimpleNamespace(**{**vars(run), "cwd": d, "prompt": "fix it", "core": Core(), "started": lambda **k: began.append(k),
+                r = types.SimpleNamespace(**{**vars(run), "cwd": d, "prompt": "fix it", "core": Core(), "ask": yes, "started": lambda **k: began.append(k),
                                              "route": {"resumed_from": "T1", "acp_session": "s-kept"}})
                 out = await asyncio.wait_for(ClaudeCode().run(r), 30)
             finally:
@@ -2270,6 +2314,10 @@ sys.stdin.readline()  # (an app-server never ends by itself: Monday ends it)
     a = gb.argv(types.SimpleNamespace(prompt="p", cwd="."), ["grok"])
     assert "--always-approve" in a and "run_terminal_command" not in a[a.index("--tools") + 1], "file tools only, never commands"
     assert gb.argv(types.SimpleNamespace(prompt="fix it", cwd="C:\\p"), ["grok"])[1:3] == ["-p", f"{WORKER_NOTE}\n\nfix it"]
+    brief = "word " * 9000 + "THE LAST LINE: no new dependencies"
+    a = gb.argv(types.SimpleNamespace(prompt=brief, cwd="C:\\p"), ["grok"])
+    assert a[1] == "--prompt-file" and "-p" not in a and Path(a[2]).read_text(encoding="utf-8") == f"{WORKER_NOTE}\n\n{brief}", ("a long brief whole, its end too (2026-12-23)", a[1:3])
+    Path(a[2]).unlink()
 
     # A custom engine over ACP (core/engines.py, 2026-10-13): a stand-in agent that speaks the protocol, asks one approval, then answers
     FAKE_ACP = r'''

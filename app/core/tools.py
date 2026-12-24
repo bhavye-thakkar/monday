@@ -21,11 +21,11 @@ TOOLS = {
     "computer": {"label": "Computer", "description": "Open, close and switch apps and windows; click, type, press keys, drag and "
                  "scroll; save documents; read the screen and a window's controls; show where something is (circled on the screen, nothing clicked); "
                  "the clipboard; what's running; screenshots; a photo with the Camera app; "
-                 "volume; this laptop's screen brightness; Windows' light or dark mode; what's playing, pause, resume and skip (checked against Windows' media sessions); play something in the app named or "
+                 "volume; this laptop's screen brightness; Windows' light or dark mode; Bluetooth and Wi-Fi on or off; what's playing, pause, resume and skip (checked against Windows' media sessions); play something in the app named or "
                  "opened (Spotify through its own adapter and the owner's library; any other player through the general screen loop), "
                  "else the owner's default music or video app.",
                  "capabilities": {"open": SAFE, "close": SAFE, "focus": SAFE, "window": SAFE, "windows": SAFE, "read_screen": SAFE,
-                                  "screenshot": SAFE, "point": SAFE, "photo": SAFE, "scroll": SAFE, "volume": SAFE, "brightness": SAFE, "theme": SAFE, "media": SAFE, "play": SAFE, "now_playing": SAFE, "wait": SAFE,
+                                  "screenshot": SAFE, "point": SAFE, "photo": SAFE, "scroll": SAFE, "volume": SAFE, "brightness": SAFE, "theme": SAFE, "network": SAFE, "find_word": SAFE, "radio": "Bluetooth on or off and Wi-Fi on at once; asks before Wi-Fi goes off", "media": SAFE, "play": SAFE, "now_playing": SAFE, "wait": SAFE,
                                   "click": "asks when the label sends, pays, deletes, installs or changes an account",
                                   "type": "never types passwords, card numbers or keys; Enter in a messaging app asks",
                                   "key": "Enter in a messaging app asks", "move_mouse": SAFE,
@@ -56,7 +56,7 @@ TOOLS = {
     "filesystem": {"label": "Files", "description": "List, read, create, rename, move and delete files and folders in your user "
                    "folder and projects. Deleting goes to the Recycle Bin; credential files are never read. Opening one goes "
                    "through Computer › open.",
-                   "capabilities": {"list": SAFE, "read": "never credential or key files", "create": "never overwrites",
+                   "capabilities": {"list": SAFE, "newest": "opens documents, pictures, music, videos and zips; never a program", "read": "never credential or key files", "create": "never overwrites",
                                     "rename": ASK, "move": ASK, "delete": "asks you; to the Recycle Bin, never permanently",
                                     "write": ASK}},
     "terminal": {"label": "Terminal", "description": "Run commands, tests and dev servers in a project; git status; check ports.",
