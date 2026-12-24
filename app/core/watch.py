@@ -1241,6 +1241,58 @@ def gate_reason(s, cmd):
     return None
 
 
+_OWN_SECRET = re.compile(r"\b(?:password|passcode|passwort|otp|pin)\b\s*(?:is|:|=)?\s+(\S*\d\S*)|"
+                         r"(?<!\S)(?!\S+@\S+\.[a-z])((?=\S*[a-z])(?=\S*\d)(?=\S*[@#$%^&*!~]\S)[\w@#$%^&*!~+=.-]{7,40})(?!\S)", re.I)
+
+
+def own_secrets(texts, env=None):
+    """What must never be published: password-like words in the owner's own messages (after "password", or letters, digits and a sign in one word: not
+    a path, a web or mail address or code) and the secrets in .env. Only compared, on this PC."""
+    found = {(m.group(1) or m.group(2)).strip(" .,;!?\"'") for t in texts for m in _OWN_SECRET.finditer(t or "")}
+    return {v for v in found if len(v) >= 6} | {v for k, v in (env or {}).items() if len(v) >= 12 and (evidence._SECRET_NAME.search(k) or "ngrok" in v)}
+
+
+def leak_reason(cmd, cwd, secrets):
+    """("ask", why) when what a commit or push would publish (the changed lines, new files, commits not pushed yet, the command) holds one of `secrets`, else
+    None: what is published once can't be taken back (2026-12-24)."""
+    said = [re.sub(r"^/([a-zA-Z])/", r"\1:/", p.strip("\"'")) for p in re.findall(r"(?:\bcd|\s-C)\s+(\"[^\"]+\"|'[^']+'|[^\s;&|]+)", cmd or "")]
+    root = next((p for p in [*said, cwd] if p and os.path.isdir(p)), None)
+    if not root or not secrets:
+        return None
+
+    def git(*a):
+        try:
+            r = subprocess.run([*probes.GIT, "-C", root, *a], capture_output=True, encoding="utf-8", errors="replace", timeout=GIT_TIMEOUT_S,
+                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            return r.stdout if r.returncode == 0 else ""
+        except (OSError, subprocess.SubprocessError):  # ponytail: a repository too big to read in time is let through
+            return ""
+    root = git("rev-parse", "--show-toplevel").strip() or root
+    lines = [("the command", x) for x in cmd.splitlines()]
+    for a in (["diff", "-U0", "HEAD" if git("rev-parse", "-q", "--verify", "HEAD") else "--cached"],
+              *([["log", "-p", "-U0", "--format=%B", "HEAD", "--not", "--remotes"]] if git("remote").strip() else [])):
+        where = "a commit message"
+        for x in git(*a).splitlines():
+            if x.startswith("+++ "):
+                where = x[6:]
+            elif not x.startswith("-"):
+                lines.append((where, x))
+    for f in git("ls-files", "-o", "--exclude-standard").splitlines()[:300]:
+        p = Path(root) / f
+        try:
+            lines += [(f, x) for x in p.read_text(encoding="utf-8").splitlines()] if p.stat().st_size < 1_000_000 else []
+        except (OSError, UnicodeDecodeError):
+            pass
+    hit = next(((w, x) for w, x in lines if any(v in x for v in secrets)), None)
+    if not hit:
+        return None
+    where, line = hit
+    for v in sorted(secrets, key=len, reverse=True):  # (the asking agent reads this too: the line, never the value or how long it is)
+        line = line.replace(v, "•••")
+    return "ask", (f"Monday's gate: {where} holds a password or key from the owner's own messages or .env, in the line: {line.lstrip('+').strip()[:120]} - "
+                   "put an invented one there: once it is published it can't be taken back. Go on anyway?")
+
+
 def guard_reason(sessions, me, path, now, window=GUARD_S):
     """The two-agents guard (its PreToolUse hook on an edit): another of the owner's sessions edited this file in the last `window` seconds
     (Settings: guard_minutes, GUARD_S by default). Why to ask first (or tell, by guard_mode), or None. sessions: {its log: its summary}; me:
@@ -3082,6 +3134,28 @@ if __name__ == "__main__":
     s["tests"], s["code_after"] = {**s["tests"], "ok": True, "changed_since": [], "evidence": "48 passed"}, []  # (a passing run clears both)
     assert stop_reason(s, 0) is None and gate_reason(s, "git commit -m x") is None, "a pass after the last change: nothing to say"
     assert gate_reason({**s, "files": {"README.md": [1, 0]}}, "git push") is None, "no code changed: not gated"
+    def leaks():  # (a function of its own: its names touch none of the module's)
+        _own = own_secrets(["lock it and open it again using this password Kite7-Lamp3", "is 5 p.m. ok? see app/x.py:12", "my pin is 4821"], {"X_API_KEY": "sk-or-v1-0a1b2c3d4e5f", "MODEL": "some-model-name"})
+        assert _own == {"Kite7-Lamp3", "sk-or-v1-0a1b2c3d4e5f"}, _own  # (a key in small letters only too: in .env its name says what it is)
+        assert not own_secrets([r"open E:\monday\app2", "https://x.example/a?q=1&b=2", "<h1>Hi</h1>", "[link](a1.md)", "me@mail7.example", "use app2go!", "v1.2.3-beta+4"])
+        assert own_secrets(["it is Kite7@Lamp3 ok"]) == {"Kite7@Lamp3"}, "without the word password, as people type one"
+        import tempfile as _tl
+        with _tl.TemporaryDirectory(ignore_cleanup_errors=True) as _d:  # a real repository: a changed line, a new file, a commit not pushed yet
+            _g = lambda *a, at="r": subprocess.run([*probes.GIT, "-C", os.path.join(_d, at), "-c", "user.name=t", "-c", "user.email=t@t.example", *a], capture_output=True, check=True)  # noqa: E731
+            for _n in ("r", "far"):
+                os.mkdir(os.path.join(_d, _n))
+            _r, _f = os.path.join(_d, "r"), Path(_d) / "r" / "a.py"
+            _g("init", "-q", "--bare", at="far"), _g("init", "-q"), _f.write_text("x = 1\n", encoding="utf-8"), _g("add", "."), _g("commit", "-qm", "one")
+            _g("remote", "add", "origin", os.path.join(_d, "far")), _g("push", "-q", "origin", "HEAD")
+            assert leak_reason("git commit -am two", _r, _own) is None and leak_reason("git commit -m Kite7-Lamp3", _r, _own)[0] == "ask"
+            (_f.parent / "new.py").write_text("p = 'Kite7-Lamp3'\n", encoding="utf-8")
+            _why = leak_reason(f'git -C "{_r}" add -A && git commit -m two', "", _own)
+            assert _why[0] == "ask" and "new.py" in _why[1] and "p = '•••'" in _why[1] and "Kite7" not in _why[1], _why
+            _g("add", "."), _g("commit", "-qm", "two")
+            assert "new.py" in leak_reason("git push", _r, _own)[1], "committed, not pushed yet: asked before it is public"
+            _g("push", "-q", "origin", "HEAD")
+            assert leak_reason("git push", _r, _own) is None and leak_reason("git push", os.path.join(_d, "none"), _own) is None
+    leaks()
     other = claude([{**recs[0], "cwd": r"C:\Users\dev\shop"}, recs[3]])
     me = {"edits": {}}
     now = _ts(T("15:30"))  # (T takes minutes:seconds: five minutes after the edit)

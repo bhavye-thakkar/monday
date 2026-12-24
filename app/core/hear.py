@@ -409,7 +409,11 @@ def emit(**ev):
             OUT.write(json.dumps(ev) + "\n")
             OUT.flush()
         except (OSError, ValueError):  # Core closed its end (it stopped or restarted): no one left to tell, so the ear ends, quietly
-            os._exit(0)
+            try:
+                if Card.now:
+                    Card.now.close()
+            finally:
+                os._exit(0)
 
 
 def load_model(names=None, threads=THREADS):
@@ -466,12 +470,14 @@ def serve_card():
 
 class Card:
     """The card's reader (serve_card), asked like a Whisper model."""
+    now = None  # the one running or still loading: ended with the ear, whichever way the ear ends (2026-12-24: 1.3 GB stayed for 2 minutes)
 
     def __init__(self):
         self.lock = threading.Lock()
         self.p = subprocess.Popen([sys.executable, "-m", "core.hear", "--card"], cwd=str(Path(__file__).resolve().parents[1]), stdin=subprocess.PIPE,
                                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=0x08000000 | 0x00004000 if sys.platform == "win32" else 0,
                                   env={**os.environ, "OPENBLAS_NUM_THREADS": "1"})  # (no window, below normal, as the ear itself: stt.ENGINE_FLAGS; one thread's buffers)
+        Card.now = self
         self.why = self._answer(120).get("why")
 
     def _answer(self, seconds):
@@ -1443,8 +1449,8 @@ def serve():
             eng.awake(cmd.get("seconds"))
         elif op == "quit":
             break
-    if eng.fast:  # the card's reader (1.3 GB) goes first: it waited for this process to end, up to 2 minutes after Core had gone (2026-12-24)
-        eng.fast.close()
+    if Card.now:  # the card's reader (1.3 GB) goes first: it waited for this process to end, up to 2 minutes after Core had gone (2026-12-24)
+        Card.now.close()
     return 0
 
 
@@ -2202,13 +2208,13 @@ if __name__ == "__main__":
         assert not m.retry.is_alive(), "a sentence opened the microphone meanwhile: the retry ends"
         import subprocess  # Core gone (its end of the pipe closed): the ear ends at its next word, with no traceback (core.log 2026-10-17)
         r = subprocess.run([sys.executable, "-c", "import sys; sys.path.insert(0, sys.argv[1]); import core.hear as h; h.OUT.close(); "
-                            "h.emit(type='ready'); print('still here')", str(Path(__file__).resolve().parents[1])],
+                            "h.Card.now = type('C', (), {'close': lambda s: print('card ended', file=sys.stderr, flush=True)})(); h.emit(type='ready'); print('still here')", str(Path(__file__).resolve().parents[1])],
                            capture_output=True, text=True, timeout=60)
-        assert r.returncode == 0 and "Traceback" not in r.stderr and "still here" not in r.stdout, (r.returncode, r.stderr[-300:])
+        assert r.returncode == 0 and "Traceback" not in r.stderr and "still here" not in r.stdout and "card ended" in r.stderr, (r.returncode, r.stderr[-300:])
         import inspect
         _srv = inspect.getsource(serve)
         assert _srv.index("Cleaner(eng.np") < _srv.index("for line in sys.stdin"), "the filter (scipy) loads before stdin is read: loaded meanwhile, it hung the ear for good"
-        assert _srv.index("eng.fast.close()") > _srv.index("for line in sys.stdin"), "Core gone: the card's reader (1.3 GB) ends first, not once the ear has"
+        assert _srv.index("Card.now.close()") > _srv.index("for line in sys.stdin"), "Core gone: the card's reader (1.3 GB) ends first, not once the ear has"
         # the card's reader comes and goes with the PC's memory
         _g, _said, _closed, _left = dict(globals()), [], [], [2000, 5000, 5000, 700, 2100, 5000]
         _fake = lambda: (None, f"short ({room()} MB)") if room() < FAST_ROOM_MB else (SimpleNamespace(lock=threading.Lock(), close=lambda: _closed.append(1)), None)
@@ -2240,6 +2246,6 @@ if __name__ == "__main__":
                             and not sys.argv[sys.argv.index("--wake-check") + 1].startswith("-") else None,
                             reader=sys.argv[sys.argv.index("--reader") + 1] if "--reader" in sys.argv else "whisper"))
     elif "--card" in sys.argv:
-        sys.exit(serve_card())
+        os._exit(serve_card())
     else:
-        sys.exit(serve())
+        os._exit(serve())  # (without Python's own tidying: with the PC's memory full it read 900 MB back from the disk first, 2 minutes, 2026-12-24)

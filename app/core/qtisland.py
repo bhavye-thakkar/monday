@@ -24,7 +24,7 @@ from . import clips as C
 from . import island as I
 from . import qtkit as K
 from . import qtlooks as L
-from .notch import CARD_R, OPEN_W, PAD, STATES, bezier
+from .notch import CARD_R, OPEN_W, PAD, STATES, bezier, pill_name
 from .qtkit import TEXT, TEXT_2, TEXT_3, Button, Elided, IconButton, font, label, mix, reduced_motion
 from PySide6.QtCore import QLocale, QObject, QPoint, QPointF, QRectF, QSize, Qt, QTimer, QVariantAnimation, Signal
 from PySide6.QtGui import QBrush, QColor, QFontMetricsF, QImage, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap
@@ -1364,6 +1364,7 @@ class AgentsTile(Tile):
             self.pills = []
             for i, pl in enumerate(shown):
                 pill = self.Pill(pl.get("name") or "?", self.n._colour(pl), pl.get("folder") or "", pl.get("exe"), pl.get("state"))
+                pill.name = pill_name(pl, shown)
                 pill.set_badge(self.n.pill_badge(pl))
                 pill.clicked.connect(lambda pl=pl: self.n._go_place(pl))
                 if self.card:

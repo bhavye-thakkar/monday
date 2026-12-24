@@ -163,4 +163,4 @@ if __name__ == "__main__":
         print(round(time.monotonic() - t, 2), "s for", round(len(pcm) / 2 / RATE, 2), "s of speech")
         Path(sys.argv[i + 2]).write_bytes(wav_bytes(pcm))
     else:
-        sys.exit(serve())
+        os._exit(serve())  # (as core.hear: Windows takes the memory back faster than Python does)

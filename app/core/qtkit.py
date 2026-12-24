@@ -2802,6 +2802,9 @@ class Dropdown(QComboBox):
     """Qt's own dropdown as a lighter pill with a chevron up and one down at its right (Coucou's; a style sheet draws none without an image
     file)."""
 
+    def sizeHint(self):  # Qt's fits its longest choice to the pixel, and the label is drawn 1 px in on each side: "Each turn its o…" (2026-12-24)
+        return super().sizeHint() + QSize(2, 0)
+
     def paintEvent(self, _e):
         p, o = QStylePainter(self), QStyleOptionComboBox()
         self.initStyleOption(o)
@@ -3555,6 +3558,11 @@ def _check():
     t.click()
     t.set_quiet(False)
     check("a switch: a click says so, Core's value doesn't", seen == [True] and not t.isChecked())
+    d, o = dropdown([("a", "Each turn its own"), ("b", "English")], "a", "d"), QStyleOptionComboBox()
+    d.resize(d.sizeHint())
+    d.initStyleOption(o)
+    room = d.style().subControlRect(QStyle.ComplexControl.CC_ComboBox, o, QStyle.SubControl.SC_ComboBoxEditField, d).width()
+    check("a dropdown shows its longest choice whole", d.fontMetrics().horizontalAdvance("Each turn its own") <= room - 1, f"{room} px")
     s = Segmented([("a", "A"), ("b", "B")], "a", "s")
     got = []
     s.changed.connect(got.append)

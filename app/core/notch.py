@@ -526,9 +526,11 @@ class State:
                 text = (t.get("error") if st != "done" else t.get("result")) or t.get("title") or ""
                 if st == "done" and tests:  # code changed: its tests say whether it's done for sure (core/evidence.py), never the agent's word
                     st, text = ("verified" if tests.get("state") == "passing" else "unverified"), f"{tests.get('line') or ''}\n{text}".strip()
-                self.result = (st, None, text, now, RESULT_S)
                 self.tasks.pop(t["id"], None)
                 self.steps.pop(t["id"], None)
+                if t.get("source") == "preflight":  # the self-test's end is no news of the owner's ("Done: READY" stood over their chat, 2026-12-24)
+                    return
+                self.result = (st, None, text, now, RESULT_S)
                 if self.ended and self.ended["id"] != t["id"]:
                     for kept in (self.plans, self.talk, self.trail):
                         kept.pop(self.ended["id"], None)
@@ -849,6 +851,11 @@ def said(m):
     """What the notch shows of Monday's reply: its words, or, for a long answer made into a document (2026-10-25), its brief: what it says
     first and where the whole of it is."""
     return (m.get("meta") or {}).get("brief") or m.get("text") or ""
+
+
+def pill_name(pl, shown):
+    """What a pill says: its program, or its folder when another pill beside it is the same program's ("Claude", "Claude")."""
+    return pl["folder"] if pl.get("folder") and sum(x.get("name") == pl.get("name") for x in shown) > 1 else pl.get("name") or "?"
 
 
 def agent_places(ides, sessions):
@@ -1354,6 +1361,11 @@ if __name__ == "__main__":
         chats = [{"key": "k1", "state": "working", "where": {"entry": "codex_work_desktop", "cwd": r"C:\work\api"}},
                  {"key": "k2", "state": "done", "where": {"entry": "claude-desktop", "cwd": r"C:\work\app"}}]
         joined = {p["session"]: (p["name"], p["folder"], p["hwnd"]) for p in agent_places(wins, chats) if p["session"]}
+        two = [{"name": "Claude", "folder": "app"}, {"name": "Claude", "folder": "monday"}, {"name": "Kiro", "folder": "web"}]
+        assert [pill_name(p, two) for p in two] == ["app", "monday", "Kiro"], "two of one program are told apart by their folders"
+        t_ = State()
+        t_.feed({"type": "TASK_COMPLETED", "data": {"task": {"id": "P1", "title": "Say READY", "source": "preflight", "status": "COMPLETED", "result": "READY"}}}, now=1.0)
+        assert t_.result is None and t_.ended is None, "a self-test's end isn't announced"
         assert joined == {"k1": ("ChatGPT", "api", 7), "k2": ("Claude", "app", 8)}, \
             f"the ChatGPT app's Codex chat joins its window as Claude's do the Claude app's (its mascot, its ↗; 2026-10-21): {joined}"
         assert meter_rows([{"kind": "plan", "label": "Plan 2/4", "of": 0.5}, {"kind": "context", "label": "Context 896k tokens", "of": None},

@@ -338,12 +338,13 @@ def todo_rows(state, group=ALL_GROUPS, archived=False):
 def task_rows(tasks, state, group=ALL_GROUPS, archived=False):
     """GET /api/tasks (the recent ones) and GET /api/side -> Monday's own tasks as dicts {kind, id, title, group, status, started, pinned},
     ordered as the to-dos are. An old task the owner pinned or archived comes from the sidebar's state; a deleted one is dropped."""
+    from .router import whole_title
     gone, seen, items = set((state or {}).get("deleted") or []), set(), []
     for t in [*(tasks or []), *((state or {}).get("tasks") or [])]:
         if t.get("id") not in gone and t.get("id") not in seen:
             seen.add(t.get("id"))
             items.append(t)
-    rows = [{"kind": "task", "id": t.get("id"), "title": t.get("title") or "", "group": g,
+    rows = [{"kind": "task", "id": t.get("id"), "title": whole_title(t), "group": g,
              "status": str(t.get("status") or "N/A").lower().replace("_", " "), "started": _day(t.get("created_at")),
              "pinned": bool(m.get("pinned_at")), "at": t.get("created_at") or 0,
              "resumable": bool((t.get("recovery") or {}).get("resumable")),  # Core's word on an interrupted task (executor.recovery)
@@ -782,6 +783,11 @@ def not_sent(err):
     return "Monday may still have it: look in the chat before you send it again." if isinstance(err, Unsure) else f"Not sent: {err}"
 
 
+def no_answer(status):
+    """An answer without a reason of its own, in words ("The history couldn't be read: HTTP 500" said nothing to the owner, 2026-12-24)."""
+    return f"Monday had a fault (HTTP {status})" if status >= 500 else f"HTTP {status}"
+
+
 class Core:
     """Monday Core's API. Errors come back as (None, words): the window says them, never hides them."""
 
@@ -822,7 +828,7 @@ class Core:
             data = None
         if r.status_code >= 400:
             why = (data or {}).get("detail") or (data or {}).get("error") if isinstance(data, dict) else None
-            return None, why if isinstance(why, str) else f"HTTP {r.status_code}"
+            return None, why if isinstance(why, str) else no_answer(r.status_code)
         return data, None
 
     def events(self, since, on_event, on_state, stop):
@@ -1454,7 +1460,7 @@ class Speaker:
                 why = r.json().get("detail")
             except ValueError:
                 why = None
-            return None, why if isinstance(why, str) else f"HTTP {r.status_code}"
+            return None, why if isinstance(why, str) else no_answer(r.status_code)
         if "wav" not in r.headers.get("content-type", "") and r.content[:4] != b"RIFF":
             return None, f"the voice sent {r.headers.get('content-type') or 'audio'} and this window plays WAV only."
         return r.content, None
@@ -1697,6 +1703,10 @@ if __name__ == "__main__":
                                           {"id": "TASK-GONE", "title": "Deleted one", "status": "COMPLETED", "created_at": t0 + 3}]}
         tk, side_ = SAMPLE["/api/tasks"]["tasks"], SAMPLE["/api/side"]
         assert [r["id"] for r in task_rows(tk, side_)] == ["TASK-OLD", "TASK-B"], "pinned first (an old one, from the sidebar's state); a deleted one dropped"
+        from . import router
+        long_ = "go to the page of  the research engine and then tell me all of the news"
+        assert [task_rows([{"id": "T", "title": a, "route": {"request": long_}}], {})[0]["title"] for a in (router.title_for(long_), "My own name…", "Hi")] \
+            == ["Go to the page of the research engine and then tell me all of the news", "My own name…", "Hi"], "a cut name is shown whole; any other stays"
         assert [r["id"] for r in task_rows(tk, side_, archived=True)] == ["TASK-A"]
         assert [r["id"] for r in task_rows(tk, side_, 1)] == ["TASK-OLD"] and [r["id"] for r in task_rows(tk, side_, NO_GROUP)] == ["TASK-B"]
         assert (task_rows(tk, side_)[1]["status"], task_rows(tk, side_)[0]["group"]) == ("running", "Work")
@@ -1898,6 +1908,7 @@ if __name__ == "__main__":
         _d, _err = Core("http://127.0.0.1:9").call("GET", "/api/hello")
         assert _d is None and _err in ("Monday Core is unreachable.", "Monday Core didn't answer in time.") and getattr(_err, "unsent", False), _err
         assert not getattr("Monday Core is unreachable.", "unsent", False), "a plain failure (sent, then dropped) is not marked"
+        assert no_answer(500).startswith("Monday had a fault") and no_answer(404) == "HTTP 404"
         # the ear back by itself (2026-10-28): after a lasting error that wasn't the owner's, once Core says it is available again (the
         # status poll, after EAR_BACK_S) or at once on Core's MICROPHONE event; never when the owner turned it off, never while it is on
         _e, _calls = Ear.__new__(Ear), []

@@ -1160,11 +1160,14 @@ def looks_secret(name, value):
     return classes >= 3 or (classes >= 2 and len(value) >= 20 and bool(re.search(r"[0-9]", value)))
 
 
+KNOWN = set()  # Monday's own keys (.env), set by Core at its start and when one is saved: 5 of 8 looked like no key to the patterns below (2026-12-24)
+
+
 def redact(text, home=None, secrets=()):
     """Output with what looks like a credential taken out ([REDACTED:<kind>]), emails and IP addresses replaced (not version numbers),
     and the home folder written as ~. Patterns can't catch everything; that is why only the ends of an output are ever kept."""
     out = str(text or "")
-    for s in secrets:
+    for s in (*secrets, *KNOWN):
         if s and len(s) >= 8:
             out = out.replace(s, "[REDACTED:secret]")
     for kind, rx in _STOP:
@@ -1580,6 +1583,9 @@ if __name__ == "__main__":  # python -m core.evidence
                  home="C:\\Users\\me")
     assert "sk-ant" not in red and "Xy7" not in red and "me@x.com" not in red and "10.1.2.3" not in red and "v18.17.0" in red and "~\\p" in red, red
     assert redact("postgres://bob:hunter22@db/x", home="/nowhere") == "postgres://bob:[REDACTED:url_credentials]@db/x"
+    KNOWN.add("plain-small-letters-key")
+    assert redact("it says plain-small-letters-key here", home="/nowhere") == "it says [REDACTED:secret] here"
+    KNOWN.discard("plain-small-letters-key")
     assert redact("page_token = abc and tokenId = 123456789012345", home="/nowhere") == "page_token = abc and tokenId = 123456789012345"
     long = "a" * 4000
     assert len(clip(long)) < 3100 and "characters cut" in clip(long) and clip("short") == "short"

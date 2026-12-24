@@ -53,7 +53,7 @@ from .notch import (ACCENT, ACTIONS, AGENT_TAIL, AGENT_TURNS, ANSWER_MAX, AUTOCL
                     STATES, THREAD_STATES, TURN_CHARS, WATCH_SHOWN_S, Spring, State, _head, _plain, _tail, agent_actions, agent_words, ask_words, chat_turns,
                     breakable, code_card, dock_pills, recap_words, examine, folder_words, meter_rows, perm_words, prefs, rewind_button, rewind_words,
                     said_elsewhere, say_words, size_words, steps_view, think_words, THINK_TAIL, plan_view, tone_wav, wear_now, dragging, bezier)
-from .notch import HATS as WEAR_HATS, MD_TABLE_RULE, WEAR  # noqa: E402  (the wardrobe's outfits; a table's line of dashes)
+from .notch import HATS as WEAR_HATS, MD_TABLE_RULE, WEAR, pill_name  # noqa: E402  (the wardrobe's outfits; a table's line of dashes)
 from .notch import BRIEF_S, CTX_FRESH, CTX_FULL, CTX_WARN, LOOP_NOTIFY, LOOP_TITLES  # noqa: E402  (the brief; the fix loop's and the context's notes)
 from .qtkit import (EDGE, GREEN, ICON, PALS, RED, TEXT, TEXT_2, TEXT_3, Button, Chip, IconButton, PetArt, Toggle, font, label, mix,
                     reduced_motion)
@@ -5151,6 +5151,7 @@ class Notch(QWidget):
                 w_.deleteLater()
         for pl in shown:
             pill = Pill(pl.get("name") or "?", self._colour(pl), pl.get("folder") or "", pl.get("exe"), pl.get("state"))
+            pill.name = pill_name(pl, shown)
             if pl.get("session"):
                 pill.setAccessibleName(f"{pl['name']}: this session's agent (its view)")
             pill.set_badge(self.pill_badge(pl))

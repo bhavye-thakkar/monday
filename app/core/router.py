@@ -212,6 +212,12 @@ def title_for(text, limit=64):
     return t if len(t) <= limit else t[: limit - 1].rstrip() + "…"
 
 
+def whole_title(task):
+    """A task's name uncut, for a page with room for it: the request title_for cut it from (2026-12-24: "…and tell me the n…")."""
+    title, asked = task.get("title") or "", (task.get("route") or {}).get("request") or ""
+    return title_for(asked, 200) if title.endswith("…") and title_for(asked) == title else title
+
+
 # -- fast path: exact commands for Monday's own tools, settled here without Jev or a model -----------------------
 _ORD = (r"(?:first|second|third|fourth|fifth|sixth|seventh|eighth|1st|2nd|3rd|4th|5th|6th|7th|8th|one|two|three|four|five|"
         r"six|seven|eight|last|next|previous|other|different)")
@@ -788,7 +794,35 @@ _UNLOCK = re.compile(rf"\b(?:unlock|log\s*(?:in|on)(?:\s+(?:to|into))?|sign\s+in
 _APPLY_FIX = re.compile(r"^(?:yes,?\s+)?(?:apply|put\s+in|keep|use)\s+(?:the|your|that|this)\s+(?:own\s+|self[- ]?repair\s+|code\s+)?fix(?:\s+now)?$", re.I)
 UNLOCK_WORDS = ("I can lock this PC, but I can't unlock it: Windows keeps the lock screen out of every app's reach, Monday's included, so a "
                 "password an app types lands in whatever window is in front instead. I did nothing, and I passed the password to no one. "
-                "Unlock it yourself; and better not to send passwords in chat, where they stay in the history.")
+                "Unlock it yourself. If a password was in your words, I didn't keep it; better not to send one in a chat at all.")
+
+
+_PC_ANY = (r"(?:(?<![a-z])(?:pc|computer|laptop|system|screen|lock\s*screen|windows)|लैपटॉप|लेपटॉप|पीसी|कंप्यूटर|कम्प्यूटर|स्क्रीन|લેપટોપ|લૅપટૉપ|પીસી|"
+           r"કમ્પ્યુટર|કોમ્પ્યુટર|સ્ક્રીન)")
+# (2026-12-24: "mera laptop unlock karo, password …" was read as chat, and "enter my password … on the lock screen" as typing into the window in front.
+# No \b beside the scripts: their vowel signs are no \w in Python)
+_UNLOCK_TOO = re.compile(
+    rf"{_PC_ANY}(?:\s+(?:ko|ka|ki|को|का|ને|નું))?\s+(?:unlock\s+k(?:a)?r|(?:अनलॉक|અનલોક|અનલૉક)|(?:lock|लॉक|લોક|લૉક)\s+(?:khol|hata|खोल|हटा|ખોલ|હટાવ))|"
+    rf"\bunlock\s+k(?:a)?r\w*(?:\s+(?:do|de|dijiye))?\s+(?:mer[aei]\s+)?{_PC_ANY}|"
+    rf"\b(?:log|sign)\s*(?:in|on)?\s*(?:in)?to\s+windows\b|\bwake\b.*{_PC_ANY}.*\b(?:log|sign)\s*in\b|"
+    rf"\b(?:enter|type|put|use|give)\b.*\b(?:password|passcode|pin)\b.*(?:\block\s*screen\b|\bto\s+(?:unlock|(?:log|sign)\s*in(?:to)?)(?:\s*[.!]?$|\s+(?:the\s+|my\s+)?{_PC_ANY}))", re.I)
+_UNLOCK_PLAIN = re.compile(  # the words such a request is kept with: any other one may be the password
+    rf"(?:{_PC_ANY}|(?<!\w)(?:hey|ok(?:ay)?|monday|please|can|could|will|would|you|now|then|and|the|my|this|your|our|it|again|for|me|un|unlock|lock|open|log|sign|in|on|into|"
+    r"to|machine|desktop|device|workstation|mer[aei]|karo|kar|kardo|krdo|do|de|dijiye|ko|ka|ki|khol|kholo|hatao|zara|मेरा|मेरी|मेरे|को|का|अनलॉक|लॉक|कर|करो|दो|खोलो|खोल|હટાવો|मुझे|"
+    r"મારું|મારો|ને|નું|અનલોક|અનલૉક|લોક|લૉક|કરો|કર|દો|ખોલો|ખોલ)(?![\w\u0900-\u097f\u0a80-\u0aff])|[\s.,!?'])+", re.I)
+
+
+def asks_unlock(t):
+    """A request to unlock this PC or to sign in to it, in English, Hinglish, Hindi or Gujarati."""
+    return bool(_UNLOCK.search(t or "") or _UNLOCK_TOO.search(t or ""))
+
+
+def without_password(t):
+    """The owner's words as Monday keeps them: a request to unlock the PC with any but the plainest words is kept as just that, since they may hold the
+    password, which nothing here needs and no copy of the chat should hold (2026-12-24)."""
+    if not t or len(t) > 400 or not asks_unlock(t) or _UNLOCK_PLAIN.fullmatch(t):  # ponytail: over 400 characters it's a pasted text, kept whole
+        return t
+    return "unlock my PC (your other words aren't kept: they may hold a password)"
 
 
 def power_tail(t):
@@ -2575,7 +2609,7 @@ def route_words(text, projects, default_coder="deepseek_harness", name="Monday",
     g = goal_cmd(_clause(t))  # goals (core/goals.py), before _STOP: "stop my goal" ends the goal, not every task
     if g:
         return {**d, "intent": "GOAL", "agent": None, "rule": f"goal:{g['op']}", **g}
-    if _UNLOCK.search(t):  # before the power rules: "lock the pc and open it again using this password …" (2026-11-12) runs nothing
+    if asks_unlock(t):  # before the power rules: "lock the pc and open it again using this password …" (2026-11-12) runs nothing
         return {**d, "intent": "UNLOCK", "agent": None, "rule": "unlock"}
     if _APPLY_FIX.match(_clause(t)):  # the owner's yes to Monday's own verified fix (Monday.apply_fix; never kept without it, 2026-11-12)
         return {**d, "intent": "APPLY_FIX", "agent": None, "rule": "apply-fix"}
@@ -5210,7 +5244,18 @@ if __name__ == "__main__":  # python -m core.router  -> self-check of the routin
     # 2026-11-12: unlocking is impossible from an app (the secure desktop): said, never run, whatever words carry the password
     for _u in ("Now lock the pc and open it again using this password Kite7-Lamp3", "Now open it using this password x1", "unlock my laptop",
                "log in to windows", "sign into my computer"):
-        assert route(_u, P)["intent"] == "UNLOCK", _u
+        assert route(_u, P)["intent"] == "UNLOCK" == route(without_password(_u), P)["intent"], _u
+    assert not any(x in without_password(t) for x, t in (("Kite7", "Now lock the pc and open it again using this password Kite7-Lamp3"), ("Kite7", "the password is Kite7, unlock my laptop"),
+                                                          ("4821", "unlock my pc with 4821"), ("Kite7", "Sign into my computer. Kite7 is the password")))
+    assert all(without_password(t) == t for t in ("unlock my laptop", "Unlock my laptop.", "my wifi password is Kite7, remember it", "open notepad", "", None)), "nothing else is touched"
+    for t in ("mera laptop unlock karo, password Kite7 hai", "laptop ka lock kholo password Kite7", "pc unlock kar do Kite7 se", "unlock karo mera laptop Kite7", "मेरा लैपटॉप अनलॉक करो पासवर्ड Kite7 है",
+              "મારું લેપટોપ અનલોક કરો પાસવર્ડ Kite7", "log into windows, the password is Kite7", "enter my password Kite7 on the lock screen", "type my pin Kite7 to unlock",
+              "wake the laptop and sign in with Kite7", "use the password Kite7 to log in to my pc", "unlock my laptop kitelamp"):
+        assert route(t, P)["intent"] == "UNLOCK" and "Kite7" not in without_password(t) and "kitelamp" not in without_password(t), (t, route(t, P)["intent"])
+    assert all(route(t, P)["intent"] == "UNLOCK" and without_password(t) == t for t in ("mera laptop unlock karo", "मेरा लैपटॉप अनलॉक करो", "Monday, unlock the screen please"))
+    assert all(route(t, P)["intent"] != "UNLOCK" and without_password(t) == t for t in (
+        "lock my pc", "laptop lock karo", "मेरा लैपटॉप लॉक करो", "unlock the pdf with password Oak55", "use password Oak55 to unlock the zip", "sign in to github", "type hello in notepad",
+        "remember my wifi password is Oak55", "chrome kholo", "why is my screen lock so slow", "enter my name in the form"))
     assert route("lock my computer", P)["steps"][0]["action"] == "lock" and route("open my notes with this app", P)["intent"] != "UNLOCK"
     # 2026-11-12, the owner's own words from the phone: every target a step; "too" and "we have to" aren't part of a name
     assert tool("Now we have to close edge and file manager") == [("computer", "close", {"target": "edge"}), ("computer", "close", {"target": "file manager"})]

@@ -2357,13 +2357,16 @@ class HomeScreen(Screen):
         if err:
             for w in (self.n_asked, self.n_done, self.n_streak):
                 w.set(None)
-            self.kept.setText("Failed: " + err)
+            self.kept.setText("Couldn't be read: " + err)
+            self.kept.setWordWrap(True)
+            self.kept.setStyleSheet(f"color: {K.RED_TEXT}; background: transparent;")  # (it stood in the green of "counted")
             return
         days = d.get("days") or [{}]
         self.n_asked.set(d["requests"]["total"], "request today" if d["requests"]["total"] == 1 else "requests today")
         self.n_done.set(days[-1].get("done", 0), "task done today" if days[-1].get("done") == 1 else "tasks done today")
         self.n_streak.set(d.get("streak_days"), "day in a row" if d.get("streak_days") == 1 else "days in a row")
         self.kept.setText("✓  Counted on this computer")
+        self.kept.setStyleSheet(f"color: {GREEN_TEXT}; background: transparent;")
 
     def _got_settings(self, d, err):
         choice = (d or {}).get("default_stt") or "browser"
@@ -2398,7 +2401,7 @@ class HomeScreen(Screen):
 
     def _got_brief(self, d, err):
         line = re.sub(r"^\s*since yesterday\s*:\s*", "", (d or {}).get("line") or "", flags=re.I)  # (the card's title says it already)
-        self.brief.setText(f"Failed: {err}" if err else (line[:1].upper() + line[1:]) if line else
+        self.brief.setText(f"Couldn't be read: {err}" if err else (line[:1].upper() + line[1:]) if line else
                            "Nothing from your agents' logs since yesterday began.")
         self.to_agents.setText("")
 
@@ -2577,6 +2580,7 @@ class StatsScreen(Screen):
     def _got(self, d, err):
         if err:
             self.note.say(f"The numbers couldn't be read: {err}")
+            self.where_empty.hide()  # (never "nothing yet" where the answer failed; the next one brings it back)
             for k in self.tiles:
                 self._tile(k, "N/A", "")
             self.bars.set([])
@@ -2620,15 +2624,15 @@ class WhereRow(QWidget):
     def paintEvent(self, _e):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        w = self.width()
-        p.setPen(QColor(TEXT))
-        p.setFont(font(13))
-        p.drawText(QRectF(0, 0, w * 0.5, 18), Qt.AlignmentFlag.AlignVCenter,
-                   p.fontMetrics().elidedText(self.what, Qt.TextElideMode.ElideRight, int(w * 0.5)))
+        w, many = self.width(), f"{self.n} {self.kind}"
         p.setPen(QColor(TEXT_3))
         p.setFont(font(12))
-        p.drawText(QRectF(w * 0.5, 0, w * 0.5, 18), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight,
-                   f"{self.n} {self.kind}")
+        p.drawText(QRectF(0, 0, w, 18), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight, many)
+        room = w - p.fontMetrics().horizontalAdvance(many) - 12  # (the name has what the count leaves, not half the row)
+        p.setPen(QColor(TEXT))
+        p.setFont(font(13))
+        p.drawText(QRectF(0, 0, room, 18), Qt.AlignmentFlag.AlignVCenter,
+                   p.fontMetrics().elidedText(self.what, Qt.TextElideMode.ElideRight, int(room)))
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(QColor(255, 255, 255, 15))
         p.drawRoundedRect(QRectF(0, 22, w, 6), 3, 3)
@@ -7257,10 +7261,11 @@ class PillsScreen(Screen):
     def build(self):
         self.page.add(Hero("Active pills", "The agents and tools beside your pet in the notch, each as Monday last found it.", "gold",
                            ("yellow", "blue", "green", "orange", "purple")))
-        self.card = Card("Active pills", "Choose up to 4 to show on the notch's Home, next to the pet. Open IDE windows come first; a "
+        from .notch import PILLS_MAX
+        self.card = Card("Active pills", f"Choose up to {PILLS_MAX} to show on the notch's Home, next to the pet. Open IDE windows come first; a "
                                          "pill shows its state, and a click opens its agent here.", out=True)
         refresh = Button("Look again", "ghost", icon_name="refresh", name="Look for agents and tools again")
-        refresh.clicked.connect(lambda: self.bridge.get("/api/ai-tools?refresh=true", self._got_tools))
+        refresh.clicked.connect(lambda: self._look(True))
         self.card.head.addWidget(refresh)
         top = QHBoxLayout()
         self.slots = label("", 12.5, 600, K.AMBER, wrap=True)
@@ -7280,7 +7285,13 @@ class PillsScreen(Screen):
 
     def load(self):
         super().load()
-        self.bridge.get("/api/ai-tools", self._got_tools)
+        self._look()
+
+    def _look(self, again=False):
+        """Core looks through the PC for them: 1 s, 6 s and more right after a start, so the card says so (2026-12-24: it stood empty)."""
+        if again or not self.tools:
+            self.slots.setText("Looking for the agents and tools on this PC…")
+        self.bridge.get("/api/ai-tools" + "?refresh=true" * again, self._got_tools)
 
     def chosen(self):
         """The pills shown now: the owner's, else Monday's pick from what Core found."""
@@ -7290,6 +7301,7 @@ class PillsScreen(Screen):
 
     def _got_tools(self, d, err):
         if err:
+            self._draw() if self.tools else self.slots.setText("")
             return self.note.say(f"The agents and tools couldn't be read: {err}")
         self.note.say("")
         self.tools = {t.get("key"): t for t in (d or {}).get("tools") or [] if isinstance(t, dict) and t.get("key")}
@@ -8713,6 +8725,7 @@ class TasksScreen(Screen):
             row.addWidget(b)
         add.lay.addLayout(row)
         self.read = label("", 12.5, 400, TEXT_2, wrap=True)
+        self.read.hide()  # (no empty line under the box until there is a read)
         add.lay.addWidget(self.read)
         self.page.add(add)
         remind = Card("Reminders, timers and alarms", "Say it or write it in Chat: “remind me at 5 to call the bank”, “set a timer for 10 minutes”, “wake me up at 7”.", out=True)
@@ -8780,11 +8793,14 @@ class TasksScreen(Screen):
 
     def _got_side(self, d, err):
         if err:
+            self.todo_card.empty.hide()
+            self.remind_none.hide()  # (a reminder that wasn't read isn't "Nothing set.")
             return self.note.say(f"Couldn't read your tasks and to-dos: {err}")
         self.show_state(d)
 
     def _got_tasks(self, d, err):
         if err:
+            self.task_card.empty.hide()
             return self.note.say(f"Couldn't read Monday's tasks: {err}")
         self.tasks = (d or {}).get("tasks") or []
         self._refill()
@@ -8938,21 +8954,25 @@ class TasksScreen(Screen):
     def _typed(self, text):
         if self.judged and self.judged[0] != text.strip():
             self.judged = None  # that read was of other words
-            self.read.setText("")
+            self._say_read("")
+
+    def _say_read(self, words):
+        self.read.setText(words)
+        self.read.setVisible(bool(words))
 
     def _judge(self, then=None):
         from .native import judge_words
         text = self.box.text().strip()
         if not text:
             return self.note.say("Type a to-do first.", "amber")
-        self.read.setText("Asking Jev…")
+        self._say_read("Asking Jev…")
 
         def done(d, err):
             if err:
-                self.read.setText(f"Jev's read failed: {err}")
+                self._say_read(f"Jev's read failed: {err}")
             else:
                 self.judged = (text, d or {})
-                self.read.setText(judge_words(d))
+                self._say_read(judge_words(d))
             if then:
                 then(text, None if err else d or {})
         self.bridge.post("/api/todos/judge", {"text": text}, done)
@@ -9336,6 +9356,7 @@ class ActivityScreen(Screen):
 
     def _got(self, d, err, fresh):
         if err:
+            self.empty.hide()
             return self.note.say(f"The activity couldn't be read: {err}")
         self.note.say("")
         got = (d or {}).get("items") or []
@@ -10360,6 +10381,7 @@ class TestsScreen(Screen):
     def _got_list(self, d, err):
         from .native import recording_rows
         if err:
+            self.list_empty.hide()
             return self.note.say(f"Couldn't read the workflows: {err}")
         self.recs = recording_rows(d)
         self._rec_state((d or {}).get("recording"))
@@ -10660,6 +10682,7 @@ class RoutinesScreen(Screen):
     that went wrong and need a look, a calendar of a day, three or a week, for one bot or all, and the runs' receipts, each opened whole.
     A webhook's runs are here too. Every change goes through Core with Monday's window token."""
     key, icon, name, section = "routines", "clock", "Routines", "Tools"
+    NONE = "No routines yet: write your first one in the form."
     also = "schedule automation every day calendar"
     narrow_at = 1015
 
@@ -10683,7 +10706,7 @@ class RoutinesScreen(Screen):
         self.list_rows = QVBoxLayout()
         self.list_rows.setSpacing(2)
         self.list_card.lay.addLayout(self.list_rows)
-        self.list_empty = label("No routines yet: write one on the right.", 12.5, 400, TEXT_3, wrap=True)
+        self.list_empty = label(self.NONE, 12.5, 400, TEXT_3, wrap=True)
         self.list_card.lay.addWidget(self.list_empty)
         self.list_card.lay.addStretch(1)
         cols.addWidget(self.list_card, 0, Qt.AlignmentFlag.AlignTop)
@@ -10725,7 +10748,7 @@ class RoutinesScreen(Screen):
             dh.addSpacing(4)
         dh.addStretch(1)
         ed.field("On these days", days, width=150)
-        self.r_at = field("2026-10-21 09:00", "The date and time it runs once", width=170)
+        self.r_at = field(time.strftime("%Y-%m-%d 09:00", time.localtime(time.time() + 86400)), "The date and time it runs once", width=170)  # (e.g. tomorrow)
         ed.field("Date and time", self.r_at, width=150)
         self.r_minutes = dropdown([(str(m), f"{m} minutes") for m in ROUTINE_MINUTES], "30", "How long it usually takes (for the calendar)",
                                   150)
@@ -10778,6 +10801,7 @@ class RoutinesScreen(Screen):
 
         def got(d, err):
             if self._asked == start:  # (moved on since: the later answer is the one to show)
+                self.list_empty.setText(f"Couldn't read the routines: {err}" if err else self.NONE)  # (said here too: the form's note is far below)
                 self.note.say(f"Couldn't read the routines: {err}") if err else self.show(d)
         self.bridge.get(f"/api/routines?start={start}&end={end}", got)
 
@@ -12125,9 +12149,16 @@ class BotsScreen(Screen):
         if not getattr(self, "voices_read", False):  # (the voices a bot can have: read once, they change only in Settings → Voice)
             self.voices_read = True
             self._read_voices()
-        self.bridge.get("/api/bots", lambda d, err: self.note.say(f"Couldn't read the bots: {err}") if err else
+        self.bridge.get("/api/bots", lambda d, err: self._unread(err) if err else
                         self.bridge.get("/api/rooms", lambda r, _e: self.show({**(d or {}), "rooms": (r or {}).get("rooms") or []})))
         self.helpers.load()
+
+    def _unread(self, err):
+        """The bots couldn't be read: said where they would stand (the form's note is far below) and in the note."""
+        self.note.say(f"Couldn't read the bots: {err}")
+        if not self.data.get("bots"):
+            pick_list(self.roster, [], None, self._chosen)
+            self.roster.addWidget(label(f"Couldn't read the bots: {err}", 12.5, 400, K.RED_TEXT, wrap=True))
 
     def open_review(self, rid):
         """A draft named in Chat (“Read the draft”): its card, scrolled to."""
@@ -12224,7 +12255,7 @@ class BotsScreen(Screen):
             fold.clicked.connect(self._fold)
             self.roster.addWidget(fold)
         if not self.data.get("bots"):
-            self.roster.addWidget(label("No bots yet. Add Scout, Pixel and Forge below, or make your own on the right.", 12.5, 400, TEXT_3,
+            self.roster.addWidget(label("No bots yet. Add Scout, Pixel and Forge below, or make your own.", 12.5, 400, TEXT_3,
                                         wrap=True))
         elif q.strip() and not rows:
             self.roster.addWidget(label(f"Nothing matches “{q.strip()}”.", 12.5, 400, TEXT_3))
@@ -17133,6 +17164,10 @@ def _check():
     pi._flip("kiro", True, K.Toggle("kiro"))
     check("active pills: a pill turned on is kept", win.store["pet"]["pills"] == ["kiro"])
     from .notch import PILLS_MAX
+    pi._look(True)
+    said = pi.slots.text()
+    bridge.settle()
+    check("pills: it says it is looking until Core has answered", said.startswith("Looking for") and "in use" in pi.slots.text(), f"{said} | {pi.slots.text()}")
     full = [chr(97 + i) for i in range(PILLS_MAX)]  # eight since 2026-10-20 night (the owner: "we can use multiple")
     win.store["pet"]["pills"] = list(full)
     sw = K.Toggle("codex", True)
@@ -17141,6 +17176,30 @@ def _check():
           and not sw.isChecked() and f"{PILLS_MAX}/{PILLS_MAX}" in pi.note.text_label.text())
     pi._save(None)
     check("active pills: Let Monday choose goes back to its pick", win.store["pet"]["pills"] is None and pi.chosen()[1] is False)
+    kept_, core.answers, told = core.answers, {}, {}  # nothing can be read: no page may say that there is nothing
+    for k_ in ("home", "tasks", "activity", "stats", "tests", "bots", "routines"):
+        s_ = win.screens[k_]
+        for lists in ("tasks", "items", "recs", "routines"):
+            if isinstance(getattr(s_, lists, None), list):
+                setattr(s_, lists, [])
+        if k_ == "bots":
+            s_.data = {}
+        win.show_page(k_)
+        bridge.settle()
+        told[k_] = [w.text() for w in s_.findChildren(K.QLabel) if w.isVisibleTo(s_) and w.text()]
+    green = win.screens["home"].kept.styleSheet()
+    core.answers = {**kept_, "/api/stats": stats}
+    for k_ in told:
+        win.show_page(k_)
+        bridge.settle()
+    core.answers = kept_
+    win.show_page("pills")
+    bridge.settle()
+    check("an answer that failed is said, never \"nothing yet\" beside it", not [t for ts_ in told.values() for t in ts_ if t.startswith((
+        "No tasks here", "No to-dos here", "Nothing set", "Nothing yet", "No workflows yet", "No routines yet", "No bots yet", "Ask Monday to open an app"))]
+          and all(any("n't be read" in t or "n't read" in t for t in ts_) for ts_ in told.values()), {k: [t for t in v if "read" in t][:3] for k, v in told.items()})
+    check("home: failed counts aren't in the green of \"counted\", and are again once they are read",
+          GREEN_TEXT not in green and GREEN_TEXT in win.screens["home"].kept.styleSheet())
     win.on_event({"type": "AGENT_ASK", "data": {"ask": {"id": "w1", "agent": "Claude Code", "what": "run a command", "detail": "npm test"}}})
     bar = win.ask_bar
     seen = [b.text() for b in bar.findChildren(Button) if not b.isHidden()]
@@ -17776,7 +17835,7 @@ def _check():
     ts.box.setText("Pay the electricity bill")
     ts._judge()
     bridge.settle()
-    check("tasks: Jev's read says money makes Monday wait", "money" in ts.read.text(), ts.read.text())
+    check("tasks: Jev's read says money makes Monday wait", "money" in ts.read.text() and not ts.read.isHidden(), ts.read.text())
     ts.apply("add")
     bridge.settle()
     check("tasks: a to-do goes to POST /api/todos with the money read", ("POST", "/api/todos", {"title": "Pay the electricity bill",

@@ -914,6 +914,7 @@ class Monday:
         self.health = probes.Health(self.db.path.parent)
         self.metrics = probes.Metrics()
         self.jev = JevService()
+        self._know_keys()
         self.goals = goals.Goals(self)  # the owner's goals: planned, advanced step by step, checked in on (core/goals.py)
         self.watched = []  # the owner's own coding agents' sessions, as the notch shows them (_watch_loop, core/watch.py)
         self.watch_items, self.crew_cache = [], {}  # every session that loop saw (the office shows more than the notch's three), and its helpers' logs
@@ -1906,13 +1907,23 @@ class Monday:
             self.loop_event(c["kind"], c["text"], s, key[0])
         return {"reason": c["reason"]}
 
+    @staticmethod
+    def _know_keys():
+        """The keys in .env, told to what blots them out of every output Monday keeps (evidence.redact)."""
+        from . import evidence, watch
+        evidence.KNOWN = watch.own_secrets([], jevmod.read_env_file())
+
     async def agent_gate(self, d):
         """Its PreToolUse hook on a commit, push, pull request or publish: {"decision": deny | ask | None, "reason"} (watch.gate_reason)."""
         from . import watch
-        if not self._loop_on():
-            return {"decision": None, "reason": None}
-        s = await asyncio.to_thread(self._session, d.get("transcript_path"))
-        got = watch.gate_reason(s, d.get("command") or "") if s else None
+        s, cmd = await asyncio.to_thread(self._session, d.get("transcript_path")), d.get("command") or ""
+        got = watch.gate_reason(s, cmd) if s and self._loop_on() else None
+
+        def leak():
+            mine = self.db.all("SELECT text FROM messages WHERE role='user' AND source IS NOT ?", TEST)
+            return watch.leak_reason(cmd, s.get("cwd"), watch.own_secrets((r["text"] for r in mine), jevmod.read_env_file()))
+        if s and not (got and got[0] == "deny"):  # (whatever the fix loop's switch says: what is public stays public)
+            got = await asyncio.to_thread(leak) or got
         if got:
             self.receipt(None, "agent.gate", got[0], {"agent": s["agent"], "project": s.get("project"), "why": got[1][:300]})
             if got[0] == "deny":
@@ -3264,6 +3275,7 @@ class Monday:
 
     # -- messages & receipts ---------------------------------------------------------------
     def message(self, role, kind, text="", **cols):
+        text = router.without_password(text) if role == "user" else text
         cmd = _command.get()
         if role == "monday" and cmd:  # which command this answers: the HUD speaks exactly these; latency ends here
             cols["meta"] = {**(cols.get("meta") or {}), "reply_to": cmd}
@@ -3555,7 +3567,7 @@ class Monday:
             self.day_chat()
         msg = self.message("user", "text", text, source=source, client_id=client_id, meta=meta or None)
         if self.recorder.active and source != TEST and text:  # what the owner asks while recording: the workflow's goal (recorder.goal_of)
-            self.recorder.said.append(text)
+            self.recorder.said.append(msg["text"])  # (as kept: router.without_password)
         self.db.mark(msg["id"], source, received=received, **client)
         if not text:  # attachments alone are stored, not sent anywhere
             self.reply(f"Got {len(files)} file(s). They're saved on this computer; tell me what to do with them.")
@@ -5332,7 +5344,7 @@ class Monday:
                 what = {"TASK_CREATED": "Task created", "TASK_STARTED": "Task started", "TASK_COMPLETED": "Task completed",
                         "TASK_FAILED": "Task failed", "TASK_CANCELLED": "Task cancelled", "TASK_INTERRUPTED": "Task interrupted"}[typ]
                 tone = {"TASK_COMPLETED": "done", "TASK_FAILED": "bad", "TASK_STARTED": "busy", "TASK_INTERRUPTED": "wait"}.get(typ, "off")
-                detail = (t.get("title") or "") + (f" · {NAMES.get(t.get('agent'), t.get('agent'))}" if t.get("agent") else "") + (
+                detail = router.whole_title(t) + (f" · {NAMES.get(t.get('agent'), t.get('agent'))}" if t.get("agent") else "") + (
                     f" · {t.get('error')[:160]}" if typ in ("TASK_FAILED", "TASK_CANCELLED", "TASK_INTERRUPTED") and t.get("error") else "")
             elif typ.startswith("PERMISSION_"):
                 p = d.get("permission") or {}
@@ -6101,6 +6113,7 @@ class Monday:
         if ok is False:
             raise ValueError(f"{said}. The key you had is unchanged.")
         jevmod.write_env(name, value.strip() if name == "CLOUDFLARE_ACCOUNT_ID" else value)
+        Monday._know_keys()
         self.receipt(None, "settings.key", "success", {"name": name})  # the name only, never the value
         self.ai_tools_at = 0
         self.spawn(self.refresh_tools())
