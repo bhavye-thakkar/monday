@@ -67,6 +67,7 @@ from pydantic import BaseModel, Field
 
 from . import asks as asks_mod
 from . import feedback, watch
+from .chat import plain_step, writer
 
 ROOT = Path(__file__).resolve().parent.parent
 REMOTE_HOST = "0.0.0.0"          # every interface: the phone comes in over the LAN (or ngrok, which connects to 127.0.0.1)
@@ -895,7 +896,7 @@ class Remote:
             t = m.get("task") if isinstance(m.get("task"), dict) else {}
             text = t.get("title") or m.get("task_title") or t.get("prompt") or m.get("task_prompt") or ""
         return {"id": m["id"], "role": role, "text": text, "ts": m.get("created_at"), "task_id": m.get("task_id"),
-                "source": m.get("source") or "", "model": meta.get("model"), "bot": meta.get("bot") or None,  # (one of the owner's bots said it)
+                "source": m.get("source") or "", "model": writer(meta.get("model")), "bot": meta.get("bot") or None,  # (one of the owner's bots said it)
                 "reply_to": meta.get("reply_to"),  # the prompt this row answers: the phone's Prompts (docs/adr/0023)
                 "intent": meta.get("intent") if role == "user" else None,  # set once the PC took the prompt up (ROUTED)
                 # (2026-12-18, Phase 6) its reactions; a new version of an earlier message (edit_of: the first one's id), or one replaced
@@ -914,7 +915,8 @@ class Remote:
         v = s.get("verified")
         verified = ("true" if v is True else "false" if v is False else "unknown") if status in ("done", "failed") else None
         ms = s.get("ms")
-        return {"n": s.get("index"), "tool": s.get("tool"), "action": s.get("action"), "target": s.get("target"), "label": s.get("label"), "status": status,
+        return {"n": s.get("index"), "tool": s.get("tool"), "action": s.get("action"), "target": s.get("target"), "label": plain_step(s.get("label")) or None,
+                "status": status,
                 "verified": verified, "took": round(ms / 1000, 3) if isinstance(ms, (int, float)) else None}
 
     def _task(self, t):
@@ -967,7 +969,7 @@ class Remote:
             rows.append({"id": tid, "name": (getattr(run, "route", None) or {}).get("bot") or AGENT_NAMES.get(run.agent, run.agent),
                          "kind": self._kind(run), "task_id": tid,
                          "state": "waiting" if waiting or str(getattr(run, "status", "")).startswith("WAITING") else "working",
-                         "step": t.get("current_action") or last.get("label") or "", "tool": last.get("tool") or "", "waiting": waiting,
+                         "step": t.get("current_action") or plain_step(last.get("label")), "tool": last.get("tool") or "", "waiting": waiting,
                          "progress": self._progress(steps), "result": None, "error": None})
         for t in db.all("SELECT * FROM tasks WHERE finished_at > ? AND status IN ('COMPLETED','FAILED','CANCELLED','INTERRUPTED') "
                         "AND COALESCE(source, '') != ? ORDER BY finished_at DESC LIMIT 10", now - RECENT_S, TEST_SOURCE):

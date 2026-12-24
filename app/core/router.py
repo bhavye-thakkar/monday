@@ -284,13 +284,19 @@ _SYSTEM = re.compile(r"^(?:" + _BATTERY + r"|system\s+status|computer\s+status|s
                      r"how\s+much\s+(?:free\s+|disk\s+)?(?:space|storage)\s+(?:is\s+(?:free|left|there)|do\s+i\s+have(?:\s+(?:left|free))?)(?:\s+(?:on|in)\s+(?:the\s+|my\s+)?(?:[a-z](?::|\s+drive)?|disk|drives?|pc|laptop|computer))?|"
                      r"(?:free\s+)?disk\s+space|"
                      r"is\s+(?:my|the)\s+phone\s+(?:still\s+)?(?:connected|paired|linked|online)(?:\s+(?:to|with)\s+(?:you|monday|(?:my|the|this)\s+(?:pc|laptop|computer)))?(?:\s+(?:right\s+)?now)?)$", re.I)
+_HERE = r"(?:\s+(?:on|in)\s+(?:my|this|the)\s+(?:computer|pc|machine|laptop|system|windows))"
 _AI_TOOLS = [
+    ("apps", re.compile(rf"^(?:what|which|how\s+many)\s+(?:apps?|applications?|programs?|softwares?)\s+(?:are|is|do\s+(?:i|we)\s+have)(?:\s+(?:installed|there))?{_HERE}?$|"
+                        rf"^(?:list|show)\s+(?:me\s+)?(?:all\s+)?(?:my\s+|the\s+)?installed\s+(?:apps|applications|programs|software){_HERE}?$", re.I)),  # (all of them: 2026-12-24)
     ("coding", re.compile(r"^(?:what|which)\s+coding\s+(?:agents?|tools|assistants|clis?)\s+(?:are|is|do\s+(?:i|you|we)\s+have)(?:\s+(?:available|installed|ready|set\s+up|here))?$|"
                           r"^(?:list|show)\s+(?:me\s+)?(?:the\s+|my\s+)?(?:available\s+)?coding\s+agents$", re.I)),
     ("all", re.compile(r"^(?:what|which)\s+(?:ai\s+)?(?:tools|agents|apps|assistants|clis?)\s+(?:are|do\s+(?:i|you|we)\s+have)(?:\s+(?:installed|available|set\s+up))?"
                        r"(?:\s+on\s+(?:this|my|the)\s+(?:computer|pc|machine|laptop))?$|^(?:list|show)\s+(?:me\s+)?(?:my\s+|the\s+)?(?:installed\s+|available\s+)?ai\s+(?:tools|agents|apps)$", re.I)),
     ("check", re.compile(r"^(?:check|see|tell\s+me|find\s+out)\s+(?:whether|if)\s+(?P<subject>.+?)\s+is\s+(?:available|installed|ready|working|set\s+up|logged\s+in)$|"
-                         r"^is\s+(?P<subject2>.+?)\s+(?:available|installed|set\s+up|logged\s+in)$|^do\s+(?:i|you|we)\s+have\s+(?P<subject3>.+?)\s+installed$", re.I)),
+                         r"^is\s+(?P<subject2>.+?)\s+(?:available|installed|set\s+up|logged\s+in)$|^do\s+(?:i|you|we)\s+have\s+(?P<subject3>.+?)\s+installed$|"
+                         rf"^is\s+(?P<subject4>.+?)\s+installed{_HERE}$|"
+                         r"^do\s+(?:i|we)\s+have\s+(?!(?:any|an?|the|some|enough|much|many|more|free|\w+\s+(?:space|memory|storage|updates?)|space|memory|storage|ram|internet|wi-?fi|battery|updates?|"
+                         rf"virus(?:es)?|malware|files?|photos?|pictures?|videos?|documents?|music|songs?|access|admin\w*|time|power|sound)\b)(?P<subject5>[\w.+-]+(?:\s+[\w.+-]+){{0,2}}?)(?:\s+installed)?{_HERE}$", re.I)),
 ]
 # Monday's own window's pages and settings by name ("show my bots", "open your voice settings"): the words stand in core/places.py. Since 2026-12-23
 # "open settings" is Monday's own; "open Windows settings", "wifi settings" and "the settings" stay Windows' (core/computer.py).
@@ -915,7 +921,7 @@ _ALL_ONES = re.compile(r"^all\s+(?:of\s+)?(?:(?:the|my)\s+)?(?P<x>(?!(?:the|my|o
 _ANY_TABS = re.compile(r"^all\s+(?:of\s+)?(?:(?:the|my)\s+)?(?:open\s+)?tabs$", re.I)  # no app by that name: the computer agent's
 _FOCUS = re.compile(r"^(?:switch|change)\s+(?:back\s+)?to\s+(?:the\s+|my\s+)?(?P<x>.+?)(?:\s+(?:app|window))?$|^focus\s+(?:on\s+)?(?:the\s+|my\s+)?(?P<y>.+?)(?:\s+(?:app|window))?$|"
                     r"^(?:bring\s+up|show)\s+(?:the\s+|my\s+)?(?P<z>.+?)\s+window$", re.I)
-_MY_NETWORK = re.compile(r"^(?:what(?:'s|\s+is)\s+(?:the\s+|my\s+)?(?:(?:wi-?\s?fi|network)(?:\s+network)?(?:'?s)?\s+name|name\s+of\s+(?:my|the|this)\s+(?:wi-?\s?fi|network)(?:\s+network)?|"
+_MY_NETWORK = re.compile(r"^(?:what(?:'s|\s+is)\s+(?:the\s+|my\s+)?(?:(?:wi-?\s?fi|network)(?:\s+network)?(?:'?s)?\s+(?:name|called)|name\s+of\s+(?:my|the|this)\s+(?:wi-?\s?fi|network)(?:\s+network)?|"
                       r"(?:local\s+)?ip(?:\s+address)?(?:\s+of\s+(?:this|my)\s+(?:pc|laptop|computer))?)|(?:which|what)\s+(?:wi-?\s?fi|network)(?:\s+network)?\s+am\s+i\s+(?:on|connected\s+to|using)|"
                       r"am\s+i\s+(?:online|connected\s+to\s+(?:the\s+)?(?:internet|wi-?\s?fi)))(?:\s+(?:right\s+)?now)?$", re.I)
 _RADIO_X = r"(?:the\s+|my\s+)?(?P<x{n}>bluetooth|wi-?\s?fi)"
@@ -996,7 +1002,7 @@ _PLACE = re.compile(rf"^(?:(?:snap|move|put|send|dock)\s+{_NOT_A_WINDOW}(?P<x1>.
 _MOUSE = re.compile(r"^move\s+(?:the\s+)?(?:mouse|cursor|pointer)\s+(?:to\s+|over\s+)?(?:(?P<x>\d{1,5})\s*[, ]\s*(?P<y>\d{1,5})|(?:the\s+)?(?P<target>.+))$", re.I)
 _PROCS = re.compile(r"^(?:what(?:'s|\s+is)\s+using\s+(?:the\s+most\s+|all\s+(?:my\s+|the\s+)?|my\s+)?(?P<res>memory|ram|cpu)|"
                     r"(?:list|show)\s+(?:me\s+)?(?:the\s+|all\s+(?:the\s+)?)?(?:running\s+)?processes|what\s+processes\s+are\s+running|"
-                    r"which\s+(?:apps?|programs?|processes)\s+(?:use|are\s+using)\s+(?:the\s+most\s+)?(?P<res2>memory|ram|cpu))$", re.I)
+                    r"which\s+(?:apps?|programs?|process(?:es)?)\s+(?:uses?|are\s+using|is\s+using)\s+(?:the\s+most\s+)?(?P<res2>memory|ram|cpu))$", re.I)
 _IS_RUNNING = re.compile(r"^is\s+(?P<name>.+?)\s+(?:still\s+)?(?:running|open)(?:\s+right\s+now)?$", re.I)
 _INSPECT = re.compile(r"^(?:inspect|examine)\s+(?:this|the|my)?\s*(?P<x>.+?)(?:\s+window)?$|"
                       r"^what\s+(?:buttons|controls|options|menus)\s+(?:are|does\s+it\s+have|can\s+i\s+(?:use|click))\s+(?:there\s+)?(?:on|in)\s+(?:this|the)\s+(?P<y>.+?)$", re.I)
@@ -1059,7 +1065,7 @@ def parse_step(c, projects=(), first=True):
     c = _base_verb(_clause(c))
     if not c:
         return None
-    p = power_step(c)  # first: "turn off the computer" is the PC's power, never a volume or a window
+    p = power_step(c) or list_step(c)  # first: "turn off the computer" is the PC's power, never a volume or a window; "add milk to my list and open notepad"
     if p:
         return p
     if c.lower() == "enter":  # "type hello and enter"
@@ -1388,7 +1394,7 @@ def parse_step(c, projects=(), first=True):
             return step("computer", "media", "Play music", op="play", target=m["app"])
         return step("computer", "play", f"Play {q}{on}", query=q, **where, mode="track", **({"kind": "video"} if _VIDEO.search(raw) else {}))
     if _MY_NETWORK.match(c):
-        return step("computer", "network", "See which network this PC is on")
+        return step("computer", "network", f"See which {'Wi-Fi' if re.search(r'wi-? ?fi', c, re.I) and not re.match(r'am ', c, re.I) else 'network'} this PC is on")
     m = _RADIO.match(c)
     if m:
         kind = "bluetooth" if next(x for x in (m["x1"], m["x2"], m["x3"], m["x4"], m["x5"]) if x).lower() == "bluetooth" else "wifi"
@@ -1903,10 +1909,40 @@ _NOTE_CONTINUE = re.compile(r"^(?:continue|carry\s+on\s+(?:with\s+)?|keep\s+writ
                             r"(?:previous|last|latest|that|this|the)?\s*note(?:\s+(?:about|on|called|titled)\s+(?P<q>.+))?$", re.I)
 
 
+# The owner's lists, each one of those notes with boxes (2026-12-24: "add milk to my shopping list" went to the agent on the screen, "what's on my to-do list" to a chat AI)
+_LIST = r"(?:my|the|our)\s+(?:own\s+)?(?P<list>shopping|grocer(?:y|ies)|to[\s-]?do|packing|wish|reading|watch|bucket|gift|guest|movies?|books?|errands?)\s*-?list"
+_LIST_OPS = [(op, re.compile(rf"^{_POLITE}(?:{rx})(?:\s+(?:please|now|too|as\s+well))?$", re.I)) for op, rx in (
+    ("add", rf"(?:add|put|write|include)\s+(?P<what>.+?)\s+(?:down\s+)?(?:to|on|onto|in|into)\s+{_LIST}"),
+    ("off", rf"(?:remove|delete|take|cross|tick|check|strike)\s+(?:off\s+)?(?P<what>.+?)\s+(?:off(?:\s+of)?|from|on)\s+{_LIST}"),
+    ("clear", rf"(?:clear|empty|reset|start\s+over)\s+{_LIST}"),
+    ("show", rf"(?:what(?:'s|\s+is|\s+do\s+i\s+have|\s+are)\s+(?:(?:left|still)\s+)?(?:on|in)|show(?:\s+me)?|read(?:\s+(?:me|out))?|open|see|tell\s+me)\s+{_LIST}"))]
+
+
+def list_step(c):
+    """One step on one of the owner's lists, else None. Several things in one go are several items, except on the to-do list ("call mom and dad")."""
+    for op, rx in _LIST_OPS:
+        m = rx.match(c)
+        if not m:
+            continue
+        name = re.sub(r"[\s-]", "", m["list"].lower())
+        name = {"groceries": "shopping", "grocery": "shopping", "todo": "to-do", "movies": "movie", "books": "book", "errands": "errand"}.get(name, name)
+        what = (m.groupdict().get("what") or "").strip(" .,")
+        if re.fullmatch(rf"{_THIS_NOTE}|it|them", what, re.I):
+            return None  # ("add this to my shopping list": what "this" is, is another's question)
+        items = [what] if name == "to-do" else re.split(r"\s*,\s*(?:and\s+)?|\s+(?:and|&|plus)\s+", what)
+        items = [i for i in (re.sub(r"^(?:some|the)\s+", "", x.strip(), flags=re.I) for x in items) if i]
+        say = {"add": f"Add {', '.join(items)} to", "off": f"Cross {', '.join(items)} off", "clear": "Empty", "show": "Read"}[op]
+        return step("notes", "list", f"{say} your {name} list", name=f"{name[:1].upper()}{name[1:]} list", op=op, **({"items": items} if items else {}))
+    return None
+
+
 def note_steps(c):
     """One `notes` step for an exact note request (Monday's own notes in the notch), else None. Keep named: google_steps' Keep branches."""
     if _KEEP_NAMED.search(c):
         return None
+    own = list_step(c)
+    if own:
+        return [own]
     m = _G_NOTE_SAVE.match(c)
     if m:
         return [step("notes", "create", "Save it as a note", content="last_reply")]
@@ -1946,7 +1982,10 @@ _G_DOC_ORGANIZE = re.compile(rf"^(?:organi[sz]e|turn|put|write\s+up|save)\s+(?P<
 _G_DOC_FIND = re.compile(r"^(?:find|show|open|search\s+for|look\s+for|get|list|pull\s+up)\s+(?:me\s+)?(?:all\s+)?(?:the\s+|my\s+)?(?:google\s+)?(?:docs?|documents?)\b(?P<rest>.*)$", re.I)
 _G_DRIVE_FIND = re.compile(r"^(?:find|show|search|search\s+for|look\s+for|list)\s+(?:me\s+)?(?:all\s+)?(?:the\s+|my\s+)?(?:google\s+drive\s+files?|files?\s+(?:in|on)\s+(?:my\s+)?(?:google\s+)?drive|drive\s+files?)(?P<rest>.*)$", re.I)
 _G_DOC_ADD = re.compile(rf"^(?:add|append|put|write)\s+(?P<what>{_THIS}|.+?)\s+(?:to|into|in)\s+(?:my\s+|the\s+)?(?P<name>.+?)\s+(?:google\s+)?doc(?:ument)?$", re.I)
-_G_CAL_FREE = re.compile(r"\b(?:find|is\s+there|do\s+i\s+have|when\s+am\s+i|got)\b.*\bfree\b|\bfree\s+(?:time|slot|hour|half\s+hour|\d+\s*(?:minutes?|mins?|hours?))\b", re.I)
+_G_CAL_FREE = re.compile(r"\b(?:find|is\s+there|do\s+i\s+have|when\s+am\s+i|got)\b.*\bfree\b(?=\W*$|\s+(?:and|or|times?|slots?|gaps?|windows?|spots?|moments?|hours?|half|(?:\d+|an?|one|two|three)\s*-?"
+                         r"(?:minutes?|mins?|hours?)|minutes?|mornings?|afternoons?|evenings?|nights?|days?|weekends?|weeks?|today|tomorrow|tonight|now|this|next|later|on|at|in|for|from|until|till|"
+                         r"between|before|after|around|when|to\s+(?:meet|talk|call)|(?:mon|tues|wednes|thurs|fri|satur|sun)days?)\b)|"  # (not "free disk space", 2026-12-24)
+                         r"\bfree\s+(?:time|slot|hour|half\s+hour|\d+\s*(?:minutes?|mins?|hours?))\b", re.I)
 _G_DAY = r"(?:today|tomorrow|tonight|this\s+week(?:end)?|next\s+week|(?:this\s+|next\s+)?(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday))"
 _G_CAL_READ = re.compile(r"^(?:what(?:'s|\s+is|\s+do\s+i\s+have|\s+have\s+i\s+got)|do\s+i\s+have\s+anything|show(?:\s+me)?|read|check|list)\b.*"
                          r"\b(?:my\s+(?:google\s+)?(?:calendar|schedule|agenda|meetings?|events?)|(?:the|any|all)\s+(?:meetings?|events?|appointments?)(?=\s+(?:(?:for|on)\s+)?(?:today|tomorrow|tonight|this|next|on)\b)|(?:scheduled|planned)(?=$|\s+(?:for|on|in|at|today|tonight|tomorrow|this|next)\b))\b|"
@@ -1960,7 +1999,7 @@ _G_CAL_ADD = re.compile(r"^(?:please\s+)?(?:add|create|schedule|put|book|set\s+u
                         rf"(?=$|[,:\"“]|\s+(?:\d|(?:with|for|on|at|in|to|from|about|by|between|called|named|titled|every|day\s+after|{_G_DAY}|this|next)\b))|"
                         rf".*\b(?:to|on|onto|in|into)\s+(?:my|the)\s+(?:google\s+)?calendar\b(?=$|[,.]|\s+(?:\d|(?:for|at|on|from|every|day\s+after|{_G_DAY}|this|next)\b)))", re.I)
 _G_TASKS_SHOW = re.compile(r"^(?:show|list|what\s+are|read|check|get)(?:\s+me)?\s+(?:all\s+)?(?:my\s+)?(?:(?:unfinished|open|pending|incomplete|remaining|google)\s+tasks|to-?dos?|to-?do\s+list)\b", re.I)
-_G_TASK_ADD = re.compile(r"^(?:add|create|make|set|put)\s+(?:a\s+|an\s+)?(?:new\s+)?(?:google\s+)?(?:task|to-?do|reminder)(?:\s+(?:to|for|called|that\s+says|:))?\s*(?P<title>.+)$"
+_G_TASK_ADD = re.compile(r"^(?:add|create|make|set|put)\s+(?:a\s+|an\s+)?(?:new\s+)?(?:google\s+)?(?:task|to-?do|reminder)(?:\s+(?:to|for|called|that\s+says)\b|\s*:)?\s*(?P<title>.+)$"
                          r"|^remind\s+me\s+(?:to|about)\s+(?P<title2>.+)$", re.I)
 _G_SHEET_NEW = re.compile(r"^(?:create|make|start)\s+(?:a\s+|an\s+)?(?:new\s+)?(?:google\s+)?(?:spread)?sheet\s+(?:called|named|titled|for)\s+(?P<title>.+)$", re.I)
 _G_MAIL = re.compile(r"^(?:search|check|find|look\s+(?:in|through))\s+(?:my\s+)?(?:gmail|e-?mails?|inbox|mail)\s+(?:for|about)\s+(?P<q>.+)$"
@@ -2239,7 +2278,7 @@ def _fast(t, projects):
         m = rx.match(c)
         if m:
             g = m.groupdict()
-            subject = g.get("subject") or g.get("subject2") or g.get("subject3")
+            subject = next((v for k, v in g.items() if k.startswith("subject") and v), None)
             return {"intent": "AI_TOOLS", "rule": f"ai-tools:{kind}", "kind": kind, "subject": subject.strip() if subject else None}
     got = places.asked("open your updates settings" if _UPDATES.match(c) else "open your wake word settings" if _WAKE_SWITCH.match(c) else c)
     if got:  # one of Monday's own pages, or one of its settings by name (its window comes forward on it)
@@ -3175,7 +3214,8 @@ def plan_words(steps):
         elif (t, act) == ("computer", "find_word"):
             out.append(f"look for the words “{a['text']}” inside the page or document open in front, with its own find box (Ctrl+F), and tell the owner how often they are there")
         elif (t, act) == ("computer", "network"):
-            out.append("read from Windows which Wi-Fi or network this PC is connected to, its name, this PC's IP address and whether there is internet, and tell the owner")
+            out.append("read from Windows which Wi-Fi this PC is connected to now, and tell the owner its name" if "Wi-Fi" in (s.get("label") or "") else  # (with the rest: 0.37-0.47)
+                       "read from Windows which Wi-Fi or network this PC is connected to, its name, this PC's IP address and whether there is internet, and tell the owner")
         elif (t, act) == ("applications", "open_project"):  # ("Open monday's code in kiro" alone fitted those very words at 0.47)
             out.append(f"open the code of the project “{a.get('project') or a.get('ref')}”, its folder, in the code editor{' ' + a['editor'].title() if a.get('editor') else ''}")
         elif (t, act) == ("filesystem", "newest"):
@@ -3193,6 +3233,14 @@ def plan_words(steps):
             kind = OFFICE_LABEL.get(a.get("kind"), "document")
             out.append(f"turn Monday's last answer into a finished {kind} file on this PC" if a.get("content") == "last_reply" else
                        f"write {'an' if kind[0] == 'E' else 'a'} {kind}{_doc_asks(a.get('request') or '')}" + (f" about “{a['topic']}”" if a.get("topic") else "") + " and make it as a finished file on this PC")
+        elif (t, act) == ("notes", "list"):
+            what, own = " and ".join(f"“{x}”" for x in a.get("items") or []), f"the owner's own {str(a.get('name')).lower()}, a note Monday keeps for them on this PC"
+            out.append({"add": f"write {what} on {own}", "off": f"take {what} off {own}", "clear": f"empty {own}"}.get(a.get("op"), f"read {own}, and tell them everything that is still on it"))
+        elif (t, act) == ("google", "calendar_free"):  # ("Find free time in Google Calendar" alone fitted "find a free hour this week" at 0.35)
+            out.append(f"read the owner's calendar for the time said in “{str(a.get('when', ''))[:120]}”, find when nothing is planned"
+                       + (f" for {a['minutes']} minutes or more" if a.get("minutes") else "") + ", and tell the owner those free times")
+        elif (t, act) == ("google", "calendar_agenda"):
+            out.append(f"read the owner's calendar for the time said in “{str(a.get('when', ''))[:120]}” and tell the owner which meetings and events are there")
         elif (t, act) == ("google", "calendar_create"):
             out.append(f"put it on the owner's Google Calendar as an event at the day and time said: “{str(a.get('request', ''))[:120]}”")
         elif t == "coding_agents" and act == "delegate":
@@ -3685,7 +3733,7 @@ SENSITIVE = "SENSITIVE"
 TIERS = (SAFE, LOW_RISK, SENSITIVE, HIGH_RISK, DESTRUCTIVE, BLOCKED)  # the owner's six words (their brief, 2026-10-05)
 # What a step changes when it runs unasked: something new or replaceable inside the owner's own folders and projects.
 _LOW_RISK_STEPS = {("google", "note_create"), ("google", "note_append"), ("google", "doc_create"), ("google", "doc_append"),
-                   ("notes", "create"), ("notes", "append"), ("notes", "checklist"), ("notes", "continue"),
+                   ("notes", "create"), ("notes", "append"), ("notes", "checklist"), ("notes", "continue"), ("notes", "list"),
                    ("google", "calendar_create"), ("google", "task_create"), ("google", "sheet_create"),
                    ("filesystem", "create"), ("applications", "open_project"), ("coding_agents", "delegate"), ("computer", "save"), ("office", "create"),
                    ("terminal", "tests"), ("terminal", "dev_server")}
@@ -3978,7 +4026,7 @@ if __name__ == "__main__":  # python -m core.router  -> self-check of the routin
         "Find a free hour this week.": ("calendar_free", {"when": "Find a free hour this week", "minutes": 60}),
         "Create a reminder for my project.": ("task_create", {"title": "My project"}),
         "Add a meeting to my calendar.": ("calendar_create", {"request": "Add a meeting to my calendar"}),
-        "Show my unfinished tasks.": ("tasks_list", {}),
+        "Show my unfinished tasks.": ("tasks_list", {}), "add a to-do: call the bank": ("task_create", {"title": "Call the bank"}),
         "remind me to call the bank": ("task_create", {"title": "Call the bank"}),
         "what's my next meeting": ("calendar_agenda", {"when": "what's my next meeting", "next": True}),
         "create a spreadsheet called Budget 2026": ("sheet_create", {"title": "Budget 2026"}),
@@ -4080,11 +4128,21 @@ if __name__ == "__main__":  # python -m core.router  -> self-check of the routin
         "turn this list back into plain text": ("checklist", {"off": True}),
         "Continue the previous note.": ("continue", {}),
         "continue my note about the launch": ("continue", {"query": "the launch"}),
+        "add milk, eggs and bread to my shopping list": ("list", {"name": "Shopping list", "op": "add", "items": ["milk", "eggs", "bread"]}),
+        "put some rice on the grocery list please": ("list", {"name": "Shopping list", "op": "add", "items": ["rice"]}),
+        "add call mom and dad to my to-do list": ("list", {"name": "To-do list", "op": "add", "items": ["call mom and dad"]}),
+        "what's on my to do list": ("list", {"name": "To-do list", "op": "show"}), "show me my watchlist": ("list", {"name": "Watch list", "op": "show"}),
+        "cross off milk from my shopping list": ("list", {"name": "Shopping list", "op": "off", "items": ["milk"]}),
+        "take eggs off my shopping list": ("list", {"name": "Shopping list", "op": "off", "items": ["eggs"]}),
+        "clear my shopping list": ("list", {"name": "Shopping list", "op": "clear"}),
     }
     for text, want in N_CASES.items():
         g = google_steps(_name_lead("Monday").sub("", text, count=1))
         got = (g[0]["tool"], g[0]["action"], {k: v for k, v in g[0]["args"].items() if v is not None}) if g else None
         assert got == ("notes",) + want, (text, got)
+    assert not any(list_step(x) for x in ("add this to my shopping list", "add this song to my playlist", "show my list of files", "what's on my mind", "add Rahul to the mailing list",
+                                          "make a shopping list for a party of ten", "add milk to my note")), "only the owner's own lists, by name"
+    assert [s["tool"] for s in route("add milk and eggs to my shopping list and open notepad", [])["steps"]] == ["notes", "computer"], "a list as one step of several"
     assert gs("make a Keep note: buy milk") == ("note_create", {"text": "buy milk"}), "Keep named: Keep"
     assert route("turn these points into a checklist", [])["rule"] == "notes:checklist" and route("find my notes about x", [])["tool"] == "notes"
     _nr = policy(route("make a note: buy milk", []), {"status": "ok", "intent": "computer", "confidence": 0.77, "tool": "office", "model_class": "computer_agent",
@@ -4770,7 +4828,7 @@ if __name__ == "__main__":  # python -m core.router  -> self-check of the routin
     assert tool("paste") == [("computer", "key", {"keys": ["ctrl", "v"]})] and tool("select all")[0][2] == {"keys": ["ctrl", "a"]}
     assert tool("drag the file icon to the recycle bin") == [("computer", "drag", {"source": "file icon", "target": "recycle bin"})]
     assert tool("move the mouse to 400, 300") == [("computer", "move_mouse", {"x": 400, "y": 300})]
-    assert tool("what's using the most memory") == [("computer", "processes", {"sort": "memory"})]
+    assert tool("what's using the most memory") == [("computer", "processes", {"sort": "memory"})] == tool("which app is using the most memory")
     assert tool("is chrome running") == [("computer", "processes", {"query": "chrome"})]
     assert route("is Claude Code still running?", P)["intent"] != "TOOL", "Monday's own agents are task questions"
     assert tool("kill chrome") == [("computer", "kill", {"target": "chrome"})] and route("kill it", P)["intent"] == "STOP"
@@ -4834,11 +4892,16 @@ if __name__ == "__main__":  # python -m core.router  -> self-check of the routin
             "Monday, leave it up.": ("UI", "marks_keep"),
             "go to your settings": ("UI", "settings"), "take me to your agents tab": ("UI", "agents"), "open your chat": ("UI", "chat"),
             "Monday, what AI tools are installed?": ("AI_TOOLS", "all"), "Monday, which coding agents are available?": ("AI_TOOLS", "coding"),
+            "which apps are installed on my laptop": ("AI_TOOLS", "apps"), "how many apps do I have": ("AI_TOOLS", "apps"), "list my installed apps": ("AI_TOOLS", "apps"),
+            "do I have CapCut on my PC": ("AI_TOOLS", "check"), "is photoshop installed on my laptop?": ("AI_TOOLS", "check"), "which AI apps do I have": ("AI_TOOLS", "all"),
             "Monday, check whether Cursor is available.": ("AI_TOOLS", "check"), "use JEV for routing": ("ROUTING", None),
             "use edge as my browser": ("DEFAULT", None), "stop the dev server": ("STOP", None),
             "Use FastAPI for Monday backend.": ("REMEMBER", "decision"), "remember that staging runs on port 8080": ("REMEMBER", "fact"),
             "we're filming": ("VOICE", "filming_on"), "Monday, filming mode.": ("VOICE", "filming_on"), "filming mode off": ("VOICE", "filming_off"),
             "Monday, stop filming.": ("VOICE", "filming_off"), "we're done filming": ("VOICE", "filming_off"), "show me the judge": ("JUDGE_DEMO", None)}
+    for said, cal in (("do I have free disk space on my pc", 0), ("find a free PDF converter", 0), ("is there free wifi here", 0), ("find free time tomorrow", 1), ("when am I free", 1),
+                      ("is there a free slot on Friday", 1), ("do I have anything free this week?", 1), ("find a free hour this week", 1), ("do I have a free afternoon", 1)):
+        assert any(s["action"] == "calendar_free" for s in route(said, P).get("steps") or []) == bool(cal), said
     for said in ("keep that in mind", "leave it", "keep it", "clear the chat history", "clear my downloads folder"):  # (not the marks)
         assert route(said, P).get("page") not in ("marks_clear", "marks_keep"), said
     for text, (intent, extra) in fast.items():
@@ -5705,7 +5768,7 @@ if __name__ == "__main__":  # python -m core.router  -> self-check of the routin
     for t in ("find a cheap flight on this page", "find the mistakes in this document", "find spelling errors in this document", "find the download button on this page", "find my passport on the desktop",
               "search for pasta on youtube", "find out who wrote this page", "search the web for a page"):
         assert "find_word" not in str(moves(t)), (t, moves(t))
-    for t in ("what's the wifi name", "what is my ip address", "which network am I on", "am I connected to the internet", "am i online right now"):
+    for t in ("what's my wifi called", "what's the wifi name", "what is my ip address", "which network am I on", "am I connected to the internet", "am i online right now"):
         assert moves(t) == ("TOOL", [("computer", "network", {})]), (t, moves(t))
     assert all(moves(t)[1][0][2] == {"keys": k} for t, k in (("make the text bigger", ["ctrl", "="]), ("make the page a bit smaller", ["ctrl", "-"]))), "the text as it is shown"
     assert all(route(t, P)["intent"] != "TOOL" for t in ("what's an ip address", "make the font bigger")), "a question, and a document's own font"

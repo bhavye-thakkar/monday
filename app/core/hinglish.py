@@ -24,13 +24,15 @@ SCRIPT = dict(p.split("=") for p in """
 पीछे=peeche जाओ=jao कंप्यूटर=computer कम्प्यूटर=computer लैपटॉप=laptop पीसी=PC लॉक=lock रीस्टार्ट=restart विंडो=window टैब=tab नया=naya नई=nayi छोटी=chhoti बड़ी=badi लाइट=light डार्क=dark मोड=mode
 टाइम=time समय=samay क्या=kya है=hai हुआ=hua कितने=kitne बज=baj रहे=rahe हैं=hain भेजो=bhejo मत=mat नहीं=nahi क्यों=kyun कैसे=kaise कौन=kaun कब=kab कहाँ=kahan कहां=kahan
 मंडे=monday मन्डे=monday मन्डें=monday
+शॉपिंग=shopping लिस्ट=list ग्रोसरी=grocery डालो=daalo डाल=daal ऐड=add एड=add जोड़ो=jodo जोड़=jod हटाओ=hatao हटा=hata निकालो=nikalo निकाल=nikal
+મારી=mari શોપિંગ=shopping લિસ્ટ=list લિસ્ટમાં=list_ma લિસ્ટમાંથી=list_mathi ઉમેરો=umero ઉમેરી=umeri નાખો=nakho નાખી=nakhi કાઢો=kadho બતાવો=batavo શું=shu છે=chhe એડ=add
 क्रोम=Chrome यूट्यूब=YouTube युट्यूब=YouTube व्हाट्सएप=WhatsApp व्हाट्सऐप=WhatsApp वॉट्सऐप=WhatsApp वाट्सएप=WhatsApp नोटपैड=Notepad स्पॉटिफाई=Spotify स्पॉटीफाई=Spotify जीमेल=Gmail कैलकुलेटर=Calculator कैलक्यूलेटर=Calculator कैमरा=camera
 सेटिंग्स=settings सेटिंग=settings डाउनलोड्स=downloads डाउनलोड=downloads फोल्डर=folder टेलीग्राम=Telegram इंस्टाग्राम=Instagram फेसबुक=Facebook वर्ड=Word एक्सेल=Excel ब्राउज़र=browser ब्राउजर=browser
 ખોલો=kholo ખોલ=khol ખોલી=kholi ખોલજો=kholjo બંધ=bandh કરો=karo કર=kar કરી=kari દો=do આપો=aapo ચાલુ=chalu વગાડો=vagado વગાડ=vagado ચલાવો=chalavo લગાવો=lagao સંભળાવો=sambhlavo ગીત=geet ગીતો=geet ગાન=geet ગાયન=geet
 અવાજ=awaaz વોલ્યુમ=volume વધારો=vadharo ઓછો=ochho ઓછું=ochhu ધીમો=dhimo રોકો=roko બસ=bas આગલું=aglu આગળનું=aglu બીજું=biju પાછલું=pachhlu પર=par માં=ma ને=ne મને=mane મારું=maru મારા=mara
 યાદ=yaad કરાવજો=karavjo અપાવજો=apavjo દેવડાવજો=devdavjo કાલે=kale આજે=aaje સવારે=savare બપોરે=bapore સાંજે=saanje રાત્રે=ratre રાતે=ratre વાગ્યે=vagye વાગે=vagye મિનિટ=minute મિનિટમાં=minute_ma કલાક=kalak કલાકમાં=kalak_ma પછી=pachhi અડધો=adadho
 સાડા=saadhe સવા=sawa પોણા=paune એક=ek બે=be ત્રણ=tran ચાર=char પાંચ=paanch છ=chha સાત=saat આઠ=aath નવ=nav દસ=das અગિયાર=agiyar બાર=baar
-સ્ક્રીનશોટ=screenshot લો=lo લઈ=lai પાડો=pado લખો=lakho શોધો=shodho સર્ચ=search ગૂગલ=google નીચે=neeche ઉપર=upar જાઓ=jao કમ્પ્યુટર=computer કોમ્પ્યુટર=computer લોક=lock લાઇટ=light ડાર્ક=dark મોડ=mode અને=ane નહીં=nahi ના=na
+સ્ક્રીનશોટ=screenshot લો=lo લઈ=lai પાડો=pado લખો=lakho શોધો=shodho સર્ચ=search ગૂગલ=google નીચે=neeche ઉપર=upar જાઓ=jao કમ્પ્યુટર=computer કોમ્પ્યુટર=computer લેપટોપ=laptop લૅપટૉપ=laptop પીસી=PC રીસ્ટાર્ટ=restart ફરી=phir ફરીથી=dobara દોબારા=dobara दोबारा=dobara दुबारा=dobara લોક=lock લાઇટ=light ડાર્ક=dark મોડ=mode અને=ane નહીં=nahi ના=na
 ક્રોમ=Chrome યુટ્યુબ=YouTube યૂટ્યૂબ=YouTube વોટ્સએપ=WhatsApp વોટ્સએપ=WhatsApp નોટપેડ=Notepad સ્પોટીફાય=Spotify મંડે=monday મન્ડે=monday ટાઈમર=timer એલાર્મ=alarm
 """.split())
 _DIGITS = {ord(c): str(i % 10) for i, c in enumerate("०१२३४५६७८९૦૧૨૩૪૫૬૭૮૯")}
@@ -281,10 +283,21 @@ def _one(words, said, now):
         return "lock my PC"
     if m(rf"{PC}\s+(?:(?:band|bandh|shut\s?down|off)\s+{DO})|shut\s?down\s+{DO}"):
         return "shut down my computer"
-    if m(rf"(?:{PC}\s+)?(?:restart|reboot)\s+{DO}|{PC}\s+(?:fir\s?se|phir\s?se)\s+{START}"):
+    if m(rf"(?:{PC}\s+)?(?:restart|reboot)\s+{DO}|{PC}\s+(?:fir\s?se|phir\s?se|do?bara|dubara)\s+{START}"):
         return "restart my computer"
     if m(rf"{PC}\s+(?:sula{AUX}|(?:ko\s+)?sleep\s+(?:mein\s+|pe\s+|par\s+)?(?:daalo|dalo|{DO}))"):
         return "put the PC to sleep"
+    # the owner's own lists (router._LIST): "shopping list mein doodh add karo", "meri to-do list dikhao"
+    lst = r"(?:(?:mer[aei]|mar[aiu]|apn[aei])\s+)?(?P<l>shopping|grocery|to[\s-]?do|packing|wish|reading|watch|gift|guest)\s*-?list"
+    if x := m(rf"{lst}\s+(?:dikhao|dikha\s*do|batao|bata\s*do|batavo|sunao|suna\s*do|padho|padh\s*do|vancho|{OPEN})|{lst.replace('<l>', '<l2>')}(?:\s+{IN}|_ma)\s+(?:(?:kya\s+)?kya(?:\s+kya)?|shu(?:\s+shu)?)(?:\s+(?:hai|he|chhe|che))?"):
+        return f"what's on my {x['l'] or x['l2']} list"
+    inn = rf"(?:\s+{IN}(?:\s+(?:se|thi))?|\s+(?:se|mathi)|_ma(?:thi)?)"
+    put, off = rf"(?:add\s+{DO}|daa?l(?:o|na|\s*do|\s*dena)|jod(?:o|na|\s*do)|umer(?:o|jo|i\s+(?:do|dejo|aapo))|nakh(?:o|jo|i\s+(?:do|dejo))|{WRITE})", \
+        rf"(?:hatao|hata\s*do|nikal(?:o|\s*do)|kaa?t(?:o|\s*do)|kadh(?:o|jo|i\s+nakho)|(?:remove|delete)\s+{DO})"
+    if x := m(rf"{lst}{inn}\s+(?P<x>\S.*?)(?:\s+(?:ko|ne))?\s+(?:(?P<put>{put})|{off})") or \
+            m(rf"(?P<x>\S.*?)\s+(?:(?:ko|ne)\s+)?{lst}{inn}\s+(?:(?P<put>{put})|{off})"):
+        things = re.sub(r"\s+(?:aur|or|and|ane|और|અને)\s+", ", ", own(x, "x"))
+        return None if _NOT.search(x["x"]) else f"{'add' if x['put'] else 'remove'} {things} {'to' if x['put'] else 'from'} my {x['l']} list"
     # writing, searching, playing somewhere: the words stay the owner's
     if x := m(rf"(?:(?P<app>[^\"“”]{{2,30}}?)\s+{IN}\s+)?(?P<x>\S.*?)\s+{WRITE}"):
         app = name(x["app"]) if x["app"] else None
@@ -305,8 +318,8 @@ def _one(words, said, now):
         return f"{x['v'].lower()} {name(x['x'])}" if name(x["x"]) else None
     # apps, sites, songs
     if x := m(rf"(?P<x>\S.*?)(?:\s+(?:ko|ne))?\s+(?P<v>{OPEN}|{START}|{CLOSE})"):
-        n = name(x["x"])
-        if not n or re.search(r"\b(?:wi-?fi|bluetooth|light|lights|fan|ac|data|hotspot|location|notifications?|recording|focus)\b", n, re.I):
+        n = re.sub(r"(?:^|\s+)(?:(?:ph|f)ir(?:\s?se)?|do?bara|dubara|wapas|vapas)$", "", name(x["x"]) or "", flags=re.I)  # ("Chrome dobara kholo": again)
+        if not n or re.search(r"\b(?:firewall|antivirus|defender|wi-?fi|bluetooth|light|lights|fan|ac|data|hotspot|location|notifications?|recording|focus)\b", n, re.I):
             return None  # (a switch, not a window)
         if not re.fullmatch(OPEN, x["v"], re.I) and re.search(r"\b(?:downloads?|uploads?|meeting|call|order|update|subscription|task|kaam|work|server|file|photo)$", n, re.I):
             return None  # (something going on, not a window: "download band karo" would close an app called download)
@@ -382,10 +395,17 @@ if __name__ == "__main__":  # python -m core.hinglish
      ("somvar ko 9 baje meeting yaad dilana", "remind me on Monday at 9 to meeting"), ("do ghante baad phone karna yaad dilana", "remind me in 2 hours to phone karna"),
      ("10 minute ka timer lagao", "set a timer for 10 minutes"), ("dedh ghante ka timer laga do", "set a timer for 90 minutes"), ("timer lagao 5 minute ka", "set a timer for 5 minutes"),
      ("subah 6 baje ka alarm lagao", "set an alarm for 6 am"), ("kal subah 6 baje ka alarm lagao", "set an alarm for 6 am tomorrow"), ("mujhe subah 6 baje utha dena", "wake me up at 6 am"),
+     ("shopping list mein doodh add karo", "add doodh to my shopping list"), ("meri shopping list dikhao", "what's on my shopping list"), ("shopping list mein kya hai", "what's on my shopping list"),
+     ("shopping list me doodh aur bread daal do", "add doodh, bread to my shopping list"), ("doodh ko shopping list mein daalo", "add doodh to my shopping list"),
+     ("shopping list se doodh hatao", "remove doodh from my shopping list"), ("to-do list mein bank ka kaam likho", "add bank ka kaam to my to-do list"),
+     ("शॉपिंग लिस्ट में दूध डालो", "add दूध to my shopping list"), ("મારી શોપિંગ લિસ્ટ બતાવો", "what's on my shopping list"), ("શોપિંગ લિસ્ટમાં દૂધ ઉમેરો", "add દૂધ to my shopping list"),
      ("timer band karo", "cancel the timer"), ("alarm band karo", "cancel the alarm"), ("mere reminders dikhao", "show my reminders"),
      ("Google pe weather search karo", "search Google for weather"), ("mausam search karo", "search for mausam"), ("youtube pe python tutorial dhoondo", "search youtube for python tutorial"),
      ("Notepad mein hello likho", "type hello in Notepad"), ("hello type karo", "type hello"), ("neeche scroll karo", "scroll down"), ("upar jao", "scroll up"), ("wapas jao", "go back"),
+     ("Chrome dobara kholo", "open Chrome"), ("Notepad phir se kholo", "open Notepad"), ("ક્રોમ ફરીથી ખોલો", "open Chrome"),
      ("computer lock karo", "lock my PC"), ("PC band karo", "shut down my computer"), ("computer restart karo", "restart my computer"),
+     ("PC dobara chalu karo", "restart my computer"), ("पीसी दोबारा चालू करो", "restart my computer"), ("લેપટોપ બંધ કરો", "shut down my computer"),  # ("close laptop", 12-24)
+     ("મારું લેપટોપ બંધ કરો", "shut down my computer"), ("લેપટોપ લોક કરો", "lock my PC"), ("લેપટોપ રીસ્ટાર્ટ કરો", "restart my computer"),
      ("time kya hua hai", "what time is it"), ("kitne baje hain?", "what time is it"), ("window chhoti karo", "minimize the window"), ("Chrome minimize karo", "minimize Chrome"),
      ("naya tab kholo", "open a new tab"), ("tab band karo", "close the tab"),
      ("Chrome kholo aur YouTube pe lofi chalao", "open Chrome and play lofi on YouTube"), ("Notepad kholo aur hello likho", "open Notepad and type hello"),

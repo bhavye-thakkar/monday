@@ -20,6 +20,7 @@ from pathlib import Path
 
 import httpx
 
+from .chat import writer  # noqa: F401  (providers.writer: the AI's name for the owner)
 from .jev import read_env_file, setting
 from .probes import tls
 
@@ -354,12 +355,6 @@ def registry(ollama=None):
                         (c["login"] if cli else NOT_PROVEN) if ok else (c["install"] if cli else why),  # a CLI's own sign-in word
                         key_env=c.get("key")))  # the .env name a pasted key goes to (Connections); None for a CLI's own sign-in
     return rows
-
-
-def writer(name):
-    """The AI that wrote an answer, as the owner knows it: three models are only called "whichever" by their maker
-    (2026-12-24: "default wrote this from them" under the news)."""
-    return {"default": "Codex", "auto": "FreeLLMAPI", "kilo-auto/free": "Kilo (free)"}.get(name, name)
 
 
 def transcript(messages):

@@ -106,6 +106,31 @@ def append_md(body, text):
     return (body + "\n\n" if body else "") + text + "\n"
 
 
+def boxes(md):
+    """A checklist's items: [(line number, words, done)]."""
+    found = ((i, _ITEM.match(ln)) for i, ln in enumerate(str(md or "").splitlines()))
+    return [(i, m["text"].strip(), m["box"] in "xX") for i, m in found if m and m["box"] is not None]
+
+
+def on_list(md, words, done=False):
+    """The owner's list with each of `words` open (added when it isn't there yet) or, done, ticked off. -> (the text, the items that changed)"""
+    md, did = str(md or ""), []
+    for w in words:
+        rows = boxes(md)
+        hit = next((r for r in rows if r[1].lower() == w.lower()), None) or \
+            next((r for r in rows if done and not r[2] and re.search(rf"(?<!\w){re.escape(w)}(?!\w)", r[1], re.I)), None)  # ("milk": "2 l of milk")
+        if hit and hit[2] != done:
+            lines = md.splitlines()
+            lines[hit[0]] = re.sub(r"\[[ xX]\]", "[x]" if done else "[ ]", lines[hit[0]], count=1)
+            md = "\n".join(lines) + "\n"
+        elif not hit and not done:
+            md = append_md(md, f"- [ ] {w}")
+        else:
+            continue
+        did.append(hit[1] if hit else w)
+    return md, did
+
+
 def todo_count(md):
     """The checklist boxes of a note: {"done", "total"}, or None without any (a list row's "2/5 done"; fences left out)."""
     done = total = 0
@@ -413,6 +438,10 @@ if __name__ == "__main__":  # python -m core.notes: the rows on a temporary data
             raise AssertionError("a missing note raises KeyError")
         except KeyError:
             pass
+        _md, _did = on_list("", ["milk", "2 l of juice"])
+        assert _md == "- [ ] milk\n- [ ] 2 l of juice\n" and _did == ["milk", "2 l of juice"], repr(_md)
+        assert on_list(_md, ["Milk"]) == (_md, []) and on_list(_md, ["juice", "bread"], done=True) == ("- [ ] milk\n- [x] 2 l of juice\n", ["2 l of juice"])
+        assert on_list("- [x] milk\n", ["milk", "eggs"])[0] == "- [ ] milk\n- [ ] eggs\n", "bought before: open again, not twice there"
         assert words_for([], "x") == "I found no note about x." and words_for(list_(db)).startswith("2 notes:")
         assert words_for(find(db, "harness")) == "Found it: “Untitled”."
         db.c.close()

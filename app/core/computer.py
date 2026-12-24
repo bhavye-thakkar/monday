@@ -173,6 +173,77 @@ PLACE_WORDS = {"left": "on the left half", "right": "on the right half", "center
                "up": "up a little", "down": "down a little", "nudge_left": "left a little", "nudge_right": "right a little"}
 
 
+_LOAD_ASKED = re.compile(r"\b(?:usage|load|us(?:e|es|ing|ed)|busy|percent|doing|free|left)\b|%", re.I)
+_THE_PC = r"(?=.*\b(?:pc|laptop|computer|machine|system|windows)\b)"  # (named: "what's the temperature" is the weather, "when does it start" a meeting)
+_PC_FACTS = [(k, re.compile(rx, re.I)) for k, rx in (
+    ("heat", r"^(?=.*\b(?:pc|laptop|computer|machine|cpu|gpu|processor|graphics)\b).*\b(?:temperature|temp|hot|overheat(?:ing|ed)?)\b"),
+    ("all", rf"^{_THE_PC}.*\bspec(?:s|ifications?)\b"),
+    ("up", r"\buptime\b|\bhow\s+long\s+(?:has|have|is)\b.*\b(?:pc|laptop|computer|windows|system|machine)\b.*\b(?:on|up|running)\b|"
+           rf"^{_THE_PC}.*\b(?:when|last)\b.*\b(?:re)?(?:start|boot)(?:ed)?\b"),
+    ("windows", r"\bwindows\b.*\b(?:version|edition|build)\b|\b(?:version|edition|build)\b.*\bwindows\b|\boperating\s+system\b|\b(?:which|what)\s+os\b|"
+                r"\b(?:which|what)\s+windows\s+(?:do\s+i\s+have|am\s+i\s+(?:on|using)|is\s+this)$"),
+    ("cpu", r"\b(?:what|which|name|model)\b.*\b(?:processor|cpu)\b"), ("gpu", r"\b(?:what|which|name|model)\b.*\b(?:gpu|(?:graphics?|video)(?:\s+card)?)\b"),
+    ("screen", r"\bresolution\b|\brefresh\s+rate\b"),
+    ("model", r"\b(?:which|what)\s+(?:laptop|pc|computer)\s+(?:do\s+i\s+have|is\s+this|am\s+i\s+using)\b|\bmodel\b.*\b(?:laptop|pc|computer)\b|\b(?:laptop|pc|computer)(?:'s)?\s+model\b"))]
+
+
+def pc_fact(asked, gpu=None):
+    """What this PC is, as Windows says it, for the words that ask for that ("what windows version do I have"), else None: until 2026-12-24
+    each of these got the processor's load. gpu: the graphics card as core/probes.py read it (its name and temperature)."""
+    want = next((k for k, rx in _PC_FACTS if rx.search(asked.strip(" ?.!"))), None)
+    if want is None or sys.platform != "win32" or (want in ("cpu", "gpu") and _LOAD_ASKED.search(re.sub(r"\bam\s+i\s+using\b", "", asked, flags=re.I))):
+        return None
+    import winreg
+
+    def reg(key, name):
+        try:
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, key) as h:
+                return str(winreg.QueryValueEx(h, name)[0]).strip()
+        except OSError:
+            return ""
+
+    def up():
+        import psutil
+        at = psutil.boot_time()
+        m = int(time.time() - at) // 60
+        ago = " ".join(f"{n} {w}{'s' if n != 1 else ''}" for n, w in ((m // 1440, "day"), (m // 60 % 24, "hour"), (m % 60, "minute")) if n) or "a moment"
+        return f"Windows last started on {time.strftime('%A, %d %B at %H:%M', time.localtime(at))}, {ago} ago (sleep isn't a restart)."
+
+    def windows():
+        key = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion"
+        name, build = reg(key, "ProductName"), reg(key, "CurrentBuild")
+        if build.isdigit() and int(build) >= 22000:  # (Windows 11 still calls itself 10 there)
+            name = name.replace("Windows 10", "Windows 11")
+        return f"{name}, version {reg(key, 'DisplayVersion')} (build {build}.{reg(key, 'UBR')})."
+
+    def cpu():
+        import psutil
+        name = re.sub(r"\((?:R|TM)\)", "", reg(r"HARDWARE\DESCRIPTION\System\CentralProcessor\0", "ProcessorNameString"))
+        return f"{' '.join(name.split())}, {psutil.cpu_count(False)} cores."
+
+    def cards():
+        got = [reg(rf"SYSTEM\CurrentControlSet\Control\Class\{{4d36e968-e325-11ce-bfc1-08002be10318}}\{i:04}", "DriverDesc") for i in range(8)]
+        return " and ".join(dict.fromkeys(re.sub(r"\((?:R|TM)\)", "", g) for g in got if g)) + "."
+
+    def screen():
+        dc = ctypes.windll.user32.GetDC(0)
+        w, h, hz = (ctypes.windll.gdi32.GetDeviceCaps(dc, i) for i in (118, 117, 116))  # DESKTOPHORZRES, DESKTOPVERTRES, VREFRESH: the real pixels
+        ctypes.windll.user32.ReleaseDC(0, dc)
+        return f"{w} × {h} at {hz} Hz (the main screen)."
+
+    def model():
+        bios = r"HARDWARE\DESCRIPTION\System\BIOS"
+        return re.sub(r",? (?:Co|Inc|Ltd|Corp)\b.*", "", reg(bios, 'SystemManufacturer')) + f" {reg(bios, 'SystemProductName')}."
+
+    def heat():
+        return (f"The graphics card is at {round(gpu['temp'])} °C. " if (gpu or {}).get("temp") else "") + "Windows doesn't tell apps the processor's temperature."
+    if want == "all":
+        import psutil
+        return "\n".join([f"• {n}: {f()}" for n, f in (("Model", model), ("Windows", windows), ("Processor", cpu), ("Graphics", cards), ("Screen", screen))]
+                         + [f"• Memory: {psutil.virtual_memory().total / 2**30:.0f} GB."])
+    return {"up": up, "windows": windows, "cpu": cpu, "gpu": cards, "screen": screen, "model": model, "heat": heat}[want]()
+
+
 def placed(op, rect, work):
     """Where a window goes: op, its visible rectangle and its screen's work area (the taskbar left out), each (left, top, right, bottom) ->
     its new visible rectangle, always inside the work area. Pure (the check calls it)."""
@@ -3047,6 +3118,14 @@ class Computer:
 
 if __name__ == "__main__":  # python -m core.computer [--live]
     assert window_gone(ComputerError("No window with window_id 199546 exists. Call list_windows({\"pid\": 29132}) for candidates."))
+    for _said, _rx in (("what windows version do i have?", r"^Windows \d+ .*build \d+"), ("what processor do I have", r"\d+ cores\.$"), ("what's my graphics card", r"\w+\.$"),
+                       ("what's my screen resolution", r"^\d{3,} × \d{3,} at"), ("how long has my laptop been on", r"^Windows last started on "), ("which laptop do I have", r"\w+\.$"),
+                       ("when did I last restart my pc", r"^Windows last started on "), ("what are my laptop's specs", r"(?s)^• Model: .*Memory: \d+ GB\.$")):
+        assert sys.platform != "win32" or re.search(_rx, pc_fact(_said) or ""), (_said, pc_fact(_said))
+    assert sys.platform != "win32" or all(pc_fact(x, {"temp": 47.0}).startswith("The graphics card is at 47 °C.") for x in ("how hot is my laptop", "what is my cpu temperature"))
+    for _said in ("how much ram do I have", "system status", "cpu usage", "what's my cpu usage", "what is using my cpu", "which windows are open", "how much battery is left", "what gpu load do I have", "",
+                  "what's the temperature", "how hot is it outside", "when does the meeting start", "amount specification"):
+        assert pc_fact(_said) is None, (_said, pc_fact(_said))
     if sys.platform == "win32":  # the phone's screen view (2026-11-13): absolute over the virtual desktop; captured, never sent here
         _sent, _real_send = [], _send
         _send = lambda seq: _sent.append([(i.u.mi.dx, i.u.mi.dy, i.u.mi.dwFlags, i.u.mi.mouseData) for i in seq])  # noqa: E731

@@ -39,6 +39,7 @@ from . import notices as noticemod
 from . import remind as remindmod
 from . import reviews as reviewmod
 from . import chats as chatsmod
+from .chat import plain_step
 from . import parts as partsmod
 from . import routines as routinemod
 from . import jev as jevmod
@@ -754,7 +755,7 @@ class Run:
         self.core.emit("AGENT_STARTED", {"agent": self.agent, **self.info}, self.task_id)
 
     def action(self, text):
-        text = (text or "").strip()[:240]
+        text = plain_step((text or "").strip())[:240]
         if not text:
             return
         self.core.db.update("tasks", "id", self.task_id, current_action=text)
@@ -5339,7 +5340,7 @@ class Monday:
                 what = {"failed": "Step failed", "waiting": "Step waiting for you"}.get(st["status"]) or (
                     "Verified" if v is True else "Done, not confirmed" if v is False else "Done")
                 tone = "bad" if st["status"] == "failed" else "wait" if st["status"] == "waiting" or v is False else "done"
-                detail = f"{st.get('label')}: {(st.get('text') or '')[:160]}".rstrip(": ")
+                detail = plain_step(f"{st.get('label')}: {(st.get('text') or '')[:160]}").rstrip(": ")
             elif typ.startswith("TASK_"):
                 what = {"TASK_CREATED": "Task created", "TASK_STARTED": "Task started", "TASK_COMPLETED": "Task completed",
                         "TASK_FAILED": "Task failed", "TASK_CANCELLED": "Task cancelled", "TASK_INTERRUPTED": "Task interrupted"}[typ]
@@ -7124,6 +7125,10 @@ class Monday:
         self.reply(f"From now on your {label} is {NAMES.get(value, value.title())}.")
 
     async def cmd_ai_tools(self, d):
+        if d["kind"] == "apps":  # (the app list that "open X" uses; 2026-12-24: the answer was the AI tools, or the CPU's load)
+            names = sorted({a["name"] for a in await self.computer.apps.all() if a.get("name") and not computer.MAINTENANCE.search(a["name"])}, key=str.lower)
+            n = f"{len(names)} app{'s are' if len(names) != 1 else ' is'} installed on this computer"
+            return self.reply(f"{n}: {', '.join(names)}." if names else "I couldn't read the list of installed apps just now.", meta={"speak": n + "." if names else None})
         tools_ = await self.ai_tools_list()  # discovered at start-up, refreshed every AI_TOOLS_TTL_S: instant to answer
         if d["kind"] == "check":
             subj = (d.get("subject") or "").lower().strip()
@@ -7137,8 +7142,8 @@ class Monday:
                 return self.reply(f"{t['name']}{' ' + t['version'] if t.get('version') else ''}: {word}."
                                   + (f" {detail[:1].upper()}{detail[1:]}." if detail else ""))
             app = await self.computer.apps.find(d.get("subject") or "")
-            return self.reply(f"{app['name']} is installed (it isn't an AI tool I track)." if app else
-                              f"{d.get('subject')} isn't installed or couldn't be located.")
+            return self.reply(f"{app['name']} is installed." if app else
+                              f"{subj[:1].upper() + (d.get('subject') or '').strip()[1:]} isn't installed or couldn't be located.")
         text = agents.summary(tools_, "coding" if d["kind"] == "coding" else None)
         if d["kind"] == "coding":
             agent, why = await self.choose_coder()
@@ -7506,6 +7511,9 @@ class Monday:
             return self.phone_text()
         s = self.system or {}
         ram, gpu, app = s.get("ram") or {}, s.get("gpu"), s.get("active_app")
+        fact = computer.pc_fact(asked, gpu)  # what it is, not how busy it is
+        if fact:
+            return fact
         comps = self.components or {}
         down = [k for k, v in comps.items() if isinstance(v, dict) and v.get("status") in ("offline", "error", "not_logged_in")]
         running = [r for r in self.runs.values()]
@@ -7635,10 +7643,10 @@ class Monday:
                     self._said(m)
                     await turns.aclose()  # (the slower one, if there is one, stops here)
                     return text, m["name"]
-                errors.append(f"{m['name']}: it answered with " + ("a safety classifier's verdict" if _GUARD_VERDICT.match(text or "") else "a tool call") + ", not words")
+                errors.append(f"{providers.writer(m['name'])}: it answered with " + ("a safety classifier's verdict" if _GUARD_VERDICT.match(text or "") else "a tool call") + ", not words")
             except Exception as e:
                 self._said(m, e)
-                errors.append(f"{m['name']}: {providers.plain_error(e)[:120] or type(e).__name__}")
+                errors.append(f"{providers.writer(m['name'])}: {providers.plain_error(e)[:120] or type(e).__name__}")
                 self.emit("MODEL_FALLBACK", {"model": m["name"], "error": str(e)[:300]})
                 Monday._stand_down(self, m, e)  # as in chat(): skipped a while, its words kept
         return None, errors
@@ -7700,7 +7708,7 @@ class Monday:
                 text = await asyncio.wait_for(self._complete(m, system, user, as_json=True), timeout)
                 return parse_json_object(text, anthropic_envelope=m.get("provider") == "anthropic")
             except Exception as e:
-                errors.append(f"{m['name']}: {type(e).__name__}")
+                errors.append(f"{providers.writer(m['name'])}: {type(e).__name__}")
         raise WorkerError("No language model answered for the computer agent (" + ("; ".join(errors) or "none reachable") + ").")
 
     async def _complete(self, m, system, user, as_json=False, think=None, cap=None):
@@ -8602,7 +8610,7 @@ class Monday:
                 won, gen, first, info, failed = await self._race(pair[0], pair[1], msgs, delay=0 if pair == models[:2] and Monday._race_pair(models, pinned) else CHAT_HEDGE_S)
                 models = pair + [m for m in models if all(m is not x for x in pair)]
                 for fm, fe in failed:
-                    errors.append(f"{fm['name']}: {fe}")
+                    errors.append(f"{providers.writer(fm['name'])}: {fe}")
                     self._said(fm, fe)
                     self.emit("MODEL_FALLBACK", {"model": fm["name"], "error": str(fe)[:300]})
                 lost = [x for x in models[:2] if x is not won and all(x is not fm for fm, _ in failed)]
@@ -8678,7 +8686,7 @@ class Monday:
                             text += f"\n\n_(No document this time: {meta['no_document'].rstrip('. ')}.)_"
                     return self.reply(text or "(no answer)", meta=meta)
                 except Exception as e:
-                    errors.append(f"{m['name']}: {providers.plain_error(e)}")
+                    errors.append(f"{providers.writer(m['name'])}: {providers.plain_error(e)}")
                     self._said(m, e)
                     self.emit("MODEL_FALLBACK", {"model": m["name"], "error": str(e)[:300]})
                     if m.get("remote"):  # a cloud model failing may be the internet gone: asked again, not taken from the last half minute

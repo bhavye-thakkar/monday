@@ -20,7 +20,7 @@ import re
 import time
 from pathlib import Path
 
-from .chat import plan_lines, step_lines
+from .chat import plain_step, plan_lines, step_lines
 
 OPEN_W = 640                 # the open notch's width: the owner's reference (2026-10-17, 797 px wide at 125 %)
 PAD = 10                     # the black shell around the cards
@@ -540,7 +540,7 @@ class State:
         elif k == "TASK_PROGRESS" and d.get("current_action") and ev.get("task_id") in self.tasks:  # (what it is on, as its worker says it)
             self.tasks[ev["task_id"]] = {**self.tasks[ev["task_id"]], "current_action": d["current_action"]}
         elif k == "TASK_STEP" and ev.get("task_id") and d.get("step"):
-            self.steps[ev["task_id"]] = d["step"]
+            self.steps[ev["task_id"]] = {**d["step"], "label": plain_step(d["step"].get("label"))}
             self.trail.setdefault(ev["task_id"], {})[d["step"].get("index")] = d["step"]
         elif k == "TASK_PLAN" and ev.get("task_id"):  # an agent's to-do (docs/adr/0029): the pill shows the step it is on, "2/5 · Write the test"
             self.plans[ev["task_id"]] = d.get("plan") or []

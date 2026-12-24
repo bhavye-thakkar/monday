@@ -1975,6 +1975,30 @@ async def _notes(core, run, s):
             changed(row, "create")
             show(row)
             return {"ok": True, "verified": True, "text": f"Made the note “{name(row)}”.", "note": row["id"]}
+        if act == "list":  # the owner's shopping, to-do … list: the live note of that name, made with its first item
+            title, op, words = a["name"], a["op"], a.get("items") or []
+            my, both = f"your {title.lower()}", lambda x: " and ".join(filter(None, (", ".join(x[:-1]), "".join(x[-1:]))))  # noqa: E731
+            row = next((r for r in notes.list_(db) if (r["title"] or "").strip().lower() == title.lower()), None)
+            body, did = notes.get(db, row["id"])["body"] if row else "", []
+            if op == "clear":
+                if row:
+                    changed(notes.update(db, row["id"], {"archived": True}), "update")
+                return {"ok": True, "verified": True, "text": f"{my.capitalize()} is empty now; the old one is in your notes' archive." if row else f"{my.capitalize()} was empty already."}
+            if op in ("add", "off"):
+                body, did = notes.on_list(body, words, done=op == "off")
+                if did:
+                    row = notes.update(db, row["id"], {"body": body}) if row else notes.create(db, title, body, source="monday")
+                    changed(row, "update")
+            if row:
+                show(row)
+            left = [w for _, w, done in notes.boxes(body) if not done]
+            on = f"On {my}: {both(left)}." if left else f"Nothing is left on {my}." if row else f"{my.capitalize()} is empty. Say “add … to my {title.lower()}”."
+            said = {"add": f"Added {both(did)} to {my}. {len(left)} thing{'s' if len(left) != 1 else ''} on it." if did else f"{both(words)} is on {my} already.",
+                    "off": f"Crossed {both(did)} off {my}. {on}" if did else f"I didn't find {both(words)} on {my}. {on}", "show": on}[op]
+            said = re.sub(rf"(?<=[.] )On {re.escape(my)}:", "Still on it:", said)
+            said = re.sub(rf"(?<=[.] )Nothing is left on {re.escape(my)}[.]", "Nothing is left on it.", said)
+            said = said[:1].upper() + said[1:]
+            return {"ok": op != "off" or bool(did), "verified": True, "text": said, **({"note": row["id"]} if row else {})}
         if act == "append":
             row = target()
             if not row:
@@ -2033,6 +2057,9 @@ async def _google(core, run, s):
     """One step on the owner's Google account (core/google.py), or Google Keep through Monday's Chrome. Every write is read back
     by google.py before it is called done; a refusal (not connected, turned off, an ended connection) says what to do about it."""
     g, a, act = core.google, s["args"], s["action"]
+    if act in ("tasks_list", "task_create") and not re.search(r"\bgoogle\b", run.prompt or "", re.I) and not (g.account() or {}).get("refresh_token"):
+        own = {"name": "To-do list", "op": "add", "items": [a["title"]]} if act == "task_create" else {"name": "To-do list", "op": "show"}
+        return await _notes(core, run, {**s, "tool": "notes", "action": "list", "args": own})  # (no Google account: their own list, 2026-12-24)
     try:
         if act == "note_create":
             text = await _google_text(core, run, a)
@@ -3734,6 +3761,9 @@ if __name__ == "__main__":  # python -m core.executor  -> offline check of the p
                 return [] if name == "events" else {"ok": True, "text": name, "verified": True, "files": [{"id": "d1", "name": "x"}]}
             return call
 
+        def account(self):  # (a plain read, as in google.py: connected)
+            return {"refresh_token": "x"}
+
     class AnyVision:  # the camera and the models are core.vision's own self-check
         async def look(self, image=None):
             return {"ok": True, "text": "look", "verified": True}
@@ -4520,4 +4550,21 @@ if __name__ == "__main__":  # python -m core.executor  -> offline check of the p
     _mcore = _mt.SimpleNamespace(db=_mt.SimpleNamespace(all=lambda *a: _mrows))
     _msaid = _my_words(_mcore, _mt.SimpleNamespace(route={}))
     assert "**" not in _msaid and _msaid.startswith("Trade payables are:") and "money owed" in _msaid and not _my_words(_mt.SimpleNamespace(db=_mt.SimpleNamespace(all=lambda *a: [])), _mt.SimpleNamespace(route={})), _msaid
+    async def _lists():  # the owner's own lists, from the words to the note (2026-12-24)
+        from .db import DB
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp_:
+            db_ = DB(Path(tmp_) / "t.db")
+            core_ = types.SimpleNamespace(db=db_, emit=lambda *a, **k: None, google=types.SimpleNamespace(account=lambda: None))
+            for said_, want_ in (("what's on my shopping list", "Your shopping list is empty. Say “add … to my shopping list”."),
+                                 ("add milk, eggs and bread to my shopping list", "Added milk, eggs and bread to your shopping list. 3 things on it."),
+                                 ("add milk to my grocery list", "Milk is on your shopping list already."), ("take milk off my shopping list", "Crossed milk off your shopping list. Still on it: eggs and bread."),
+                                 ("take tea off my shopping list", "I didn't find tea on your shopping list. Still on it: eggs and bread."), ("what's on my shopping list", "On your shopping list: eggs and bread."),
+                                 ("clear my shopping list", "Your shopping list is empty now; the old one is in your notes' archive."), ("add a to-do: call the bank", "Added Call the bank to your to-do list. 1 thing on it."),
+                                 ("show my to-dos", "On your to-do list: Call the bank.")):
+                s_ = router.google_steps(said_)[0]
+                r_ = await (_google if s_["tool"] == "google" else _notes)(core_, types.SimpleNamespace(route=None, task_id=None, prompt=said_, action=lambda *_: None), s_)
+                assert r_["text"] == want_, (said_, r_["text"])
+            assert len(notes.list_(db_, archived=True)) == 1, "an emptied list is kept in the archive"
+            db_.c.close()
+    asyncio.run(_lists())
     print("executor self-check: OK", f"({len(tools.executor_pairs())} registered capabilities reach a handler; no new source file from any plan)")

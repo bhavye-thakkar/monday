@@ -766,7 +766,7 @@ class NotesView(QWidget):
         self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.scroll.setAccessibleName("Your notes")
         v.addWidget(self.scroll, 1)
-        self.empty = label("No notes yet. New starts one; or say “Monday, make a note: …”.", 11.5, 400, TEXT_2, wrap=True)
+        self.empty = label(self.NONE, 11.5, 400, TEXT_2, wrap=True)
         v.addWidget(self.empty)
         self.undo_row = QWidget()
         hu = QHBoxLayout(self.undo_row)
@@ -803,6 +803,8 @@ class NotesView(QWidget):
             self.empty.setVisible(not self.rows)
         self.setAccessibleName("Notes" if lst else f"Note: {self.title.text() or 'Untitled'}")
 
+    NONE = "No notes yet. New starts one; or say “Monday, make a note: …”."
+
     def height_for(self):
         """The card: the list's rows (ROWS_SHOWN at most before it scrolls), else the editor (taller when the ⤢ switch is on)."""
         if self.mode == "list":
@@ -824,6 +826,8 @@ class NotesView(QWidget):
         def got(data, err):
             if err or not isinstance(data, dict):
                 self.count.setText("Core offline" if err else "")
+                if not self.rows:  # ("No notes yet" read as if they were gone, 2026-12-24)
+                    self.empty.setText(f"Your notes couldn't be read: {err or 'no answer'}")
                 return
             self._loaded = True
             self.rows = list(data.get("notes") or [])
@@ -850,6 +854,7 @@ class NotesView(QWidget):
         which = next((words[k] for k in ("pinned", "archived") if self.filter.get(k)), self.filter.get("folder") or (f"#{self.filter['tag']}" if self.filter.get("tag") else "All"))
         self.filter_btn.setText(which if len(which) <= 14 else which[:13] + "…")
         n = len(self.rows)
+        self.empty.setText(f"Nothing matches “{self.q}”." if self.q else f"Nothing under {which}." if self.filter else self.NONE)
         self.count.setText(f"{n} note{'s' if n != 1 else ''}" + (f" · {c.get('archived')} archived" if c.get("archived") and not self.filter.get("archived") else ""))
         self._show(self.mode)
         self._grow()
@@ -1366,6 +1371,18 @@ if __name__ == "__main__":  # python -m core.qtnotes --check: the Markdown round
     check("Delete: DELETE, the row gone, Undo offered", ("DELETE", "/api/notes/n1", None) in calls and view.undo_row.isVisible() and not view.rows)
     view.undo_delete()
     check("Undo: POST …/restore, the row back", calls[-2][1] == "/api/notes/n1/restore" and len(view.rows) == 1 and not view.undo_row.isVisible())
+    had_, own_, view.rows = view.rows, Bridge._answer, []
+    Bridge._answer = lambda self, method, path, body: (None, "Monday Core is unreachable.")
+    view.load()
+    lost_ = view.empty.text()
+    Bridge._answer, view.rows = own_, had_
+    view.load()
+    view.q = "zzz"
+    view.load()
+    none_, view.q = view.empty.text(), ""
+    view.load()
+    check("a search that finds nothing says so, not that there are no notes", none_ == "Nothing matches “zzz”." and view.empty.text() == view.NONE, none_)
+    check("notes that couldn't be read are never \"No notes yet\"", lost_ == "Your notes couldn't be read: Monday Core is unreachable." and len(view.rows) == 1, lost_)
     check("the Note tile's words: the newest note", view.words_now() == "Meeting\n" + view.rows[0]["snippet"] and view.rows[0]["snippet"].startswith("one"),
           repr(view.words_now()))
     unnamed = K.named(view)

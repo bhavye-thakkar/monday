@@ -92,7 +92,7 @@ TOOLS = {
               "this PC: make one from what you say or from what we discussed, add to one, turn its lines into a checklist and back, write "
               "on where it stops (a language model), find one by its words and open it in the notch. Google Keep only when you name Keep.",
               "capabilities": {"create": "adds a note", "append": "adds to the end of a note", "find": SAFE,
-                               "checklist": "turns a note's lines into checkboxes, or back", "continue": "writes more of a note (a model)",
+                               "checklist": "turns a note's lines into checkboxes, or back", "continue": "writes more of a note (a model)", "list": "adds to your shopping, to-do or other list, or ticks off",
                                "open": SAFE}},
     "office": {"label": "Documents (Office)", "description": "Word, PowerPoint and Excel files made on this PC (core/office.py): a model writes "
                "them, from the web's sources when online, and Office builds them in front of you with Monday's cursor on each slide; "

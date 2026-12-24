@@ -8055,8 +8055,8 @@ class ChatScreen(Screen):
                                                            done=lambda _m, e: self._say(not_sent(e) if e else "")))
             foot.addWidget(again)
         if meta.get("model"):
-            fb = meta.get("fallback_from")
-            foot.addWidget(label(meta["model"] + (f" · after {fb} didn't answer" if fb else ""), 11.5, 400, TEXT_3))
+            from .chat import written_by
+            foot.addWidget(label(written_by(meta), 11.5, 400, TEXT_3))
         foot.addStretch(1)
         v.addLayout(foot)
         return self._add(box)
@@ -8120,10 +8120,11 @@ class ChatScreen(Screen):
         return card
 
     def step(self, tid, s):
-        from .chat import STEPS_SHOWN, step_lines
+        from .chat import STEPS_SHOWN, plain_step, step_lines
         card = self.cards.get(tid)
         if card is None:
             return
+        s = {**s, "label": plain_step(s.get("label"))}
         if self.tasks.get(tid, {}).get("plan"):  # its to-do stays on the card (docs/adr/0029); the trace's step only says what it does now
             return self.task({**self.tasks[tid], **({"current_action": s.get("label")} if s.get("status") == "running" else {})})
         got = step_lines([s])
@@ -9314,8 +9315,8 @@ class ActivityScreen(Screen):
     also = "history log"
 
     def build(self):
-        self.items, self.kind = [], "all"
-        self.page.add(Hero("Activity", "Everything Monday did, step by step, as Core recorded it on this computer.", "teal",
+        self.items, self.kind, self.tests = [], "all", False
+        self.page.add(Hero("Activity", "Everything Monday did on this computer, step by step.", "teal",
                            ("green", "cyan")))
         bar = QHBoxLayout()
         self.kinds = Segmented(list(ACTIVITY_KINDS), "all", "Which kind of activity")
@@ -9334,7 +9335,13 @@ class ActivityScreen(Screen):
         self.card.lay.addWidget(self.empty)
         self.more = Button("Show older", "secondary")
         self.more.clicked.connect(self._older)
-        self.card.lay.addWidget(self.more, 0, Qt.AlignmentFlag.AlignLeft)
+        self.of_tests = Button("", "quiet")
+        self.of_tests.clicked.connect(self._tests)
+        foot = QHBoxLayout()
+        foot.addWidget(self.more)
+        foot.addWidget(self.of_tests)
+        foot.addStretch(1)
+        self.card.lay.addLayout(foot)
         self.page.add(self.card)
         self.note = Notice("", "red")
         self.page.add(self.note)
@@ -9368,12 +9375,20 @@ class ActivityScreen(Screen):
         self.kind = k
         self._fill()
 
+    def _tests(self):
+        self.tests = not self.tests
+        self._fill()
+
     def _fill(self):
         while self.rows.count():
             w = self.rows.takeAt(0).widget()
             if w:
                 w.deleteLater()
         shown = [i for i in self.items if self.kind == "all" or str(i.get("type") or "").startswith(self.kind)]
+        n = sum(bool(i.get("test")) for i in shown)  # (the preflight's own: a day of self-tests filled the page, 2026-12-24)
+        self.of_tests.setVisible(n > 0)
+        self.of_tests.setText(f"{'Hide' if self.tests else 'Show'} the self-test's {n} step{'s' if n != 1 else ''}")
+        shown = [i for i in shown if self.tests or not i.get("test")]
         for i, it in enumerate(shown):
             self.rows.addWidget(ActivityRow(it, line=i > 0))
         self.empty.setVisible(not shown)
@@ -10051,7 +10066,7 @@ class LibraryScreen(Screen):
         self.filter.textChanged.connect(lambda _t: self._fill_memory())
         bar.addWidget(self.filter)
         self.page.lay.addLayout(bar)
-        self.mem_card = Card("Remembered", "Kept in your Obsidian vault. A line older than Core's limit may be out of date.", out=True)
+        self.mem_card = Card("Remembered", "Kept in your Obsidian vault. An old line may be out of date.", out=True)
         self.mem_rows = Form(stretch=0, lines=True)
         self.mem_card.lay.addWidget(self.mem_rows)
         self.mem_more = label("", 12, 400, TEXT_3)
@@ -10299,6 +10314,7 @@ class TestsScreen(Screen):
         row.addWidget(start)
         row.addWidget(stop)
         row.addStretch(1)
+        self.b_start, self.b_stop = start, stop
         rec.lay.addLayout(row)
         st = QHBoxLayout()
         self.rec_dot = Dot("off", 8)
@@ -10376,7 +10392,10 @@ class TestsScreen(Screen):
     def _rec_state(self, st):
         from .native import recording_line
         self.rec_line.setText(recording_line(st))
-        self.rec_dot.set("wait" if (st or {}).get("active") else "off")
+        on = bool((st or {}).get("active"))
+        self.rec_dot.set("wait" if on else "off")
+        self.b_start.setEnabled(not on)
+        self.b_stop.setEnabled(on or not st)  # (its state not known: Stop stays, it must never be out of reach)
 
     def _got_list(self, d, err):
         from .native import recording_rows
@@ -11423,7 +11442,8 @@ class CallWindow(QDialog):
         if t == "MESSAGE_CREATED" and d.get("message"):
             c.message(d["message"])
         elif t in ("TASK_STEP", "TASK_PROGRESS"):
-            c.task(t, tid, (d.get("step") or {}).get("label") or d.get("current_action") or "")
+            from .chat import plain_step
+            c.task(t, tid, plain_step((d.get("step") or {}).get("label") or d.get("current_action")))
         elif t in ("TASK_COMPLETED", "TASK_FAILED", "TASK_CANCELLED", "TASK_INTERRUPTED"):
             c.task(t, tid or (d.get("task") or {}).get("id"))
         elif t == "ROOM_TURNS_DONE":
@@ -17892,6 +17912,16 @@ def _check():
     check("activity: Core's items, newest first", ac.rows.count() == 2 and not ac.more.isVisibleTo(ac))
     ac._kind("PERMISSION_")
     check("activity: one kind at a time (approvals)", ac.rows.count() == 1)
+    ac._kind("all")
+    none_ = ac.of_tests.isVisibleTo(ac)
+    ac.items = [{"id": 10, "ts": now, "type": "TASK_COMPLETED", "what": "Task completed", "detail": "READY", "tone": "done", "test": True}, *ac.items]
+    ac._fill()
+    seen_ = [(ac.rows.count(), ac.of_tests.text())]
+    ac.of_tests.click()
+    seen_.append((ac.rows.count(), ac.of_tests.text()))
+    ac.of_tests.click()
+    check("activity: the self-test's steps wait behind one button, which is there only when there are some", not none_ and ac.rows.count() == 2 and seen_ == [
+        (2, "Show the self-test's 1 step"), (3, "Hide the self-test's 1 step")], seen_)
     core.answers.update({"/api/memory": {"items": [{"id": "m1", "at": now, "kind": "preference", "text": "Likes dark mode",
                                                     "note": "Preferences", "stale": True}]},
                          "/api/projects": {"projects": [{"id": 2, "name": "shop", "path": "E:/shop", "aliases": "store"}]},
@@ -17917,6 +17947,13 @@ def _check():
     te = win.screens["tests"]
     te.list_rows.itemAt(0).widget().click()
     bridge.settle()
+    te._rec_state({"active": True})
+    both_ = [(te.b_start.isEnabled(), te.b_stop.isEnabled())]
+    te._rec_state({"active": False})
+    both_.append((te.b_start.isEnabled(), te.b_stop.isEnabled()))
+    te._rec_state(None)
+    check("tests: Start only while nothing is recorded, Stop only while something is, or when that isn't known", both_ == [(False, True), (True, False)]
+          and te.b_stop.isEnabled(), both_)
     check("tests: a workflow's steps with ticks, its runs, the newest run's checks with what was seen", te.list_rows.count() == 1
           and len(te.ticks) == 2 and te.run_rows.count() == 1 and te.check_rows.n == 1)
     te.ticks[1].setChecked(False)

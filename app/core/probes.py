@@ -342,11 +342,11 @@ class Metrics:
         if not self._gpu_ok or time.monotonic() - self._gpu_at < self.GPU_EVERY:
             return self._gpu
         self._gpu_at = time.monotonic()
-        code, out, _ = await run("nvidia-smi", "--query-gpu=name,utilization.gpu,memory.used,memory.total",
+        code, out, _ = await run("nvidia-smi", "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu",
                                  "--format=csv,noheader,nounits", timeout=5)
         if code == 0 and out.strip():
-            name, util, used, total = [x.strip() for x in out.strip().splitlines()[0].split(",")]
-            self._gpu = {"name": name, "util": float(util), "vram_used_mb": float(used), "vram_total_mb": float(total)}
+            name, util, used, total, *temp = [x.strip() for x in out.strip().splitlines()[0].split(",")]
+            self._gpu = {"name": name, "util": float(util), "vram_used_mb": float(used), "vram_total_mb": float(total), "temp": float(temp[0]) if temp and temp[0].isdigit() else None}
         else:
             self._gpu = None
         return self._gpu

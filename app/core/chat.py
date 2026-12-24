@@ -222,9 +222,41 @@ def personal_suggestions(todos=(), tasks=(), projects=(), n=4):
     return list(dict.fromkeys(out + list(SUGGESTIONS)))[:n]
 
 
+STEP_NAMES = {  # an agent's tool -> what it does, in words; another one's name is said with its underscores taken out
+    "get_window_state": "Read the window", "list_windows": "See which windows are open", "list_apps": "See which apps there are",
+    "launch_app": "Open the app", "bring_to_front": "Bring the window to the front", "do_steps": "Work in the window", "click": "Click",
+    "type_text": "Type", "set_value": "Fill in a field", "hotkey": "Press keys", "press_key": "Press a key", "todo_write": "Its plan",
+    "web_fetch": "Read a web page", "firecrawl_scrape": "Read a web page", "firecrawl_search": "Search the web", "web_search": "Search the web",
+    "execute_code": "Run code", "read": "Read", "grep": "Search in files", "glob": "Find files", "bash": "Run a command", "edit": "Change", "write": "Write"}
+_STEP_TOOL = re.compile(r"^(mcp__[\w-]*__|Use [\w-]+ · )?([a-z]+(?:_[a-z]+)*)(?=:|$)")
+
+
+def plain_step(s):
+    """An agent's step as the owner reads it: "Open the app: Photos" for "mcp__computer__launch_app: Photos", and of a tool's answer what it
+    did, not the ids it gives the model (2026-12-24: 900 of the last 4,000 steps showed such a name). The stored step keeps its own."""
+    s = re.sub(r"(?s)\s*\(window_id .*", "", re.sub(r"(?s)<path>(.*?)</path>.*", r"\1", str(s or "")))
+    m = _STEP_TOOL.match(s)
+    if m and (m[2] in STEP_NAMES or m[1] or "_" in m[2]):
+        name, said = STEP_NAMES.get(m[2]) or m[2].replace("_", " ").capitalize(), s[m.end():]
+        s = name if re.search(r"\bpid\b|\bhwnd\b|^:\s*\[?\{|element \[\d|\bUIA\b|sha256", said) else name + said  # (an answer for the model only)
+    return s
+
+
+def writer(name):
+    """The AI that wrote an answer, as the owner knows it: three models are only called "whichever" by their maker
+    (2026-12-24: "default wrote this from them" under the news)."""
+    return {"default": "Codex", "auto": "FreeLLMAPI", "kilo-auto/free": "Kilo (free)"}.get(str(name).removeprefix("kilo/"), name)
+
+
+def written_by(meta):
+    """The small line under an answer: who wrote it, and who was asked before (2026-12-24: "auto · after ['kilo/kilo-auto/free', …] didn't answer")."""
+    before = list(dict.fromkeys(map(writer, meta.get("fallback_from") or ())))
+    return writer(meta["model"]) + (f" · after {' and '.join(before) if len(before) < 3 else f'{len(before)} others'} didn't answer" if before else "")
+
+
 def step_lines(steps):
     """A task's steps as its card lists them: (mark, label), the latest STEPS_SHOWN."""
-    out = [(STEP_MARK.get((s.get("status") or "").lower(), "·"), s.get("label") or s.get("text") or s.get("action") or "")
+    out = [(STEP_MARK.get((s.get("status") or "").lower(), "·"), plain_step(s.get("label") or s.get("text") or s.get("action")))
            for s in steps or () if isinstance(s, dict)]
     return [x for x in out if x[1]][-STEPS_SHOWN:]
 
@@ -299,6 +331,16 @@ if __name__ == "__main__":
         assert step_lines([{"label": "Open Notepad", "status": "done"}, {"label": "Type it", "status": "running"}, {"status": "done"}]) == \
             [("✓", "Open Notepad"), ("●", "Type it")], "a step with no words isn't listed"
         assert len(step_lines([{"label": f"s{i}", "status": "done"} for i in range(9)])) == STEPS_SHOWN
+        assert [written_by({"model": m_, "fallback_from": f_}) for m_, f_ in (
+            ("gpt-oss", None), ("auto", ["kilo/kilo-auto/free", "Kilo (free)"]), ("default", ["a", "b"]), ("m", ["a", "b", "c"]))] == [
+            "gpt-oss", "FreeLLMAPI · after Kilo (free) didn't answer", "Codex · after a and b didn't answer", "m · after 3 others didn't answer"] and writer(None) is None
+        for raw, said_ in (("mcp__computer__launch_app: Photos", "Open the app: Photos"), ("mcp__computer__click", "Click"), ("wait_agent", "Wait agent"),
+                           ("mcp__integrations__firecrawler__firecrawl_search", "Search the web"), ("Use firecrawler · firecrawl_scrape", "Read a web page"),
+                           ("read: <path>E:\\x\\a.py</path>\n<type>file</type>", "Read: E:\\x\\a.py"), ("news", "news"), ("Open Notepad", "Open Notepad"),
+                           ('mcp__computer__launch_app: Opened Notepad.\n"Notepad" (window_id 17, pid 3), read s2', 'Open the app: Opened Notepad.\n"Notepad"'),
+                           ('firecrawl_search: {"success":true}', "Search the web"), ("list_windows: - a.exe (pid 10) x", "See which windows are open"),
+                           ("grep: Found 2 matches", "Search in files: Found 2 matches"), ("open the_file.txt", "open the_file.txt"), ("", ""), (None, "")):
+            assert plain_step(raw) == said_ == plain_step(said_), (raw, plain_step(raw))
         assert plan_lines([{"label": "Read", "status": "done"}, {"label": "Edit", "status": "running"}, {"label": "Test", "status": "pending"},
                            {"label": "", "status": "pending"}, "x"]) == [("✓", "Read"), ("●", "Edit"), ("○", "Test")]
         long_plan = plan_lines([{"label": f"p{i}", "status": "done" if i < 9 else "running" if i == 9 else "pending"} for i in range(14)])
