@@ -179,7 +179,7 @@ _PC_FACTS = [(k, re.compile(rx, re.I)) for k, rx in (
     ("heat", r"^(?=.*\b(?:pc|laptop|computer|machine|cpu|gpu|processor|graphics)\b).*\b(?:temperature|temp|hot|overheat(?:ing|ed)?)\b"),
     ("all", rf"^{_THE_PC}.*\bspec(?:s|ifications?)\b"),
     ("up", r"\buptime\b|\bhow\s+long\s+(?:has|have|is)\b.*\b(?:pc|laptop|computer|windows|system|machine)\b.*\b(?:on|up|running)\b|"
-           rf"^{_THE_PC}.*\b(?:when|last)\b.*\b(?:re)?(?:start|boot)(?:ed)?\b"),
+           rf"^{_THE_PC}.*\b(?:when|last)\b.*\b(?:re)?(?:start|boot)(?:ed)?\b|^when\s+did\s+i\s+last\s+(?:restart|reboot)$"),
     ("windows", r"\bwindows\b.*\b(?:version|edition|build)\b|\b(?:version|edition|build)\b.*\bwindows\b|\boperating\s+system\b|\b(?:which|what)\s+os\b|"
                 r"\b(?:which|what)\s+windows\s+(?:do\s+i\s+have|am\s+i\s+(?:on|using)|is\s+this)$"),
     ("cpu", r"\b(?:what|which|name|model)\b.*\b(?:processor|cpu)\b"), ("gpu", r"\b(?:what|which|name|model)\b.*\b(?:gpu|(?:graphics?|video)(?:\s+card)?)\b"),
@@ -2007,14 +2007,20 @@ class Computer:
         tpl = SEARCH.get((site or "").lower() or None) or SEARCH[None]
         return await self.open_url(tpl.format(urllib.parse.quote_plus(query)), browser)
 
-    async def open_path(self, path, editor=None):
+    async def open_path(self, path, editor=None, select=False):
+        """`select`: a file isn't opened but shown in its folder, selected."""
         p = Path(path)
         if not p.exists():
             return failed(f"{path} doesn't exist on this computer.")
         if editor:
             return await self.open_app(editor, args=[str(p)])
         before = {w.hwnd for w in windows()}
-        os.startfile(str(p))  # Explorer for folders, the default app for files
+        if select:
+            import subprocess
+            subprocess.Popen(["explorer", f"/select,{p}"])
+            p = p.parent
+        else:
+            os.startfile(str(p))  # Explorer for folders, the default app for files
         want = p.name.lower() or str(p).lower()
         w = await self.wait_window(lambda w: w.hwnd not in before and want in w.title.lower() and not self.is_own(w), timeout=6)
         w = w or next((w for w in windows() if want in w.title.lower() and not self.is_own(w)), None)
@@ -2724,6 +2730,8 @@ class Computer:
             was = read()
             if was is None:
                 return failed("Windows can't change this screen's brightness: a monitor on a cable has its own buttons.")
+            if op == "get":
+                return done(f"The brightness is at {was}%.", verified=True)
             want = {"up": was + (level or BRIGHT_STEP), "down": max(BRIGHT_MIN, was - (level or BRIGHT_STEP)), "max": 100, "min": BRIGHT_MIN}.get(op, level)
             want = max(0, min(100, want))
             if want == was:
@@ -2745,6 +2753,8 @@ class Computer:
         from . import mixer
         try:
             was, muted = await asyncio.to_thread(mixer.master)
+            if op == "get":
+                return done(f"The volume is at {was}%" + (", and muted." if muted else "."), verified=True)
             if op == "mute":
                 now, m = await asyncio.to_thread(mixer.master, None, True)
                 return done("Muted." if m else "Windows didn't mute.", verified=m)
@@ -2756,6 +2766,8 @@ class Computer:
             return done(f"Volume {was}% → {now}%" + (" (it's muted)." if m else "."), verified=now == max(0, min(100, round(want))))
         except (mixer.AudioError, OSError):
             pass  # (no speakers Windows can read: its volume keys, as before)
+        if op == "get":
+            return failed("Windows doesn't say how loud it is: I found no speakers it can read.")
         if op == "set":
             tap(VK["volume_down"], 50)  # Windows' volume keys move 2 points each: to 0, then up
             tap(VK["volume_up"], round((level or 0) / 2))
@@ -2816,12 +2828,19 @@ class Computer:
                     verified=None, window=w.view())
 
     async def clipboard(self, op, text=None):
-        """get: what the clipboard holds (never read out if it looks like a password or key); set: put text on it."""
+        """get: what the clipboard holds (never read out if it looks like a password or key); set: put text on it; clear: nothing left to paste."""
         if op == "set":
             if looks_secret(text):
                 return failed("That looks like a password, card number or key, and Monday never puts those on the clipboard.")
             set_clipboard(text)
             return done(f"Copied “{text[:80]}” to the clipboard.", verified=clipboard_text() == text)
+        if op == "clear":
+            _open_clipboard()
+            try:
+                user32.EmptyClipboard()
+            finally:
+                user32.CloseClipboard()
+            return done("The clipboard is empty now. What was copied earlier can still be in the clipboard history.", verified=clipboard_text() is None)
         t = clipboard_text()
         if t is None:
             return done("The clipboard holds no text.", verified=True, clipboard=None)
@@ -3120,7 +3139,7 @@ if __name__ == "__main__":  # python -m core.computer [--live]
     assert window_gone(ComputerError("No window with window_id 199546 exists. Call list_windows({\"pid\": 29132}) for candidates."))
     for _said, _rx in (("what windows version do i have?", r"^Windows \d+ .*build \d+"), ("what processor do I have", r"\d+ cores\.$"), ("what's my graphics card", r"\w+\.$"),
                        ("what's my screen resolution", r"^\d{3,} × \d{3,} at"), ("how long has my laptop been on", r"^Windows last started on "), ("which laptop do I have", r"\w+\.$"),
-                       ("when did I last restart my pc", r"^Windows last started on "), ("what are my laptop's specs", r"(?s)^• Model: .*Memory: \d+ GB\.$")):
+                       ("when did I last restart my pc", r"^Windows last started on "), ("when did I last restart?", r"^Windows last started on "), ("what are my laptop's specs", r"(?s)^• Model: .*Memory: \d+ GB\.$")):
         assert sys.platform != "win32" or re.search(_rx, pc_fact(_said) or ""), (_said, pc_fact(_said))
     assert sys.platform != "win32" or all(pc_fact(x, {"temp": 47.0}).startswith("The graphics card is at 47 °C.") for x in ("how hot is my laptop", "what is my cpu temperature"))
     for _said in ("how much ram do I have", "system status", "cpu usage", "what's my cpu usage", "what is using my cpu", "which windows are open", "how much battery is left", "what gpu load do I have", "",
@@ -3189,6 +3208,17 @@ if __name__ == "__main__":  # python -m core.computer [--live]
     try:
         assert browser_named("Brave")["name"] == "Brave" and browser_named("my comet browser")["name"] == "Comet"
         assert browser_named("internet explorer") is None and browser_named("first tab in brave") is None
+        import subprocess  # a file shown in its folder: Explorer is told to select it, and the file itself is never opened
+        import types
+        ran_, popen_, start_ = [], subprocess.Popen, os.startfile
+        async def no_window(*a, **k):
+            return None
+        subprocess.Popen, os.startfile = lambda a, **k: ran_.append(a), lambda *a: ran_.append("opened")
+        try:
+            r_ = asyncio.run(Computer.open_path(types.SimpleNamespace(wait_window=no_window, is_own=lambda w: True), __file__, select=True))
+        finally:
+            subprocess.Popen, os.startfile = popen_, start_
+        assert ran_ == [["explorer", f"/select,{Path(__file__)}"]] and r_["ok"], (ran_, r_)
         assert browser_of_process("BRAVE.EXE")["name"] == "Brave" and browser_info("comet")["exe"].endswith("comet.exe")
         assert _title_starts("Sam Altman On AI - YouTube - Brave", "Sam Altman On AI - YouTube") and not _title_starts("New Tab - Brave", "")
         assert _title_starts("New Tab - Brave", "New Tab - Memory usage - 53.9 MB") and not _title_starts("Sam Altman On AI - YouTube - Brave", "Russian")

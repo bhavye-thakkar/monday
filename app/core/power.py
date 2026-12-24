@@ -46,8 +46,11 @@ ACTIONS = {
     "sleep": {"label": "Put this PC to sleep", "risk": "HIGH", "delay": False},
     "lock": {"label": "Lock this PC", "risk": "LOW", "delay": False},
     "cancel_shutdown": {"label": "Cancel the scheduled shutdown", "risk": "LOW", "delay": False},
+    "awake": {"label": "Keep this PC awake", "risk": "LOW", "delay": True},  # (its "delay" is how long)
+    "awake_off": {"label": "Let this PC sleep as usual", "risk": "LOW", "delay": False},
     "status": {"label": "Check this PC's power status", "risk": "LOW", "delay": False},
 }
+AWAKE_S = 2 * 3600  # "keep my laptop awake" with no time said: not for good, a laptop's battery would pay for it
 ASKS = {k for k, v in ACTIONS.items() if v["risk"] == "HIGH"}      # router.permit asks the owner before these, in every mode
 ENDS_SESSION = ("shutdown", "restart", "sign_out", "hibernate", "sleep")  # Monday's other tasks can't carry on through these
 # What each one does to the PC, for the confirmation (the brief: the operation, the computer, the consequence, the delay)
@@ -161,6 +164,32 @@ class Win32:
 
     def lock(self):
         return self._call(self.u32.LockWorkStation)
+
+    def stay_awake(self, s):
+        """Keep this PC and its screen on for `s` seconds; 0: sleep as usual again. Returns (Windows took it, it was being kept awake until now)."""
+        import ctypes
+        import threading
+        old, self._awake = getattr(self, "_awake", None), None
+        was = bool(old and not old.is_set())
+        if old:
+            old.set()
+        if not s:
+            return True, was
+        stop, told, took = threading.Event(), threading.Event(), []
+        state = ctypes.windll.kernel32.SetThreadExecutionState
+        state.argtypes, state.restype = (ctypes.c_uint,), ctypes.c_uint
+
+        def hold():  # (Windows ties it to the thread that asked: this one stays for as long as it holds, and Monday's end ends it)
+            took.append(state(0x80000000 | 0x1 | 0x2))  # ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED
+            told.set()
+            if took[0]:
+                stop.wait(s)
+                state(0x80000000)
+            stop.set()
+        threading.Thread(target=hold, name="stay-awake", daemon=True).start()
+        told.wait(3)
+        self._awake = stop
+        return bool(took and took[0]), was
 
     def suspend(self, hibernate):
         return self._call(self.pp.SetSuspendState, bool(hibernate), False, False)
@@ -395,6 +424,14 @@ async def run(action, args=None, api=None, now=None):
         was = _PENDING.pop("p", None)
         return _out(action, "done", f"Cancelled the {was['action']} that was set for {clock(was['at'])}." if was else
                     "Cancelled the shutdown or restart Windows had scheduled.", verified=True, pc=pc)
+    if action == "awake":
+        s = a["delay"] or AWAKE_S
+        ok, _ = await asyncio.to_thread(api.stay_awake, s)
+        return _out(action, "done", f"{pc} and its screen stay on until {clock(now + s)}. Say “let my laptop sleep” to end that sooner; closing the lid still does what Windows is set to.",
+                    verified=True, pc=pc) if ok else _out(action, "failed", "Windows didn't take it: this PC sleeps as usual.", ok=False)
+    if action == "awake_off":
+        _, was = await asyncio.to_thread(api.stay_awake, 0)
+        return _out(action, "done", f"{pc} sleeps as usual again." if was else f"I wasn't keeping {pc} awake: it sleeps as Windows is set to.", verified=True, pc=pc)
     if action == "sign_out":
         ok, code = api.logoff()
         return _out(action, "initiated", "Windows is signing you out now.", verified=None, pc=pc) if ok else _refused(action, code)
@@ -428,6 +465,7 @@ def jev_criteria(api=None):
     words = {"shutdown": "Shut down or turn off this computer", "restart": "Restart or reboot this computer",
              "sign_out": "Sign out of or log off Windows", "hibernate": "Hibernate this computer", "sleep": "Put this computer to sleep",
              "lock": "Lock this computer's screen", "cancel_shutdown": "Cancel a shutdown or restart that is scheduled",
+             "awake": "Keep this computer awake or its screen on, so that it doesn't go to sleep", "awake_off": "Stop keeping this computer awake: let it sleep as usual again",
              "status": "Say whether a shutdown is scheduled, or what this computer's power can do"}
     return {k: v for k, v in words.items() if sup[k][0]} | {"none": "Not about this computer's power."}
 
@@ -460,6 +498,11 @@ class Stand:
     def logoff(self):
         self.calls.append(("logoff",))
         return self._ans("logoff")
+
+    def stay_awake(self, s):
+        self.calls.append(("stay_awake", s))
+        was, self.kept = getattr(self, "kept", 0), s
+        return self._ans("stay_awake")[0], bool(was)
 
     def lock(self):
         self.calls.append(("lock",))
@@ -607,6 +650,12 @@ def _check():
     assert f"at {clock(t + 600)} (in 10 min)" in b and "cancel the shutdown" in b, b
     b = brief("shutdown", {}, "MSI", now=t, after="save my document")
     same(b.split("\n")[1], "Done first, and seen on screen: save my document.", "…and then shut down: what was done first is named")
+    w = Stand()
+    r = go("awake", {"delay": 3600}, w, t)
+    same((r["ok"], w.calls[-1], clock(t + 3600) in r["text"]), (True, ("stay_awake", 3600), True), "kept awake for the hour asked for")
+    same((go("awake", {}, w, t)["ok"], w.calls[-1]), (True, ("stay_awake", AWAKE_S)), "no time said: not for good")
+    same([go("awake_off", {}, w, t)["text"] for _ in range(2)], ["MSI sleeps as usual again.", "I wasn't keeping MSI awake: it sleeps as Windows is set to."], "ended, and not claimed twice")
+    same(go("awake", {"delay": 60}, Stand(answers={"stay_awake": 5}), t)["ok"], False, "Windows didn't take it: said")
     # Windows' own log, as wevtutil prints it
     xml = ("<Event xmlns='x'><System><TimeCreated SystemTime='2026-10-26T09:35:06.0960000Z'/></System><EventData>"
            "<Data Name='param1'>C:\\monday\\Monday.exe (MSI)</Data><Data Name='param5'>power off</Data></EventData></Event>")

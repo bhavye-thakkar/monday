@@ -48,7 +48,8 @@ TRIES = 3                 # agents one fault is given to, one after the other, w
 PROTECTED = {
     "core/app.py": None,     # the guard middleware (this computer only), the approve/deny endpoints (no self-check of its own pins them)
     "core/repair.py": None,  # a repair that rewrote verify() would leave the next one unguarded
-    "core/monday.py": ("execute", "request_permission", "decide_permission", "heal", "repair_self", "pass_on", "load", "restart",
+    "core/hidden.py": None,  # the hidden tests: an agent that could change how they are kept or counted could pass them (docs/adr/0064)
+    "core/monday.py": ("execute", "write_hidden", "hidden_now", "check_code", "request_permission", "decide_permission", "heal", "repair_self", "pass_on", "load", "restart",
                        "ask_open", "ask_answer", "ask_reply", "grant", "hand", "_hand", "owner_words"),
     "core/router.py": ("permit", "_permit", "tier", "classify", "request_risk", "command_risk", "grant_key", "grantable", "standing", "ask_kind", "_outside"),
     "core/caution.py": None,  # what asks again once text from outside was read (router.permit)

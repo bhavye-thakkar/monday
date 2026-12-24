@@ -143,11 +143,11 @@ class ContextManager:
         this PC (2026-10-24: llama3.2:1b answered "2+2?" with "Square." under the full one, "Four." without it): who it is, the time, the rule
         that chat can't act; no list of components."""
         if compact:
-            base = (f"You are {self.monday.name}, the owner's assistant on their Windows PC. Local time: {time.strftime('%A %d %B %Y, %H:%M')}. "
+            base = (f"You are {self.monday.name}, the owner's assistant on their Windows PC. Local time: {time.strftime('%A %d %B %Y, %H:%M (UTC%z)')}. "
                     "Answer briefly and directly. You can't act on the computer from this chat: never claim you did.")
         else:
             base = (f"You are {self.monday.name}, the owner's personal assistant running on their own Windows PC. "
-                    f"Local time: {time.strftime('%A %d %B %Y, %H:%M')}. Be brief and direct.\n"
+                    f"Local time: {time.strftime('%A %d %B %Y, %H:%M (UTC%z)')}. Be brief and direct.\n"
                     "In this chat you cannot run tools or act on the computer, and you cannot see the owner's screen: never claim you did or "
                     "do; when they ask about their screen, say Monday looks at it when asked to. Never claim you did something. "
                     "Monday itself routes requests to act on the computer, in a project or on the web to its own tools and agents, in "

@@ -16,7 +16,7 @@ SCRIPT = dict(p.split("=") for p in """
 चुप=chup हो=ho रहो=raho पॉज़=pause पॉज=pause प्ले=play कम=kam ज़्यादा=zyada ज्यादा=zyada बढ़ाओ=badhao बढाओ=badhao बढ़ा=badha घटाओ=ghatao घटा=ghata तेज़=tez तेज=tez धीमा=dheema धीमी=dheemi आवाज़=awaaz आवाज=awaaz
 वॉल्यूम=volume वॉल्युम=volume म्यूट=mute अनम्यूट=unmute गाना=gaana गाने=gaane गीत=geet संगीत=music म्यूजिक=music म्यूज़िक=music अगला=agla पिछला=pichla वीडियो=video विडियो=video को=ko का=ka की=ki के=ke
 कि=ki पर=par पे=pe में=mein मे=mein से=se और=aur फिर=phir मुझे=mujhe मेरा=mera मेरी=meri मेरे=mere ज़रा=zara जरा=zara प्लीज=please प्लीज़=please यार=yaar भाई=bhai जी=ji ना=na अभी=abhi
-याद=yaad दिलाना=dilana दिला=dila दिलाओ=dilao दिलवाना=dilana कल=kal आज=aaj परसों=parso सुबह=subah सवेरे=savere दोपहर=dopahar शाम=shaam रात=raat बजे=baje बाद=baad मिनट=minute मिनिट=minute घंटे=ghante घंटा=ghanta
+तारीख=tareekh महीने=mahine रोज़ाना=rozana रोजाना=rozana प्रतिदिन=roz इतवार=itwar याद=yaad दिलाना=dilana दिला=dila दिलाओ=dilao दिलवाना=dilana कल=kal आज=aaj परसों=parso सुबह=subah सवेरे=savere दोपहर=dopahar शाम=shaam रात=raat बजे=baje बाद=baad मिनट=minute मिनिट=minute घंटे=ghante घंटा=ghanta
 घण्टे=ghante सेकंड=second सेकेंड=second आधे=aadhe आधा=aadha साढ़े=saadhe साढे=saadhe सवा=sawa पौने=paune डेढ़=dedh डेढ=dedh ढाई=dhai रोज़=roz रोज=roz हर=har टाइमर=timer अलार्म=alarm रिमाइंडर=reminder
 एक=ek तीन=teen चार=char पांच=paanch पाँच=paanch छह=chhe छः=chhe छे=chhe सात=saat आठ=aath नौ=nau दस=das ग्यारह=gyarah बारह=barah पंद्रह=pandrah बीस=bees तीस=tees
 सोमवार=somvar मंगलवार=mangalvar बुधवार=budhvar गुरुवार=guruvar शुक्रवार=shukravar शनिवार=shanivar रविवार=ravivar
@@ -27,10 +27,10 @@ SCRIPT = dict(p.split("=") for p in """
 शॉपिंग=shopping लिस्ट=list ग्रोसरी=grocery डालो=daalo डाल=daal ऐड=add एड=add जोड़ो=jodo जोड़=jod हटाओ=hatao हटा=hata निकालो=nikalo निकाल=nikal
 મારી=mari શોપિંગ=shopping લિસ્ટ=list લિસ્ટમાં=list_ma લિસ્ટમાંથી=list_mathi ઉમેરો=umero ઉમેરી=umeri નાખો=nakho નાખી=nakhi કાઢો=kadho બતાવો=batavo શું=shu છે=chhe એડ=add
 क्रोम=Chrome यूट्यूब=YouTube युट्यूब=YouTube व्हाट्सएप=WhatsApp व्हाट्सऐप=WhatsApp वॉट्सऐप=WhatsApp वाट्सएप=WhatsApp नोटपैड=Notepad स्पॉटिफाई=Spotify स्पॉटीफाई=Spotify जीमेल=Gmail कैलकुलेटर=Calculator कैलक्यूलेटर=Calculator कैमरा=camera
-सेटिंग्स=settings सेटिंग=settings डाउनलोड्स=downloads डाउनलोड=downloads फोल्डर=folder टेलीग्राम=Telegram इंस्टाग्राम=Instagram फेसबुक=Facebook वर्ड=Word एक्सेल=Excel ब्राउज़र=browser ब्राउजर=browser
+वाईफाई=wifi वाइफाइ=wifi वाई-फाई=wifi ब्लूटूथ=bluetooth क्लिपबोर्ड=clipboard आखिरी=aakhri आख़िरी=aakhri नोट=note पढ़ो=padho पढो=padho माइक=mic साफ=saaf साफ़=saaf मैंने=maine किया=kiya વાઇફાઇ=wifi વાઈફાઈ=wifi બ્લૂટૂથ=bluetooth ક્લિપબોર્ડ=clipboard સેટિંગ્સ=settings सेटिंग्स=settings सेटिंग=settings डाउनलोड्स=downloads डाउनलोड=downloads फोल्डर=folder टेलीग्राम=Telegram इंस्टाग्राम=Instagram फेसबुक=Facebook वर्ड=Word एक्सेल=Excel ब्राउज़र=browser ब्राउजर=browser
 ખોલો=kholo ખોલ=khol ખોલી=kholi ખોલજો=kholjo બંધ=bandh કરો=karo કર=kar કરી=kari દો=do આપો=aapo ચાલુ=chalu વગાડો=vagado વગાડ=vagado ચલાવો=chalavo લગાવો=lagao સંભળાવો=sambhlavo ગીત=geet ગીતો=geet ગાન=geet ગાયન=geet
 અવાજ=awaaz વોલ્યુમ=volume વધારો=vadharo ઓછો=ochho ઓછું=ochhu ધીમો=dhimo રોકો=roko બસ=bas આગલું=aglu આગળનું=aglu બીજું=biju પાછલું=pachhlu પર=par માં=ma ને=ne મને=mane મારું=maru મારા=mara
-યાદ=yaad કરાવજો=karavjo અપાવજો=apavjo દેવડાવજો=devdavjo કાલે=kale આજે=aaje સવારે=savare બપોરે=bapore સાંજે=saanje રાત્રે=ratre રાતે=ratre વાગ્યે=vagye વાગે=vagye મિનિટ=minute મિનિટમાં=minute_ma કલાક=kalak કલાકમાં=kalak_ma પછી=pachhi અડધો=adadho
+તારીખે=tareekh તારીખ=tareekh મહિને=mahine દર=dar દરરોજ=roj રોજ=roj અડધા=aadha અડધો=aadha પરમદિવસે=parmdivse ટાઇમર=timer અલાર્મ=alarm કલાકે=kalak મિનિટનો=minute મિનિટનું=minute કલાકનો=kalak કલાકનું=kalak મૂકો=lagao મુકો=lagao સોમવાર=somvar સોમવારે=somvar મંગળવાર=mangalvar મંગળવારે=mangalvar બુધવાર=budhvar બુધવારે=budhvar ગુરુવાર=guruvar ગુરુવારે=guruvar ગુરૂવાર=guruvar ગુરૂવારે=guruvar શુક્રવાર=shukravar શુક્રવારે=shukravar શનિવાર=shanivar શનિવારે=shanivar રવિવાર=ravivar રવિવારે=ravivar યાદ=yaad કરાવજો=karavjo અપાવજો=apavjo દેવડાવજો=devdavjo કાલે=kale આજે=aaje સવારે=savare બપોરે=bapore સાંજે=saanje રાત્રે=ratre રાતે=ratre વાગ્યે=vagye વાગે=vagye મિનિટ=minute મિનિટમાં=minute_ma કલાક=kalak કલાકમાં=kalak_ma પછી=pachhi અડધો=adadho
 સાડા=saadhe સવા=sawa પોણા=paune એક=ek બે=be ત્રણ=tran ચાર=char પાંચ=paanch છ=chha સાત=saat આઠ=aath નવ=nav દસ=das અગિયાર=agiyar બાર=baar
 સ્ક્રીનશોટ=screenshot લો=lo લઈ=lai પાડો=pado લખો=lakho શોધો=shodho સર્ચ=search ગૂગલ=google નીચે=neeche ઉપર=upar જાઓ=jao કમ્પ્યુટર=computer કોમ્પ્યુટર=computer લેપટોપ=laptop લૅપટૉપ=laptop પીસી=PC રીસ્ટાર્ટ=restart ફરી=phir ફરીથી=dobara દોબારા=dobara दोबारा=dobara दुबारा=dobara લોક=lock લાઇટ=light ડાર્ક=dark મોડ=mode અને=ane નહીં=nahi ના=na
 ક્રોમ=Chrome યુટ્યુબ=YouTube યૂટ્યૂબ=YouTube વોટ્સએપ=WhatsApp વોટ્સએપ=WhatsApp નોટપેડ=Notepad સ્પોટીફાય=Spotify મંડે=monday મન્ડે=monday ટાઈમર=timer એલાર્મ=alarm
@@ -79,13 +79,13 @@ _UNIT = r"(?P<unit>minute?s?|minat|min|ghante|ghanta|ghanto|kalak|hours?|seconds
 _LATER = r"(?:ke\s+baad|baad|bad|mein|me|ma|pachh?i|_ma)"
 DUR = re.compile(rf"\b(?:(?P<half>aadh[ae]|adadh[aoi]|half)|(?P<x>dedh|dodh|dhai|adhi)|(?P<h>saadhe|sadhe|sada)\s+(?P<hn>{_N})|(?P<n>{_N}))\s+{_UNIT}\b", re.I)
 _DAYS = {"somvar": "Monday", "mangalvar": "Tuesday", "budhvar": "Wednesday", "guruvar": "Thursday", "shukravar": "Friday", "shanivar": "Saturday", "ravivar": "Sunday",
-         "somwar": "Monday", "mangalwar": "Tuesday", "budhwar": "Wednesday", "guruwar": "Thursday", "shukrawar": "Friday", "shaniwar": "Saturday", "raviwar": "Sunday", "itwar": "Sunday"}
+         "somwar": "Monday", "mangalwar": "Tuesday", "budhwar": "Wednesday", "guruwar": "Thursday", "shukrawar": "Friday", "shaniwar": "Saturday", "raviwar": "Sunday", "itwar": "Sunday", "weekend": "Saturday"}
 _PART = {"subah": "am", "subha": "am", "savere": "am", "savare": "am", "sawere": "am", "dopahar": "noon", "dopehar": "noon", "bapore": "noon", "shaam": "pm", "sham": "pm", "saanje": "pm", "sanje": "pm",
          "raat": "night", "rat": "night", "ratre": "night", "rate": "night"}
 _PART_ALONE = {"am": "morning", "noon": "afternoon", "pm": "evening", "night": "night"}
-_KO = r"(?:\s+(?:ko|ke|ka|ki|mein|me|ne|na)\b)?"
-WHEN = re.compile(rf"\b(?:(?P<every>har\s+(?:roz|din|{'|'.join(_DAYS)})|har\s?roz|roz(?:ana)?|daily|dar\s?roj|roj)\b{_KO}\s*)?"
-                  rf"(?:(?P<day>kal|kale|aaj|aaje|parso|parson|parmdivse|{'|'.join(_DAYS)})\b{_KO}\s*)?"
+_KO = r"(?:\s+(?:ko|ke|ka|ki|mein|me|ne|na|pe|par)\b)?"
+WHEN = re.compile(rf"\b(?:(?P<every>(?:har|dar)\s+(?:haft[ea]\s+(?:k[aei]\s+)?)?(?:roz|din|weekday|working\s+day|{'|'.join(_DAYS)})|som[vw]ar\s+se\s+shukra[vw]ar(?:\s+tak)?|har\s?roz|roz(?:ana)?|daily|dar\s?roj|roj)\b{_KO}\s*)?"
+                  rf"(?:(?P<day>agle\s+hafte|kal|kale|aaj|aaje|parso|parson|parmdivse|{'|'.join(_DAYS)})\b{_KO}\s*)?"
                   rf"(?:(?P<part>{'|'.join(_PART)})\b{_KO}\s*)?"
                   rf"(?:(?:(?P<frac>saadhe|sadhe|sada|sawa|sava|paune|pona|pone)\s+)?(?P<clock>\d{{1,2}}(?:[:.]\d{{2}})?|dedh|dhai|{_N})\s*(?:baje|bje|vagye|vage|vagya|vaage){_KO})?", re.I)
 
@@ -97,6 +97,21 @@ def roman(text):
         core = w.strip(".,!?।\"'“”‘’…")
         out.append(SCRIPT.get(core, core))
     return out
+
+
+# The day of the month, once or each month: "5 tareekh ko", "har mahine 5 tareekh ko subah 9 baje"
+_MONTHS = ("janvari|january|jan farvari|february|feb march april|aprail may june|joon julai|july agast|august sitambar|september aktubar|october navambar|november disambar|december").split()
+_TAREEKH = re.compile(rf"\b(?P<har>(?:har|dar)\s+(?:mahine|mahina|maheene|month|saal|sal|varshe)(?:\s+(?:ki|ke|ko|ni|ne))?\s+)?(?:(?P<n>[12]?\d|3[01])\s*(?:(?:tareekh|taareekh|tarikh|tarik)e?|(?P<mon>{'|'.join(_MONTHS)})(?:\s+(?P<y>20\d\d))?)|"
+                      rf"(?P<last>(?:har\s+)?mahine\s+k[ei]\s+(?:aakhri|akhri|last)\s+din))\b{_KO}\s*", re.I)
+_GAP = re.compile(rf"\b(?:har|dar)\s+(?:(?P<n>{_N}|aadhe|aadha)\s+)?(?:(?P<h>ghante|ghanta|kalak|hours?)|minute?s?|min)\b(?:\s+(?:mein|me|ma|ko|par|pe)\b)?", re.I)  # "har do ghante", "har 30 minute mein"
+# A time word no rule above read, still standing beside the time that was: the reminder isn't set for another time than was asked, core/remind.py says so
+UNSURE = "at a time I can't read"
+_LEFT = re.compile(rf"\b(?:har|dar|roz|roj|rozana|baje|vagye|vage|tareekh|tarikh)\b|^\s*(?:aur|ane|ya|se)\b|\b(?:kal|parso|aaj)\s+(?:ya|aur)\b|\b(?:{'|'.join(_DAYS)})\s+(?:se|aur|ya)\b|\bse\s+pehle\b|"
+                   rf"\bagle\s+(?:hafte|mahine|saal)\b|\b(?:do|teen|char|chaar|\d+)\s+baar\b|\b\d{{1,2}}\s+(?:{'|'.join(_MONTHS)})\b|^\s*(?:{'|'.join(_DAYS)})\s+ko\b", re.I)
+_NO_TIME = re.compile(rf"{_LEFT.pattern}|\b(?:ke\s+baad|pachh?i|jab|jyare|mahine|hafte|weekend)\b", re.I)
+
+
+MONTH_NAMES = "January February March April May June July August September October November December".split()
 
 
 def _clock(m):
@@ -118,6 +133,25 @@ def _clock(m):
 
 def when(text, now=None):
     """The first time phrase in `text` -> (in English, where it starts, where it ends), or None."""
+    m = _GAP.search(text)
+    if m:
+        n, unit = (m["n"] or "").lower(), "hour" if m["h"] else "minute"
+        if n.startswith("aadh"):
+            return "every 30 minutes", m.start(), m.end()
+        n = int(n) if n.isdigit() else _NUM.get(n, 1)
+        return f"every {unit}" if n == 1 else f"every {n} {unit}s", m.start(), m.end()
+    m = _TAREEKH.search(text)
+    if m and m["n"] != "0":
+        n, rest = int(m["n"] or 31), WHEN.match(text, m.end())  # (the clock said right after it)
+        clock = _clock(rest) if rest and rest["clock"] and not rest["day"] and not rest["every"] else None
+        nth = f"{n}{'th' if 10 < n < 20 else {1: 'st', 2: 'nd', 3: 'rd'}.get(n % 10, 'th')}"
+        if m["last"]:
+            said = f"on the last day of {'every' if m['last'].lower().startswith('har') else 'the'} month"
+        elif m["mon"]:
+            said = f"{'every year ' if m['har'] else ''}on {n} {MONTH_NAMES[next(i for i, x in enumerate(_MONTHS) if m['mon'].lower() in x.split('|'))]}{' ' + m['y'] if m['y'] else ''}"
+        else:
+            said = f"every month on the {nth}" if m["har"] and not re.search(r"saal|sal|varshe", m["har"], re.I) else f"on the {nth}"
+        return f"{said} {clock}" if clock else said, m.start(), rest.end() if clock else m.end()
     for m in DUR.finditer(text):
         later = re.match(rf"\s*{_LATER}\b", text[m.end():])
         if not (later or m.group(0).endswith("_ma")):
@@ -134,9 +168,9 @@ def when(text, now=None):
         d += timedelta(days=2)
         said = [f"on {d.day} {d.strftime('%B')}"]
     else:
-        said = [{"kal": "tomorrow", "kale": "tomorrow", "aaj": "today", "aaje": "today"}.get(day) or (f"on {_DAYS[day]}" if day in _DAYS else "")]
+        said = [{"kal": "tomorrow", "kale": "tomorrow", "aaj": "today", "aaje": "today"}.get(day) or ("next week" if day.startswith("agle") else "") or (f"on {_DAYS[day]}" if day in _DAYS else "")]
     if every:
-        d = next((v for k, v in _DAYS.items() if k in every), None)
+        d = "weekend" if "weekend" in every else "weekday" if re.search(r"weekday|working| se ", every) else next((v for k, v in _DAYS.items() if k in every), None)
         said = [f"every {d or 'day'}"]
     if clock:
         said.append(clock)
@@ -211,12 +245,48 @@ def _one(words, said, now):
         return "stop"
     if m(r"chup(?:\s+(?:ho\s*ja(?:o)?|raho|kar\s*o?))?"):
         return "be quiet"
+    if x := m(r"(?:abhi\s+)?(?P<x>[a-z]{2,}(?:\s+[a-z]+){0,2})\s+(?:mein|me|ma|_ma)\s+(?:abhi\s+)?(?:kitne\s+baje\s+(?:hai|hain|he)|(?:time|samay)\s+kya\s+(?:hua\s+)?hai|kya\s+time\s+(?:hua\s+)?hai|ketla\s+vagya(?:\s+chhe|\s+che)?)"):
+        return f"what time is it in {x['x']}"  # (a place the time zones don't know isn't exact: router.route leaves it to Jev)
+    if x := m(r"(?:(?:maine|humne|me|ame)\s+)?(?P<d>aaj|aaje|kal|kale)\s+(?:(?:maine|humne|me|ame)\s+)?(?:kya(?:\s+kya)?(?:\s+kaam)?\s+ki(?:ya|ye)|shu(?:\s+shu)?\s+karyu)(?:\s+(?:hai|tha|hatu))?"):
+        return f"what did I do {'today' if x['d'].lower().startswith('aaj') else 'yesterday'}"
+    if m(r"(?:mera\s+|mari\s+|maru\s+)?mic(?:rophone)?\s+(?:chal\s+raha|(?:theek\s+se\s+)?kaam\s+kar\s+raha|chalu)\s+(?:hai|he)(?:\s+kya)?"):
+        return "is my mic working"
+    if m(r"(?:mera\s+|meri\s+|maru\s+)?(?:last|aakhri|akhri|chhell[ou]|pichhl[ai])\s+note\s+(?:padho|padh\s*do|sunao|suna\s*do|dikhao|dikha\s*do|vancho|batao|batavo)"):
+        return "read my last note"
+    if m(r"(?:mera\s+|meri\s+|maru\s+)?(?:last|aakhri|akhri|chhell[ou])\s+download\s+(?:kahan|kaha|kya)\s+(?:hai|he|chhe|che|gaya)"):
+        return "where is my last download"
+    if x := m(rf"(?:(?:mera|meri|maru|mari)\s+)?(?P<x>wi-?\s?fi|bluetooth)(?:\s+(?:ko|ne))?\s+(?:(?P<on>{START})|(?:band|bandh|off)\s+{DO})"):
+        return f"turn {'on' if x['on'] else 'off'} {'bluetooth' if x['x'].lower() == 'bluetooth' else 'wifi'}"
+    if m(rf"(?:mera\s+|meri\s+|maru\s+)?(?:last|aakhri|akhri|chhell[ou])\s+download\s+(?:ko\s+)?(?:delete\s+{DO}|hatao|hata\s*do|mita\s*do)"):
+        return "delete my last download"
+    if x := m(r"(?:mera|meri|maru)\s+(?:agla|agli|next)\s+(?P<x>reminder|alarm|timer)\s+(?:kab|kya|kitne\s+baje|kyare)\s+(?:hai|he|ka\s+hai|chhe|che)"):
+        return f"what's my next {x['x'].lower()}"
+    if x := m(r"(?:is|iss|ye|yeh|aa|this)\s+(?:web\s*)?(?:page|website|site|article)\s+(?:ko\s+|ne\s+|nu\s+|ka\s+)?(?P<l>hindi|gujarati|english)\s+(?:mein|me|main|ma)\s+(?P<o>translate|batao|samjhao|samjao|padho|kaho)(?:\s+(?:karo|kar\s*do|do))?"):
+        return f"{'translate' if x['o'].lower() == 'translate' else 'summarize'} this page {'to' if x['o'].lower() == 'translate' else 'in'} {x['l'].lower()}"
+    if x := m(r"(?P<n>\d[\d,.]*)\s+(?P<a>dollars?|euros?|pounds?|rupees?|rupaye)\s+(?:(?:mein|me|ka|ke|matlab)\s+)?(?:kitne|kitna|ketla)\s+(?P<b>dollars?|euros?|pounds?|rupees?|rupaye|rupiye|rupiya)(?:\s+(?:hai|hain|he|hote\s+hai|hote\s+hain|hota\s+hai|hoga|honge|thay|chhe))?"):
+        return f"convert {x['n']} {x['a'].lower()} to {'rupees' if x['b'].lower().startswith('rup') else x['b'].lower()}"
+    if x := m(r"(?:aaj\s+(?:ka\s+)?)?(?P<a>dollar|euro|pound)\s+(?:ka|no|nu)\s+(?:aaj\s+ka\s+)?(?:rate|bhav|bhaav)\s+(?:kya|kitna|shu|su|ketlo)\s+(?:hai|he|chhe|che)"):
+        return f"what's the {x['a'].lower()} rate today"
+    if m(r"(?:(?:mera|mara|maru)\s+)?(?:internet|net)\s+(?:chal\s+raha\s+(?:hai|he)|chalu\s+(?:hai|he|chhe|che)|chale\s+(?:chhe|che))(?:\s+(?:kya|ke\s+nahi|ya\s+nahi))?"):
+        return "is my internet working"
+    if x := m(r"(?P<d>\d{1,2}\s+[a-z]+(?:\s+\d{4})?|christmas|new\s+year|independence\s+day|republic\s+day)\s+(?:ko\s+|ka\s+|na\s+|ne\s+)?(?:kaun\s?sa|konsa|kayo|kyo)\s+(?:din|vaar|var|divas)\s+(?:hai|he|hoga|chhe|che|hase)"):
+        return f"what day is {x['d'].lower()}"
+    if x := m(r"(?P<d>\d{1,2}\s+[a-z]+(?:\s+\d{4})?|christmas|new\s+year|independence\s+day|republic\s+day)\s+(?:mein|me|ko|ma|ke\s+liye|tak)\s+(?:kitne|ketla)\s+(?:din|divas)\s+(?:baaki|baki|bache|bacha)(?:\s+(?:hai|hain|he|chhe|che))?"):
+        return f"how many days until {x['d'].lower()}"
+    if m(rf"full\s?screen\s+(?:mein\s+|me\s+)?(?:{DO}|dikhao)"):
+        return "go full screen"
+    if m(rf"(?:(?:mera|meri|maru|mari)\s+)?clipboard\s+(?:ko\s+|ne\s+)?(?:khali|khaali|saaf|saf|empty|clear)\s+{DO}"):
+        return "clear my clipboard"
     if m(r"(?:abhi\s+)?(?:kitne\s+baje\s+(?:hai|hain|he)|kitna\s+baj[ae]?\s+(?:hai|raha\s+hai)|kitne\s+baj\s+(?:rahe\s+hain?|gaye)|(?:time|samay)\s+(?:kya|kitna)\s+(?:hua|ho\s+raha|ho\s+gaya)(?:\s+hai)?|"
          r"(?:time|samay)\s+(?:kya|kitna)\s+hai|kya\s+time\s+(?:hua|ho\s+raha|hai)(?:\s+hai)?|time\s+batao|samay\s+batao|ketla\s+vagya(?:\s+chhe|\s+che)?|time\s+shu\s+thayo)"):
         return "what time is it"
     if m(r"(?:mer[ie]|mara)?\s*(?:sare\s+|badha\s+)?reminders?\s+(?:dikhao|dikha\s*do|batao|batavo)"):
         return "show my reminders"
     # sound and music
+    if m(rf"(?:(?:mera|meri|maru|mari)\s+)?(?:recycle\s+bin|trash)\s+(?:ko\s+|ne\s+)?(?:khali|khaali|saaf|saf|empty|clear)\s+{DO}"):
+        return "empty the recycle bin"
+    if m(r"(?:(?:mera|meri|mere|maru|mari|maro)\s+)?(?:laptop|pc|computer|screen)\s+(?:ko\s+|ne\s+)?(?:sone\s+mat\s+(?:do|dena)|suva\s+na\s+(?:do|deta)|(?:on|chalu)\s+(?:rakho|rakhna|rakhjo))"):
+        return "keep my laptop awake"
     if m(rf"(?:agl[aei]|next|aglu|aagal(?:\s?nu)?|biju|dusra)\s+(?:wala\s+)?(?:{MUSIC}|video|track)?\s*(?:{PLAY}|{RUN}|{DO})?|gaana\s+(?:badlo|badal{AUX})|gana\s+badlo"):
         return "next video" if "video" in c.lower() else "next song"
     if m(rf"(?:pichl[aei]|previous|pachhlu|pehle\s+wala)\s+(?:wala\s+)?(?:{MUSIC}|video|track)\s*(?:{PLAY}|{RUN}|{DO})?"):
@@ -247,7 +317,7 @@ def _one(words, said, now):
     # reminders, timers, alarms: what to remember stays in the owner's words
     if x := m(rf"(?:(?P<b>.*?)\s+)?{REMIND}(?:\s+(?P<e>.+))?"):
         return _remind(x, own, a, words, line, now)
-    if x := m(rf"(?:timer|(?P<d>.+?)\s+(?:ka|ki|ke\s+liye|no|nu|mate)\s+timer)\s+(?:{RUN}|{START}|set\s+{DO}|muko|muki\s+do)(?:\s+(?P<e>.+?)(?:\s+(?:ka|ke\s+liye|mate))?)?"):
+    if x := m(rf"(?:timer|(?P<d>.+?)\s+(?:(?:ka|ki|ke\s+liye|no|nu|mate)\s+)?timer)\s+(?:{RUN}|{START}|set\s+{DO}|muko|muki\s+do)(?:\s+(?P<e>.+?)(?:\s+(?:ka|ke\s+liye|mate))?)?"):
         d = DUR.fullmatch((x["d"] or x["e"] or "").strip())
         return f"set a timer for {_lasts(d)}" if d else None
     if x := m(rf"(?P<t>.+?)(?:\s+(?:ka|ki|ke\s+liye|nu|no|mate|ne))?\s+(?:alarm\s+(?:{RUN}|{START}|set\s+{DO}|muko|muki\s+do)|(?P<up>utha(?:na|\s*do|\s*dena|o)|jaga(?:na|\s*do|\s*dena|o|djo)|uthadjo))"):
@@ -361,7 +431,12 @@ def _remind(x, own, a, words, line, now):
         other = own(x, "e" if side == "b" else "b").split() if x["e" if side == "b" else "b"] else []
         what = " ".join([*(other if side == "e" else []), *keep[0], *keep[1], *(other if side == "b" else [])])
         what = re.sub(r"^(?:(?:mujhe|mane|ki|ke|k|ko|ka|कि|की|को|મને|કે)\s+)+|\s+(?:ke\s+liye|ka|ki|ke|ko|ne|nu|mate|ke\s+baare\s+mein|के\s+लिए|की|का|को|ને|નું|માટે)$", "", what, flags=re.I).strip()
+        far = x["e" if side == "b" else "b"] or ""
+        if what and any(_LEFT.search(part) for part in (said[:w[1]], said[w[2]:], far)):
+            return f"remind me to {what} {UNSURE}"
         return f"remind me {w[0]} to {what}" if what else None
+    if any(x[side] and _NO_TIME.search(x[side]) for side in ("b", "e")):  # (never on to a calendar or a chat, where it rings nowhere)
+        return f"remind me to {' '.join(filter(None, (own(x, side) for side in ('b', 'e') if x[side])))} {UNSURE}"
     return None
 
 
@@ -386,6 +461,8 @@ if __name__ == "__main__":  # python -m core.hinglish
      ("volume 30 percent par kar do", "set volume to 30"), ("awaaz full karo", "set volume to 100"), ("awaaz band karo", "mute"), ("mute karo", "mute"), ("awaaz chalu karo", "unmute"),
      ("band karo", "stop"), ("ruko", "stop"), ("bas karo", "stop"), ("chup ho jao", "be quiet"),
      ("screenshot lo", "take a screenshot"), ("screenshot le lo", "take a screenshot"), ("ek screenshot lelo", "take a screenshot"),
+     ("recycle bin khali karo", "empty the recycle bin"), ("recycle bin saaf kar do", "empty the recycle bin"),
+     ("laptop ko sone mat do", "keep my laptop awake"), ("laptop chalu rakho", "keep my laptop awake"),
      ("light mode karo", "switch to light mode"), ("dark mode laga do", "switch to dark mode"), ("dark mode band karo", "switch to light mode"),
      ("kal subah 7 baje yaad dilana doodh lana hai", "remind me tomorrow at 7 am to doodh lana hai"),
      ("mujhe kal subah 7 baje yaad dilana ki doodh lana hai", "remind me tomorrow at 7 am to doodh lana hai"),
@@ -406,23 +483,41 @@ if __name__ == "__main__":  # python -m core.hinglish
      ("computer lock karo", "lock my PC"), ("PC band karo", "shut down my computer"), ("computer restart karo", "restart my computer"),
      ("PC dobara chalu karo", "restart my computer"), ("पीसी दोबारा चालू करो", "restart my computer"), ("લેપટોપ બંધ કરો", "shut down my computer"),  # ("close laptop", 12-24)
      ("મારું લેપટોપ બંધ કરો", "shut down my computer"), ("લેપટોપ લોક કરો", "lock my PC"), ("લેપટોપ રીસ્ટાર્ટ કરો", "restart my computer"),
-     ("time kya hua hai", "what time is it"), ("kitne baje hain?", "what time is it"), ("window chhoti karo", "minimize the window"), ("Chrome minimize karo", "minimize Chrome"),
+     ("london mein kitne baje hain", "what time is it in london"), ("abhi new york mein kya time hai", "what time is it in new york"), ("maine aaj kya kiya", "what did I do today"),
+     ("kal maine kya kiya", "what did I do yesterday"), ("aaje me shu karyu", "what did I do today"), ("mic chal raha hai kya", "is my mic working"), ("mera mic kaam kar raha hai", "is my mic working"),
+     ("mera aakhri note padho", "read my last note"), ("mera last download kahan hai", "where is my last download"), ("clipboard saaf karo", "clear my clipboard"),
+     ("wifi band karo", "turn off wifi"), ("bluetooth chalu karo", "turn on bluetooth"), ("mera wifi on karo", "turn on wifi"),
+     ("mera last download delete karo", "delete my last download"), ("mera agla alarm kab hai", "what's my next alarm"),
+     ("mera internet chal raha hai kya", "is my internet working"), ("15 august 2027 ko kaunsa din hai", "what day is 15 august 2027"), ("christmas mein kitne din baaki hai", "how many days until christmas"),
+     ("har mahine 5 tareekh ko rent bharna yaad dilana", "remind me every month on the 5th to rent bharna"), ("har mahine ki 1 tareekh ko subah 9 baje EMI yaad dilana", "remind me every month on the 1st at 9 am to EMI"),
+     ("15 tareekh ko bill bharna yaad dilana", "remind me on the 15th to bill bharna"), ("हर महीने 5 तारीख को किराया याद दिलाना", "remind me every month on the 5th to किराया"), ("દર મહિને 5 તારીખે ભાડું યાદ કરાવજો", "remind me every month on the 5th to ભાડું"),
+     ("દરરોજ રાત્રે 9 વાગ્યે દવા યાદ કરાવજો", "remind me every day at 9 pm to દવા"), ("સોમવારે 9 વાગ્યે મીટિંગ યાદ કરાવજો", "remind me on Monday at 9 to મીટિંગ"), ("દર સોમવારે 9 વાગ્યે મીટિંગ યાદ કરાવજો", "remind me every Monday at 9 to મીટિંગ"),
+     ("10 minute timer lagao", "set a timer for 10 minutes"), ("10 મિનિટનો ટાઈમર મૂકો", "set a timer for 10 minutes"), ("weekend pe car dhona yaad dilana", "remind me on Saturday to car dhona"), ("har ghante paani peena yaad dilana", "remind me every hour to paani peena"), ("har 30 minute mein stretch karna yaad dilana", "remind me every 30 minutes to stretch karna"),
+     ("har hafte somvar ko 9 baje report yaad dilana", "remind me every Monday at 9 to report"), ("somvar se shukravar subah 8 baje standup yaad dilana", "remind me every weekday at 8 am to standup"),
+     ("3 january 2027 ko subah 9 baje rent yaad dilana", "remind me on 3 January 2027 at 9 am to rent"), ("har saal 3 march ko asha ko wish karna yaad dilana", "remind me every year on 3 March to asha ko wish karna"),
+     ("har mahine ke aakhri din invoice bhejna yaad dilana", "remind me on the last day of every month to invoice bhejna"), ("દર કલાકે પાણી યાદ કરાવજો", "remind me every hour to પાણી"),
+     ("subah 9 baje aur raat 9 baje dawai yaad dilana", "remind me to aur raat 9 baje dawai at a time I can't read"), ("har do din mein paudhe ko paani dena yaad dilana", "remind me to har do din mein paudhe ko paani dena at a time I can't read"),
+("full screen karo", "go full screen"), ("is page ko hindi me translate karo", "translate this page to hindi"), ("ye page gujarati mein samjhao", "summarize this page in gujarati"),
+     ("100 dollar kitne rupaye hai", "convert 100 dollar to rupees"), ("aaj dollar ka rate kya hai", "what's the dollar rate today"), ("time kya hua hai", "what time is it"), ("kitne baje hain?", "what time is it"), ("window chhoti karo", "minimize the window"), ("Chrome minimize karo", "minimize Chrome"),
      ("naya tab kholo", "open a new tab"), ("tab band karo", "close the tab"),
      ("Chrome kholo aur YouTube pe lofi chalao", "open Chrome and play lofi on YouTube"), ("Notepad kholo aur hello likho", "open Notepad and type hello"),
      # Devanagari
      ("क्रोम खोलो", "open Chrome"), ("मंडे, क्रोम खोलो।", "open Chrome"), ("गाना बजाओ", "play music"), ("आवाज़ कम करो", "volume down"), ("यूट्यूब पर लोफी चलाओ", "play लोफी on YouTube"), ("बंद करो", "stop"),
      ("नोटपैड बंद करो", "close Notepad"), ("स्क्रीनशॉट लो", "take a screenshot"), ("कल सुबह 7 बजे याद दिलाना दूध लाना है", "remind me tomorrow at 7 am to दूध लाना है"),
      ("१० मिनट का टाइमर लगाओ", "set a timer for 10 minutes"), ("नोटपैड में नमस्ते लिखो", "type नमस्ते in Notepad"), ("समय क्या हुआ है", "what time is it"), ("गाना रोको", "pause the music"),
+     ("वाईफाई बंद करो", "turn off wifi"), ("ब्लूटूथ चालू करो", "turn on bluetooth"), ("मैंने आज क्या किया", "what did I do today"), ("मेरा आखिरी नोट पढ़ो", "read my last note"),
      # Gujarati
+     ("વાઇફાઇ બંધ કરો", "turn off wifi"),
      ("Chrome kholo ne", "open Chrome"), ("Chrome bandh karo", "close Chrome"), ("geet vagado", "play music"), ("awaj ochho karo", "volume down"), ("awaj vadharo", "volume up"),
      ("kale savare 7 vagye yaad karavjo doodh levanu", "remind me tomorrow at 7 am to doodh levanu"), ("ક્રોમ ખોલો", "open Chrome"), ("ગીત વગાડો", "play music"), ("અવાજ ઓછો કરો", "volume down"),
      ("કાલે સવારે 7 વાગ્યે યાદ કરાવજો દૂધ લેવાનું", "remind me tomorrow at 7 am to દૂધ લેવાનું"), ("ketla vagya", "what time is it"),
     ]
-    NEG = ["do it", "do it again", "open the band page", "play the band Kaleo", "play Band Baaja Baaraat", "what do you do", "the man on the roof", "to do list", "add milk to my to do list", "lo and behold", "open Chrome",
+    NEG = ["aaj kya hai", "kal kya karna hai", "usne aaj kya kiya", "mic kahan hai",
+     "do it", "do it again", "open the band page", "play the band Kaleo", "play Band Baaja Baaraat", "what do you do", "the man on the roof", "to do list", "add milk to my to do list", "lo and behold", "open Chrome",
      "close Notepad", "play lofi on YouTube", "set a timer for 10 minutes", "stop", "type hello in Notepad", "remind me at 5 to call", "make it do that", "main screen", "who is Karo", "karo", "kar do", "open karo", "kholo", "bajao",
      "kya haal hai", "kaise ho", "mujhe Chrome pasand hai", "maine Chrome kholo bola tha", "usne gaana band kar diya", "Chrome kyun nahi khul raha", "gaana kisne gaya", "translate kholo to English",
      "what does band karo mean", "type \"Chrome kholo\"", "mat kholo", "Chrome mat kholo", "Chrome band mat karo", "Chrome na kholo", "kal main bank gaya tha", "write kal subah in Notepad", "tell me about Diwali", "accha theek hai",
-     "ek chutkula sunao", "wifi band karo", "bhai kya chal raha hai", "ek email likho", "essay likho", "kal yaad hai", "mujhe yaad hai kal ka match", "7 baje", "Rahul ko phone karo",
+     "ek chutkula sunao", "wifi close karo", "wifi hatao", "bhai kya chal raha hai", "ek email likho", "essay likho", "kal yaad hai", "mujhe yaad hai kal ka match", "7 baje", "Rahul ko phone karo",
      "are Koi kam karne Tu hun aur tere phone Kaun Hai Sara photo", "next stage per manager normal Bhi Koi Manas internship Apple is K2 Install kar do negative standard deduction",
      "thoda problem hai", "Tumhare friend log Tumhara per thodi hai student Upar hai", "Sunny Shukrawar Shaniwar hai", "Aaj line match karo na", "Hai To Maine band kar rahi thi done hello", "aap batao",
      "क्या हाल है", "Ultra plan, अब 24,000. हाँ ये Ultra plan है", "Bye bye, મોકલી દેવાની છે. એ રીતે ફાઇનલ કરી દેજે", "download karo", "delete karo",

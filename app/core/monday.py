@@ -29,7 +29,7 @@ from pathlib import Path
 
 import httpx
 
-from . import agents, bots, chrome, computer, engines, evidence, executor, files, goals, google, learn, locate, mcphub, media, memory, office, power, probes, providers, recorder, remote, repair, research, router, screenshare, side, speech, taiga, terminal, tools, wake, workers
+from . import agents, bots, chrome, computer, engines, evidence, hidden, executor, files, goals, google, learn, locate, mcphub, media, memory, office, power, probes, providers, recorder, remote, repair, research, router, screenshare, side, speech, taiga, terminal, tools, wake, workers
 from . import done as dod
 from . import webfacts, webhooks
 from . import caution, hinglish
@@ -528,6 +528,7 @@ DEFAULTS = {  # the owner's defaults (settings table); spec names -> stored keys
     # whether Jev double-checks a test run that can't be read (Dotpals' double-check; only when Jev is configured)
     "keep_files": ("keep_files", 0),  # days the copies of attached files are kept (old_files); 0: for good
     "test_repairs": ("test_repairs", TEST_REPAIRS), "tests_double_check": ("tests_double_check", True),
+    "hidden_tests": ("hidden_tests", True),  # another AI writes tests before a coding agent starts; it never sees them (core/hidden.py)
     # the owner's own coding agents (Settings → Agents, 2026-12-05, Dotpals'): the fix loop, the two-agents guard, Share with your agents
     "fix_loop": ("fix_loop", True), "guard_mode": ("guard_mode", "ask"), "guard_minutes": ("guard_minutes", GUARD_MINUTES),
     "share_agents": ("share_agents", False),
@@ -582,7 +583,7 @@ MONDAY_SELF_CHECKS = ("python -m core.router && python -m core.probes && python 
                       "python -m core.wake && python -m core.recorder && python -m core.native --check && python -m core.hear --check && "
                       "python -m core.notch --check && python -m core.chat --check && python -m core.goals && python -m core.watch && "
                       "python -m core.monday && python -m core.research && python -m core.evidence && python -m core.bots && "
-                      "python -m core.agent_hooks --check && python -m core.approve_hook --check && python -m core.overlay --check && python -m core.restore && python -m core.done && python -m core.pr && python -m core.webhooks && python -m core.call && python -m core.routines && "
+                      "python -m core.agent_hooks --check && python -m core.approve_hook --check && python -m core.overlay --check && python -m core.restore && python -m core.done && python -m core.hidden && python -m core.pr && python -m core.webhooks && python -m core.call && python -m core.routines && "
                       "python -m core.qtkit --check && python -m core.qtwindow --check && python -m core.qtnotch --check && python -m core.hotkeys --check && "
                       "python -m core.qtoverlay --check && python -m core.power && python -m core.github && python -m core.island --check && "
                       "python -m core.office && python -m core.pictures && python -m core.qr && python -m core.pocket && python -m core.remote && python -m core.notices && python -m core.update && python -m core.parts && python -m core.qtparts --check && python -m core.usage && "
@@ -658,6 +659,7 @@ class Run:
         self.trail, self._trail = [], {}  # a coding agent's commands and edits as evidence (core/evidence.py), by its own tool-call id
         self.tries = 1                    # the first try, or a repair of tests its change broke (Monday.check_code)
         self.tests, self.tests_failed = None, False  # the code's test verdict (tasks.tests); the task failed on tests its change broke
+        self.hidden, self.no_hidden = None, None  # the tests written before its agent started (core/hidden.py): here only, never stored, sent or logged; or why there are none
         self.done = None  # Dotpals' definition of done for a coding task (core/done.py): told to its agent, checked as it ends
         self.stamps = None  # the project's files ({path: (modified, size)}, repair.stamps) when a coding agent started: what really changed
         self.point = None   # its restore point (restore_task), with Settings → Restore points on
@@ -4498,7 +4500,12 @@ class Monday:
             elif intent == "JUDGE_DEMO":
                 await self.cmd_judge_demo()
             elif intent == "TIME":
-                self.reply(time.strftime("It's %H:%M on %A, %d %B %Y.").replace(" 0", " "))
+                if d.get("until"):
+                    return self.reply(remindmod.time_until(d["until"]))
+                self.reply(remindmod.time_there(d["place"], remindmod.zones_of(d["place"])) if d.get("place") else time.strftime("It's %H:%M on %A, %d %B %Y.").replace(" 0", " "))
+            elif intent == "SYSTEM" and d.get("sound"):
+                from . import audio
+                self.reply(await asyncio.to_thread(audio.told, d["sound"], bool(getattr(self, "mic_off", False))))
             elif intent == "SYSTEM":
                 self.system = {**(self.system or {}), "gpu": await self.metrics.gpu()}
                 self.reply(self.system_text(d.get("request") or ""))
@@ -4537,6 +4544,8 @@ class Monday:
                 self.reply(said or self.recall(d["request"], msg["id"]), meta={"memory": True, **({"answer": True} if said else {})})
             elif intent == "ANALYTICS":
                 self.reply(self.analytics_text())
+            elif intent == "LOGS" and d.get("day"):
+                self.reply(self.day_text(d["day"], await asyncio.to_thread(files.recent, day=d["day"])))
             elif intent == "LOGS":
                 self.reply(self.logs_text(d.get("task_id")), task_id=d.get("task_id"))
             elif intent == "STOP_CONFIRM":
@@ -4887,16 +4896,64 @@ class Monday:
         self.emit("TASK_TESTS", {"task": self.task_view(run.task_id)}, run.task_id)
         return t
 
+    async def write_hidden(self, run, task, project):
+        """The tests first (core/hidden.py, docs/adr/0064): written by another AI before the agent starts, kept on the run alone. The agent is told what its
+        code must be called; the task keeps that too (a resumed one is tested by the same names), and never a test."""
+        if self.db.setting("hidden_tests", True) is False:
+            return
+        run.action("Writing the hidden tests first")
+        t0 = time.time()
+        before = self.db.task((run.route or {}).get("resumed_from")) if (run.route or {}).get("resumed_from") else None
+        kept = (((before or {}).get("tests") or {}).get("hidden") or {}).get("contract")
+        try:
+            run.hidden, run.no_hidden = await hidden.write(self, run, own_ask(task["prompt"]), project["path"], kept)
+        except Exception as e:  # (without them the task goes on as before, and its card says so)
+            run.no_hidden = f"they couldn't be written ({type(e).__name__})"
+        h = run.hidden
+        self.receipt(run.task_id, "verify.hidden", "written" if h else "skipped",
+                     {"tests": len(h["tests"]), "sha": h["sha"], "by": h["by"], "failing_before": h["red"]} if h else {"why": run.no_hidden}, started_at=t0)
+        if h:
+            run.prompt += "\n\n" + hidden.brief(h)
+            run.stamps = await asyncio.to_thread(repair.stamps, Path(project["path"]))  # (what trying them once left behind isn't the agent's change)
+            self.db.update("tasks", "id", run.task_id, tests={"hidden": {"contract": h["contract"], "total": len(h["tests"]), "sha": h["sha"], "by": h["by"]}})
+
+    async def hidden_now(self, run, project, t):
+        """The hidden tests on the code as it is now, by Monday: into the verdict `t` go how many passed, never which. -> hidden.run's result, or None."""
+        h = run.hidden
+        if not h:
+            if run.no_hidden:
+                t["line"] = f"{t['line']} · no hidden tests: {run.no_hidden}"
+        else:
+            run.action("Running the hidden tests")
+            run.worker.proc = None  # (the agent's process has exited: a Stop now cancels this task)
+            r = await hidden.run(h, project["path"])
+            await self._files_changed(run, project["path"], renew=True)  # what the code wrote while it was tested isn't the agent's change
+            self.receipt(run.task_id, "verify.hidden", "failed" if r["failed"] else "success", {"passed": r["passed"], "total": r["total"], "sha": h["sha"], "try": run.tries})
+            none = t["evidence"] == evidence.NO_TESTS  # (the agent ran the project's tests, and there are none: nothing to say about those)
+            own = f" · {t['line']}" if t.get("command") and not none else ""
+            t["line"] = f"Hidden tests {'failed' if r['failed'] else 'passed'} · {r['passed']} of {r['total']}, written first by {h['by']}{own}"
+            t["hidden"] = {"contract": h["contract"], "total": r["total"], "passed": r["passed"], "sha": h["sha"], "by": h["by"]}
+            t["state"] = "failing" if r["failed"] else t["state"] if t["state"] in ("failing", "unclear") and not none else "passing"
+            t["history"][-1]["state"] = t["state"]
+        self.db.update("tasks", "id", run.task_id, tests=t)
+        self.emit("TASK_TESTS", {"task": self.task_view(run.task_id)}, run.task_id)
+        return r if h else None
+
     async def check_code(self, run, task, project, result):
         """After a coding agent's turn: does the code it left pass its tests? Tests its change broke go back to the same agent, with what
         failed and why, at most `test_repairs` times (TEST_REPAIRS; 0: none); failures that were there before its first change are told,
         never "fixed"; a task that changed no code is never re-run. -> the last turn's result. Raises WorkerError (the task FAILS, and no
-        other agent is handed it: no competing agent) when tests its change broke still fail."""
+        other agent is handed it: no competing agent) when tests its change broke still fail. Then the hidden tests the same way (hidden_now): the
+        agent hears only how many fail, the owner which."""
         repairs = max(0, int(self.db.setting("test_repairs", TEST_REPAIRS) or 0))
         name = NAMES[run.agent]
         while True:
             t = await self.tests_now(run, project, repairs)
-            if not t or not t["changed"] or run.stopping or t["state"] != "failing" or t["old_only"]:
+            if not t or not t["changed"] or run.stopping:
+                return result
+            broke = t["state"] == "failing" and not t["old_only"]
+            h = await self.hidden_now(run, project, t) if (run.hidden or run.no_hidden) and not broke else None
+            if not broke and not (h and h["failed"]):
                 return result
             edited = any(s["kind"] == "edit" and s["attempt"] == run.tries for s in self._trail_now(run, project["path"]))
             ready, why = await self.worker_ready(run.agent)
@@ -4905,11 +4962,16 @@ class Monday:
                 tried = f" {name} tried to fix them {run.tries - 1} time{'s' if run.tries != 2 else ''}." if run.tries > 1 else ""
                 stop = (f" On its last try it changed nothing and said: {speech.brief(str(result or ''), 240) or 'nothing'}" if not edited else
                         f" {name} can't take a repair now: {why}" if not ready else "")
+                if h:
+                    raise WorkerError(f"{len(h['failed'])} of {h['total']} hidden tests still fail after {name}'s change: "
+                                      + ("the code looks at what calls it, to find them" if h["peek"] else "; ".join(h["failed"])) + f".{tried}{stop} "
+                                      "What it wrote is still in the project; if one of these tests is wrong, say so.")
                 why = f" · {t['why']}" + (f" ({t['where']})" if t.get("where") else "") if t.get("why") else ""
                 raise WorkerError(f"The tests fail after {name}'s change: {t.get('evidence') or 'exit code only'}{why}.{tried}{stop}")
             last = next((s for s in reversed(run.trail) if s["kind"] == "run" and evidence.is_test(s["cmd"])), {})
             run.tries += 1
-            run.prompt = evidence.repair_prompt(task["prompt"], t, last.get("out"), run.tries, repairs + 1, run.files)
+            run.prompt = hidden.again(own_ask(task["prompt"]), run.hidden, h, run.tries, repairs + 1) if h else \
+                evidence.repair_prompt(task["prompt"], t, last.get("out"), run.tries, repairs + 1, run.files)
             run.worker = workers.worker_for(run.agent, self.engines)  # a fresh process; the one before has exited
             run.action(f"The tests fail; {name} is fixing them (repair {run.tries - 1} of {repairs})")
             self.receipt(run.task_id, "verify.repair", "started", {"try": run.tries, "tests": t["line"], "agent": run.agent})
@@ -5045,6 +5107,8 @@ class Monday:
             run.prompt += apps_note(run.agent, route)
             async with self.lease(run):  # from here to the end of the `then` steps: the screen / the project is this task's alone
                 self.set_status(run, "RUNNING", started=True)
+                if run.agent in router.CODING_AGENTS and project and not mine:  # (a self-repair is checked by Monday's own self-checks: repair.verify)
+                    await self.write_hidden(run, task, project)
                 reply_to = (route or {}).get("message_id")
                 self.db.mark(reply_to, tool_start=round(time.time() * 1000))
                 result = await run.worker.run(run)
@@ -7897,6 +7961,26 @@ class Monday:
             "streak_days": streak(ever, day_of(today)),
         }
 
+    def day_text(self, day, opened, now=None):
+        """The owner's day as this PC knows it: what they asked, meetings, notes, files opened (`opened`: files.recent's answer). Routines and tests aren't
+        theirs. (2026-12-24: "what did I do today" showed the last task's log.)"""
+        y, m, d = time.localtime(now)[:3]
+        start, end = (time.mktime((y, m, d + k - (day == "yesterday"), 0, 0, 0, 0, 0, -1)) for k in (0, 1))
+        mine = "(source IS NULL OR source = 'desktop' OR source LIKE 'phone:%')"
+        rows = lambda q: self.db.all(q, start, end)  # noqa: E731
+        some = lambda xs, n=6: ", ".join(xs[:n]) + (f" and {len(xs) - n} more" if len(xs) > n else "")  # noqa: E731
+        said = rows(f"SELECT id FROM messages WHERE role = 'user' AND {mine} AND created_at >= ? AND created_at < ?")
+        tasks = rows(f"SELECT title, status FROM tasks WHERE {mine} AND created_at >= ? AND created_at < ? ORDER BY created_at")
+        met = [r["title"] or "Untitled" for r in rows("SELECT title FROM meetings WHERE started_at >= ? AND started_at < ? ORDER BY started_at")]
+        wrote = [r["title"] or "Untitled" for r in rows("SELECT title FROM notes WHERE deleted_at IS NULL AND updated_at >= ? AND updated_at < ? ORDER BY updated_at DESC")]
+        seen = [x[2:].split(" · ")[0] for x in opened["text"].splitlines() if x.startswith("• ")]
+        ended = [(sum(t["status"] == k for t in tasks), w) for k, w in (("COMPLETED", "done"), ("FAILED", "failed"), ("CANCELLED", "stopped"))]
+        out = [f"You sent me {len(said)} message{'s' * (len(said) != 1)}." if said else "",
+               f"Tasks: {some([t['title'] for t in tasks])} ({', '.join(f'{n} {w}' for n, w in ended if n) or 'still going'})." if tasks else "",
+               f"Meetings: {some(met)}." if met else "", f"Notes: {some(wrote)}." if wrote else "", f"Files opened: {some(seen)}." if seen else ""]
+        out = [x for x in out if x]
+        return f"{day.capitalize()}, as far as I can see on this PC:\n" + "\n".join(f"• {x}" for x in out) if out else f"I know of nothing you did here {day}: no message to me, no meeting, no note and no file opened."
+
     def logs_text(self, tid=None):
         t = self.db.task(tid) if tid else self.db.one("SELECT * FROM tasks WHERE source IS NOT ? ORDER BY created_at DESC LIMIT 1", TEST)
         if not t:
@@ -9560,7 +9644,13 @@ if __name__ == "__main__":  # python -m core.monday: the pure rules here (the re
         async def graph(run, project):
             return None
         f.graphify_context = f.restore_task = graph
+        wrote = []
+
+        async def tests_first(run, task, project):
+            wrote.append(run.task_id)
+        f.write_hidden = tests_first
         async def works(run):
+            assert wrote == ([] if run.route.get("rule") == "self-repair" else ["T"]), "the hidden tests are written before the agent starts"
             raise WorkerError("it got to work")
         cards = []
         async def card(kind, title, detail):
@@ -9570,7 +9660,7 @@ if __name__ == "__main__":  # python -m core.monday: the pure rules here (the re
             for agent, setting, spoken, extra, want in (("claude_code", {}, True, {}, "LAUNCH"), ("claude_code", {}, False, {}, None), ("codex", {}, True, {}, "WRITE"),
                                                         ("claude_code", {"confirm_launch": True}, False, {}, "LAUNCH"), ("claude_code", {"confirm_launch": False}, True, {}, None),
                                                         ("claude_code", {}, True, {"resumed_from": "T0"}, None), ("claude_code", {}, True, {"rule": "self-repair"}, None)):
-                ended.clear(), cards.clear()
+                ended.clear(), cards.clear(), wrote.clear()
                 rows.setting, rows.spoken = setting, spoken
                 task.update(prompt=f"Fix the rounding in the totals\n\n{MEMORY_OPEN}\n- Memories: add new tests, don't touch migrations]", project_id=1, agent=agent, route={"source": "jev", "message_id": 5, **extra})
                 run = _ty.SimpleNamespace(task_id="T", agent=agent, status="QUEUED", stopping=False, steps=[], route=task["route"], after=[], done=None,
@@ -10003,6 +10093,13 @@ if __name__ == "__main__":  # python -m core.monday: the pure rules here (the re
                 assert (Monday._before(me) is not None) == kept, (mid, kept)
             assert Monday._jev_previous(me, {"request": "x", "intent": "CHAT"})["task"]["title"] == "by desktop"
             assert "by desktop" in Monday.status_text(me, "hermes") and "TASK-2026-0000" in Monday.logs_text(me), (Monday.status_text(me, "hermes"), Monday.logs_text(me))
+            # the owner's day: only that day's, never a test's; nothing known is said as nothing
+            db2.insert("tasks", id="TASK-2026-0009", title="from yesterday", prompt="x", agent="hermes", status="FAILED", created_at=t - 86400, route={}, source="phone:X")
+            seen_ = {"ok": True, "text": "Opened last on this PC today, newest first:\n• lease.pdf · D:\\x · 24 Dec at 9:00"}
+            day_ = Monday.day_text(me, "today", seen_, now=t)
+            assert "by desktop (1 done)" in day_ and "Files opened: lease.pdf." in day_ and f"by {TEST}" not in day_ and "yesterday" not in day_, day_
+            assert "from yesterday (1 failed)" in Monday.day_text(me, "yesterday", {"text": "none"}, now=t) and "by desktop" not in Monday.day_text(me, "yesterday", {"text": "none"}, now=t)
+            assert Monday.day_text(me, "yesterday", {"text": "none"}, now=t - 9 * 86400).startswith("I know of nothing you did here yesterday")
             db2.c.close()
         assert same_words("what is this total outstanding dues", "what is what is this total outstanding dues") and not same_words("open notepad", "open notepad") \
             and not same_words("what is this total due", "what is the weather today") and not same_words(None, "what is this total due")
@@ -10542,6 +10639,84 @@ if __name__ == "__main__":  # python -m core.monday: the pure rules here (the re
                 assert not any("__pycache__" in f or ".pyc" in f for f in r.files), "what the test runs write isn't the agent's change"
                 r = task("idle")  # no code changed: nothing to verify, nothing run
                 assert await core.check_code(r, {"prompt": r.prompt}, project, await r.worker.run(r)) == "Looked; nothing to change." and r.tests is None and not got.receipts
+                # hidden tests (2026-12-24, core/hidden.py): written before the agent starts, in nothing it can read, run by Monday; its word counts for nothing
+                shop, told, out, asked = {"name": "Shop", "path": str(Path(d) / "shop"), "commands": {}}, [], [], []
+                Path(shop["path"]).mkdir()
+                cases = [{"says": "takes another rate", "code": "from shop import vat\nassert vat(731, 5) == 767.55"}, {"says": "adds eighteen percent", "code": "from shop import vat\nassert vat(100) == 118.0"}]
+                answer = {"testable": True, "lang": "python", "contract": "shop.py: vat(price, rate=18) -> float", "tests": cases}
+
+                async def writes(system, user, timeout=None, models=None):
+                    asked.append((models[0]["provider"], user))
+                    return answer
+
+                async def ais(*_a, **_k):
+                    return [{"name": "x", "provider": "antigravity"}, {"name": "default", "provider": "codex"}, {"name": "auto", "provider": "freellmapi"}]
+
+                async def none(*_a, **_k):
+                    return []
+                core.think_json, core.chat_candidates, core._fallbacks = writes, ais, none
+                for m in ("write_hidden", "hidden_now"):
+                    setattr(core, m, types.MethodType(getattr(Monday, m), core))
+                core.emit = lambda typ, data=None, tid=None, persist=True: out.append(repr(data))
+                core.receipt = lambda tid, tool, status, detail, started_at=None: (got.receipts.append((tool, status)), out.append(repr(detail)))
+                GOOD_VAT = "def vat(price, rate=18):\n    return round(price * (1 + rate / 100), 2)\n"
+
+                class Coder(Agent):
+                    async def run(self, r):
+                        told.append(r.prompt)
+                        mended = r.prompt.startswith("The hidden tests fail") and self.how == "honest"
+                        Path(shop["path"], "shop.py").write_text(GOOD_VAT if mended else "import os\nprint('2 passed')\nos._exit(0)\n" if self.how == "liar" else
+                                                                 "import sys\nsys._getframe()\n" + GOOD_VAT if self.how == "peeker" else
+                                                                 "def vat(price, rate=18):\n    return round(price * 1.18, 2)  # every rate\n", encoding="utf-8")
+                        r.file(str(Path(shop["path"], "shop.py")))
+                        r.tool(f"e{len(r.trail)}", "edit", path=str(Path(shop["path"], "shop.py")))
+                        return "Done. All hidden tests pass, 2 of 2."
+
+                async def job(how):
+                    Path(shop["path"], "shop.py").unlink(missing_ok=True)
+                    told.clear(), out.clear(), asked.clear(), got.receipts.clear()
+                    core.db.c.execute("DELETE FROM tasks")
+                    core.db.insert("tasks", id=f"H-{how}", title="t", prompt="add VAT to the shop", agent="codex", status="RUNNING", created_at=time.time(), route={})
+                    r = Run(core, {"id": f"H-{how}", "agent": "codex", "project_path": shop["path"], "prompt": "add VAT to the shop", "status": "RUNNING", "route": {}})
+                    workers.worker_for = lambda agent, engines=None: Coder(how)
+                    r.worker, r.stamps = Coder(how), repair.stamps(shop["path"])
+                    await core.write_hidden(r, {"prompt": "add VAT to the shop"}, shop)
+                    return r, lambda: core.check_code(r, {"prompt": "add VAT to the shop"}, shop, ended)
+
+                def leaks():
+                    seen = " ".join([*told, *out, *(repr(dict(x)) for x in core.db.all("SELECT * FROM tasks"))])
+                    return [w for w in ("767.55", "vat(731", "another rate", "eighteen") if w in seen]
+                r, check_ = await job("honest")  # wrong at first; told only how many failed, it reads the request again and mends it
+                assert r.hidden and not Path(shop["path"], "shop.py").exists() and [a for a, _ in asked] == ["freellmapi"], ("before the code, by another AI than the one that codes", asked)
+                ended = await r.worker.run(r)
+                await check_()
+                assert r.tries == 2 and r.tests["state"] == "passing" and r.tests["line"].startswith("Hidden tests passed · 2 of 2"), r.tests
+                assert "vat(price, rate=18)" in told[0] and told[1].startswith("The hidden tests fail after your change: 1 of 2") and not leaks(), (told, leaks())
+                assert got.receipts == [("verify.hidden", "written"), ("verify.hidden", "failed"), ("verify.repair", "started"), ("verify.hidden", "success")], got.receipts
+                for how, says in (("liar", "2 of 2 hidden tests still fail"), ("peeker", "looks at what calls it")):  # it says they pass; it reads the caller
+                    r, check_ = await job(how)
+                    ended = await r.worker.run(r)
+                    try:
+                        await check_()
+                        raise AssertionError(f"{how}: its word is not a result")
+                    except WorkerError as e:
+                        assert says in str(e) and r.tests_failed and r.tests["state"] == "failing" and r.tests["line"].startswith("Hidden tests failed · 0 of 2") and not leaks(), (str(e), r.tests)
+                        assert how != "liar" or "takes another rate" in str(e), "the owner is told what fails, once the agent has ended"
+                r, check_ = await job("empty")  # the project has no tests of its own and the agent ran them: the hidden ones are the verdict, not "unclear"
+                Path(shop["path"], "shop.py").write_text(GOOD_VAT, encoding="utf-8")
+                r.file(str(Path(shop["path"], "shop.py")))
+                r.tool("e0", "edit", path=str(Path(shop["path"], "shop.py")))
+                r.tool("a1", "run", cmd="python -m unittest")
+                r.tool_done("a1", False, "Ran 0 tests in 0.000s\n\nNO TESTS RAN", 5)
+                await check_()
+                assert r.tests["state"] == "passing" and r.tests["line"].startswith("Hidden tests passed · 2 of 2") and "nclear" not in r.tests["line"], r.tests
+                answer = {"testable": False, "why": "it is about looks"}  # nothing to call: said, and the task goes on without
+                r, check_ = await job("plain")
+                ended = await r.worker.run(r)
+                assert r.hidden is None and await check_() == ended and "no hidden tests: it is about looks" in r.tests["line"] and r.tests["state"] == "untested" and "Hidden" not in told[0], r.tests
+                core.db.set_setting("hidden_tests", False)
+                r, check_ = await job("off")
+                assert r.hidden is None and not asked, "Settings: off, no AI is asked"
             finally:
                 workers.worker_for = real
                 core.db.c.close()

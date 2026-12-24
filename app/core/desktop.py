@@ -417,6 +417,29 @@ def collect_on_ui_thread(app):
     return t
 
 
+EAR_LIBS = ("av", "av.libs", "ctranslate2", "scipy", "scipy.libs", "numpy", "numpy.libs", "onnxruntime", "tokenizers")  # what core/hear.py loads (263 MB)
+
+
+def look_ahead(packages=None, names=EAR_LIBS, at_once=8):
+    """The ear's libraries opened side by side while Core starts -> how many. Windows checks each program file for viruses when it is first opened after a
+    sign-in, and the ear loaded them one by one: a fresh copy took 45-54 s to
+    load, 29-38 s with this first (2026-12-24), and Monday heard nothing meanwhile.
+    Every file is still checked; an ear that loads one early only waits for that one."""
+    from concurrent.futures import ThreadPoolExecutor
+    from .stt import VOICE_PYTHON
+    root = Path(packages or Path(VOICE_PYTHON).parent / "Lib" / "site-packages")
+    files = sorted((f for n in names for f in (root / n).rglob("*") if f.suffix in (".dll", ".pyd")), key=lambda f: -f.stat().st_size)
+
+    def look(f):
+        try:
+            with open(f, "rb") as h:
+                return len(h.read(1))
+        except OSError:  # (in use, or being replaced: the ear says so itself, if it matters)
+            return 0
+    with ThreadPoolExecutor(at_once) as pool:
+        return sum(pool.map(look, files))
+
+
 def launch_qt():
     """Monday on Qt (2026-10-19, docs/adr/0002-qt-all-platforms.md): the same app on Windows, macOS and Linux, in the look of the
     owner's Coucou recording. One process: Qt's own tray icon, Monday's window (core/qtwindow.py), the notch (core/qtnotch.py), the
@@ -484,6 +507,8 @@ def launch_qt():
             early["emit"](s, d)
     sup = Supervisor(sup_state)
     sup.start()
+    if sys.platform == "win32":
+        threading.Thread(target=look_ahead, daemon=True).start()
     from .hotkeys import Hotkeys
     from .qtnotch import Notch
     from .qtwindow import Bridge, Window
@@ -1061,6 +1086,12 @@ if __name__ == "__main__":
         finally:
             _sleeper.kill()
         assert wait_gone(_sleeper.pid, 10), "ended: gone"
+        import tempfile as _tmp
+        with _tmp.TemporaryDirectory() as _d:  # look_ahead (2026-12-24): only libraries, only the named packages, however deep; a missing one is no error
+            for _f in ("av/a.pyd", "av/deep/b.dll", "av/c.py", "torch/d.dll"):
+                (Path(_d) / _f).parent.mkdir(parents=True, exist_ok=True)
+                (Path(_d) / _f).write_bytes(b"MZ")
+            assert look_ahead(_d) == 2 and look_ahead(Path(_d) / "nothing here") == 0
         # Windows' own Startup apps switch (2026-10-29: off there, and General's switch said on): 03/07 off, 02/06 or nothing on
         assert not approved(bytes([3]) + bytes(11)) and not approved(bytes([7]) + bytes(11)) and approved(bytes([2]) + bytes(11))
         assert approved(bytes([6]) + bytes(11)) and approved(None) and approved(b"")

@@ -9,11 +9,14 @@ core/routines.py's. What names another app's list ("in Todoist", "to my Google c
 
     python -m core.remind     self-check (no Monday: a made-up clock)
 """
+import calendar
+import functools
 import re
 import time
+import zoneinfo
 from datetime import datetime, timedelta
 
-from . import google, routines
+from . import google, hinglish, routines
 
 LATE_S = 90              # rung this long after its time (Monday was off, the PC asleep): it says so
 KINDS = {"reminder": "reminder", "timer": "timer", "alarm": "alarm"}
@@ -33,12 +36,16 @@ _TH = r"\d{1,2}(?:st|nd|rd|th)"
 _CLOCK = (r"(?:(?:at|by|for|around)\s+)?(?:\d{1,2}(?:[:.]\d{2})?\s*(?:am|pm|a\.m\.?|p\.m\.?)(?!\w)|\d{1,2}:\d{2}|noon|midnight|" + rf"{_NUM}\s+o'?\s?clock)"
           rf"|(?:at|by)\s+(?:{_NUM}|\d{{1,2}}\.\d{{2}})")
 _OFTEN = rf"(?:every\s+(?P<gap>half\s+an\s+hour|(?:{_NUM}\s+)?(?:hours?|hrs?|minutes?|mins?))\b|\bhourly)"  # (by the clock's length, not at a time of day)
-_EVERY = (rf"(?:{re.sub('[?]P<gap>', '?:', _OFTEN)}|every\s+(?:day|weekday|weekend|{_PART}|(?:{_DAY})(?:(?:\s*,\s*|\s+and\s+|\s*,\s*and\s+)(?:{_DAY}))*(?:\s+{_PART})?)|daily|"
+_NTH = r"(?:the\s+)?(?:\d{1,2}(?:st|nd|rd|th)|last\s+day)"
+_DAY_MON = rf"(?:the\s+)?(?:\d{{1,2}}(?:st|nd|rd|th)?\s+(?:of\s+)?{_MON}|{_MON}\s+(?:the\s+)?\d{{1,2}}(?:st|nd|rd|th)?)"
+_MONTHLY = (rf"(?:(?:every|each)\s+month\s+on\s+{_NTH}|(?:on\s+)?{_NTH}\s+(?:of\s+)?(?:every|each)\s+month|(?:every|each)\s+year\s+on\s+{_DAY_MON}|(?:on\s+)?{_DAY_MON}\s+(?:every|each)\s+year)")
+_EVERY = (rf"(?:{_MONTHLY}|{re.sub('[?]P<gap>', '?:', _OFTEN)}|every\s+(?:day|weekday|weekend|{_PART}|(?:{_DAY})(?:(?:\s*,\s*|\s+and\s+|\s*,\s*and\s+)(?:{_DAY}))*(?:\s+{_PART})?)|daily|"
           rf"on\s+(?:weekdays|weekends|(?:{_DAY})s))")
-_DATE = rf"(?:on\s+)?(?:the\s+)?(?:\d{{1,2}}(?:st|nd|rd|th)?\s+(?:of\s+)?{_MON}|{_MON}\s+(?:the\s+)?\d{{1,2}}(?:st|nd|rd|th)?)\b|on\s+the\s+{_TH}"
+_YEAR = r"(?:\s*,?\s+(?:of\s+)?20\d\d(?!\s*(?:[ap]\.?m\b|hours|hrs)|:))?"  # ("… on 15 august 2028 at 10 am" was set for tomorrow at 10 until 2026-12-24)
+_DATE = rf"(?:on\s+)?(?:the\s+)?(?:\d{{1,2}}(?:st|nd|rd|th)?\s+(?:of\s+)?{_MON}|{_MON}\s+(?:the\s+)?\d{{1,2}}(?:st|nd|rd|th)?){_YEAR}\b|on\s+the\s+{_TH}|(?:on\s+)?the\s+last\s+day\s+of\s+(?:the|this)\s+month"
 _TIME = (rf"(?:(?:in|after)\s+{_DUR}|{_DUR}\s+from\s+now|{_EVERY}|{_DATE}|{_CLOCK}|(?:on\s+)?(?:(?:this|next|coming)\s+)?(?:{_DAY})(?:\s+{_PART})?|"
          rf"next\s+week(?:\s+on)?|today|tonight|(?:(?:on\s+)?(?:the\s+)?day\s+after\s+)?tomorrow(?:\s+{_PART})?|(?:this|in\s+the)\s+{_PART})")
-_TIMES = rf"{_TIME}(?:\s*,?\s+{_TIME})*"
+_TIMES = rf"(?:{_DUR}\s+before\s+)?{_TIME}(?:\s*,?\s+{_TIME})*"
 _TO = r"(?:to|about|that|of)"
 _ASKS = tuple(re.compile(p, re.I) for p in (
     rf"^remind\s+me\s+(?P<when>{_TIMES})\s*,?\s+{_TO}\s+(?P<what>.+)$",
@@ -51,9 +58,19 @@ _REPEATS = (r"\b(?:every|each|alternate)\s+(?:(?:other|single|second|third|few|\
             r"weeks?|weekdays?|weekends?|months?|quarters?|years?)\b|\b(?:once|twice|thrice|(?:\d+|three|four)\s+times)\s+(?:a|per|every|each)\s+\w+|\b(?:hourly|weekly|monthly|yearly)\b")
 _LEFT = re.compile(rf"{_REPEATS}|\b(?:before|until|till|from|between|and|or|after|every|each|next)$|{_TIME}\s*,?\s+(?:and|or|until|till)\b", re.I)
 # ...and those of a request with no time at the end that any rule reads ("after lunch", "every hour"): never handed on as a Google Task that won't ring
-_UNREAD = re.compile(rf"{_REPEATS}|\b(?:at|after|before|by|around|until|till)\s+(?:{_NUM}\b|lunch|dinner|breakfast|work|school|sunset|sunrise|(?:{_DAY})\b(?!'))|"
+_UNREAD = re.compile(rf"{_REPEATS}|{hinglish.UNSURE}$|\b(?:at|after|before|by|around|until|till)\s+(?:{_NUM}\b|lunch|dinner|breakfast|work|school|sunset|sunrise|(?:{_DAY})\b(?!'))|"
                      rf"\bin\s+{_DUR}|{_TIME}\s+and\s+\w", re.I)
-_SAYS_WHEN = "I can set one day and time, or a repeat on days of the week. That asks for something else, so I set nothing. Say each by itself, like “remind me every day at 9 am to take my pills”."
+_TAIL_REPEAT = re.compile(rf"\s+({_EVERY})$", re.I)  # "at 9 am to take my medicine every day"
+_TAIL_CLOCK = re.compile(rf"\s+(at\s+(?:\d{{1,2}}(?:[:.]\d{{2}})?(?:\s*(?:am|pm|a\.m\.?|p\.m\.?))?|noon|midnight|{_NUM}))$", re.I)  # "tomorrow to pay rent at 5 pm"; "by 6 pm" and "for 7 pm" are the thing's own
+_TAIL_MORE = re.compile(rf"\band\s+(?:again\s+|then\s+)?(?:at|in)\s+(?:{_NUM}|\d)[^,]*$|\s(?:every|each)\s+(?:other\s+|second\s+|{_NUM}\s+)?(?:days?|weeks?|months?|years?)$", re.I)
+# Short ways to say it (2026-12-24), as the rules above read them
+_SHORT = ((re.compile(r"^alarm\s+(?=(?:at|for|in)\b|\d)", re.I), "set an alarm "), (re.compile(rf"^(?:timer|countdown)\s+(?:for\s+|of\s+)?(?={_DUR}$)", re.I), "set a timer for "),
+          (re.compile(r"\b(?:at|by)\s+(?:the\s+)?end\s+of\s+(?:the\s+)?day\b", re.I), "at 6 pm"), (re.compile(r"\bthis\s+weekend\b", re.I), "on saturday"))
+_BARE = re.compile(rf"^remind\s+me\s+(?P<when>{_TIMES})\s*[,:]?\s+(?P<what>.+)$", re.I)  # "add a reminder tomorrow 9 am dentist": only after "add a reminder"
+_LATER = re.compile(r"remind\s+me\s+(?:later|soon|some\s?time)\b|remind\s+me\s+(?:to|about)\s+.+\s+(?:later|soon)$", re.I)
+_PLACE = re.compile(r"remind\s+me\s+(?:(?:to|about|that)\s+.+\s+)?(?:when(?:ever)?|once|as\s+soon\s+as)\s+(?:i|we)(?:'m|\s+am)?\s+(?:get|reach|arrive|leave|am|back|at|come|enter|near)\b(?!\s+(?:a|an|the)\s+(?:email|mail|message|call|reply))", re.I)
+_SAYS_WHEN = ("I can set one day and time, or a repeat: on days of the week, or on one day of every month or year. That asks for something else, so I set nothing. Say each by itself, like "
+              "“remind me every day at 9 am to take my pills” or “remind me every month on the 5th to pay rent”.")
 _SET = re.compile(r"^(?:set|create|add|make|put|give\s+me|i\s+need)\s+(?:me\s+)?(?:up\s+)?(?:an?\s+|the\s+)?(?:new\s+)?reminder\s+(?:for\s+(?=" + _TIME + r"))?", re.I)
 _TIMER = re.compile(rf"^(?:(?:set|start|put|make|create|give\s+me|i\s+need|run)\s+(?:on\s+)?(?:me\s+)?(?:an?\s+|the\s+)?)?(?:(?P<a>{_DUR})\s+)?(?:(?P<name>\w+)\s+)?timer"
                     rf"(?:\s+(?:for|of)\s+(?P<b>{_DUR}))?(?:\s+(?:for|to|called|named)\s+(?:the\s+|my\s+)?(?P<what>.+))?$", re.I)
@@ -69,7 +86,9 @@ _LIST = re.compile(r"^(?:(?:what|which)\s+(?:are\s+(?:my|the)\s+)?(?:reminders|t
                    r"(?:what\s+are|show(?:\s+me)?|list|tell\s+me|read(?:\s+me)?)\s+(?:all\s+)?(?:my\s+|the\s+)?(?:reminders|timers|alarms)|(?:what(?:'?s|\s+is)\s+(?:on|in)\s+)?my\s+(?:reminders|timers|alarms)(?:\s+list)?|"
                    r"(?:(?:do\s+i\s+have|are\s+there)\s+)?(?:any|an?)\s+(?:reminders?|timers?|alarms?)(?:\s+set)?|"
                    r"(?:how\s+(?:much\s+(?:time|longer)|long)\s+(?:is\s+|do\s+i\s+have\s+)?(?:left|remaining|more)?\s*(?:is\s+)?(?:left\s+)?(?:on|for|in)\s+(?:the|my)\s+timer)|"
-                   r"when\s+(?:is|does)\s+(?:my|the)\s+(?:next\s+)?(?:reminder|timer|alarm)(?:\s+(?:go\s+off|ring|end))?)$", re.I)
+                   r"(?:what(?:'?s|\s+is)|show(?:\s+me)?|tell\s+me)\s+(?:my|the)\s+next\s+(?:reminder|timer|alarm)|"
+                   r"when(?:'?s|\s+is|\s+does)\s+(?:my|the)\s+(?:next\s+)?(?:reminder|timer|alarm)(?:\s+(?:go\s+off|ring|end))?)$", re.I)
+_NEXT = re.compile(r"\bnext\s+(?:reminder|timer|alarm)\b", re.I)
 _CANCEL = re.compile(r"^(?:cancel|stop|delete|remove|clear|turn\s+off|switch\s+off|end|forget)\s+(?P<all>all\s+(?:of\s+)?|every\s+)?(?:my\s+|the\s+|that\s+|this\s+)?(?:(?P<name>[\w: ]+?)\s+)?"
                      r"(?P<kind>reminder|timer|alarm)(?P<many>s)?(?:\s+(?:to|about|for|at|called)\s+(?P<what>.+))?$", re.I)
 # Asked for, and no rule above reads it (a time put another way, a second request in the same breath): said so, never left to an AI's promise
@@ -134,6 +153,15 @@ def when(text, now, wake=False):
     set. An hour said without am or pm is the next one to come ("at 5" said at 2 pm: 17:00); on a named day 1 to 6 is the afternoon; a
     waking hour is the morning's. The answer always says the time, so a wrong guess is seen."""
     t = re.sub(r"\s+", " ", text.lower()).strip()
+    m = re.match(rf"({_DUR})\s+before\s+(.+)$", t)
+    if m:  # "10 minutes before 5 pm"
+        at, every = when(m[2], now, wake)
+        if every:
+            raise ValueError("I can't count back from a repeat. Say the time itself.")
+        at -= seconds(m[1])
+        if at <= now:
+            raise ValueError(f"{say_time(at, now)} has already passed.".capitalize())
+        return at, None
     m = re.search(rf"\b(?:in|after)\s+({_DUR})|({_DUR})\s+from\s+now", t)
     if m:
         s = seconds(m[1] or m[2])
@@ -163,6 +191,14 @@ def when(text, now, wake=False):
     if not sure and part in ("afternoon", "evening", "night") and h < 12:
         h, sure = h + 12, True
     sure = sure or part == "morning" or (wake and h < 12)
+    m = re.search(_MONTHLY, t)
+    if m:
+        n, month = re.search(r"\d{1,2}", m[0]), next((i for i, x in enumerate(_MONTHS, 1) if re.search(rf"\b{x[:3]}", m[0])), None)
+        n = int(n[0]) if n else 31
+        if not 1 <= n <= (calendar.monthrange(2028, month)[1] if month else 31):
+            raise ValueError("The calendar has no such date.")
+        every = {"type": "monthly", "time": f"{h + 12 if not sure and h < 7 else h:02d}:{mi:02d}", "day": n, **({"month": month} if month else {})}
+        return routines.next_occurrence(every, now), every
     m = re.search(_EVERY, t)
     if m:
         e = m.group(0)
@@ -171,12 +207,16 @@ def when(text, now, wake=False):
         return routines.next_occurrence(every, now), every
     day, named = base.replace(hour=0, minute=0, second=0, microsecond=0), True
     m = re.search(rf"(\d{{1,2}})(?:st|nd|rd|th)?\s+(?:of\s+)?({_MON})\b|\b({_MON})\s+(?:the\s+)?(\d{{1,2}})(?!\d|:)|on the (\d{{1,2}})(?:st|nd|rd|th)", t)
+    year = m and re.match(rf"(?:st|nd|rd|th)?{_YEAR}", t[m.end():])
+    year = re.search(r"20\d\d", year[0]) if year else None
     span = google.span(t, base.astimezone())
-    if m:
+    if re.search(r"\blast\s+day\s+of\s+(?:the|this)\s+month\b", t):
+        day = day.replace(day=calendar.monthrange(day.year, day.month)[1])
+    elif m:
         n = int(m[1] or m[4] or m[5])
         month = next((i for i, x in enumerate(_MONTHS, 1) if (m[2] or m[3] or "").startswith(x[:3])), None)
         try:
-            day = _date(day, n, month)
+            day = datetime(int(year[0]), month, n) if year and month else _date(day, n, month)
         except ValueError:
             raise ValueError("The calendar has no such date.")
     elif span and re.search(rf"\b(?:today|tomorrow|next\s+week|{_DAY})\b", t):
@@ -196,6 +236,36 @@ def when(text, now, wake=False):
     return at.timestamp(), None
 
 
+def _in_words(c):
+    """"15/8/2027" and "2027-08-15" as "15 august 2027", the day first as it is written in India; anything else as it stands."""
+    def said(m):
+        d, mo, y = (int(x) for x in (m.group(1, 2, 3) if m[1] else m.group(6, 5, 4)))
+        return f"{d} {_MONTHS[mo - 1]} {y}" if 1 <= mo <= 12 and 1 <= d <= 31 else m[0]
+    return re.sub(r"\b(\d{1,2})[/.-](\d{1,2})[/.-](20\d\d)\b|\b(20\d\d)-(\d{1,2})-(\d{1,2})\b", said, c)
+
+
+_FEASTS = {"christmas": (25, 12), "new year": (1, 1), "republic day": (26, 1), "valentine": (14, 2), "independence day": (15, 8)}  # (the owner is in India; those whose date is the same every year)
+SOME_DAY = (rf"(?:the\s+)?(?:(?:\d{{1,2}}(?:st|nd|rd|th)?\s+(?:of\s+)?{_MON}|{_MON}\s+(?:the\s+)?\d{{1,2}}(?:st|nd|rd|th)?)(?:\s*,?\s+(?:of\s+)?\d{{4}})?|\d{{1,2}}[/.-]\d{{1,2}}[/.-]20\d\d|"
+            r"christmas(?:\s+day)?|new\s+year(?:'?s)?(?:\s+day)?|republic\s+day|valentine'?s?(?:\s+day)?|independence\s+day)")
+
+
+def day_of(text, now=None):
+    """The date a day is on: "15 august 2027", "christmas" (the next one, when no year is said). None when the calendar has no such date."""
+    today, t = datetime.fromtimestamp(now or time.time()).replace(hour=0, minute=0, second=0, microsecond=0), _in_words(text.lower())
+    n, month = next((v for k, v in _FEASTS.items() if k in t), (None, None))
+    year = re.search(r"\b\d{4}\b", t)
+    if not n:
+        n = re.search(r"\b(\d{1,2})(?!\d)", t)
+        month = next((i for i, x in enumerate(_MONTHS, 1) if re.search(rf"\b{x[:3]}", t)), None)
+        if not n or not month:
+            return None
+        n = int(n[1])
+    try:
+        return datetime(int(year[0]), month, n) if year else _date(today, n, month)
+    except ValueError:
+        return None
+
+
 def _date(today, n, month):
     """The next day `n` (of `month`, or of this month) from today on; ValueError when there is none ("31 June")."""
     for k in range(24 if not month else 5):
@@ -213,12 +283,14 @@ def parse(c, now=None):
     """One clause -> {"op": "set", "kind", "what", "at", "every", "for"} | {"op": "cant", "why"} | {"op": "list"} | {"op": "cancel", "kind", "what", "all"}, or None:
     not about these (or for another app's list)."""
     now = now or time.time()
-    c = re.sub(r"\s+", " ", (c or "").replace("’", "'")).strip()
+    c = _in_words(re.sub(r"\s+", " ", (c or "").replace("’", "'")).strip())
+    for rx, full in _SHORT:
+        c = rx.sub(full, c)
     if len(c) > 400 or not re.search(r"\b(?:remind|reminders?|timers?|alarms?|wake\s+me|snooze)\b", c, re.I) or _ELSEWHERE.search(c):
         return None
     day = _LIST_DAY.search(c)
     if _LIST.match(c[:day.start()] if day else c):
-        return {"op": "list", "kind": next((k for k in KINDS if k in c.lower()), None), "day": day["day"].lower() if day else None}
+        return {"op": "list", "kind": next((k for k in KINDS if k in c.lower()), None), "day": day["day"].lower() if day else None, **({"next": True} if _NEXT.search(c) else {})}
     m = _DONT.match(c)
     if m:
         return {"op": "cancel", "kind": "reminder", "what": m["what"].strip(" ."), "all": False}
@@ -248,17 +320,32 @@ def parse(c, now=None):
         kind, what, phrase, wake = "alarm", m["what"] or ("wake up" if m["wake"] else ""), m["when"], bool(m["wake"])
         wake = wake or bool(re.search(rf"\btomorrow\b|\b(?:{_DAY})\b|{_DATE}", phrase, re.I))  # (an alarm for another day at 6 is the morning's)
     else:
-        said, c = c, _said(_SET.sub("remind me ", c))
+        said, c = c, re.sub(rf"^remind me (?:called|named|titled|saying)\s+(.+?)(?:\s+for)?\s+(?={_TIMES}$)", r"remind me to \1 ", _said(_SET.sub("remind me ", c)), flags=re.I)
         i, m = next(((i, m) for i, m in enumerate(rx.match(c) for rx in _ASKS) if m), (0, None))
+        if not m and _SET.match(said):
+            i, m = 1, _BARE.match(c)
         # the time stands last: what is left before it holds more of it; it stands first: "on the 5th of every month to …" goes on with it (rang once until 2026-12-23)
         if i == 1 and _LEFT.search(m["what"]) or m and re.match(r"(?:every|each)\b", m.groupdict().get("what") or "", re.I):
             return {"op": "cant", "why": _SAYS_WHEN}
         if not m and re.match(r"remind\s+me\s+(?:to|about|that)\b", c, re.I) and _UNREAD.search(c):
             return {"op": "cant", "why": _SAYS_WHEN}
+        if not m and _LATER.match(c):
+            return {"op": "cant", "why": "Tell me when, and I'll set it: like “remind me at 7 pm to call mom”."}
+        if not m and _PLACE.match(c):  # (never on as a Google Task: that rings nowhere either)
+            return {"op": "cant", "why": "I can't tell where you are, so I can't remind you at a place. Give me a time instead, like “remind me at 7 pm to call mom”."}
         if not m:
             return {"op": "cant", "why": "I couldn't read a time in that. Say it by itself, like “remind me at 5 pm to call the bank” or “set a timer for 10 minutes”."} \
                 if _MEANT.match(said) else None
         what, phrase = m.groupdict().get("what") or "", m["when"]
+        if i in (0, 2) and what:  # the time stood first: the rest of it may stand last
+            short = re.search(r"\b(?:min(?:ute)?s?|hours?|hrs?|sec(?:ond)?s?)\b", phrase, re.I)
+            tail = _TAIL_REPEAT.search(what) or (None if short or re.search(_CLOCK, phrase, re.I) else _TAIL_CLOCK.search(what))
+            what = what[:tail.start()] if tail else what
+            if _TAIL_MORE.search(what) or tail and (short or re.search(_EVERY, phrase, re.I) and re.search(_EVERY, tail[1], re.I)):
+                return {"op": "cant", "why": _SAYS_WHEN}
+            if tail:
+                phrase += f" {tail[1]}"
+        wake = bool(re.match(r"wake\s+up\b|get\s+up$", what, re.I))  # ("remind me to wake up at 6" is the morning's)
     try:
         at, every = when(phrase, now, wake)
     except ValueError as e:
@@ -272,7 +359,7 @@ def say_time(at, now):
     d, days = datetime.fromtimestamp(at), (datetime.fromtimestamp(at).date() - datetime.fromtimestamp(now).date()).days
     clock = d.strftime("%H:%M")
     return clock if days == 0 else f"tomorrow at {clock}" if days == 1 else f"yesterday at {clock}" if days == -1 else \
-        f"on {d.strftime('%A')} at {clock}" if 1 < days < 7 else f"on {d.day} {d.strftime('%B')} at {clock}"
+        f"on {d.strftime('%A')} at {clock}" if 1 < days < 7 else f"on {d.day} {d.strftime('%B')}{f' {d.year}' if abs(days) > 300 else ''} at {clock}"
 
 
 def say_length(s):
@@ -381,16 +468,77 @@ def answer(db, d, now=None):
             return "Nothing rang just now, so I set nothing. Say what it is, like “remind me in 10 minutes to call the bank”."
         return set_words(add(db, {"kind": "reminder" if r["kind"] == "timer" else r["kind"], "what": r["text"] or f"your {r['kind']}", "at": d["at"], "every": None}, now), now)
     if d["op"] == "list":
-        rows, day = pending(db, d.get("kind")), d.get("day")
+        rows, day = pending(db, None if d.get("next") and d.get("kind") == "reminder" else d.get("kind")), d.get("day")  # (the next one to ring, an alarm too)
         if day:
             a, b, _ = google.span(day, datetime.fromtimestamp(now).astimezone())
             rows = [r for r in rows if a.timestamp() <= r["at"] < b.timestamp()]
+        rows = sorted(rows, key=lambda r: r["at"])[:1] if d.get("next") else rows
         none = f"You have no {d.get('kind') or 'reminder'}s set{' for ' + (day if day.startswith('to') else day.title()) if day else ''}."
         return "\n".join(f"- {line(r, now)}" for r in rows) if len(rows) > 1 else f"{line(rows[0], now)}." if rows else none
     gone, which = cancel(db, d, now)
     if which:
         return f"Which {d['kind']}? You have " + "; ".join(line(r, now) for r in which[:6]) + f". Say its words, or “cancel all {d['kind']}s”."
     return f"Cancelled: {'; '.join(line(r, now) for r in gone)}." if gone else f"There is no {d['kind']} like that set."
+
+
+# -- the time somewhere else (2026-12-24: "what's the time in London" was an AI's guess: it wasn't told the time zone) --------------------------------------------
+# Places people name that aren't a zone's own city ("Europe/London" is found by its name). A country with several zones answers with its two best known.
+_PLACES = {
+    "Asia/Kolkata": "india, mumbai, bombay, delhi, new delhi, bangalore, bengaluru, chennai, hyderabad, pune, ahmedabad, surat, vadodara, rajkot, jaipur, gujarat, ist",
+    "Europe/London": "uk, the uk, england, britain, scotland, wales, united kingdom, manchester, birmingham", "Europe/Berlin": "germany, munich, frankfurt, hamburg, cologne",
+    "Europe/Paris": "france", "Europe/Madrid": "spain, barcelona", "Europe/Rome": "italy, milan", "Europe/Amsterdam": "netherlands, the netherlands, holland", "Europe/Zurich": "switzerland, geneva",
+    "Europe/Vienna": "austria", "Europe/Brussels": "belgium", "Europe/Stockholm": "sweden", "Europe/Oslo": "norway", "Europe/Copenhagen": "denmark", "Europe/Helsinki": "finland",
+    "Europe/Athens": "greece", "Europe/Kyiv": "ukraine, kiev", "Asia/Dubai": "uae, the uae, abu dhabi, sharjah", "Asia/Riyadh": "saudi arabia, saudi, jeddah, mecca", "Asia/Qatar": "doha",
+    "Asia/Shanghai": "china, beijing, shenzhen, guangzhou", "Asia/Seoul": "korea, south korea", "Asia/Bangkok": "thailand, phuket", "Asia/Ho_Chi_Minh": "vietnam, hanoi", "Asia/Manila": "philippines, the philippines",
+    "Asia/Kuala_Lumpur": "malaysia", "Asia/Makassar": "bali", "Asia/Karachi": "pakistan, lahore, islamabad", "Asia/Dhaka": "bangladesh", "Asia/Colombo": "sri lanka", "Asia/Kathmandu": "nepal",
+    "Asia/Tokyo": "osaka, kyoto", "Pacific/Auckland": "new zealand, wellington", "Africa/Johannesburg": "south africa, cape town", "Africa/Nairobi": "kenya", "Africa/Lagos": "nigeria",
+    "America/New_York": "washington, washington dc, boston, miami, atlanta, philadelphia, new jersey, florida, nyc, est, eastern time",
+    "America/Los_Angeles": "california, san francisco, seattle, las vegas, san diego, silicon valley, la, pst, pacific time", "America/Chicago": "texas, houston, dallas, austin, cst, central time",
+    "America/Toronto": "ottawa, montreal", "America/New_York America/Los_Angeles": "usa, the usa, us, the us, america, united states, the united states", "America/Toronto America/Vancouver": "canada",
+    "Australia/Sydney Australia/Perth": "australia", "Australia/Sydney": "canberra", "America/Sao_Paulo": "brazil, rio, rio de janeiro", "Europe/Moscow": "russia", "America/Mexico_City": "mexico"}
+
+
+@functools.lru_cache(maxsize=1)
+def _zones():
+    names = sorted(zoneinfo.available_timezones(), key=lambda z: "/" in z)  # (a zone's city outranks an old one-word name)
+    known = {z.rsplit("/", 1)[-1].replace("_", " ").lower(): (z,) for z in names if not z.startswith(("Etc/", "SystemV/", "posix", "right")) and z not in ("Factory", "localtime")}
+    return known | {place: tuple(zones.split()) for zones, places in _PLACES.items() for place in places.split(", ")}
+
+
+def zones_of(place):
+    """The time zones a place's name means here, or () when it's no place this PC knows."""
+    return _zones().get(re.sub(r"\s+", " ", str(place or "").strip().lower()), ())
+
+
+def time_until(text, now=None):
+    """"3 hours 52 minutes until 18:00.", for a clock time as `when` reads it; for a day "Sunday, 15 August 2027: 234 days from now."."""
+    now = now or time.time()
+    if re.fullmatch(SOME_DAY, text.strip(), re.I):
+        d = day_of(text, now)
+        n = (d.date() - datetime.fromtimestamp(now).date()).days
+        far = {0: "today", 1: "tomorrow", -1: "yesterday"}.get(n) or f"{abs(n):,} days {'from now' if n > 0 else 'ago'}"
+        return f"{d.strftime('%A')}, {d.day} {d.strftime('%B')} {d.year}: {far}."
+    at = when(text, now)[0]
+    return f"{say_length(max(60, round((at - now) / 60) * 60))} until {say_time(at, now)}."
+
+
+def _said_place(place):
+    bare = re.sub(r"^the\s+", "", place.strip(), flags=re.I)
+    name = bare.upper() if bare.lower() in ("uk", "us", "usa", "uae", "la", "nyc", "est", "pst", "cst", "ist", "utc", "gmt") else bare.title() if bare == bare.lower() else bare
+    return ("the " if bare.lower() in ("uk", "uae", "netherlands", "philippines", "united kingdom") else "") + name
+
+
+def time_there(place, zones, now=None):
+    """"It's 07:52 in London, 5 h 30 min behind you." for one zone or several; the weekday when it isn't today there."""
+    here, bits = (now or datetime.now()).astimezone(), []
+    for z in zones:
+        t = here.astimezone(zoneinfo.ZoneInfo(z))
+        off = int((t.utcoffset() - here.utcoffset()).total_seconds() // 60)
+        h, m = divmod(abs(off), 60)
+        far = " ".join(x for x in (f"{h} h" if h else "", f"{m} min" if m else "") if x)
+        name = z.rsplit("/", 1)[-1].replace("_", " ") if len(zones) > 1 else _said_place(place)
+        bits.append(f"{t:%H:%M} in {name}" + (f" on {t:%A}" if t.date() != here.date() else "") + (f", {far} {'ahead of' if off > 0 else 'behind'} you" if off else ", the same as yours"))
+    return "It's " + "; ".join(bits) + "."
 
 
 def _selfcheck():
@@ -473,11 +621,11 @@ def _selfcheck():
         d = parse(said, now)
         assert d["op"] == "cant" and word in d["why"], (said, d)
     # what it can't do is said, never set for another time (2026-12-23: these rang once, or on the wrong day, or became a Google Task that never rings)
-    for said in ("remind me on the 5th of every month to pay rent", "remind me on the 5th of each month to pay rent", "remind me to pay EMI on 5th of every month at 9 am", "remind me to submit the form before Friday", "remind me to take medicine every other day at 9 am",
+    for said in ("remind me to submit the form before Friday", "remind me to take medicine every other day at 9 am",
                  "remind me to pay rent every month at 9 am", "remind me to take medicine every day until Sunday", "remind me to drink water every hour until 6 pm",
                  "remind me to take my medicine at 9 am and 9 pm", "remind me to call Sam at 5 and to email Neha at 6", "remind me to call Ravi between 5 and 6 pm",
                  "remind me to water the plants every 2 days at 9 am", "remind me to stretch twice a day", "remind me to call mom after lunch",
-                 "remind me to call mom after 5", "remind me to pay rent on the 1st of every month", "remind me to call Sam in 10 mins and open YouTube"):
+                 "remind me to call mom after 5", "remind me to call Sam in 10 mins and open YouTube"):
         d = parse(said, now)
         assert d and d["op"] == "cant" and "set nothing" in d["why"], ("can't be set: said so", said, d)
     for said in ("remind me to buy milk", "remind me to prepare for Friday's meeting", "remind me to thank everyone", "remind me to look at the report"):
@@ -529,6 +677,66 @@ def _selfcheck():
         except KeyError:
             assert [r["what"] for r in shown(db, now)] == ["stand up"]
         db.c.close()
+    at_ = datetime(2026, 12, 24, 3, 0, tzinfo=zoneinfo.ZoneInfo("Asia/Kolkata"))
+    assert zones_of("London") == zones_of("the UK") == ("Europe/London",) and zones_of("new  york") == ("America/New_York",) and zones_of("Narnia") == zones_of("the morning") == zones_of("") == ()
+    assert all(zoneinfo.ZoneInfo(z) for zs in _PLACES for z in zs.split()), "every zone in the list is one"
+    here_ = at_.astimezone()
+    there_ = time_there("tokyo", zones_of("tokyo"), here_)
+    assert there_.startswith("It's 06:30 in Tokyo") and "Wednesday" in time_there("london", zones_of("london"), here_) if here_.utcoffset() == timedelta(hours=5, minutes=30) else True, there_
+    assert [_said_place(x) for x in ("uk", "the netherlands", "new york", "New York", "nyc")] == ["the UK", "the Netherlands", "New York", "New York", "NYC"]
+    assert time_there("usa", zones_of("usa"), here_).count(" in ") == 2 and "New York" in time_there("usa", zones_of("usa"), here_)
+    noon_ = datetime(2026, 12, 24, 14, 8).timestamp()
+    for said_, at_, what_, every_ in (("remind me at 9 am to take my medicine every day", (2026, 12, 25, 9), "take my medicine", "Every day at 09:00"), ("remind me tomorrow to pay rent at 5 pm", (2026, 12, 25, 17), "pay rent", ""),
+                                      ("remind me at 8 am to stand up on weekdays", (2026, 12, 25, 8), "stand up", "Weekdays at 08:00"), ("remind me every day to take my medicine at 8 pm", (2026, 12, 24, 20), "take my medicine", "Every day at 20:00"),
+                                      ("remind me at 9 am to send the report every monday and thursday", (2026, 12, 28, 9), "send the report", "Mon, Thu at 09:00"), ("remind me at 9 am to pay rent on the 5th of every month", (2027, 1, 5, 9), "pay rent", "Every month on the 5th at 09:00"),
+                                      ("remind me tomorrow to submit the form by 6 pm", (2026, 12, 25, 9), "submit the form by 6 pm", ""), ("remind me at 6 pm to watch the match at 7", (2026, 12, 24, 18), "watch the match at 7", ""),
+                                      ("remind me in 10 minutes to join the call at 3 pm", (2026, 12, 24, 14, 18), "join the call at 3 pm", ""), ("remind me tonight to pack for tomorrow", (2026, 12, 24, 20), "pack for tomorrow", "")):
+        d_ = parse(said_, noon_)
+        assert (d_.get("at"), d_.get("what"), d_.get("every") and routines.schedule_words(d_["every"]) or "") == (datetime(*at_).timestamp(), what_, every_), (said_, d_)
+    for said_ in ("remind me at 9 am to take my medicine and at 9 pm", "remind me in 10 minutes to check the oven and again in 20 minutes", "remind me on 5 january to pay rent every month", "remind me at 9 am to water the plants every other day",
+                  "remind me in 10 minutes to stretch every day"):
+        assert "set nothing" in (parse(said_, noon_) or {}).get("why", ""), (said_, parse(said_, noon_))
+    for said_, at_, every_ in (("remind me on the 5th of every month to pay rent", (2027, 1, 5, 9), "Every month on the 5th at 09:00"), ("remind me on the 5th of each month to pay rent", (2027, 1, 5, 9), "Every month on the 5th at 09:00"),
+                               ("remind me to pay EMI on 5th of every month at 9 am", (2027, 1, 5, 9), "Every month on the 5th at 09:00"), ("remind me to pay rent on the 1st of every month", (2027, 1, 1, 9), "Every month on the 1st at 09:00"),
+                               ("remind me every month on the 28th at 8 pm to pay rent", (2026, 12, 28, 20), "Every month on the 28th at 20:00"), ("remind me on the last day of every month to send invoices", (2026, 12, 31, 9), "Every month on the last day at 09:00"),
+                               ("remind me every year on 3 march to wish asha", (2027, 3, 3, 9), "Every year on 3 March at 09:00")):
+        d_ = parse(said_, noon_)
+        assert d_["op"] == "set" and d_["at"] == datetime(*at_).timestamp() and routines.schedule_words(d_["every"]) == every_ and d_["what"] in ("pay rent", "pay EMI", "send invoices", "wish asha"), (said_, d_)
+    last_, at_ = {"type": "monthly", "time": "09:00", "day": 31}, datetime(2027, 1, 31, 9).timestamp()
+    assert routines.next_occurrence(last_, at_) == datetime(2027, 2, 28, 9).timestamp() and routines.next_occurrence({**last_, "day": 3, "month": 3}, datetime(2027, 3, 3, 9).timestamp()) == datetime(2028, 3, 3, 9).timestamp()
+    for said_, at_, what_ in (("remind me 10 minutes before 5 pm to leave", (2026, 12, 24, 16, 50), "leave"), ("remind me to renew 2 days before 15 january", (2027, 1, 13, 9), "renew"), ("alarm at 6:30 am", (2026, 12, 25, 6, 30), ""),
+                              ("timer 10 minutes", (2026, 12, 24, 14, 18), ""), ("remind me to wake up at 6", (2026, 12, 25, 6), "wake up"), ("remind me to get up and stretch at 4", (2026, 12, 24, 16), "get up and stretch"), ("remind me at the end of the day to push my code", (2026, 12, 24, 18), "push my code"),
+                              ("remind me this weekend to clean the car", (2026, 12, 26, 9), "clean the car"), ("remind me on the last day of the month to send invoices", (2026, 12, 31, 9), "send invoices"),
+                              ("create a reminder called rent for 1 january at 9 am", (2027, 1, 1, 9), "rent"), ("add a reminder tomorrow 9 am dentist", (2026, 12, 25, 9), "dentist")):
+        d_ = parse(said_, noon_) or {}
+        assert (d_.get("at"), d_.get("what")) == (datetime(*at_).timestamp(), what_), (said_, d_)
+    assert "Tell me when" in parse("remind me later to call mom", noon_)["why"] and "already passed" in parse("remind me 2 hours before 3 pm to leave", noon_)["why"] and "no such date" in parse("remind me every year on 31 june to look", noon_)["why"]
+    assert parse("remind me what we decided", noon_) is None and parse("my alarm clock is broken", noon_) is None
+    for said_, at_ in (("remind me to renew my passport on 15 august 2028 at 10 am", (2028, 8, 15, 10)), ("remind me on 3 january 2027 at 9 am to pay rent", (2027, 1, 3, 9)), ("remind me to pay rent on 3 january 2027", (2027, 1, 3, 9)),
+                       ("remind me on august 15, 2028 at 9 am to renew", (2028, 8, 15, 9)), ("set an alarm for 6 am on 3 march 2029", (2029, 3, 3, 6)), ("remind me on 15/8/2027 to renew", (2027, 8, 15, 9)),
+                       ("remind me to renew on 2027-08-15", (2027, 8, 15, 9)), ("remind me on 5 january to pay rent", (2027, 1, 5, 9)), ("remind me on 5 january at 20:15 to pay rent", (2027, 1, 5, 20, 15))):
+        assert (parse(said_, noon_) or {}).get("at") == datetime(*at_).timestamp(), (said_, parse(said_, noon_))
+    assert parse("remind me to renew my passport on 15 august 2028 at 10 am", noon_)["what"] == "renew my passport"
+    assert "already passed" in parse("remind me on 3 january 2026 at 9 am to pay rent", noon_)["why"] and "no such date" in parse("remind me on 31 june 2027 at 9 am to pay rent", noon_)["why"]
+    assert say_time(datetime(2028, 8, 15, 10).timestamp(), noon_) == "on 15 August 2028 at 10:00" and say_time(datetime(2027, 1, 5, 9).timestamp(), noon_) == "on 5 January at 09:00"
+    for said_, want_ in (("15 august 2027", "Sunday, 15 August 2027: 234 days from now."), ("christmas", "Friday, 25 December 2026: tomorrow."), ("15 august 1947", "Friday, 15 August 1947: 28,986 days ago."),
+                         ("24 december", "Thursday, 24 December 2026: today."), ("new year's day", "Friday, 1 January 2027: 8 days from now.")):
+        assert time_until(said_, noon_) == want_, (said_, time_until(said_, noon_))
+    assert day_of("31 june 2027", noon_) is None and day_of("29 february", noon_) == datetime(2028, 2, 29)
+    for said_ in ("remind me when I get home to call mom", "remind me to call mom when I get home", "remind me to buy milk when I leave the office"):
+        assert "where you are" in (parse(said_, noon_) or {}).get("why", ""), (said_, parse(said_, noon_))
+    assert parse("remind me to call mom at 6 pm when I get home", noon_) != None and "where you are" not in str(parse("remind me to reply when I get an email from Asha", noon_))
+    assert time_until("6 pm", noon_) == "3 hours 52 minutes until 18:00." and time_until("7 am", noon_) == "16 hours 52 minutes until tomorrow at 07:00."
+    assert parse("what's my next reminder", noon_)["next"] and parse("when's my next alarm", noon_)["kind"] == "alarm" and "next" not in parse("show my reminders", noon_)
+    import tempfile as _tf
+    from pathlib import Path as _P
+    from .db import DB as _DB
+    with _tf.TemporaryDirectory() as _d:
+        _nd = _DB(_P(_d) / "r.db")
+        for _w, _h in (("later", 5), ("sooner", 1)):
+            add(_nd, {"kind": "reminder", "what": _w, "at": noon_ + _h * 3600, "every": None}, noon_)
+        assert answer(_nd, parse("what's my next reminder", noon_), noon_) == "“sooner” at 15:08.", answer(_nd, parse("what's my next reminder", noon_), noon_)
+        _nd.c.close()
     print("reminders self-check: OK (times, repeats, what isn't ours, rung once, late ones said)")
 
 

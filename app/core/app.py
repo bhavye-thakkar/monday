@@ -294,6 +294,7 @@ class SettingsIn(BaseModel):
     remote_access: bool | None = None  # the phone companion's listener (core/remote.py, docs/adr/0009): off by default; the window only
     keep_files: Literal[0, 30, 90, 365] | None = None  # days the copies of attached files are kept (0: for good); the window only
     test_repairs: int | None = None  # times a coding task's failing tests go back to its agent (0 to TEST_REPAIRS_MAX); the window only
+    hidden_tests: bool | None = None  # another AI writes tests before a coding agent starts, and the agent never sees them; the window only
     tests_double_check: bool | None = None  # Jev double-checks a test run that can't be read (when Jev is configured); the window only
     # the owner's own coding agents (2026-12-05, Dotpals'): the fix loop, the two-agents guard (ask / tell / off, and its window in minutes),
     # Share with your agents; each the window only
@@ -397,7 +398,7 @@ async def settings(body: SettingsIn, request: Request):
             raise HTTPException(400, f"Monday can't make its .monday folder in {where}: {e.strerror or e}.")
         core.db.set_setting("save_folder", str(where))
         changed["save_folder"] = str(where)
-    if any(getattr(body, k) is not None for k in ("test_repairs", "tests_double_check", "fix_loop", "guard_mode", "guard_minutes", "share_agents",
+    if any(getattr(body, k) is not None for k in ("test_repairs", "tests_double_check", "hidden_tests", "fix_loop", "guard_mode", "guard_minutes", "share_agents",
                                                     "agents_off")):
         owner_only(request, "change how a coding task's tests are checked")  # how an agent's work is checked: never an agent's own call
         if body.guard_minutes is not None and not GUARD_MINUTES_MIN <= body.guard_minutes <= GUARD_MINUTES_MAX:
@@ -407,7 +408,7 @@ async def settings(body: SettingsIn, request: Request):
         from . import watch
         if body.agents_off is not None and not set(body.agents_off) <= set(watch.AGENTS):
             raise HTTPException(400, f"Monday watches only these agents: {', '.join(watch.AGENTS)}.")
-    for key in ("confirm_launch", "can_act", "can_look", "jev_images", "gemini_pictures", "approval_mode", "restore_points", "vision_cloud", "keep_files", "test_repairs", "tests_double_check", "fix_loop", "guard_mode",
+    for key in ("confirm_launch", "can_act", "can_look", "jev_images", "gemini_pictures", "approval_mode", "restore_points", "vision_cloud", "keep_files", "test_repairs", "tests_double_check", "hidden_tests", "fix_loop", "guard_mode",
                 "guard_minutes", "share_agents", "agents_off"):
         if getattr(body, key) is not None:
             core.db.set_setting(key, getattr(body, key))

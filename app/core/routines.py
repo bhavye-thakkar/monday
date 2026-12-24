@@ -7,6 +7,7 @@ never run late. Kept in data/routines.json; a run still going when Monday stoppe
 
     python -m core.routines     self-check (no Monday, no bot: a made-up clock)
 """
+import calendar
 import json
 import re
 import time
@@ -52,6 +53,14 @@ def next_occurrence(s, after):
     if s["type"] == "every":  # (a reminder's only, core/remind.py: "every 2 hours")
         return after + s["seconds"]
     hour, minute = map(int, s["time"].split(":"))
+    if s["type"] == "monthly":  # (a reminder's only: "every month on the 5th", with `month` "every year on 3 march"; a month too short for the day: its last one)
+        base = datetime.fromtimestamp(after)
+        for k in range(13):
+            y, mo = base.year + (base.month - 1 + k) // 12, (base.month - 1 + k) % 12 + 1
+            d = datetime(y, mo, min(s["day"], calendar.monthrange(y, mo)[1]), hour, minute)
+            if s.get("month") in (None, mo) and d.timestamp() > after:
+                return d.timestamp()
+        return None
     days, base = set(_days(s.get("weekdays"))), datetime.fromtimestamp(after)
     for offset in range(9):
         d = (base + timedelta(days=offset)).replace(hour=hour, minute=minute, second=0, microsecond=0)
@@ -67,6 +76,10 @@ def schedule_words(s):
     if s["type"] == "every":
         n, unit = (s["seconds"] // 3600, "hour") if s["seconds"] % 3600 == 0 else (s["seconds"] // 60, "minute")
         return f"Every {unit}" if n == 1 else f"Every {n} {unit}s"
+    if s["type"] == "monthly":
+        n = s["day"]
+        nth = "last day" if n == 31 else f"{n}{'th' if 10 < n < 20 else {1: 'st', 2: 'nd', 3: 'rd'}.get(n % 10, 'th')}"
+        return (f"Every year on {n} {calendar.month_name[s['month']]}" if s.get("month") else f"Every month on the {nth}") + f" at {s['time']}"
     days = _days(s.get("weekdays"))
     when = "Every day" if days == ALL_DAYS else "Weekdays" if days == [1, 2, 3, 4, 5] else "Weekends" if days == [0, 6] else \
         ", ".join(DAY_NAMES[d] for d in days)

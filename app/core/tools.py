@@ -50,13 +50,13 @@ TOOLS = {
                                "restart": "asks you every time, saying what it means; right away unless you say when",
                                "sign_out": "asks you every time", "hibernate": "asks you every time",
                                "sleep": "asks you every time; Modern Standby PCs can't be put to sleep by an app",
-                               "lock": SAFE, "cancel_shutdown": SAFE, "status": SAFE}},
+                               "lock": SAFE, "awake": SAFE, "awake_off": SAFE, "cancel_shutdown": SAFE, "status": SAFE}},
     "applications": {"label": "Applications", "description": "Find installed apps and open projects in an editor.",
                      "capabilities": {"open_project": SAFE, "list": SAFE, "find": SAFE}},
     "filesystem": {"label": "Files", "description": "List, read, create, rename, move and delete files and folders in your user "
                    "folder and projects. Deleting goes to the Recycle Bin; credential files are never read. Opening one goes "
                    "through Computer › open.",
-                   "capabilities": {"list": SAFE, "newest": "opens documents, pictures, music, videos and zips; never a program", "read": "never credential or key files", "create": "never overwrites",
+                   "capabilities": {"list": SAFE, "size": SAFE, "find": SAFE, "recent": "opens documents, pictures, music, videos and zips; never a program", "bin": SAFE, "empty_bin": "asks you every time, with how much is in it; it can't be brought back", "newest": "opens documents, pictures, music, videos and zips; never a program", "read": "never credential or key files", "create": "never overwrites",
                                     "rename": ASK, "move": ASK, "delete": "asks you; to the Recycle Bin, never permanently",
                                     "write": ASK}},
     "terminal": {"label": "Terminal", "description": "Run commands, tests and dev servers in a project; git status; check ports.",

@@ -3602,6 +3602,10 @@ class SettingsScreen(Screen):
         self.repairs.activated.connect(lambda _i: self._set("test_repairs", int(self.repairs.currentData()), None))
         c.row("Failing tests go back", self.repairs, "When a coding task's change breaks its tests, the same agent gets the failure to fix, at "
               "most this many times.")
+        self.hidden_tests = K.Toggle("Hidden tests for coding tasks: on or off")
+        self.hidden_tests.toggled.connect(lambda on: self._set("hidden_tests", on, self.hidden_tests))
+        c.row("Hidden tests first", self.hidden_tests, "Before an agent writes code, another AI writes the tests. The agent never sees them, and Monday "
+              "runs them when it has finished.")
         self.keep = dropdown([("0", "For good"), ("30", "30 days"), ("90", "90 days"), ("365", "A year")], None, "How long the files you attach are kept")
         self.keep.activated.connect(lambda _i: self._set("keep_files", int(self.keep.currentData()), None))
         c.row("Files you attach", self.keep, "Monday keeps its own copy of each file you give it. Older copies than this are deleted; your own files never are.")
@@ -3783,6 +3787,7 @@ class SettingsScreen(Screen):
         self.repairs.setCurrentIndex(self.repairs.findData(str(d.get("test_repairs", 2))))
         self.keep.setCurrentIndex(self.keep.findData(str(d.get("keep_files", 0))))
         self.double.set_quiet(d.get("tests_double_check") is not False)
+        self.hidden_tests.set_quiet(d.get("hidden_tests") is not False)
         self.bridge.get("/api/agents/checks", self._got_checks)
         choice = d.get("default_stt") or "browser"
         i = self.reader.findData(choice if choice in ("local", "flow") else "google")
@@ -16866,8 +16871,13 @@ def _check():
     se.keep.activated.emit(se.keep.currentIndex())
     bridge.settle()
     check("settings: how long the files you attach are kept", kept_ == "90" and ("POST", "/api/settings", {"keep_files": 30}) in core.calls, str(kept_))
-    se._got_settings({"test_repairs": 3, "tests_double_check": False}, None)
+    se._got_settings({"test_repairs": 3, "tests_double_check": False, "hidden_tests": False}, None)
     shown_tests = (se.repairs.currentData(), se.double.isChecked())
+    hidden_off = se.hidden_tests.isChecked()
+    se.hidden_tests.click()
+    bridge.settle()
+    check("settings: hidden tests for coding tasks, shown from Core and posted (2026-12-24)", hidden_off is False
+          and ("POST", "/api/settings", {"hidden_tests": True}) in core.calls, str(hidden_off))
     se.repairs.setCurrentIndex(se.repairs.findData("1"))
     se.repairs.activated.emit(se.repairs.currentIndex())
     se.double.click()

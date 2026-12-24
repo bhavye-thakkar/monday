@@ -848,6 +848,9 @@ NO_RUNNER = re.compile(r"No module named '?(?:pytest|nose2?|tox)'?\s*$|is not re
                        r"Cannot find module '[^']*(?:jest|vitest|mocha)[^']*'", re.I | re.M)
 
 
+NO_TESTS = "no tests actually ran"
+
+
 def verdict(step):
     """{"state": passed | failed | unclear | running, "source": output | exit | jev, "summary", "note", "reason", "facts"}. The
     output's own summary decides when there is one (a command can fail after the tests passed); zero tests or only skipped ones is
@@ -862,7 +865,7 @@ def verdict(step):
     elif f["parsed"] and f["passed"]:
         v = {"state": "passed", "source": "output", "summary": count_words(f)}
     elif f["parsed"]:
-        v = {"state": "unclear", "source": "output", "summary": count_words(f), "reason": "no-tests", "note": "no tests actually ran"}
+        v = {"state": "unclear", "source": "output", "summary": count_words(f), "reason": "no-tests", "note": NO_TESTS}
     elif step.get("stopped"):
         v = {"state": "unclear", "source": "exit", "reason": "stopped", "note": "it didn't finish"}
     elif step.get("ok") is None:

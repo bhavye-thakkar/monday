@@ -156,29 +156,171 @@ _OPENS = {e for v in KINDS.values() for e in v.split()}
 _UNFINISHED = re.compile(r"\.(?:crdownload|part|partial|tmp|download|opdownload)$|^desktop\.ini$|^~\$", re.I)
 
 
-def newest(folder, kind=None, today=False, to_open=False, n=8):
-    """The files that came into a folder last (by when they were made there), newest first; `to_open`: the one to open, or why not."""
-    p, rows = Path(folder), []
+SIZE_S = 20.0  # a folder is measured this long at most; what was counted until then is said as "more than"
+
+
+def sizes(folder, n=5):
+    """How much a folder holds, with everything inside it, and its biggest files (2026-12-24: such questions went to the agent)."""
+    p, rows, total, until = Path(folder), [], 0, time.monotonic() + SIZE_S
+    if not p.is_dir():
+        return failed(f"I couldn't open {p}.")
+    todo = [str(p)]
+    while todo and time.monotonic() < until:
+        try:
+            with os.scandir(todo.pop()) as inside:
+                for x in inside:  # (its size comes with the listing: asked file by file, 43,000 of them took over 20 s)
+                    if x.is_dir(follow_symlinks=False):
+                        if not x.is_junction():
+                            todo.append(x.path)
+                    else:
+                        size = x.stat(follow_symlinks=False).st_size
+                        total += size
+                        rows.append((size, x.path))
+        except OSError:  # (what can't be read is left out)
+            continue
+    if not rows:
+        return done(f"{p} is empty.", verified=True, path=str(p))
+    part = bool(todo)
+    top = [f"• {os.path.relpath(x, p)} · {_size(s)}" for s, x in sorted(rows, reverse=True)[:n]]
+    return done(f"{p} holds {'more than ' if part else ''}{_size(total)} in {len(rows):,} file{'s' if len(rows) != 1 else ''}. The biggest{' I got to in ' + str(round(SIZE_S)) + ' seconds' if part else ''}:\n" + "\n".join(top), verified=True, path=str(p))
+
+
+_NOT_THE_OWNERS = re.compile(r"[\\/](?:AppData|node_modules|site-packages|\.git|\$Recycle\.Bin|Recent)[\\/]|\.lnk$", re.I)  # programs' own files and shortcuts
+
+
+def _index(words, exts):
+    """Paths from Windows' own file index whose name holds every word, last changed first (0.3 s; walking the disk takes minutes)."""
+    import pythoncom
+    import win32com.client
+    pythoncom.CoInitialize()
+    c = win32com.client.Dispatch("ADODB.Connection")
     try:
-        for x in os.scandir(p):
-            if x.is_file() and not _UNFINISHED.search(x.name) and not secret(x.path) and (not kind or Path(x.name).suffix.lower() in KINDS[kind].split()):
-                st = x.stat()
-                rows.append((getattr(st, "st_birthtime", st.st_ctime), x.name, st.st_size))
+        c.Open("Provider=Search.CollatorDSO;Extended Properties='Application=Windows';")
+        where = [f"System.FileName LIKE '%{w}%'" for w in words]  # (words are letters and digits only: find() saw to it)
+        if exts:
+            where.append("(" + " OR ".join(f"System.FileExtension = '{e}'" for e in exts) + ")")
+        r = c.Execute(f"SELECT TOP 200 System.ItemPathDisplay FROM SystemIndex WHERE scope='file:' AND {' AND '.join(where)} ORDER BY System.DateModified DESC")
+        r, out = r[0] if isinstance(r, tuple) else r, []
+        while not r.EOF:
+            out.append(r.Fields.Item(0).Value)
+            r.MoveNext()
+        return [x for x in out if x]
+    except pythoncom.com_error as e:
+        raise OSError("Windows' file index doesn't answer") from e
+    finally:
+        if c.State:
+            c.Close()
+
+
+def find(name, kind=None, n=8, index=_index, to_open=False):
+    """The owner's files with these words in their name, last changed first. Names only: nothing is opened or read here; `to_open`: the one to open, or why not."""
+    words = [re.sub(r"(?<=\w{3})(?:(?<=x)es|(?<!s)s)$", "", w) for w in re.findall(r"[^\W_]+", str(name or "").lower()) if w not in ("the", "my", "a", "an", "of", "and", "mera", "meri", "mere", "maru", "mari", "maro")]  # ("taxes" is "tax" too)
+    if not words:
+        return failed("Tell me a word from the file's name.")
+    try:
+        paths = index(words, KINDS.get(kind, "").split())
+    except OSError as e:
+        return failed(f"I couldn't look for it: {e}.")
+    rows = []
+    for x in paths:
+        if _NOT_THE_OWNERS.search(x) or secret(x):
+            continue
+        try:
+            st = os.stat(x)  # (the index can be behind: a file that is gone isn't named)
+        except OSError:
+            continue
+        if Path(x).is_file():
+            rows.append((st.st_mtime, x, st.st_size))
+    said, what = " ".join(words), kind or "file"
+    if not rows:
+        return (failed if to_open else done)(f"I found no {what} with “{said}” in its name. I looked in the folders Windows indexes, usually your own user folder, not on every drive.", **({} if to_open else {"verified": True}))
+    rows.sort(reverse=True)
+    first = next((x for _, x, _ in rows if Path(x).suffix.lower() in _OPENS), None) if to_open else None  # (a program of that name isn't started)
+    lines = [f"• {Path(x).name} · {Path(x).parent} · {_size(s)} · {time.strftime('%d %b %Y', time.localtime(t)).lstrip('0')}" for t, x, s in rows[:n]]
+    many = f"{len(rows)} {what}s" if len(rows) != 1 else f"one {what}"
+    if first:
+        others = [x for _, x, _ in rows if x != first]
+        return done(f"Opened {Path(first).name} from {Path(first).parent}" + (f", the last changed of {many} with “{said}” in the name. The others:\n" + "\n".join(f"• {Path(x).name} · {Path(x).parent}" for x in others[:n]) if others else "."), path=first)
+    return done(f"I found {many} with “{said}” in the name" + (", last changed first" if len(rows) > 1 else "") + ":\n" + "\n".join(lines) +
+                (f"\n…and {len(rows) - n} more." if len(rows) > n else ""), verified=True, path=rows[0][1])
+
+
+def _recent(most=400):
+    """(when it was opened last, path) of the files Windows remembers, newest first, read one by one: most of its links lead nowhere any more."""
+    import pythoncom
+    import win32com.client
+    pythoncom.CoInitialize()
+    shell = win32com.client.Dispatch("WScript.Shell")
+    links = [(x.stat().st_mtime, x.path) for x in os.scandir(Path(os.environ["APPDATA"]) / "Microsoft" / "Windows" / "Recent") if x.name.lower().endswith(".lnk")]
+    for at, link in sorted(links, reverse=True)[:most]:
+        yield at, shell.CreateShortcut(link).TargetPath
+
+
+def recent(kind=None, day=None, to_open=False, n=8, links=_recent, now=None):
+    """The files opened last on this PC, by Windows' own list, newest first; `day`: "today" or "yesterday"; `to_open`: the one to open, or why not."""
+    want = time.strftime("%Y%m%d", time.localtime((now or time.time()) - (86400 if day == "yesterday" else 0))) if day else None
+    ends, rows = KINDS.get(kind, "").split(), []
+    try:
+        for at, path in links():
+            on = time.strftime("%Y%m%d", time.localtime(at))
+            if want and on < want or len(rows) >= (1 if to_open else n):
+                break
+            if not path or want and on != want or _NOT_THE_OWNERS.search(path) or secret(path) or ends and Path(path).suffix.lower() not in ends:
+                continue
+            if (not to_open or Path(path).suffix.lower() in _OPENS) and os.path.isfile(path):
+                rows.append((at, path))
+    except Exception as e:  # (Windows' own words for a link it can't read are no help to the owner)
+        return failed(f"Windows' list of recent files can't be read: {type(e).__name__}.")
+    when = f" {day}" if day else ""
+    if not rows:
+        return (failed if to_open else done)(f"Windows remembers no {kind or 'file'} opened{when} that is still there.", **({} if to_open else {"verified": True}))
+    said = lambda t: time.strftime("%d %b at %H:%M", time.localtime(t)).lstrip("0")  # noqa: E731
+    if to_open:
+        at, path = rows[0]
+        return done(f"Opened {Path(path).name} from {Path(path).parent}, which was open last on {said(at)}.", path=path)
+    return done(f"Opened last on this PC{when}, newest first:\n" + "\n".join(f"• {Path(x).name} · {Path(x).parent} · {said(t)}" for t, x in rows), verified=True)
+
+
+def _came(folder, kind=None):
+    """[(when it came, name, size)] of the finished files in a folder, newest first."""
+    rows = []
+    for x in os.scandir(folder):
+        if x.is_file() and not _UNFINISHED.search(x.name) and not secret(x.path) and (not kind or Path(x.name).suffix.lower() in KINDS[kind].split()):
+            st = x.stat()
+            rows.append((getattr(st, "st_birthtime", st.st_ctime), x.name, st.st_size))
+    return sorted(rows, reverse=True)
+
+
+def last_in(folder, kind=None):
+    """The file that came into a folder last, as a path, or None."""
+    p = folder if Path(folder).is_absolute() else known_folder(folder)
+    try:
+        return next((Path(p) / name for _, name, _ in _came(p, kind)), None) if p else None
+    except OSError:
+        return None
+
+
+def newest(folder, kind=None, today=False, to_open=False, n=8, yesterday=False):
+    """The files that came into a folder last (by when they were made there), newest first; `to_open`: the one to open, or why not."""
+    p = Path(folder)
+    try:
+        rows = _came(p, kind)
     except OSError as e:
         return failed(f"I couldn't open {p}: {e.strerror or e}.")
-    day = time.strftime("%Y%m%d")
-    rows = sorted((r for r in rows if not today or time.strftime("%Y%m%d", time.localtime(r[0])) == day), reverse=True)
+    day, only = time.strftime("%Y%m%d"), time.strftime("%Y%m%d", time.localtime(time.mktime((*time.localtime()[:2], time.localtime()[2] - 1, 12, 0, 0, 0, 0, -1)))) if yesterday else ""
+    only = only or (day if today else "")
+    rows = [r for r in rows if not only or time.strftime("%Y%m%d", time.localtime(r[0])) == only]
     when = lambda t: time.strftime("today at %H:%M" if time.strftime("%Y%m%d", time.localtime(t)) == day else "%d %b at %H:%M", time.localtime(t)).lstrip("0")  # noqa: E731
     if not rows:
-        none = f"There's no {kind or 'file'} in {p}" + (" from today." if today else ".")
+        none = f"There's no {kind or 'file'} in {p}" + (" from today." if today else " from yesterday." if yesterday else ".")
         return failed(none) if to_open else done(none, verified=True, path=str(p))
     if to_open:
         at, name, _ = rows[0]
         if Path(name).suffix.lower() not in _OPENS:
             return failed(f"The newest file in {p} is {name} ({when(at)}). I don't start programs or unknown files that way: say “open {name}” if you want it.")
         return done(f"Opened {name}, the newest {kind or 'file'} in {p} ({when(at)}).", path=str(p / name))
-    return done(f"The newest in {p}" + (" today" if today else "") + ":\n" + "\n".join(f"• {name} · {_size(size)} · {when(at)}" for at, name, size in rows[:n]) +
-                (f"\n…and {len(rows) - n} more." if today and len(rows) > n else ""), verified=True, path=str(p))
+    return done(f"The newest in {p}" + (" today" if today else " from yesterday" if yesterday else "") + ":\n" + "\n".join(f"• {name} · {_size(size)} · {when(at)}" for at, name, size in rows[:n]) +
+                (f"\n…and {len(rows) - n} more." if only and len(rows) > n else ""), verified=True, path=str(p))
 
 
 def read(path):
@@ -320,8 +462,14 @@ def create(path, folder=False, text=None, roots=()):
     return done(f"Created the {'folder' if folder else 'file'} {p}.", verified=ok, path=str(p))
 
 
-def rename(path, new_name, roots=()):
+def new_name_of(path, new_name):
+    """The name a file gets: its own ending stays unless another one was said ("rename notes.txt to todo" made a file that nothing opens, 2026-12-24)."""
     p = Path(path)
+    return new_name if p.is_dir() or not p.suffix or re.search(r"\.(?=\w*[a-z])\w{1,5}$", new_name, re.I) else new_name.rstrip(". ") + p.suffix
+
+
+def rename(path, new_name, roots=()):
+    p, new_name = Path(path), new_name_of(path, new_name)
     if not p.exists():
         return failed(f"{p} doesn't exist.")
     if not allowed(p, roots):
@@ -390,6 +538,66 @@ def write(path, text, roots=()):
 
 
 # silent, no question, undoable, no error box; and Windows asks before what doesn't fit in the Recycle Bin is gone for good (FOF_WANTNUKEWARNING, 2026-12-23)
+def bin_state():
+    """(items, bytes) in Windows' Recycle Bin, every drive's; None when Windows doesn't say."""
+    import ctypes
+    from ctypes import wintypes
+
+    class SHQUERYRBINFO(ctypes.Structure):
+        _fields_ = [("cbSize", wintypes.DWORD), ("i64Size", ctypes.c_longlong), ("i64NumItems", ctypes.c_longlong)]
+    i = SHQUERYRBINFO(cbSize=ctypes.sizeof(SHQUERYRBINFO))
+    return (i.i64NumItems, i.i64Size) if ctypes.windll.shell32.SHQueryRecycleBinW(None, ctypes.byref(i)) == 0 else None
+
+
+def _bin_words(n, size):
+    return f"{n:,} item{'s' if n != 1 else ''}, {_size(size)}"
+
+
+def _bin_items(most=300):
+    """[(when it was deleted, name, bytes; None for a folder: Windows gives none)] from Windows' own view of the Recycle Bin."""
+    import pythoncom
+    import win32com.client
+    pythoncom.CoInitialize()
+    items, out = win32com.client.Dispatch("Shell.Application").NameSpace(10).Items(), []
+    for i in range(min(items.Count, most)):
+        x = items.Item(i)
+        out.append((str(x.ExtendedProperty("System.Recycle.DateDeleted"))[:19], x.Name, None if x.IsFolder else int(x.Size or 0)))
+    return out
+
+
+def bin_holds(state=bin_state, items=_bin_items, n=8):
+    got = state()
+    if got is None:
+        return failed("Windows doesn't say what is in the Recycle Bin.")
+    if not got[0]:
+        return done("The Recycle Bin is empty.", verified=True)
+    try:
+        rows = sorted(items(), reverse=True, key=lambda r: r[0])[:n]
+    except Exception:  # (the names are extra: how much is in it is Windows' own count)
+        rows = []
+    return done(f"The Recycle Bin holds {_bin_words(*got)}" + (("; deleted last:\n" if got[0] > len(rows) else ":\n") + "\n".join(f"• {name} · {'folder' if size is None else _size(size)}" for _, name, size in rows) if rows else "."), verified=True)
+
+
+def _empty():
+    import ctypes
+    return ctypes.windll.shell32.SHEmptyRecycleBinW(None, None, 0x1 | 0x2 | 0x4)  # (no question of its own, no window, no sound: Monday's card asked)
+
+
+def empty_bin(items=None, state=bin_state, empty=_empty):
+    """Empty the Recycle Bin, for good. `items`: how many the owner said yes to; without it, or with more in it since, nothing is deleted."""
+    was = state()
+    if was is None:
+        return failed("Windows doesn't say what is in the Recycle Bin, so I left it alone.")
+    if not was[0]:
+        return done("The Recycle Bin is already empty.", verified=True)
+    if not items or was[0] > items:
+        return failed(f"The Recycle Bin holds {_bin_words(*was)}, more than you said yes to, so I left it alone. Ask me again to empty it.")
+    code, now = empty(), state()
+    if now and not now[0]:
+        return done(f"The Recycle Bin is empty now: {_bin_words(*was)}, gone for good.", verified=True)
+    return failed(f"Windows didn't empty the Recycle Bin (code {code & 0xFFFFFFFF:#x})" + (f": {_bin_words(*now)} are still in it." if now else "."))
+
+
 RECYCLE_FLAGS = 0x4 | 0x10 | 0x40 | 0x400 | 0x4000
 
 
@@ -470,6 +678,9 @@ if __name__ == "__main__":  # python -m core.files: everything in a throwaway fo
         r = rename(tmp / "todo.txt", "ToDo.txt")  # (only its capitals: "already exists" was the file itself, 2026-12-23)
         assert r["verified"] and "ToDo.txt" in os.listdir(tmp), r
         rename(tmp / "ToDo.txt", "todo.txt")
+        assert [new_name_of(tmp / "todo.txt", x) for x in ("notes", "notes.md", "report 1.2", "a.7z")] == ["notes.txt", "notes.md", "report 1.2.txt", "a.7z"]
+        assert new_name_of(tmp / "sub", "Old bills") == "Old bills", "a folder has no ending"
+        assert rename(tmp / "todo.txt", "plan")["path"] == str(tmp / "plan.txt") and rename(tmp / "plan.txt", "todo")["ok"] and (tmp / "todo.txt").exists()
         if os.name == "nt":  # open in a program: nothing is moved and nothing copied, not even by the copying move (2026-12-23: two copies, or a folder half emptied)
             import ctypes
             import shutil
@@ -556,6 +767,41 @@ if __name__ == "__main__":  # python -m core.files: everything in a throwaway fo
         nr = newest(nd, to_open=True)
         assert not nr["ok"] and "setup.exe" in nr["text"] and "path" not in nr, ("the newest is a program: named, never started", nr)
         nl = newest(nd, today=True)["text"]
+        assert "from yesterday" in newest(nd, yesterday=True)["text"] and "There's no file" in newest(nd, yesterday=True)["text"]
+        (nd / "sub").mkdir()
+        (nd / "sub" / "big.bin").write_bytes(b"x" * 300_000)
+        (nd / "Tax_2025.pdf").write_bytes(b"x")
+        (nd / "AppData").mkdir()
+        (nd / "AppData" / "tax.pdf").write_bytes(b"x")
+        asked_ = []
+        look_ = lambda w, e: asked_.append((w, e)) or [str(nd / "Tax_2025.pdf"), str(nd / "gone tax.pdf"), str(nd / "AppData" / "tax.pdf")]  # noqa: E731
+        ff = find("the tax'; DROP", "PDF", index=look_)
+        assert ff["ok"] and "one PDF" in ff["text"] and "Tax_2025.pdf" in ff["text"] and "gone" not in ff["text"] and "AppData" not in ff["text"], ff
+        assert asked_ == [(["tax", "drop"], [".pdf"])], "only letters and digits reach the index"
+        find("taxes invoices business", index=look_)
+        assert asked_[-1] == (["tax", "invoice", "business"], []), asked_
+        fo = find("tax", index=look_, to_open=True)
+        assert fo["path"] == str(nd / "Tax_2025.pdf") and fo["text"].startswith("Opened Tax_2025.pdf") and find("tax", index=lambda w, e: [], to_open=True)["ok"] is False, fo
+        assert find("the")["ok"] is False and "found no file" in find("tax", index=lambda w, e: [])["text"]
+        bin_, emptied_ = [3, 2048], []  # (a stand-in: the self-check never touches the owner's own Recycle Bin)
+        st_, em_ = lambda: tuple(bin_), lambda: emptied_.append(1) or bin_.__setitem__(slice(None), [0, 0]) or 0  # noqa: E731
+        in_ = lambda: [("2026-12-01 10:00:00", "old.txt", 48), ("2026-12-02 10:00:00", "plans", None)]  # noqa: E731
+        assert bin_holds(st_, in_)["text"] == "The Recycle Bin holds 3 items, 2.0 KB; deleted last:\n• plans · folder\n• old.txt · 48 B" and bin_holds(lambda: None)["ok"] is False
+        assert bin_holds(st_, lambda: 1 / 0)["text"] == "The Recycle Bin holds 3 items, 2.0 KB."
+        assert not empty_bin(state=st_, empty=em_)["ok"] and not empty_bin(2, st_, em_)["ok"] and not emptied_, "no yes, or more in it than the yes was for: left alone"
+        assert empty_bin(3, st_, em_)["text"] == "The Recycle Bin is empty now: 3 items, 2.0 KB, gone for good." and emptied_ == [1]
+        assert empty_bin(3, st_, em_)["text"] == "The Recycle Bin is already empty." and emptied_ == [1]
+        assert not empty_bin(3, lambda: (3, 9), lambda: 5)["ok"], "Windows left it: said"
+        now_ = time.mktime((2026, 12, 24, 15, 0, 0, 0, 0, -1))
+        old_ = lambda: iter([(now_ - 60, str(nd / "gone.pdf")), (now_ - 120, str(nd / "run.exe")), (now_ - 180, str(nd / "Tax_2025.pdf")), (now_ - 86400, str(nd / "new.PDF"))])  # noqa: E731
+        (nd / "run.exe").write_bytes(b"x")
+        rc = recent(links=old_, now=now_)["text"]
+        assert "gone.pdf" not in rc and rc.index("run.exe") < rc.index("Tax_2025.pdf") < rc.index("new.PDF"), rc
+        assert recent(links=old_, now=now_, to_open=True)["path"].endswith("Tax_2025.pdf"), "the last document, never a program"
+        assert "new.PDF" not in recent(day="today", links=old_, now=now_)["text"] and "Tax_2025" not in (ry := recent(day="yesterday", links=old_, now=now_)["text"]) and "new.PDF" in ry
+        assert recent("spreadsheet", links=old_, to_open=True)["ok"] is False and recent("spreadsheet", links=old_)["ok"] and recent(links=lambda: 1 / 0)["ok"] is False
+        sz = sizes(nd)["text"]
+        assert sz.index("The biggest:") < sz.index("big.bin") and "sub" in sz and sizes(nd / "none")["ok"] is False, sz
         assert nl.index("setup.exe") < nl.index("pic.png") < nl.index("new.PDF") < nl.index("old.pdf") and ".env" not in nl and "crdownload" not in nl, nl
     finally:
         import shutil

@@ -218,6 +218,29 @@ def page_text(markup):
     return inner if len(inner) >= SOURCE_MIN_CHARS else tidy(p.all)
 
 
+# Money (2026-12-24: "convert 100 dollars to rupees" got a rate an AI remembered). The European Central Bank's rates, new each working day; no key, and only the
+# two codes are sent.
+RATES = "https://api.frankfurter.dev/v1/latest"
+MONEY = {"USD": "US dollars", "INR": "Indian rupees", "EUR": "euros", "GBP": "British pounds", "JPY": "Japanese yen", "CNY": "Chinese yuan", "AUD": "Australian dollars",
+         "CAD": "Canadian dollars", "SGD": "Singapore dollars", "CHF": "Swiss francs"}
+
+
+def _sum(x, code):
+    """9285.0 -> "9,285", 928500 rupees -> "9,28,500", 0.0108 -> "0.0108"."""
+    whole, _, cents = (f"{x:.2f}" if x >= 1 else f"{x:.4f}").partition(".")
+    return re.sub(r"(?<=\d)(?=(?:\d\d)+\d$)", ",", whole) * (code == "INR") + f"{int(whole):,}" * (code != "INR") + (f".{cents}" if cents.strip("0") else "")
+
+
+async def money(n, a, b, c=None):
+    """What `n` of currency `a` is in `b`, with the rate and its day; raises httpx.HTTPError, KeyError or ValueError when the bank's rate didn't come."""
+    async with contextlib.nullcontext(c) if c else client() as c:
+        r = await c.get(RATES, params={"base": a, "symbols": b})
+        r.raise_for_status()
+        d = r.json()
+    one, day = float(d["rates"][b]), time.strptime(d["date"], "%Y-%m-%d")
+    return f"{_sum(n, a)} {MONEY[a].rstrip('s') if n == 1 else MONEY[a]} = {_sum(n * one, b)} {MONEY[b]}, at the European Central Bank's rate of {day.tm_mday} {time.strftime('%B', day)}: 1 {a} = {one:g} {b}. A bank or card adds its own fee."
+
+
 def client():
     return httpx.AsyncClient(headers={"User-Agent": UA, "Accept-Language": "en-US,en;q=0.9"}, follow_redirects=True,
                              verify=probes.tls(), timeout=httpx.Timeout(SEARCH_S, connect=4))
@@ -930,6 +953,12 @@ if __name__ == "__main__":
     b64 = base64.urlsafe_b64encode(b"https://www.rockstargames.com/VI").decode().rstrip("=")
     assert result_url(f"https://www.bing.com/ck/a?!&&p=abc&u=a1{b64}&ntb=1") == "https://www.rockstargames.com/VI"
     assert result_url("https://www.google.com/url?q=https://example.org/a%3Fb&sa=U") == "https://example.org/a?b"
+    class _Bank:
+        async def get(self, url, params):
+            return httpx.Response(200, json={"date": "2026-12-23", "rates": {params["symbols"]: 92.85}}, request=httpx.Request("GET", url))
+    assert asyncio.run(money(100, "USD", "INR", _Bank())).startswith("100 US dollars = 9,285 Indian rupees, at the European Central Bank's rate of 23 December: 1 USD = 92.85 INR.")
+    assert asyncio.run(money(1, "USD", "INR", _Bank())).startswith("1 US dollar = 92.85 Indian rupees,")
+    assert [_sum(*x) for x in ((928500, "INR"), (12345678.5, "INR"), (1234567, "USD"), (0.0108, "USD"), (850, "INR"))] == ["9,28,500", "1,23,45,678.50", "1,234,567", "0.0108", "850"]
     assert result_url("//duckduckgo.com/l/?uddg=https%3A%2F%2Fen.wikipedia.org%2Fwiki%2FX&rut=1") == "https://en.wikipedia.org/wiki/X"
     assert result_url("https://www.bing.com/ck/a?u=a1bm90IGEgdXJs") == "https://www.bing.com/ck/a?u=a1bm90IGEgdXJs", "decodes to no address"
     ddg = ('<div class="result results_links result--ad "><a rel="nofollow" class="result__a" href="https://duckduckgo.com/y.js?ad">Buy GTA</a></div>'
