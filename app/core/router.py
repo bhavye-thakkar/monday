@@ -8,6 +8,7 @@ permit() rules on every step and command, and Jev can add an approval gate, neve
 """
 import difflib
 import ntpath
+import os
 import posixpath
 import re
 import time
@@ -472,6 +473,8 @@ def money_step(c):
     return step("analysis", "rate", f"Look up the rate from {a} to {b}", n=int(n) if n == int(n) else n, of=a, to=b)
 
 
+_WINDOW_SHOT = re.compile(r"^(?:take|grab|capture|get|make)\s+(?:a\s+|me\s+a\s+)?(?:screenshot|screen\s*shot)\s+of\s+(?:(?:this|the\s+(?:current|front|active|open))\s+(?:window|app)|(?:the\s+|my\s+)?(?P<app>(?!(?:current|front|active|open|whole|this)\b)[\w .+-]{2,30}?)\s+window)$|"
+                          r"^(?:capture|screenshot)\s+(?:this|the\s+(?:current|active))\s+window$", re.I)
 _SCREENSHOT = re.compile(r"^(?:take|grab|capture|get|make)\s+(?:a\s+|me\s+a\s+)?(?:screenshot|screen\s*shot|screen\s+capture)(?:\s+of\s+(?:my|the)\s+(?:screen|desktop|whole\s+screen))?$|"
                          r"^screenshot(?:\s+(?:my|the)\s+screen)?$|^capture\s+(?:my|the)\s+screen$", re.I)
 _SHOT_COPY = re.compile(r"^(?:(?:take|grab|capture|get|make)\s+)?(?:a\s+|me\s+a\s+)?screen\s?shot\s+(?:to|on(?:to)?)\s+(?:my\s+|the\s+)?clipboard$|"
@@ -520,7 +523,9 @@ _HOW_LOUD = re.compile(rf"^(?:what(?:'s|\s+is)\s+(?:(?P<v>(?:the\s+|my\s+)?(?:(?
                        rf"how\s+(?:(?P<v2>loud\s+is\s+(?:the\s+|my\s+)?(?:volume|sound|laptop|pc|computer)|high\s+is\s+(?:the\s+|my\s+)?volume)|bright\s+is\s+(?:the|my|this)\s+(?:screen|display|laptop)))"
                        rf"(?:\s+(?:at|set\s+to|right\s+now|now))?$", re.I)
 _VOLUME = re.compile(rf"^(?:turn\s+{_SOUND}\s+(?:back\s+)?(?P<s1>on|off)|turn\s+(?P<s2>on|off)\s+{_SOUND}|sound\s+(?P<s3>on|off)|turn\s+(?:{_LOUD}|it)\s+(?P<d1>up|down){_BIT}|turn\s+(?P<d2>up|down)\s+{_LOUD}{_BIT}|volume\s+(?P<d3>up|down)|"
-                     rf"(?P<d4>increase|decrease|raise|lower)\s+{_LOUD}{_BIT}|(?:(?:set|put|turn(?:\s+(?:up|down))?)\s+(?:the\s+)?)?volume\s+(?:(?:(?:up|down)\s+)?(?:to|at)\s+)?(?P<lvl>\d{{1,3}})(?:\s*%|\s+percent)?|"
+                     rf"(?P<d4>increase|decrease|reduce|raise|lower)\s+{_LOUD}{_BIT}|(?:(?:set|put|change|make|bring|keep|increase|decrease|reduce|raise|lower|turn)\s+(?:(?:up|down)\s+)?)?(?:(?:the|my)\s+)?(?:volume|sound(?=\s+(?:up\s+|down\s+)?(?:to|at)\b))\s+(?:(?:(?:up|down)\s+)?(?:to|at)\s+)?"
+                     rf"(?:(?P<lvl>\d{{1,3}})(?:\s*%|\s+percent)?|(?:the\s+)?(?P<end>max(?:imum)?|full|half|min(?:imum)?))|(?P<end2>full|max(?:imum)?|half|min(?:imum)?)\s+volume|"
+                     rf"(?:(?P<d6>increase|raise|turn\s+up|decrease|reduce|lower|turn\s+down)\s+{_SOUND}|(?:turn\s+)?{_SOUND}\s+(?P<d7>up|down))\s+(?:by\s+)?(?P<by>\d{{1,3}})(?:\s*%|\s+percent)?|"
                      rf"(?P<mute>mute|unmute)(?:\s+(?:it|(?:the\s+)?(?:sound|audio|volume|computer|pc|speakers)))?|(?:make\s+(?:it|{_LOUD}){_BIT}\s+|play\s+(?:(?:it|this|that)\s+)?)?(?P<d5>louder|quieter|softer){_BIT})$", re.I)
 # Media: the transport controls on whatever is playing (core/media.py checks each against Windows' media sessions), and a named
 # song in Spotify. A pronoun ("pause it") is filled from the previous command when Jev reads a follow-up (with_context).
@@ -1062,6 +1067,7 @@ _NEW_KINDS = {"pdf": "PDF", "word": "Word document", "doc": "document", "sheet":
 _LAST = r"(?:last|latest|newest|most\s+recent)"
 _I_DOWNLOADED = r"(?:\s+(?:that\s+|which\s+)?i(?:'ve|\s+have)?\s+(?:just\s+)?downloaded|\s+(?:in|from|of)\s+(?:my\s+|the\s+)?downloads(?:\s+folder)?)"
 _FS_NEWEST = re.compile(rf"^(?:open|show|play|view)\s+(?:me\s+)?(?:the\s+|my\s+)?(?:{_LAST}\s+{_NEW_KIND}{_I_DOWNLOADED}|{_LAST}\s+download|"
+                        rf"{_LAST}\s+(?!files?\b|things?\b|downloads?\b|doc|photos?\b|pic|images?\b|vid|movies?\b|songs?\b|mp3|audio){_NEW_KIND.replace('?P<', '?P<c_')}|"
                         rf"{_NEW_KIND.replace('?P<', '?P<b_')}\s+(?:that\s+)?i(?:'ve|\s+have)?\s+(?:just\s+downloaded|downloaded\s+(?P<day>today|yesterday)))$", re.I)
 _FS_RENAME_LAST = re.compile(rf"^rename\s+(?:the\s+|my\s+)?(?:{_LAST}\s+{_NEW_KIND}{_I_DOWNLOADED}|{_LAST}\s+download(?:ed\s+file)?)\s+(?:to|as)\s+(?P<dst>[^\\/:*?<>|]+)$", re.I)
 _LAST_ONE = rf"(?:the\s+|my\s+)?(?:{_LAST}\s+{_NEW_KIND}{_I_DOWNLOADED}|{_LAST}\s+download(?:ed\s+file)?)"
@@ -1090,6 +1096,10 @@ _FS_RECENT = re.compile(rf"^(?:(?P<open>(?:re)?open|show(?:\s+me)?)\s+(?:the\s+|
 _FS_SIZE = re.compile(rf"^(?:how\s+(?:big|large)\s+is\s+{_FOLDER}|(?:what(?:'s|\s+is|\s+are)|show(?:\s+me)?|find|list)\s+(?:the\s+|my\s+)?(?:(?:\w+\s+)?(?:biggest|largest)\s+(?:files?|things?)|size)\s+(?:in|of|on)\s+"
                       rf"{_FOLDER.replace('?P<folder>', '?P<folder2>')}|what(?:'s|\s+is)\s+(?:taking|using|eating)\s+(?:up\s+)?(?:the\s+most\s+|so\s+much\s+|all\s+the\s+)?space\s+(?:in|on)\s+{_FOLDER.replace('?P<folder>', '?P<folder3>')}|"
                       rf"(?:which|what)\s+(?:files?|things?)\s+(?:is|are)\s+(?:the\s+)?(?:biggest|largest)\s+(?:in|on)\s+{_FOLDER.replace('?P<folder>', '?P<folder4>')})$", re.I)
+_DRIVE = r"(?:(?:my|the|this)\s+)?(?:(?P<{0}>[a-z])(?::\\?(?:\s+drive)?|\s+(?:drive|disk))|(?:hard\s+)?(?:disk|drive)|pc|computer|laptop|storage|ssd)"
+_FS_DRIVE = re.compile(rf"^(?:what(?:'s|\s+is)\s+(?:(?:taking|using|eating)\s+(?:up\s+)?(?:the\s+most\s+|so\s+much\s+|all\s+(?:the\s+|my\s+)?|my\s+)?(?:disk\s+)?(?:space|storage)\s+(?:in|on)|filling(?:\s+up)?)\s+{_DRIVE.format('a')}|"
+                       rf"why\s+is\s+{_DRIVE.format('b')}\s+(?:so\s+|almost\s+|nearly\s+)?full|(?:which|what)\s+(?:folders?|files?|things?|apps?|programs?)\s+(?:(?:is|are)\s+(?:the\s+)?(?:biggest|largest)|(?:is|are)\s+(?:taking|using)\s+(?:up\s+)?"
+                       rf"(?:the\s+most\s+)?(?:space|storage)|takes?\s+(?:up\s+)?the\s+most\s+(?:space|storage))\s+(?:in|on)\s+{_DRIVE.format('c')}|what(?:'s|\s+is)\s+(?:taking|using|eating)\s+(?:up\s+)?(?:all\s+)?my\s+(?:disk\s+)?(?:space|storage))$", re.I)
 _FS_LIST = re.compile(rf"^(?:what(?:'s|\s+is)\s+in|list(?:\s+(?:the\s+)?(?:files|contents|everything))?(?:\s+(?:in|of|on))?|"
                       rf"show\s+(?:me\s+)?(?:the\s+)?(?:files|contents)\s+(?:in|of|on))\s+{_FOLDER}$", re.I)
 _FS_READ = re.compile(rf"^(?:read|open\s+and\s+read)\s+(?:me\s+)?(?:the\s+)?(?:file\s+)?(?P<name>{_FILE})(?:\s+(?:on|in|from)\s+{_FOLDER})?$", re.I)
@@ -1217,6 +1227,10 @@ def parse_step(c, projects=(), first=True):
         said = q.strip("\"“”‘’'")
         if said and (m["word"] or m["word2"] or said != q or len(q.split()) <= 3 and not _NOT_A_WORD.search(q)):
             return step("computer", "find_word", f"Find “{said}” on the page in front", text=said)
+    m = _WINDOW_SHOT.match(c)
+    if m:
+        app = (m["app"] or "").strip() or None
+        return step("computer", "screenshot", f"Take a screenshot of {app or 'the window in front'}", window=app or True)
     if _SCREENSHOT.match(c):
         return step("computer", "screenshot", "Take a screenshot")
     if _SHOT_COPY.match(c):
@@ -1254,10 +1268,15 @@ def parse_step(c, projects=(), first=True):
         op = "mute" if (m["s1"] or m["s2"] or m["s3"]).lower() == "off" else "unmute"
         return step("computer", "volume", _cap(op), op=op)
     if m:
-        d = (m["d1"] or m["d2"] or m["d3"] or "").lower() or {"increase": "up", "raise": "up", "decrease": "down", "lower": "down"}.get(
-            (m["d4"] or "").lower()) or {"louder": "up", "quieter": "down", "softer": "down"}.get((m["d5"] or "").lower())
+        d = (m["d1"] or m["d2"] or m["d3"] or "").lower() or {"increase": "up", "raise": "up", "turn up": "up", "up": "up", "decrease": "down", "reduce": "down", "lower": "down", "turn down": "down", "down": "down"}.get(
+            re.sub(r"\s+", " ", (m["d4"] or m["d6"] or m["d7"] or "").lower())) or {"louder": "up", "quieter": "down", "softer": "down"}.get((m["d5"] or "").lower())
         if m["lvl"]:
             return step("computer", "volume", f"Set the volume to {min(int(m['lvl']), 100)}%", op="set", level=min(int(m["lvl"]), 100))
+        if m["end"] or m["end2"]:
+            n = {"f": 100, "h": 50}.get((m["end"] or m["end2"])[0].lower(), 100 if "max" in (m["end"] or m["end2"]).lower() else 0)
+            return step("computer", "volume", f"Set the volume to {n}%", op="set", level=n)
+        if m["by"]:
+            return step("computer", "volume", f"Turn the volume {d} by {min(int(m['by']), 100)}", op=d, level=min(int(m["by"]), 100))
         op = (m["mute"] or "").lower() or d
         return step("computer", "volume", {"up": "Turn the volume up", "down": "Turn the volume down"}.get(op, _cap(op)), op=op)
     if re.fullmatch(r"play(?:\s+(?:the\s+)?music)?", c, re.I):  # a bare "play" (the owner's "…and play", 2026-10-06): what is paused, else Spotify's own Play
@@ -1366,9 +1385,13 @@ def parse_step(c, projects=(), first=True):
         x = (m["x"] or m["y"] or "").strip()
         target = None if x.lower() in ("", "window", "app", "screen", "this", "it") else x
         return step("computer", "inspect", f"List the controls of {target or 'this window'}", target=target)
+    m = _FS_DRIVE.match(c)
+    if m:
+        drive = (m["a"] or m["b"] or m["c"] or os.environ.get("SystemDrive", "C:")[0]).upper()
+        return step("filesystem", "size", f"Look what fills drive {drive}:", folder=f"{drive}:\\", drive=True)
     m = _FS_NEWEST.match(c)
     if m:
-        kind = next((v for k, v in _NEW_KINDS.items() if m[k] or m["b_" + k]), None)
+        kind = next((v for k, v in _NEW_KINDS.items() if m[k] or m["b_" + k] or m["c_" + k]), None)
         return step("filesystem", "newest", f"Open the newest {kind or 'file'} in your downloads", folder="downloads", kind=kind, open=True, **({(m["day"] or "").lower(): True} if m["day"] else {}))
     m = _FS_NEW_LIST.match(c)
     if m:
@@ -2180,6 +2203,20 @@ def vision_steps(t):
     return None
 
 
+_SIDES = re.compile(r"^(?P<do>put|place|arrange|snap|tile|show(?:\s+me)?|open)\s+(?P<a>.+?)\s+(?:and|next\s+to|beside)\s+(?P<b>.+?)\s+side\s+by\s+side$|"
+                    r"^split\s+(?:the|my)\s+screen\s+(?:between|with)\s+(?P<a2>.+?)\s+and\s+(?P<b2>.+)$", re.I)
+
+
+def side_steps(t):
+    """Two windows side by side (2026-12-24): the first on the left half, the second on the right; "open … side by side" opens them first. Else None."""
+    m = _SIDES.match(_clause(t))
+    pair = [re.sub(r"^(?:my|the|both)\s+|\s+windows?$", "", (x or "").strip(), flags=re.I) for x in ((m["a"] or m["a2"], m["b"] or m["b2"]) if m else ())]
+    if not m or any(not 1 < len(x) <= 40 or re.search(r"\b(?:and|it|this|that|them|these|windows|apps?|photos?|pictures?|images?|files?)\b", x, re.I) for x in pair):
+        return None
+    return [*(step("computer", "open", f"Open {x}", target=x) for x in pair if (m["do"] or "").lower() == "open"),
+            *(step("computer", "window", f"Move {x} to the {side} half", op=side, target=x) for x, side in zip(pair, ("left", "right")))]
+
+
 def google_steps(t, calendar_action=None):
     """One `google` step for an exact Google request, else None. calendar_action: Jev's reading of a calendar request the rules
     couldn't parse (next_event / agenda / create / change / availability)."""
@@ -2393,6 +2430,8 @@ def _fast(t, projects):
                     "provider": _TTS_PROVIDER.get(re.sub(r"\s+", " ", (g.get("prov") or "").lower())) or None}
     if _TIME.match(c):
         return {"intent": "TIME", "rule": "time"}
+    if remind.CHANCE.match(c):
+        return {"intent": "TIME", "rule": "chance", "chance": c}  # (answered at once by core/remind.py, as the time is)
     m = _UNTIL.match(c) or _WHICH_DAY.match(c)
     if m and (m.re is _UNTIL or remind.day_of(m["x"])):
         return {"intent": "TIME", "rule": "time", "until": m["x"]}
@@ -2838,6 +2877,9 @@ def route_words(text, projects, default_coder="deepseek_harness", name="Monday",
     o = None if re.search(_AGENT_WORD, t, re.I) else office_steps(t)
     if o:
         return {**d, "intent": "TOOL", "agent": "computer", "rule": f"office:{o[0]['args']['kind']}", "steps": o, "tool": "office"}
+    two = None if re.search(_AGENT_WORD, t, re.I) else side_steps(t)
+    if two:
+        return {**d, "intent": "TOOL", "agent": "computer", "rule": "side-by-side", "steps": two, "tool": "computer"}
     v = vision_steps(t)
     if v:
         return {**d, "intent": "TOOL", "agent": "computer", "rule": f"vision:{v[0]['action']}", "steps": v, "tool": "vision"}
@@ -3327,7 +3369,7 @@ def plan_words(steps):
             out.append(f"find “{a['query']}” in the owner's own music or video app and play it" if not a.get("app") else
                        f"play “{a['query']}” in {a['app']}" if out else f"open {a['app']} and play “{a['query']}” in it")  # (an app opened by the step before: not twice)
         elif (t, act) == ("computer", "volume"):
-            out.append("read how loud this PC's volume is now, and tell the owner" if a.get("op") == "get" else _VOLUME_WORDS.get(a.get("op")) or f"set this PC's volume to {a.get('level')}%")
+            out.append("read how loud this PC's volume is now, and tell the owner" if a.get("op") == "get" else (_VOLUME_WORDS.get(a.get("op")) or "") + (f", by {a['level']} points" if a.get("level") and a.get("op") in ("up", "down") else "") or f"set this PC's volume to {a.get('level')}%")
         elif (t, act) == ("computer", "brightness"):
             out.append("read how bright this laptop's screen is now, and tell the owner" if a.get("op") == "get" else f"set the brightness of this laptop's screen to {a.get('level')}%" if a.get("op") == "set" else f"{str(s.get('label')).lower()}: the brightness of this laptop's screen")
         elif (t, act) == ("computer", "media") and a.get("op") in _MEDIA_WORDS:
@@ -3366,6 +3408,8 @@ def plan_words(steps):
             out.append("read what is in the Recycle Bin of this PC, its files and how much they are, and tell the owner")
         elif (t, act) == ("filesystem", "find"):
             out.append(f"look on this PC for the owner's {a.get('kind') or 'file'} “{a['name']}” by its name, and " + ("open it" if a.get("open") else "tell them where it is"))
+        elif (t, act) == ("filesystem", "size") and a.get("drive"):
+            out.append(f"look which folders take up the most space on this PC's drive {a['folder'][0]}:, and tell the owner")
         elif (t, act) == ("filesystem", "size"):
             out.append(f"measure how big the owner's {str(a.get('folder')).lower()} folder is and which files in it are the biggest, and tell them")
         elif (t, act) == ("filesystem", "rename") and a.get("newest"):
@@ -3382,7 +3426,8 @@ def plan_words(steps):
         elif (t, act) == ("computer", "photo"):
             out.append("take a photo of the owner with this PC's camera and save it")
         elif (t, act) == ("computer", "screenshot"):
-            out.append("take a picture of the whole screen (a screenshot) and save it as a file" + (", and copy that picture to the clipboard, ready to paste" if a.get("copy") else "")
+            seen = "the whole screen" if not a.get("window") else "only the window in front" if a["window"] is True else f"only the {a['window']} window"
+            out.append(f"take a picture of {seen} (a screenshot) and save it as a file" + (", and copy that picture to the clipboard, ready to paste" if a.get("copy") else "")
                        + (f" named “{a['name']}”" if a.get("name") else "")
                        + (f" on the {a['folder'].lower()}" if a.get("folder") else ""))
         elif (t, act) == ("analysis", "rate"):
@@ -4741,6 +4786,8 @@ if __name__ == "__main__":  # python -m core.router  -> self-check of the routin
 
     assert tool("Monday, open Chrome.") == [("computer", "open", {"target": "Chrome"})]
     assert tool("Monday, open VS Code.") == [("computer", "open", {"target": "VS Code"})]
+    assert tool("take a screenshot of this window") == [("computer", "screenshot", {"window": True})] and tool("take a screenshot of the notepad window") == [("computer", "screenshot", {"window": "notepad"})]
+    assert (route("flip a coin", P)["intent"], route("roll two dice", P).get("chance")) == ("TIME", "roll two dice") and plan_words(route("take a screenshot of the notepad window", P)["steps"]) == ["take a picture of only the notepad window (a screenshot) and save it as a file"] and route("start a stopwatch", P)["intent"] == route("stop the stopwatch", P)["intent"] == "REMIND"
     assert tool("Monday, take a screenshot.") == [("computer", "screenshot", {})]
     assert tool("Monday, read what's on my screen.") == [("computer", "read_screen", {"what": "screen"})]
     assert tool("What I'm doing rn?") == tool("what am i doing right now") == [("computer", "read_screen", {"what": "screen"})], "11-25 from the phone"
@@ -4853,6 +4900,15 @@ if __name__ == "__main__":  # python -m core.router  -> self-check of the routin
                                                                                         "count": 1})] and \
         tool("click Sign in") == [("computer", "click", {"target": "Sign in", "button": "left", "count": 1})], "only an explicit window"
     assert tool("set the volume to 30") == [("computer", "volume", {"op": "set", "level": 30})]
+    left_right = [("computer", "window", {"op": "left", "target": "chrome"}), ("computer", "window", {"op": "right", "target": "notepad"})]
+    assert tool("put chrome and notepad side by side") == tool("split my screen between chrome and the notepad window") == left_right
+    assert tool("open chrome and notepad side by side") == [("computer", "open", {"target": "chrome"}), ("computer", "open", {"target": "notepad"}), *left_right]
+    assert not any(side_steps(x) for x in ("put them side by side", "show the two photos and the text side by side", "put this and that side by side", "compare chrome and firefox side by side"))
+    assert tool("open the last pdf") == [("filesystem", "newest", {"folder": "downloads", "kind": "PDF", "open": True})] and tool("open the latest video") != [("filesystem", "newest", {"folder": "downloads", "kind": "video", "open": True})]
+    for said, op, level in (("change the volume to 30%", "set", 30), ("lower my volume to 10", "set", 10), ("set the sound to 40", "set", 40), ("increase the volume by 10", "up", 10), ("turn the volume down by 20 percent", "down", 20),
+                            ("volume up 5", "up", 5), ("full volume", "set", 100), ("volume to the max", "set", 100), ("half volume", "set", 50), ("turn the volume down to 30", "set", 30)):
+        assert tool(said) == [("computer", "volume", {"op": op, "level": level})], (said, tool(said))
+    assert tool("reduce the volume") == [("computer", "volume", {"op": "down"})] and not any(route(x, P).get("steps") for x in ("sound 3", "make sound 3 of the game"))
     for s in ("turn the volume to 30", "turn the volume up to 30", "turn down the volume to 30 percent", "put the volume at 30%"):  # (2026-12-23: a chat, or the screen agent)
         assert tool(s) == tool("set the volume to 30"), (s, tool(s))
     assert tool("close chrome") == [("computer", "close", {"target": "chrome"})] and tool("switch to spotify")[0][1] == "focus"
@@ -5402,6 +5458,10 @@ if __name__ == "__main__":  # python -m core.router  -> self-check of the routin
     assert not route("how long until the match", P).get("until") and not route("how long to boil an egg", P).get("until")
     assert tool("delete the last download") == [("filesystem", "delete", {"newest": "downloads"})] and tool("move the last pdf I downloaded to documents") == [("filesystem", "move", {"newest": "downloads", "kind": "PDF", "dst": "documents"})]
     assert permit(S("filesystem", "delete", newest="downloads", path=str(files.known_folder("downloads") / "a.pdf")))["decision"] == "ASK", "asks, as any delete does"
+    drive_ = lambda x: [("filesystem", "size", {"folder": f"{x}:\\", "drive": True})]  # noqa: E731
+    assert tool("what's taking up space on my C drive") == tool("why is c: so full") == tool("which folders are the biggest on the C drive") == drive_("C") and tool("what is filling up my d drive") == drive_("D")
+    assert tool("why is my disk full") == tool("what's using all my storage") == drive_(os.environ.get("SystemDrive", "C:")[0].upper())
+    assert not any(s["action"] == "size" for x in ("why is my calendar full", "what's taking so long", "why is the moon full") for s in route(x, P).get("steps") or [])
     assert tool("which files are the biggest in downloads") == [("filesystem", "size", {"folder": "downloads"})]
     till_ = tool("keep my laptop awake until 6 pm")
     assert till_[0][:2] == ("power", "awake") and 60 <= till_[0][2]["delay"] <= 86400, till_

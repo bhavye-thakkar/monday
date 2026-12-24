@@ -14,8 +14,13 @@ Self-check: python -m core.files   (works in a temporary folder; touches nothing
 send the test file to the Recycle Bin)
 """
 import os
+import json
+import queue
 import re
+import shutil
+import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -183,6 +188,92 @@ def sizes(folder, n=5):
     part = bool(todo)
     top = [f"• {os.path.relpath(x, p)} · {_size(s)}" for s, x in sorted(rows, reverse=True)[:n]]
     return done(f"{p} holds {'more than ' if part else ''}{_size(total)} in {len(rows):,} file{'s' if len(rows) != 1 else ''}. The biggest{' I got to in ' + str(round(SIZE_S)) + ' seconds' if part else ''}:\n" + "\n".join(top), verified=True, path=str(p))
+
+
+DRIVE_S = 90.0  # a whole drive is looked through this long at most, by DRIVE_READERS at once (it waits on the disk, not on the processor)
+DRIVE_READERS, DRIVE_DEEP = 8, 6
+DRIVE_FILES = {"pagefile.sys": "pagefile.sys (memory Windows keeps on the disk)", "hiberfil.sys": "hiberfil.sys (what hibernating saves)"}
+IN_THE_CLOUD = 0x401000  # OneDrive's and others' placeholders (offline, recalled when opened): they show their full size and take no room
+
+
+def _totals(root, within):
+    """({the folder as its parts, at most DRIVE_DEEP of them: what it holds, everything inside it}, {a file standing in the root itself: its size}, was all of it seen)."""
+    until, todo, held, loose, open_, lock = time.monotonic() + within, queue.LifoQueue(), {}, {}, [1], threading.Lock()
+    todo.put((str(root), ()))
+
+    def work():
+        while open_[0] and time.monotonic() < until:
+            try:
+                path, parts = todo.get(timeout=0.1)
+            except queue.Empty:
+                continue
+            here, inner = 0, []
+            try:
+                with os.scandir(path) as inside:
+                    for x in inside:
+                        if x.is_dir(follow_symlinks=False):
+                            if not x.is_junction():
+                                inner.append((x.path, (*parts, x.name)))
+                            continue
+                        st = x.stat(follow_symlinks=False)
+                        size = 0 if getattr(st, "st_file_attributes", 0) & IN_THE_CLOUD else st.st_size
+                        if parts:
+                            here += size
+                        else:
+                            loose[x.name] = size
+            except OSError:  # (what can't be read is left out)
+                pass
+            with lock:
+                open_[0] += len(inner) - 1
+                for n in range(1, min(len(parts), DRIVE_DEEP) + 1):
+                    held[parts[:n]] = held.get(parts[:n], 0) + here
+            for x in inner:
+                todo.put(x)
+    readers = [threading.Thread(target=work, daemon=True) for _ in range(DRIVE_READERS)]
+    for r in readers:
+        r.start()
+    for r in readers:
+        r.join()
+    return held, loose, not open_[0]
+
+
+def filling(root, n=8, least=2 ** 30, within=None):
+    """What a drive is full of (2026-12-24): how full it is, and its heaviest folders, each named as deep as most of its weight lies together. Nothing is changed."""
+    root = Path(root)
+    try:
+        u = shutil.disk_usage(root)
+    except OSError:
+        return failed(f"I couldn't read the drive {root}.")
+    held, loose, whole = _totals(root, within or DRIVE_S)
+    under = {}
+    for k in held:
+        under.setdefault(k[:-1], []).append(k)
+    rows, look = [(s, DRIVE_FILES.get(name.lower(), name)) for name, s in loose.items() if s >= least], [()]
+    while look:
+        k = look.pop()
+        heavy = [x for x in under.get(k, ()) if held[x] >= least]
+        if heavy and (not k or sum(held[x] for x in heavy) >= 0.6 * held[k]):
+            look += heavy
+        elif k:
+            rows.append((held[k], "the Recycle Bin" if k[0].lower() == "$recycle.bin" else "\\".join(x if len(x) <= 28 else x[:27] + "…" for x in k)))
+    drive, seen = str(root).rstrip("\\/"), sum(s for k, s in held.items() if len(k) == 1) + sum(loose.values())
+    head = f"{drive} is {round(100 * u.used / u.total)}% full: {_size(u.used)} of {_size(u.total)}, {_size(u.free)} free."
+    rows = sorted(rows, reverse=True)[:n]
+    if not rows:
+        return done(f"{head} No single folder in it stands out.", verified=whole, path=str(root))
+    return done(f"{head} {'The most is in' if whole else f'I looked for {round(within or DRIVE_S)} seconds and saw {_size(seen)} of it. The most so far is in'}:\n"
+                + "\n".join(f"• {name} · {_size(s)}" for s, name in rows) + ("\nWindows' own folders share many files, so theirs read higher than they are." if any(x.startswith("Windows\\") for _, x in rows) else ""), verified=whole, path=str(root))
+
+
+def filling_apart(root):
+    """filling() in a program of its own, below normal priority: two million files counted inside Core would hold up the voice for a minute and more."""
+    from .stt import ENGINE_FLAGS
+    try:
+        out = subprocess.run([sys.executable, "-X", "utf8", "-m", "core.files", "--filling", str(root)], cwd=Path(__file__).resolve().parent.parent, stdin=subprocess.DEVNULL, capture_output=True,
+                             encoding="utf-8", timeout=DRIVE_S + 60, creationflags=ENGINE_FLAGS)
+        return json.loads(out.stdout.splitlines()[-1])
+    except (OSError, subprocess.TimeoutExpired, IndexError, ValueError):
+        return failed(f"I couldn't look through {root} just now.")
 
 
 _NOT_THE_OWNERS = re.compile(r"[\\/](?:AppData|node_modules|site-packages|\.git|\$Recycle\.Bin|Recent)[\\/]|\.lnk$", re.I)  # programs' own files and shortcuts
@@ -650,6 +741,10 @@ def delete(path, roots=()):
     return done(f"Moved {p.name} to the Recycle Bin (you can restore it from there).", verified=not p.exists(), path=str(p))
 
 
+if __name__ == "__main__" and "--filling" in sys.argv:  # (filling_apart's own program)
+    print(json.dumps(filling(sys.argv[sys.argv.index("--filling") + 1])), flush=True)
+    sys.exit()
+
 if __name__ == "__main__":  # python -m core.files: everything in a throwaway folder under the owner's home (files.allowed's own rule:
     import tempfile          # a TEMP on E:, as when C: is full, put it outside and every check was refused: 2026-12-01)
     tmp = Path(tempfile.mkdtemp(prefix="monday-files-", dir=Path.home()))
@@ -801,6 +896,13 @@ if __name__ == "__main__":  # python -m core.files: everything in a throwaway fo
         assert "new.PDF" not in recent(day="today", links=old_, now=now_)["text"] and "Tax_2025" not in (ry := recent(day="yesterday", links=old_, now=now_)["text"]) and "new.PDF" in ry
         assert recent("spreadsheet", links=old_, to_open=True)["ok"] is False and recent("spreadsheet", links=old_)["ok"] and recent(links=lambda: 1 / 0)["ok"] is False
         sz = sizes(nd)["text"]
+        for where, size in (("fd/Users/me/Local/Temp/a.bin", 5000), ("fd/Users/me/Local/Temp/deep/er/and/deeper/b.bin", 4000), ("fd/Users/me/Local/x.txt", 10), ("fd/Games/one/g.bin", 3000), ("fd/page.sys", 2500), ("fd/small/s.txt", 5)):
+            (tmp / where).parent.mkdir(parents=True, exist_ok=True)
+            (tmp / where).write_bytes(b"x" * size)
+        fd = filling(tmp / "fd", least=2000)
+        assert fd["ok"] and fd["verified"] and [x.split(" · ")[0] for x in fd["text"].splitlines()[1:]] == ["• Users\\me\\Local\\Temp", "• Games\\one", "• page.sys"], fd
+        assert "seconds and saw" in filling(tmp / "fd", least=2000, within=0.0001)["text"] or "stands out" in filling(tmp / "fd", least=2000, within=0.0001)["text"], "cut short: said so"
+        assert not filling("Q:\\nowhere")["ok"] and filling_apart("Q:\\nowhere") == filling("Q:\\nowhere"), "its own program says the same"
         assert sz.index("The biggest:") < sz.index("big.bin") and "sub" in sz and sizes(nd / "none")["ok"] is False, sz
         assert nl.index("setup.exe") < nl.index("pic.png") < nl.index("new.PDF") < nl.index("old.pdf") and ".env" not in nl and "crdownload" not in nl, nl
     finally:

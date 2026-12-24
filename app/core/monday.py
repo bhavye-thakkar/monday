@@ -4502,6 +4502,8 @@ class Monday:
             elif intent == "TIME":
                 if d.get("until"):
                     return self.reply(remindmod.time_until(d["until"]))
+                if d.get("chance"):
+                    return self.reply(remindmod.chance(d["chance"]))
                 self.reply(remindmod.time_there(d["place"], remindmod.zones_of(d["place"])) if d.get("place") else time.strftime("It's %H:%M on %A, %d %B %Y.").replace(" 0", " "))
             elif intent == "SYSTEM" and d.get("sound"):
                 from . import audio

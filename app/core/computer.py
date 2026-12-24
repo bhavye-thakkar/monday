@@ -2231,10 +2231,17 @@ class Computer:
         return done(f"{head}\n{body}" if body else f"{head} I couldn't read any text in it.", verified=True, window=w.view(),
                     lines=texts[:OCR_LINES], others=others)
 
-    async def screenshot(self, folder=None, name=None, copy=False):
-        """The whole screen as a PNG in Monday's screenshots, or in the owner's Desktop, Documents … (`folder`) and under a name when they said one."""
+    async def screenshot(self, folder=None, name=None, copy=False, window=None):
+        """The whole screen as a PNG in Monday's screenshots, or in the owner's Desktop, Documents … (`folder`) and under a name when they said one. `window`: only the one in front (True) or
+        an app's by its name."""
         from .files import known_folder
-        img = grab()
+        if window:
+            w, _ = await self.target_window(None if window is True else window)
+            if not w:
+                return failed("There's no window to take a picture of." if window is True else f"No {window} window is open.")
+            img, _ = await self.capture(w)
+        else:
+            img = grab()
         mine = known_folder(folder) if folder else None
         shots = mine or (self.saves("screenshots") if getattr(self, "saves", None) else SHOTS)  # (the owner's .monday folder: Monday.saves, 2026-11-30)
         said = re.sub(r'[\\/:*?"<>|]+|\.png$', " ", name or "", flags=re.I).strip(" .")
@@ -2761,7 +2768,7 @@ class Computer:
             if op == "unmute":
                 now, m = await asyncio.to_thread(mixer.master, None, False)
                 return done(f"Unmuted (volume {now}%)." if not m else "Windows didn't unmute.", verified=not m)
-            want = level if op == "set" else was + (VOLUME_STEP if op == "up" else -VOLUME_STEP)
+            want = level if op == "set" else was + (level or VOLUME_STEP) * (1 if op == "up" else -1)
             now, m = await asyncio.to_thread(mixer.master, want, False if muted and op != "down" else None)  # (louder from mute: heard)
             return done(f"Volume {was}% → {now}%" + (" (it's muted)." if m else "."), verified=now == max(0, min(100, round(want))))
         except (mixer.AudioError, OSError):
@@ -2773,7 +2780,7 @@ class Computer:
             tap(VK["volume_up"], round((level or 0) / 2))
             return done(f"Volume set to about {level}% (Windows' volume keys move in steps of 2).", verified=None)
         vk = {"up": "volume_up", "down": "volume_down", "mute": "volume_mute", "unmute": "volume_mute"}[op]
-        tap(VK[vk], 5 if op in ("up", "down") else 1)
+        tap(VK[vk], max(1, round((level or VOLUME_STEP) / 2)) if op in ("up", "down") else 1)
         return done({"up": "Volume up.", "down": "Volume down.", "mute": "Toggled mute.", "unmute": "Toggled mute."}[op], verified=None)
 
     async def media(self, op):
@@ -3505,6 +3512,14 @@ if __name__ == "__main__":  # python -m core.computer [--live]
         _xc = Computer()
         _src = _ty.SimpleNamespace(hwnd=1, pid=2, title="ChatGPT")
         _xc.target_window = lambda t: asyncio.sleep(0, (_src, {"name": "ChatGPT"}) if t == "chatgpt" else (None, None))
+        import tempfile
+        from PIL import Image
+        with tempfile.TemporaryDirectory() as _td:  # one window's picture (2026-12-24): that window's pixels, never the screen's, and nothing saved when it isn't open
+            _xc.saves, _xc.capture = (lambda kind: Path(_td)), (lambda w: asyncio.sleep(0, (Image.new("RGB", (64, 48)), None)))
+            r = asyncio.run(_xc.screenshot(window="chatgpt"))
+            assert r["ok"] and "(64×48)" in r["text"] and Path(r["path"]).parent == Path(_td), r
+            r = asyncio.run(_xc.screenshot(window="paint"))
+            assert not r["ok"] and r["text"] == "No paint window is open." and not r.get("path") and len(list(Path(_td).iterdir())) == 1, r
         _xc.open = lambda t: asyncio.sleep(0, done("Opened Notepad.", verified=True))
         _xc.typing_target = lambda t: asyncio.sleep(0, (_ty.SimpleNamespace(hwnd=3, pid=4, title="Untitled - Notepad"), None))
         _xc.type = lambda text, w=None: (_typed.append(text), asyncio.sleep(0, done(f"Pasted {len(text)} characters into Untitled - Notepad.",

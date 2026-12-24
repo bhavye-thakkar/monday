@@ -514,7 +514,9 @@ def _resolve_paths(s):
             return {**s, "label": f"Move {it} to {a['dst']}"}
         a["dst"] = files.new_name_of(path, a["dst"])
         return {**s, "label": f"Rename {it} to {a['dst']}"}
-    if action in ("list", "newest", "size"):
+    if action == "size" and a.get("drive"):
+        a["path"] = a["folder"]  # (a whole drive: read only, by files.filling)
+    elif action in ("list", "newest", "size"):
         folder = files.known_folder(a.get("folder")) or files.resolve(a.get("folder"), must_exist=True)
         a["path"] = str(folder) if folder else None
     else:
@@ -1113,7 +1115,9 @@ async def _act(core, run, s, previous):
         if action == "windows":
             return await c.list_tabs(a.get("app")) if a.get("tabs") else c.list_windows()
         if action == "screenshot":
-            r = await c.screenshot(a.get("folder"), a.get("name"), bool(a.get("copy")))
+            r = await c.screenshot(a.get("folder"), a.get("name"), bool(a.get("copy")), **({"window": a["window"]} if a.get("window") else {}))
+            if not r.get("path"):
+                return r
             fid = uuid.uuid4().hex[:12]
             core.db.insert("files", id=fid, name=r["name"], path=r["path"], size=r["size"], mime="image/png", created_at=time.time())
             r["file"] = core.db.one("SELECT * FROM files WHERE id=?", fid)
@@ -1347,7 +1351,7 @@ async def _act(core, run, s, previous):
             o = await c.open_path(r["path"])
             return {**o, "text": r["text"], "path": r["path"], "newest": True} if o["ok"] else o
         if action == "size":
-            return await asyncio.to_thread(files.sizes, path)
+            return await asyncio.to_thread(files.filling_apart if a.get("drive") else files.sizes, path)
         if action == "newest" and a.get("show"):
             last = await asyncio.to_thread(files.last_in, path, a.get("kind"))
             if not last:

@@ -31,7 +31,7 @@ SCRIPT = dict(p.split("=") for p in """
 ખોલો=kholo ખોલ=khol ખોલી=kholi ખોલજો=kholjo બંધ=bandh કરો=karo કર=kar કરી=kari દો=do આપો=aapo ચાલુ=chalu વગાડો=vagado વગાડ=vagado ચલાવો=chalavo લગાવો=lagao સંભળાવો=sambhlavo ગીત=geet ગીતો=geet ગાન=geet ગાયન=geet
 અવાજ=awaaz વોલ્યુમ=volume વધારો=vadharo ઓછો=ochho ઓછું=ochhu ધીમો=dhimo રોકો=roko બસ=bas આગલું=aglu આગળનું=aglu બીજું=biju પાછલું=pachhlu પર=par માં=ma ને=ne મને=mane મારું=maru મારા=mara
 તારીખે=tareekh તારીખ=tareekh મહિને=mahine દર=dar દરરોજ=roj રોજ=roj અડધા=aadha અડધો=aadha પરમદિવસે=parmdivse ટાઇમર=timer અલાર્મ=alarm કલાકે=kalak મિનિટનો=minute મિનિટનું=minute કલાકનો=kalak કલાકનું=kalak મૂકો=lagao મુકો=lagao સોમવાર=somvar સોમવારે=somvar મંગળવાર=mangalvar મંગળવારે=mangalvar બુધવાર=budhvar બુધવારે=budhvar ગુરુવાર=guruvar ગુરુવારે=guruvar ગુરૂવાર=guruvar ગુરૂવારે=guruvar શુક્રવાર=shukravar શુક્રવારે=shukravar શનિવાર=shanivar શનિવારે=shanivar રવિવાર=ravivar રવિવારે=ravivar યાદ=yaad કરાવજો=karavjo અપાવજો=apavjo દેવડાવજો=devdavjo કાલે=kale આજે=aaje સવારે=savare બપોરે=bapore સાંજે=saanje રાત્રે=ratre રાતે=ratre વાગ્યે=vagye વાગે=vagye મિનિટ=minute મિનિટમાં=minute_ma કલાક=kalak કલાકમાં=kalak_ma પછી=pachhi અડધો=adadho
-સાડા=saadhe સવા=sawa પોણા=paune એક=ek બે=be ત્રણ=tran ચાર=char પાંચ=paanch છ=chha સાત=saat આઠ=aath નવ=nav દસ=das અગિયાર=agiyar બાર=baar
+સાડા=saadhe વાગ્યાનું=vagyanu વાગ્યાનો=vagyanu વાગ્યાની=vagyanu રિમાઇન્ડર=reminder રિમાઈન્ડર=reminder રિમાઇન્ડરને=reminder વાળું=vala વાળો=vala વાળી=vala वाला=wala वाली=wala वाले=wala સવા=sawa પોણા=paune એક=ek બે=be ત્રણ=tran ચાર=char પાંચ=paanch છ=chha સાત=saat આઠ=aath નવ=nav દસ=das અગિયાર=agiyar બાર=baar
 સ્ક્રીનશોટ=screenshot લો=lo લઈ=lai પાડો=pado લખો=lakho શોધો=shodho સર્ચ=search ગૂગલ=google નીચે=neeche ઉપર=upar જાઓ=jao કમ્પ્યુટર=computer કોમ્પ્યુટર=computer લેપટોપ=laptop લૅપટૉપ=laptop પીસી=PC રીસ્ટાર્ટ=restart ફરી=phir ફરીથી=dobara દોબારા=dobara दोबारा=dobara दुबारा=dobara લોક=lock લાઇટ=light ડાર્ક=dark મોડ=mode અને=ane નહીં=nahi ના=na
 ક્રોમ=Chrome યુટ્યુબ=YouTube યૂટ્યૂબ=YouTube વોટ્સએપ=WhatsApp વોટ્સએપ=WhatsApp નોટપેડ=Notepad સ્પોટીફાય=Spotify મંડે=monday મન્ડે=monday ટાઈમર=timer એલાર્મ=alarm
 """.split())
@@ -295,6 +295,20 @@ def _one(words, said, now):
         return "volume up"
     if m(rf"{VOL}\s+{DOWN}"):
         return "volume down"
+    if x := m(rf"stop\s?watch\s+(?:(?P<on>{START}|{RUN})|{STOP}|{CLOSE})"):
+        return "start a stopwatch" if x["on"] else "stop the stopwatch"
+    if m(r"(?:ek\s+)?(?:sikka|coin)\s+(?:uchh?al(?:o|na|\s*do)|uchhalo|flip\s+karo|toss\s+karo)"):
+        return "flip a coin"
+    if m(rf"(?:is|aa|yeh?)\s+window\s+(?:ka|ki|no|nu)\s+(?:ek\s+)?screenshot\s+{TAKE}"):
+        return "take a screenshot of this window"
+    # a drive that is full, two windows side by side, the last PDF (2026-12-24)
+    if x := m(r"(?:(?:mer[aie]|maru|mari)\s+)?(?:(?P<d>[a-z])\s+drive|disk|hard\s*disk|storage)\s+(?:(?:kyu|kyun|kyon|kem)\s+(?:itn[ai]\s+|aatl[iu]\s+)?(?:bhar[aiu]?(?:\s+(?:gay[ai]|gai))?|bharel[iu]|full(?:\s+ho\s+gay[ai])?)|"
+              r"(?:mein|me|ma|par|pe)\s+(?:kya\s+(?:bhara|jagah\s+le\s+raha)|shu\s+bharelu))(?:\s+(?:hai|he|hain|chhe|che))?"):
+        return f"why is my {x['d'].lower() + ' drive' if x['d'] else 'disk'} full"
+    if x := m(rf"(?P<a>\S+(?:\s\S+)?)\s+(?:aur|or|ane|and)\s+(?P<b>\S+(?:\s\S+)?)\s+(?:ko\s+|ne\s+)?(?:side\s+by\s+side|aas\s*paas|baju\s*ma)\s+(?:(?P<o>{OPEN})|rakho|rakh\s*do|rakhjo|{DO})"):
+        return f"{'open' if x['o'] else 'put'} {x['a']} and {x['b']} side by side"
+    if x := m(rf"(?:(?:mer[aie]|maru|mari)\s+)?(?:aakhri|akhri|last|latest|chhell[iuo]|chell[iuo])\s+(?P<k>pdf|excel|word\s+file|zip|powerpoint|ppt)(?:\s+(?:file|ko|ne))?\s+{OPEN}"):
+        return f"open the last {x['k'].lower()}"
     if x := m(rf"{VOL}\s+(?P<n>\d{{1,3}}|full|aadha|half)\s*(?:%|percent|per\s+cent|taka)?(?:\s+{IN})?\s+(?:set\s+)?(?:{DO}|rakho|rakh\s+do|rakhjo)"):
         n = {"full": 100, "aadha": 50, "half": 50}.get(x["n"].lower(), x["n"])
         return f"set volume to {n}" if int(n) <= 100 else None
@@ -317,6 +331,14 @@ def _one(words, said, now):
     # reminders, timers, alarms: what to remember stays in the owner's words
     if x := m(rf"(?:(?P<b>.*?)\s+)?{REMIND}(?:\s+(?P<e>.+))?"):
         return _remind(x, own, a, words, line, now)
+    if x := m(rf"(?:(?:mer[aei]|maru)\s+)?(?:(?P<n>.+?)(?:\s+(?:wal[aei]|waala|val[aiou]|ka|ki|n[uio])|(?<=\svagya)n[uio])\s+)?(?P<k>reminder|alarm|timer)\s+(?:(?:ko|ne)\s+)?(?P<to>.+?)\s+(?:(?:shift|move|change)\s+)?(?:{DO}|badha\s*(?:do|dena|o))"):
+        whole = lambda t: (w := when(t, now)) and not (t[:w[1]] + t[w[2]:]).strip() and w[0].removeprefix("at ") or None  # one that is set, moved (2026-12-24)  # noqa: E731
+        n = re.sub(r"\bvagya$", "vagye", x["n"] or "")
+        way = re.search(r"\s+(?:(?P<early>pehle|pahle|jaldi)|aage|baad|late)$", x["to"], re.I)
+        d = way and DUR.fullmatch(x["to"][:way.start()].strip())
+        new = (f"{_lasts(d)} earlier" if way["early"] else f"by {_lasts(d)}") if d else f"to {t}" if (t := whole(x["to"])) else None
+        if new:
+            return " ".join(filter(None, ("move my", n and (whole(n) or n), x["k"].lower(), new)))
     if x := m(rf"(?:timer|(?P<d>.+?)\s+(?:(?:ka|ki|ke\s+liye|no|nu|mate)\s+)?timer)\s+(?:{RUN}|{START}|set\s+{DO}|muko|muki\s+do)(?:\s+(?P<e>.+?)(?:\s+(?:ka|ke\s+liye|mate))?)?"):
         d = DUR.fullmatch((x["d"] or x["e"] or "").strip())
         return f"set a timer for {_lasts(d)}" if d else None
@@ -476,7 +498,8 @@ if __name__ == "__main__":  # python -m core.hinglish
      ("shopping list me doodh aur bread daal do", "add doodh, bread to my shopping list"), ("doodh ko shopping list mein daalo", "add doodh to my shopping list"),
      ("shopping list se doodh hatao", "remove doodh from my shopping list"), ("to-do list mein bank ka kaam likho", "add bank ka kaam to my to-do list"),
      ("शॉपिंग लिस्ट में दूध डालो", "add दूध to my shopping list"), ("મારી શોપિંગ લિસ્ટ બતાવો", "what's on my shopping list"), ("શોપિંગ લિસ્ટમાં દૂધ ઉમેરો", "add દૂધ to my shopping list"),
-     ("timer band karo", "cancel the timer"), ("alarm band karo", "cancel the alarm"), ("mere reminders dikhao", "show my reminders"),
+     ("5 baje wala reminder 6 baje kar do", "move my 5 reminder to 6"), ("dawai wala reminder subah 10 baje kar do", "move my dawai reminder to 10 am"), ("mera alarm 7 baje kar do", "move my alarm to 7"),
+     ("alarm 10 minute aage badha do", "move my alarm by 10 minutes"), ("reminder ko kal shaam 6 baje shift karo", "move my reminder to tomorrow at 6 pm"), ("5 વાગ્યાનું રિમાઇન્ડર 6 વાગ્યે કરી દો", "move my 5 reminder to 6"), ("5 बजे वाला रिमाइंडर 6 बजे कर दो", "move my 5 reminder to 6"), ("timer band karo", "cancel the timer"), ("alarm band karo", "cancel the alarm"), ("mere reminders dikhao", "show my reminders"),
      ("Google pe weather search karo", "search Google for weather"), ("mausam search karo", "search for mausam"), ("youtube pe python tutorial dhoondo", "search youtube for python tutorial"),
      ("Notepad mein hello likho", "type hello in Notepad"), ("hello type karo", "type hello"), ("neeche scroll karo", "scroll down"), ("upar jao", "scroll up"), ("wapas jao", "go back"),
      ("Chrome dobara kholo", "open Chrome"), ("Notepad phir se kholo", "open Notepad"), ("ક્રોમ ફરીથી ખોલો", "open Chrome"),
@@ -487,7 +510,9 @@ if __name__ == "__main__":  # python -m core.hinglish
      ("kal maine kya kiya", "what did I do yesterday"), ("aaje me shu karyu", "what did I do today"), ("mic chal raha hai kya", "is my mic working"), ("mera mic kaam kar raha hai", "is my mic working"),
      ("mera aakhri note padho", "read my last note"), ("mera last download kahan hai", "where is my last download"), ("clipboard saaf karo", "clear my clipboard"),
      ("wifi band karo", "turn off wifi"), ("bluetooth chalu karo", "turn on bluetooth"), ("mera wifi on karo", "turn on wifi"),
-     ("mera last download delete karo", "delete my last download"), ("mera agla alarm kab hai", "what's my next alarm"),
+     ("mera last download delete karo", "delete my last download"), ("stopwatch shuru karo", "start a stopwatch"), ("stopwatch band karo", "stop the stopwatch"), ("sikka uchhalo", "flip a coin"),
+     ("is window ka screenshot lo", "take a screenshot of this window"), ("C drive kyun bhari hai", "why is my c drive full"), ("c drive mein kya bhara hai", "why is my c drive full"),
+     ("disk kyun full hai", "why is my disk full"), ("chrome aur notepad side by side rakho", "put chrome and notepad side by side"), ("aakhri pdf kholo", "open the last pdf"), ("mera agla alarm kab hai", "what's my next alarm"),
      ("mera internet chal raha hai kya", "is my internet working"), ("15 august 2027 ko kaunsa din hai", "what day is 15 august 2027"), ("christmas mein kitne din baaki hai", "how many days until christmas"),
      ("har mahine 5 tareekh ko rent bharna yaad dilana", "remind me every month on the 5th to rent bharna"), ("har mahine ki 1 tareekh ko subah 9 baje EMI yaad dilana", "remind me every month on the 1st at 9 am to EMI"),
      ("15 tareekh ko bill bharna yaad dilana", "remind me on the 15th to bill bharna"), ("हर महीने 5 तारीख को किराया याद दिलाना", "remind me every month on the 5th to किराया"), ("દર મહિને 5 તારીખે ભાડું યાદ કરાવજો", "remind me every month on the 5th to ભાડું"),
