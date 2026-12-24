@@ -48,7 +48,7 @@ from .jev import FOLLOW_UP_WINDOW_S, JEV_TIMEOUT_S, JevService
 from .research import site_footer, source_line  # (in chat() a parameter is called `research`)
 from .workers import NO_RELAY, WorkerError
 
-VERSION = "0.4.0"
+VERSION = "0.4.1"
 ROOT = Path(__file__).resolve().parent.parent
 # An agent's session without a project (Hermes on a computer task) works in this scratch folder, never the owner's home: whatever it writes
 # (a note, a script of its own) lands in Monday's runtime data, outside the source tree and the owner's files (the owner, 2026-10-20:
