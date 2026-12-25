@@ -45,7 +45,7 @@ _DIGITS = {ord(c): str(i % 10) for i, c in enumerate("०१२३४५६७�
 
 DO = r"(?:kar\s*(?:do|de|dena|dijiye|dijiyega)|karo|karna|kariye|kijiye|kijiega|karjo|kari\s+(?:do|de|dejo|aapo|apo|nakho)|kro|kardo|kar)"  # "karo", "kar do", Gujarati "kari do"
 AUX = r"(?:\s*(?:do|de|dena|dijiye|dijiyega))"
-OPEN = rf"(?:khol(?:o|na|iye|jo|do|{AUX[3:-1]})?|kholi\s+(?:do|de|dejo|aapo|apo|nakho)|open\s+{DO})"
+OPEN = rf"(?:khol(?:o|na|iye|jo|je|do|{AUX[3:-1]})?|kholi\s+(?:do|de|dejo|aapo|apo|nakho)|open\s+{DO})"
 CLOSE = rf"(?:(?:band|bandh|close)\s+{DO}|hatao|hata{AUX})"
 START = rf"(?:(?:chalu|shuru|start|on)\s+{DO})"
 PLAY = rf"(?:baja(?:o|na|{AUX[3:-1]})|vagad(?:o|jo|i\s+(?:do|de|aapo|apo))|play\s+{DO})"
@@ -63,7 +63,7 @@ MUSIC = r"(?:(?:koi|kuch|kuchh|kai|kaik|thod[aeiou])\s+(?:s[aei]\s+)?)?(?:(?:ach
 BIT = r"(?:(?:thod[aeiou]|zara|jara|halk[aei])(?:\s+s[aei])?)"  # a bit: one step, as "turn it down a bit" is
 LIT = rf"(?:(?:{BIT}\s+)?(?:screen\s+(?:ki|ni)\s+)?(?:brightness|roshni)(?:\s+(?:ko|ne))?(?:\s+{BIT})?)"
 VOL = rf"(?:(?:{BIT}\s+)?(?:awaaz|awaz|avaaz|avaj|awaj|aawaz|aavaj|volume|sound)(?:\s+(?:ko|ne))?(?:\s+{BIT})?)"
-PC = r"(?:(?:mera|meri|maru|apna|ye|yeh|pura)\s+)?(?:computer|pc|laptop|system)(?:\s+(?:ko|ne))?"
+PC = r"(?:(?:my|mera|meri|mere|maru|mara|maara|maro|apna|ye|yeh|pura)\s+)?(?:computer|pc|laptop|system)(?:\s+(?:ko|ne))?"
 SITES = r"(?:youtube|yt|google|spotify|amazon|flipkart|gmail|github|wikipedia|netflix|bing|maps)"
 _APPS = re.compile(r"(?:chrome|brave|edge|firefox|browser|notepad|calculator|camera|whatsapp|telegram|spotify|youtube|gmail|settings?|word|excel|powerpoint|"
                    r"vs\s?code|code|terminal|explorer|paint|discord|slack|teams|zoom|capcut|vlc|instagram|facebook|cursor|obsidian)", re.I)  # "Chrome chalao" is open, "Kesariya chalao" is play
@@ -73,7 +73,7 @@ _NOT = re.compile(r"\b(?:hai|hain|ho|hu|hoon|hun|tha|thi|the|thay|chhe|che|kya|k
                   r"nahi|nahin|nai|nathi|mat|na|ne|maine|usne|tune|tumne|humne|main|mai|hum|woh|wo|vo|gaya|gayi|gaye|raha|rahi|rahe|diya|diye|liya|bola|bolo|kaha|"
                   r"agar|lekin|kyunki|toh|to|sakta|sakte|sakti|chahiye|pasand|shu|su|kem|karke|karta|karte|the|and|is|are|do|don't|open|close|translate|mean|means|"
                   r"what|how|why|say|said|tell|write|about)\b", re.I)
-_LEAD = re.compile(r"^(?:(?:are|arre|arey|oye|suno|sun|hey|ok|okay|acha|accha|achha|chal|chalo|monday|please|pls|plz|zara|jara|bhai|yaar|dost|abhi|jaldi(?:\s+se)?|ek\s+baar|"
+_LEAD = re.compile(r"^(?:(?:(?:good\s+(?:night|morning|evening)|shubh\s+raa?tri|bye|thanks|thank\s+you|shukriya|dhanyava?a?d)(?!.*\b(?:likh\w*|type|baja\w*|vaga\w*|chala\w*|suna\w*|laga\w*|search|google|dhoondh\w*|note|message|msg|bhej\w*)\b)|are|arre|arey|oye|suno|sun|hey|ok|okay|acha|accha|achha|chal|chalo|monday|please|pls|plz|zara|jara|bhai|yaar|dost|abhi|jaldi(?:\s+se)?|ek\s+baar|"
                    r"mujhe|mane|mere\s+liye|mara\s+mate|haan|ha|ab|have)[\s,]+)+", re.I)
 _TAIL = re.compile(r"(?:[\s,]+(?:na|ne|ji|please|pls|plz|yaar|bhai|zara|jara|abhi|jaldi(?:\s+se)?|dost|monday|ab|have|mere\s+liye))+$", re.I)
 _AND = re.compile(r"\s+(?:aur(?:\s+(?:phir|fir))?|phir|fir|ane(?:\s+pachh?i)?|and(?:\s+then)?|then)\s+", re.I)
@@ -241,7 +241,7 @@ def _one(words, said, now):
     if w and re.search(r"\bat\s+\d|^in\s", w[0]) and not re.search(r"\b(?:k[aei]|n[aiou])\W*$", c[:w[2]], re.I) and not re.match(r"\s*(?:wa+l[aei]|k[aei]|n[aiou]|tak|sudhi|se)\b", c[w[2]:], re.I):  # "6 baje lofi bajao", "Chrome 10 minute baad band karo": a command and its time
         i, j = len((line[:a] + c[:w[1]]).split()), len((line[:a] + c[:w[2]]).split())
         did = _one(words[:i] + words[j:], said[:i] + said[j:], now)
-        if did and re.match(r"(?:open|close|play|pause|mute|unmute|lock|stop\s+the)\b", did):
+        if did and re.match(r"(?:open|close|play|pause|mute|unmute|lock|stop\s+the|shut\s+down\s+my|restart\s+my|put\s+the\s+PC)\b", did):
             return f"{did} {w[0]}"
     first = re.fullmatch(rf"({OPEN}|{CLOSE}|{PLAY}|{START})\s+(\S.*)", c, re.I)  # "kholo Chrome", "band karo Chrome": the verb said first
     shift = None
@@ -362,6 +362,17 @@ def _one(words, said, now):
     if m(r"(?:abhi\s+)?(?:kitne\s+baje\s+(?:hai|hain|he)|kitna\s+baj[ae]?\s+(?:hai|raha\s+hai)|kitne\s+baj\s+(?:rahe\s+hain?|gaye)|(?:time|samay)\s+(?:kya|kitna)\s+(?:hua|ho\s+raha|ho\s+gaya)(?:\s+hai)?|"
          r"(?:time|samay)\s+(?:kya|kitna)\s+hai|kya\s+time\s+(?:hua|ho\s+raha|hai)(?:\s+hai)?|time\s+batao|samay\s+batao|ketla\s+vagya(?:\s+chhe|\s+che)?|time\s+shu\s+thayo)"):
         return "what time is it"
+    # the day, the room on a drive, what eats the battery, copy and paste (2026-12-25: English knew them all)
+    if m(r"(?:aaj|aaje|aj|aje)\s+(?:(?:ki|ni|nu|no)\s+)?(?:(?:kaun\s?si|konsi|kya|kai|kaai|shu)\s+)?(?:tareekh|tarikh|taarikh|date)(?:\s+(?:kaun\s?si|konsi|kya|kai|shu))?(?:\s+(?:hai|he|hain|chhe|che|batao|bolo))?"):
+        return "what's the date today"
+    if m(r"(?:aaj|aaje|aj|aje)\s+(?:(?:kaun\s?sa|konsa|kya|kayo|shu)\s+(?:din|var|vaar|divas)|(?:din|var|vaar|divas)\s+(?:kaun\s?sa|konsa|kya|kayo))(?:\s+(?:hai|he|chhe|che))?"):
+        return "what day is it"
+    if x := m(r"(?P<d>[c-z])\s+(?:drive|disk)\s+(?:(?:mein|me|main|ma|par|pe|ki|ka|ni)\s+)?(?:(?:kitn[aei]|ketl[aiou])\s+(?:jagah|jagya|space|khali)|(?:jagah|jagya|space)\s+(?:kitn[aei]|ketl[aiou]))(?:\s+(?:bachi|baaki|baki|khali|free))?(?:\s+(?:hai|he|chhe|che))?"):
+        return f"how much space is left on my {x['d'].lower()} drive"
+    if m(r"(?:kaun\s?s[aie]|konsa|konsi|kayi|kai|kya)\s+(?:app|application|cheez|program)\s+(?:(?:sabse\s+)?(?:zyada|jyada|zada|vadhu|vadhare|sauthi\s+vadhu)\s+)?battery\s+(?:kha|use|khay|vapre)\S*(?:\s+(?:rah[aie]|kar\s+rah[aie]|kare|kar[ei])){0,2}(?:\s+(?:hai|he|chhe|che))?"):
+        return "which app is using the most battery"
+    if x := m(rf"(?:(?:ye|yeh|isko|ise|aa|aane)\s+)?(?P<do>copy|paste)\s+{DO}"):
+        return f"{x['do'].lower()} this" if x["do"].lower() == "copy" else "paste it"
     if m(r"(?:mer[ie]|mara)?\s*(?:sare\s+|badha\s+)?reminders?\s+(?:dikhao|dikha\s*do|batao|batavo)"):
         return "show my reminders"
     # sound and music
@@ -411,6 +422,10 @@ def _one(words, said, now):
         return "why is my battery draining so fast"
     if m(r"(?:(?:mer[aie]|mar[aiu]|ye|yeh|aa)\s+)?(?:laptop|computer|pc)\s+(?:(?:itn[aie]|aatl[aiu]|bahut|bohot|bahu|kyu|kyun|kyon|kem)\s+)+garam(?:\s+(?:kyu|kyun|kyon|kem|ho|thai|thay|rah[aie]|hota|jata|jay))*(?:\s+(?:hai|he|chhe|che))?"):
         return "why is my laptop so hot"
+    if m(r"(?:ye|yeh|is|iss|aa)\s+error\s+(?:ko\s+|ne\s+)?(?:kaise|kem|kevi\s+rite)\s+(?:thik|theek|fix|solve|sahi|door)\s+(?:kar\w*)(?:\s+(?:hai|he|chhe|che))?"):
+        return "how do I fix this error"
+    if m(r"(?:ye|yeh|is|iss|aa)\s+error\s+(?:message\s+)?(?:(?:k[aei]|n[aiou])\s+)?(?:(?:matlab|arth)\s+)?(?:kya|shu|su|kyu|kyun|kyon|kem)(?:\s+(?:matlab|aa|aave|aavi|rah[aie]|dikha|hai|he|chhe|che))*"):
+        return "what does this error mean"
     if m(r"(?:(?:mer[aie]|mar[aiu])\s+)?(?:(?:laptop|pc|computer)\s+(?:k[aei]|n[aiou])\s+)?battery\s+(?:(?:abhi|aur|haju|have)\s+)*(?:(?:kitn[aei]|ketl[aiou])\s+(?:der|time|samay|var|vaar|ghante|kalak)|kab\s+tak|kya\s+sudhi)\s+(?:aur\s+|tak\s+)?"
          r"(?:chalegi|chalega|chalshe|tikegi|tikshe|rahegi|raheshe)"):
         return "how long will the battery last"
@@ -530,6 +545,8 @@ def _one(words, said, now):
         n = re.sub(r"(?:^|\s+)(?:(?:ph|f)ir(?:\s?se)?|do?bara|dubara|wapas|vapas)$", "", name(x["x"]) or "", flags=re.I)  # ("Chrome dobara kholo": again)
         if not n or re.search(r"\b(?:firewall|antivirus|defender|wi-?fi|bluetooth|light|lights|fan|ac|data|hotspot|location|notifications?|recording|focus)\b", n, re.I):
             return None  # (a switch, not a window)
+        if re.search(r"\S\s+(?:pc|laptop|computer)$", n, re.I) and not re.match(r"(?:this|my)\s+\S+$", n, re.I):  # ("aaj raat laptop band karna" would close a window called "aaj raat laptop")
+            return None
         if not re.fullmatch(OPEN, x["v"], re.I) and re.search(r"\b(?:downloads?|uploads?|meeting|call|order|update|subscription|task|kaam|work|server|file|photo)$", n, re.I):
             return None  # (something going on, not a window: "download band karo" would close an app called download)
         if re.match("hata", x["v"], re.I) and not _APPS.fullmatch(n):
@@ -622,7 +639,7 @@ if __name__ == "__main__":  # python -m core.hinglish
      ("YouTube pe lofi chalao", "play lofi on YouTube"), ("youtube par lofi music laga do", "play lofi on youtube"), ("Spotify par Kesariya bajao", "play Kesariya on Spotify"),
      ("gaana band karo", "pause the music"), ("gaana roko", "pause the music"), ("music pause karo", "pause the music"), ("video rok do", "pause the video"),
      ("gaana wapas chalao", "resume the music"), ("agla gaana", "next song"), ("agla gaana lagao", "next song"), ("pichla gaana lagao", "previous song"),
-     ("10 minute baad chrome band karo", "close chrome in 10 minutes"), ("shaam 6 baje lofi bajao", "play lofi at 6 pm"), ("chrome 10 minute baad band karo", "close chrome in 10 minutes"),
+     ("10 minute baad chrome band karo", "close chrome in 10 minutes"), ("10 minute baad pc shutdown karo", "shut down my computer in 10 minutes"), ("raat ko 11 baje laptop band karo", "shut down my computer at 11 pm"), ("good night, pc band karo", "shut down my computer"), ("aaj raat laptop band karna", None), ("my laptop band karo", "shut down my computer"), ("thanks ravi likho", "type thanks ravi"), ("10 se 15 minute mein pc band karo", None), ("shaam 6 baje lofi bajao", "play lofi at 6 pm"), ("chrome 10 minute baad band karo", "close chrome in 10 minutes"),
      ("9 baje ki news chalao", "play 9 baje ki news"), ("Das baje lofi bajao", "play lofi at 10"), ("Saadhe 5 baje lofi bajao", "play lofi at 5:30"),
      ("volume kam karo", "volume down"), ("brightness kam karo", "brightness down"), ("screen ki brightness badhao", "brightness up"), ("brightness 40 karo", "set brightness to 40"), ("awaaz badhao", "volume up"), ("awaaz thodi kam karo", "volume down"), ("volume thoda kam karo", "volume down"), ("thoda volume badhao", "volume up"), ("awaj thodo ochho karo", "volume down"), ("brightness thodi si kam karo", "brightness down"),
      ("phir se bolo", "say that again"), ("ek baar phir bolo", "say that again"), ("fari thi bolo", "say that again"), ("tumne kya kaha", "say that again"), ("tum kya kya kar sakte ho", "what can you do"), ("tame shu kari shako cho", "what can you do"), ("tum kya kar rahe ho", None), ("2 acre mein kitne square feet hote hain", "how many square feet in 2 acre"), ("ek acre ma ketla guntha thay", "how many guntha in one acre"), ("drawer mein kitne chamche hai", None), ("hum kya kar sakte hai", None), ("tum kya kya kar sakte ho?", "what can you do"), ("mera laptop slow kyun hai?", "why is my laptop so slow"),
@@ -687,7 +704,8 @@ if __name__ == "__main__":  # python -m core.hinglish
      ("વાઇફાઇ બંધ કરો", "turn off wifi"),
      ("Chrome kholo ne", "open Chrome"), ("Chrome bandh karo", "close Chrome"), ("geet vagado", "play music"), ("awaj ochho karo", "volume down"), ("awaj vadharo", "volume up"),
      ("kale savare 7 vagye yaad karavjo doodh levanu", "remind me tomorrow at 7 am to doodh levanu"), ("ક્રોમ ખોલો", "open Chrome"), ("ગીત વગાડો", "play music"), ("અવાજ ઓછો કરો", "volume down"),
-     ("કાલે સવારે 7 વાગ્યે યાદ કરાવજો દૂધ લેવાનું", "remind me tomorrow at 7 am to દૂધ લેવાનું"), ("ketla vagya", "what time is it"),
+     ("કાલે સવારે 7 વાગ્યે યાદ કરાવજો દૂધ લેવાનું", "remind me tomorrow at 7 am to દૂધ લેવાનું"), ("ketla vagya", "what time is it"), ("aaj kaunsi tareekh hai", "what's the date today"), ("aaje kai tarikh chhe", "what's the date today"), ("aaj kya din hai", "what day is it"), ("c drive mein kitni jagah hai", "how much space is left on my c drive"),
+     ("kaunsa app zyada battery kha raha hai", "which app is using the most battery"), ("copy karo", "copy this"), ("paste kar do", "paste it"), ("chrome kholje", "open chrome"), ("mara laptop ne lock karo", "lock my PC"), ("copy karo ye file desktop par", None), ("aaj meeting kya hai", None),
     ]
     NEG = ["aaj kya hai", "kal kya karna hai", "usne aaj kya kiya", "mic kahan hai",
      "do it", "do it again", "open the band page", "play the band Kaleo", "play Band Baaja Baaraat", "what do you do", "the man on the roof", "to do list", "add milk to my to do list", "lo and behold", "open Chrome",

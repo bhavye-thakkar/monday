@@ -3810,6 +3810,8 @@ class Monday:
             d = router.route(text, projects, coder, self.name, computer_agent, words=self.learn.words())  # (the owner's words learned: ADR-0013)
             if d["rule"] == "help" and _bot.get():  # (asked of a bot: what it can do is its own to say)
                 d = {**d, "intent": "CHAT", "agent": "chat", "rule": "fallback"}
+            if router.asks_error(d["request"]) and (files or bots.error_said(self.db, msg["id"], self.conv())):  # (the one sent along, just pasted or told, not the screen's)
+                d = {**d, "intent": "CHAT", "agent": "chat", "rule": "fallback", "steps": None, "tool": None}
             d = router.after_opened(d, earlier)  # "…and | write hello there" after an early "open Notepad": typed into Notepad
             default_browser = self.learn.browser_default()
             if default_browser and router.needs_browser(d.get("steps") or []) is not None:  # the owner answered the browser question the same way three times
@@ -9759,7 +9761,15 @@ if __name__ == "__main__":  # python -m core.monday: the pure rules here (the re
             assert Monday.last_request(a, 1 << 62)["prompt"] == "open notepad", "try again: what came before it"
             _, _ = put("user", "snooze", {"route": {"rule": "remind:again", "op": "again"}}), put("monday", "I'll ring again in 10 minutes.")
             assert Monday.last_request(a, 1 << 62) is None and bots.just_said(a.db, 1 << 62)[:2] == ("snooze", "I'll ring again in 10 minutes."), "a snooze is a request of its own"
+            _err = lambda: bots.error_said(a.db, 1 << 62)  # noqa: E731
+            put("user", "what is this error"), put("monday", "The error means the disk is full.", {"from_file": True})
+            assert not _err(), "read off the screen: the next question looks again"
+            put("user", "I get TypeError: failed to fetch"), put("monday", "That is the network.")
+            assert _err(), "pasted: the chat's"
+            put("user", "thanks"), put("monday", "Any time.")
+            assert not _err()
             put("monday", "That didn't work: the page is gone.", kind="error")
+            assert _err(), "what Monday itself just failed at"
             assert await ask() == "That didn't work: the page is gone."
             put("monday", "Which one?", {"options": ["A", "B"]}, kind="options")
             assert await ask() == "Which one? The options are A, B."

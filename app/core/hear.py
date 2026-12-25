@@ -431,6 +431,8 @@ def once(encode):
 
 def load_model(names=None, threads=THREADS):
     """The first of `names` (MODELS: the ear's) that loads -> (model, name, seconds); raises with every reason when none does."""
+    os.environ.setdefault("KMP_BLOCKTIME", "0")  # its threads (Intel's libiomp5md) rest when they have nothing to do: by default they spin on after each step. The same words
+    #                                              in the same time for 15.7 CPU s instead of 28 to 31 (2026-12-25). Read when the library starts: before the import
     from faster_whisper import WhisperModel
     why = []
     for name in names or MODELS:
@@ -2415,6 +2417,18 @@ if __name__ == "__main__":
                 raise AssertionError("a card without an answer passed for one with")
             except RuntimeError as _e:
                 assert _says in str(_e), (_says, str(_e))
+        _seen, _was, _kmp = [], sys.modules.get("faster_whisper"), os.environ.pop("KMP_BLOCKTIME", None)
+        sys.modules["faster_whisper"] = SimpleNamespace(WhisperModel=lambda *a, **k: _seen.append(os.environ.get("KMP_BLOCKTIME")) or SimpleNamespace(encode=len))
+        try:
+            load_model(("x",))
+            os.environ["KMP_BLOCKTIME"] = "7"
+            load_model(("x",))
+        finally:
+            os.environ.pop("KMP_BLOCKTIME", None)
+            os.environ.update({"KMP_BLOCKTIME": _kmp} if _kmp is not None else {})
+            sys.modules.pop("faster_whisper")
+            sys.modules.update({"faster_whisper": _was} if _was else {})
+        assert _seen == ["0", "7"], ("the speech model's threads rest while they wait (twice the processor time otherwise); a value set outside stands", _seen)
         Card.close(SimpleNamespace(p=SimpleNamespace(kill=lambda: _closed.append(2))))  # (kills, and waits for nothing)
         assert _closed == [1, 2], _closed
         print("hear self-check: OK")

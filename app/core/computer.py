@@ -1058,6 +1058,27 @@ def dialog_of(hwnd):
     return WIN and in_front(hwnd) and user32.GetForegroundWindow() != hwnd
 
 
+def message_box(hwnd):
+    """The message box this window waits for (it has the keyboard, or its owner is switched off until it is answered) -> Win, or None (2026-12-25). Windows' own kind or Office's, and never one
+    with a field to fill in: a sign-in, a search or a mail being written is the owner's, not a message."""
+    p = user32.GetForegroundWindow() if dialog_of(hwnd) else user32.GetLastActivePopup(hwnd) if WIN and not user32.IsWindowEnabled(hwnd) else 0
+    if not p or p == hwnd or not user32.IsWindowVisible(p):
+        return None
+    pid, buf, kinds = wintypes.DWORD(), ctypes.create_unicode_buffer(200), []
+
+    def kind(h, _):
+        user32.GetClassNameW(h, buf, 200)
+        kinds.append(buf.value.lower())
+        return True
+    kind(p, 0)
+    user32.EnumChildWindows(p, _ENUM(kind), 0)
+    if kinds[0] not in ("#32770", "nuidialog") or any(re.match(r"edit|rich|combo|chrome_|internet explorer|.*webview", k) for k in kinds[1:]):
+        return None
+    user32.GetWindowThreadProcessId(p, ctypes.byref(pid))
+    user32.GetWindowTextW(p, buf, 200)
+    return Win(int(p), pid.value, buf.value, _proc(pid.value, int(p)))
+
+
 def covers(w, point):
     """Does what lies under this point belong to that window? (Monday's own chat can lie over it.)"""
     hwnd, pid = user32.WindowFromPoint(wintypes.POINT(round(point[0]), round(point[1]))), wintypes.DWORD()
@@ -1375,6 +1396,8 @@ ALIASES = {
     "claude": "claude", "claude desktop": "claude", "chatgpt": "chatgpt", "chat gpt": "chatgpt", "copilot": "copilot", "antigravity": "antigravity ide",
     "kiro": "kiro", "cursor": "cursor", "postman": "postman", "github desktop": "github desktop", "android studio": "android studio",
     "intellij": "intellij idea", "paint": "paint", "photos": "photos", "camera": "camera", "clock": "clock", "snipping tool": "snipping tool",
+    "computer": "this pc", "ms word": "word", "ms excel": "excel", "ms powerpoint": "powerpoint", "ppt": "powerpoint", "ms paint": "paint", "voice recorder": "sound recorder",
+    "on screen keyboard": "on-screen keyboard", "disk manager": "disk management", "recycling bin": "recycle bin", "trash": "recycle bin", "bin": "recycle bin", "the bin": "recycle bin",
     "store": "microsoft store", "microsoft store": "microsoft store", "mail": "outlook", "calendar": "calendar",
 }
 # Store apps whose window title doesn't carry their name: match them by process instead.
@@ -1468,6 +1491,17 @@ async def start_apps():
     return {r["AppID"]: r["Name"] for r in (rows if isinstance(rows, list) else [rows]) if r.get("AppID") and r.get("Name")}
 
 
+# Windows' own tools its Start list leaves out ("open task manager" found no app, 2026-12-25), by the name of their window
+WINDOWS_TOOLS = {"Task Manager": "Taskmgr.exe", "Device Manager": "devmgmt.msc", "Disk Management": "diskmgmt.msc", "Task Scheduler": "taskschd.msc", "Event Viewer": "eventvwr.msc",
+                 "Resource Monitor": "resmon.exe", "Recycle Bin": "shell:RecycleBinFolder"}
+
+
+def windows_tools(items):
+    have = {_norm(a["name"]) for a in items}
+    system = Path(os.environ.get("SystemRoot", r"C:\Windows"), "System32")
+    return [{"name": n, "launch_path": f if ":" in f else str(system / f), "kind": "desktop"} for n, f in WINDOWS_TOOLS.items() if _norm(n) not in have and (":" in f or (system / f).exists())]
+
+
 def merge_start(items, start):
     """The driver's app list plus the apps only Windows' Start list has, launched by their Start id as Explorer does (2026-10-16: the
     driver listed VLC once, under its reset shortcut's name, so "open VLC" would have run vlc.exe --reset-config). Store apps too, as
@@ -1517,7 +1551,8 @@ class Apps:
                 short = said.get((a["launch_path"] or "").split("\\")[-1].lower())
                 if short and _norm(a["name"]).startswith(_norm(short) + " "):  # the Store's "Spotify - Music and Podcasts" is "Spotify" in the Start menu
                     a["name"] = short
-        return merge_start(items, start)
+        found = merge_start(items, start)
+        return found + windows_tools(found)
 
     async def all(self, refresh=False):
         if refresh or self.items is None or time.monotonic() - self.at > APPS_TTL_S:
@@ -1633,6 +1668,8 @@ def launch(app, args=None):
         if exe:
             rest = lp[lp.lower().index(exe.lower()) + len(exe):].lstrip('"').strip() if exe.lower() in lp.lower() else ""
             os.startfile(exe, arguments=f"{rest} {extra}".strip())
+        elif lp.lower().startswith("shell:recyclebin") or lp.lower().endswith(".msc"):
+            os.startfile(lp)
         elif lp.lower().startswith("shell:appsfolder"):
             os.startfile(lp, arguments=extra) if extra else os.startfile(lp)
         elif app.get("bundle_id"):
@@ -2452,7 +2489,7 @@ class Computer:
         if not self.may_look():
             raise ComputerError(LOOK_OFF)
         front = self.front()  # (first of the others isn't enough: Monday's own chat may lie over it, and was read as if it were the app's, 2026-12-23)
-        if in_front(w.hwnd) or (front and front.hwnd == w.hwnd and not self.driver.available()):
+        if in_front(w.hwnd) or user32.GetForegroundWindow() == w.hwnd or (front and front.hwnd == w.hwnd and not self.driver.available()):
             l, t, r, b = w.rect
             return grab((l, t, r, b)), lambda x, y: (l + x, t + y)
         tmp = ROOT / "data" / "tmp"
@@ -2491,16 +2528,24 @@ class Computer:
             w = self.front()
         if not w:
             return failed("No app window is open to read.")
+        box = message_box(w.hwnd) if what == "error" else None
+        if box:  # what the app says itself, whatever its words ("Word found unreadable content in …"); a long one ("Save as") is no message
+            try:
+                said = [l["text"].strip() for l in await ocr((await self.capture(box))[0]) if len(l["text"].strip()) > 1]
+            except ComputerError:
+                said = []
+            if 0 < len(said) <= 12:
+                return done(f"In {box.title or w.title}:\n" + "\n".join(said), verified=True, window=w.view(), lines=said)
         img, _ = await self.capture(w)
         lines = [l for l in await ocr(img) if len(l["text"].strip()) > 1]
         texts = [l["text"].strip() for l in lines]
         others = [x.title for x in windows() if x.hwnd != w.hwnd and not self.is_own(x)][:5]
         if what == "error":
             hits = [i for i, t in enumerate(texts) if re.search(r"error|exception|failed|failure|traceback|denied|not found|invalid|"
-                                                                r"cannot|can't|couldn't|unable|refused|fatal|warning|unexpected", t, re.I)]
+                                                                r"cannot|can't|couldn't|unable|refused|fatal|warning|unexpected|went\s+wrong|ran\s+into\s+a|stopped\s+working|not\s+responding", t, re.I)]
             keep = sorted({j for i in hits for j in range(i, min(i + 3, len(texts)))})
             if not keep:
-                return done(f"I read {w.title} and found no error message on it.", verified=True, window=w.view(), lines=texts[:OCR_LINES])
+                return done(f"I read {w.title} and found no error message on it.", verified=True, window=w.view(), lines=texts[:OCR_LINES], no_error=True)
             return done(f"In {w.title}:\n" + "\n".join(texts[j] for j in keep[:20]), verified=True, window=w.view(),
                         lines=[texts[j] for j in keep])
         body = "\n".join(texts[:OCR_LINES])
@@ -3570,6 +3615,20 @@ if __name__ == "__main__":  # python -m core.computer [--live]
         if i >= len(keys):
             raise OSError("no more")
         return keys[i]
+    # Windows' own tools, by the names people have for them; each started the way Explorer does
+    _wt = Apps(None)
+    _wt.items, _wt.at = [{"name": n, "launch_path": "x", "kind": "desktop"} for n in ("Word", "Paint", "This PC", "Sound Recorder", "On-Screen Keyboard")], time.monotonic()
+    _wt.items += windows_tools(_wt.items)
+    for _q, _n in (("task manager", "Task Manager"), ("the task manager", "Task Manager"), ("device manager", "Device Manager"), ("recycle bin", "Recycle Bin"), ("my computer", "This PC"), ("ms word", "Word"), ("ms paint", "Paint"), ("voice recorder", "Sound Recorder"), ("on screen keyboard", "On-Screen Keyboard")):
+        assert (asyncio.run(_wt.find(_q)) or {}).get("name") == _n, (_q, asyncio.run(_wt.find(_q)))
+    _started, _os_start = [], os.startfile
+    try:
+        os.startfile = lambda p, *a, **k: _started.append(os.path.basename(p).lower())
+        for _a in windows_tools([]):
+            launch(_a)
+    finally:
+        os.startfile = _os_start
+    assert _started == ["taskmgr.exe", "devmgmt.msc", "diskmgmt.msc", "taskschd.msc", "eventvwr.msc", "resmon.exe", "shell:recyclebinfolder"], _started
     _fake = _types.SimpleNamespace(HKEY_CURRENT_USER="HKCU", HKEY_LOCAL_MACHINE="HKLM", OpenKey=_open, QueryValueEx=_query, EnumKey=_enum)
     _bs = _registered_browsers(_fake)
     assert [b["name"] for b in _bs] == ["Comet", "Brave"], _bs
@@ -3925,6 +3984,23 @@ if __name__ == "__main__":  # python -m core.computer [--live]
         import tempfile
         from PIL import Image
         with tempfile.TemporaryDirectory() as _td:  # one window's picture (2026-12-24): that window's pixels, never the screen's, and nothing saved when it isn't open
+            # "what is this error": the app's own message box is the message, whatever its words; a long dialog is none, and one that gives no picture leaves the window's
+            async def _shot(w):
+                if w.title == "Locked":
+                    raise ComputerError("no picture")
+                return w.title, None
+            async def _words(img):
+                return [{"text": x} for x in {"Word": ["Word found unreadable content.", "Yes", "No"], "Save as": ["Name", *map(str, range(10, 30))], "Report": ["Dear Ann", "the meeting is on Friday"]}[img]]
+            _was = {k: globals()[k] for k in ("ocr", "message_box", "windows")}
+            _ec, _rep = _types.SimpleNamespace(front=lambda: Win(1, 1, "Report", "w.exe"), capture=_shot, is_own=lambda w: False), []
+            try:
+                globals().update(ocr=_words, windows=lambda: [])
+                for _b in ("Word", "Save as", "Locked", None):
+                    globals()["message_box"] = lambda h, _b=_b: _b and Win(2, 1, _b, "w.exe")
+                    _rep.append(asyncio.run(Computer.read(_ec, "error")))
+            finally:
+                globals().update(_was)
+            assert _rep[0]["lines"] == ["Word found unreadable content.", "Yes", "No"] and not _rep[0].get("no_error") and all(r["no_error"] for r in _rep[1:]), _rep
             _xc.saves, _xc.capture = (lambda kind: Path(_td)), (lambda w: asyncio.sleep(0, (Image.new("RGB", (64, 48)), None)))
             r = asyncio.run(_xc.screenshot(window="chatgpt"))
             assert r["ok"] and "(64×48)" in r["text"] and Path(r["path"]).parent == Path(_td), r

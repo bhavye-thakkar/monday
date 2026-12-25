@@ -172,6 +172,13 @@ def just_said(db, before, conv=""):
     return (asked["text"].strip() if asked else ""), (answer["text"].strip() if answer else ""), bool(answer and from_inside(db, answer))
 
 
+def error_said(db, before, conv=""):
+    """Is "this error" the one this conversation holds (pasted by the owner, or told by Monday)? Not what Monday read off the screen: asked again, it is looked at again."""
+    asked, answer, inside = just_said(db, before, conv)
+    last = db.one(f"SELECT kind FROM messages WHERE id < ? AND created_at > ? AND role = 'monday' AND source IS NOT 'preflight' AND {CONV_SQL} = ? ORDER BY id DESC LIMIT 1", before, time.time() - THAT_S, conv or "")
+    return bool(last and last["kind"] == "error" or not inside and re.search(r"(?:error|exception|traceback|errno|failed\s+with|exit\s+code)\b|\berr_\w", f"{asked} {answer}", re.I))
+
+
 def from_inside(db, reply):
     """Did this answer of Monday's come from the owner's own file, their screen, their mail or a connector? Then its words aren't for a cloud AI unasked."""
     did = (db.one("SELECT steps FROM tasks WHERE id=?", reply["task_id"]) or {}).get("steps") if reply.get("task_id") else None

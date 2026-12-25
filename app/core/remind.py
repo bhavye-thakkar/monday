@@ -292,12 +292,12 @@ def _in_words(c):
 
 _FEASTS = {"christmas": (25, 12), "new year": (1, 1), "republic day": (26, 1), "valentine": (14, 2), "independence day": (15, 8)}  # (the owner is in India; those whose date is the same every year)
 SOME_DAY = (rf"(?:the\s+)?(?:(?:\d{{1,2}}(?:st|nd|rd|th)?\s+(?:of\s+)?{_MON}|{_MON}\s+(?:the\s+)?\d{{1,2}}(?:st|nd|rd|th)?)(?:\s*,?\s+(?:of\s+)?\d{{4}})?|\d{{1,2}}[/.-]\d{{1,2}}[/.-]20\d\d|"
-            r"christmas(?:\s+day)?|new\s+year(?:'?s)?(?:\s+day)?|republic\s+day|valentine'?s?(?:\s+day)?|independence\s+day)")
+            r"christmas(?:\s+day)?|new\s+year(?:'?s)?(?:\s+day)?|republic\s+day|valentine'?s?(?:\s+day)?|independence\s+day|end\s+of\s+(?:the|this)\s+(?:year|month|week))")
 
 
 # A day said from today: "next friday", "in 10 days", "yesterday"
 NEAR_DAY = (rf"(?:tomorrow|yesterday|(?:the\s+)?day\s+(?:after\s+tomorrow|before\s+yesterday)|(?:(?:this(?:\s+coming)?|next|last|coming)\s+)?(?:mon|tues|wednes|thurs|fri|satur|sun)day|"
-            rf"in\s+(?:\d{{1,3}}|an?|{'|'.join(_N)})\s+(?:day|week)s?|(?:\d{{1,3}}|an?|{'|'.join(_N)})\s+(?:day|week)s?\s+(?:from\s+(?:now|today)|ago))")
+            rf"in\s+(?:\d{{1,3}}|an?|{'|'.join(_N)})\s+(?:day|week|month|year)s?|(?:\d{{1,3}}|an?|{'|'.join(_N)})\s+(?:day|week|month|year)s?\s+(?:from\s+(?:now|today)|ago))")
 
 
 def near_day(text, now=None):
@@ -305,7 +305,11 @@ def near_day(text, now=None):
     now, t = now or time.time(), " ".join(text.lower().split())
     today = datetime.fromtimestamp(now).replace(hour=0, minute=0, second=0, microsecond=0)
     fixed = {"tomorrow": 1, "yesterday": -1, "day after tomorrow": 2, "day before yesterday": -2}.get(t.removeprefix("the "))
-    m = re.match(r"(?:in\s+)?(\w+)\s+(day|week)s?\b(?!\s+(?:after|before))", t)
+    m = re.match(rf"(?:in\s+)?({_NUM})\s+(day|week|month|year)s?\b(?!\s+(?:after|before))", t)
+    if fixed is None and m and m[2] in ("month", "year"):  # (a month on from the 31st is the last day of a shorter one)
+        n = (int(m[1]) if m[1].isdigit() else _N.get(m[1], 1)) * (12 if m[2] == "year" else 1) * (-1 if t.endswith("ago") else 1)
+        y, mo = divmod(today.year * 12 + today.month - 1 + n, 12)
+        return today.replace(year=y, month=mo + 1, day=min(today.day, calendar.monthrange(y, mo + 1)[1]))
     if fixed is None and m:
         fixed = (int(m[1]) if m[1].isdigit() else _N.get(m[1], 1)) * (7 if m[2] == "week" else 1) * (-1 if t.endswith("ago") else 1)
     if fixed is None and t.startswith("last "):
@@ -316,6 +320,8 @@ def near_day(text, now=None):
 def day_of(text, now=None):
     """The date a day is on: "15 august 2027", "christmas" (the next one, when no year is said). None when the calendar has no such date."""
     today, t = datetime.fromtimestamp(now or time.time()).replace(hour=0, minute=0, second=0, microsecond=0), _in_words(text.lower())
+    if m := re.search(r"\bend\s+of\s+(?:the|this)\s+(year|month|week)", t):
+        return today + timedelta(days=6 - today.weekday()) if m[1] == "week" else today.replace(month=12, day=31) if m[1] == "year" else today.replace(day=calendar.monthrange(today.year, today.month)[1])
     n, month = next((v for k, v in _FEASTS.items() if k in t), (None, None))
     year = re.search(r"\b\d{4}\b", t)
     if not n:
@@ -407,7 +413,7 @@ def parse(c, now=None):
         if not m and _SET.match(said):
             i, m = 1, _BARE.match(c)
         # the time stands last: what is left before it holds more of it; it stands first: "on the 5th of every month to …" goes on with it (rang once until 2026-12-23)
-        if i == 1 and _LEFT.search(m["what"]) or m and re.match(r"(?:every|each)\b", m.groupdict().get("what") or "", re.I):
+        if i == 1 and m and _LEFT.search(m["what"]) or m and re.match(r"(?:every|each)\b", m.groupdict().get("what") or "", re.I):
             return {"op": "cant", "why": _SAYS_WHEN}
         if not m and re.match(r"remind\s+me\s+(?:to|about|that)\b", c, re.I) and _UNREAD.search(c):
             return {"op": "cant", "why": _SAYS_WHEN}
@@ -731,6 +737,9 @@ def time_until(text, now=None):
         n = (d.date() - datetime.fromtimestamp(now).date()).days
         far = {0: "today", 1: "tomorrow", -1: "yesterday"}.get(n) or f"{abs(n):,} days {'from now' if n > 0 else 'ago'}"
         return f"{d.strftime('%A')}, {d.day} {d.strftime('%B')} {d.year}: {far}."
+    if re.fullmatch(rf"in\s+{_DUR}", text.strip(), re.I):  # ("what time will it be in 90 minutes")
+        there = datetime.fromtimestamp(now + seconds(text))
+        return f"It will be {there:%H:%M}" + ("." if there.date() == datetime.fromtimestamp(now).date() else f" on {there:%A}, {there.day} {there:%B %Y}.")
     at = when(text, now)[0]
     return f"{say_length(max(60, round((at - now) / 60) * 60))} until {say_time(at, now)}."
 
