@@ -1396,7 +1396,7 @@ if __name__ == "__main__":
             "set_agent_cursor_enabled", {"session": CURSOR, "enabled": False})], "DeepSeek's pointer is there: the driver draws none"
         # DeepSeek's pointer (docs/adr/0053): there before the act, counted from its window's corner; one at a time; gone, or never there: the driver's arrow
         import tempfile
-        with tempfile.TemporaryDirectory() as d:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
             log, prog, real_corner = os.path.join(d, "log"), os.path.join(d, "pointer.py"), corner
             with open(prog, "w") as f:
                 f.write(f"import json, sys\nfor line in sys.stdin:\n    r = json.loads(line)\n    print(line.strip(), file=open({log!r}, 'a'))\n"
@@ -1658,7 +1658,7 @@ at five" [actions=[select]]
         assert owners_app(wrong, {1}, h, mine)["isError"] and new_window({"name": "Chrome"}, h, mine, lambda e: "x", run) is None and len(ran) == 1, \
             "never Monday's own instead"
         # the whole proxy over its pipes, a stand-in driver behind it: what is refused undone comes back to the agent done, once, under its own id
-        with tempfile.TemporaryDirectory() as d:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
             with open(os.path.join(d, "mcp"), "w", encoding="utf-8") as f:  # (run as `<python> mcp --direct`, in the driver's place)
                 f.write("""import json, sys
 up, reads, clicks = False, 0, 0
@@ -1747,7 +1747,7 @@ for line in sys.stdin:
 
             def log_message(self, *a):
                 pass
-        with tempfile.TemporaryDirectory() as d:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
             with open(os.path.join(d, "mcp"), "w", encoding="utf-8") as f:
                 f.write('''import json, sys
 reads, clicks = 0, 0
@@ -1800,7 +1800,7 @@ for line in sys.stdin:
             assert p.wait(20) == 0
         h = hands()
         assert h.shows_secret("sk-" + "a" * 30) and not h.shows_secret(prompt) and h.PASTE_SETTLE_S > 0, "the real helpers load beside it"
-        with tempfile.TemporaryDirectory() as d:  # the owner's switch "Monday can look at my screen", as Core keeps it: off or unreadable, no picture
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:  # the owner's switch "Monday can look at my screen", as Core keeps it: off or unreadable, no picture
             kept, os.environ["MONDAY_DB"] = os.environ.get("MONDAY_DB"), os.path.join(d, "monday.db")
             assert may_look() is False, "no settings to read"
             db = sqlite3.connect(os.environ["MONDAY_DB"])

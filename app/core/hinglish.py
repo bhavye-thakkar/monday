@@ -12,6 +12,7 @@ from . import places
 
 # Devanagari and Gujarati words -> how the grammar below spells them. Whole words only; any other word stays as it is (a song, a name).
 SCRIPT = dict(p.split("=") for p in """
+तुम=tum सकते=sakte सकती=sakti તમે=tame શકો=shako કેટલા=ketla
 खोलो=kholo खोल=khol खोलना=kholna खोलिए=kholiye खोलें=kholo ओपन=open बंद=band बन्द=band क्लोज=close क्लोज़=close करो=karo करना=karna कर=kar कीजिए=kijiye
 कीजिये=kijiye करें=karo दो=do देना=dena दे=de दीजिए=dijiye लो=lo ले=le लेना=lena चालू=chalu शुरू=shuru स्टार्ट=start चलाओ=chalao चला=chala चलाना=chalana चलाइए=chalao बजाओ=bajao
 बजा=baja बजाना=bajana बजाइए=bajao लगाओ=lagao लगा=laga लगाना=lagana सुनाओ=sunao सुना=suna दिखाओ=dikhao दिखा=dikha रोको=roko रोक=rok रुको=ruko रुक=ruk जाओ=jao बस=bas
@@ -58,9 +59,10 @@ UP = rf"(?:badha(?:o|na|{AUX[3:-1]})|vadhar(?:o|jo|i\s+(?:do|aapo))|(?:zyada|jya
 DOWN = rf"(?:ghata(?:o|na|do|{AUX[3:-1]})|ghatado|(?:kam|dheem[aie]|dheere|dhimo|dhimi|ochh?[oui]|neeche|niche|down)\s+{DO})"
 REMIND = r"(?:yaad\s+(?:dila(?:na|o|ye|iye|iyega|\s*do|\s*de|\s*dena)|dilwa(?:na|o|\s*do|\s*dena)|kara(?:na|o|vjo|vo|\s*do)|karwa(?:na|o|\s*do)|apavjo|apavo|devdavjo|devdavo)|remind\s+" + DO + ")"
 IN = r"(?:pe|par|per|pr|upar|mein|me|main|ma)"  # on / in
-MUSIC = r"(?:koi\s+)?(?:(?:achha|accha|acha|sara|saru|ek)\s+)?(?:gaana|gana|gaane|gane|songs?|music|geet|gito|sangeet)"
-LIT = r"(?:(?:screen\s+(?:ki|ni)\s+)?(?:brightness|roshni)(?:\s+(?:ko|ne))?)"
-VOL = r"(?:(?:awaaz|awaz|avaaz|avaj|awaj|aawaz|aavaj|volume|sound)(?:\s+(?:ko|ne))?)"
+MUSIC = r"(?:(?:koi|kuch|kuchh|kai|kaik|thod[aeiou])\s+(?:s[aei]\s+)?)?(?:(?:achha|accha|acha|sara|saru|ek)\s+)?(?:gaana|gana|gaane|gane|songs?|music|geet|gito|sangeet)"
+BIT = r"(?:(?:thod[aeiou]|zara|jara|halk[aei])(?:\s+s[aei])?)"  # a bit: one step, as "turn it down a bit" is
+LIT = rf"(?:(?:{BIT}\s+)?(?:screen\s+(?:ki|ni)\s+)?(?:brightness|roshni)(?:\s+(?:ko|ne))?(?:\s+{BIT})?)"
+VOL = rf"(?:(?:{BIT}\s+)?(?:awaaz|awaz|avaaz|avaj|awaj|aawaz|aavaj|volume|sound)(?:\s+(?:ko|ne))?(?:\s+{BIT})?)"
 PC = r"(?:(?:mera|meri|maru|apna|ye|yeh|pura)\s+)?(?:computer|pc|laptop|system)(?:\s+(?:ko|ne))?"
 SITES = r"(?:youtube|yt|google|spotify|amazon|flipkart|gmail|github|wikipedia|netflix|bing|maps)"
 _APPS = re.compile(r"(?:chrome|brave|edge|firefox|browser|notepad|calculator|camera|whatsapp|telegram|spotify|youtube|gmail|settings?|word|excel|powerpoint|"
@@ -206,6 +208,10 @@ def _lasts(m):
 def english(text, now=None):
     """The owner's Hinglish / Hindi / Gujarati command in the English the rules read, or None: it isn't one, or not surely."""
     raw = re.sub(r"\s+", " ", str(text or "")).strip()
+    if raw.endswith("?") and raw.rstrip("? "):  # ("gaana band karu?" asks whether to: never done. "laptop slow kyun hai?" is a question in English too)
+        en = english(raw.rstrip("? "), now)
+        if en and re.match(r"(?:what|why|how|which|when|where|who|say\s+that\s+again)\b", en):
+            return en
     if not raw or len(raw) > 240 or raw.rstrip().endswith("?") and not re.search(r"\b(?:time|baje|samay|vagya)\b|समय|टाइम|बजे|વાગ્યા", raw, re.I):
         return None
     words, said = raw.split(), roman(raw)
@@ -370,6 +376,13 @@ def _one(words, said, now):
     app = r"(?P<a>spotify|vlc|chrome|brave|edge|firefox|discord|teams|zoom|whatsapp|telegram)\s+(?:ki|ka|ko|no|nu|ni)\s+"
     if x := m(rf"{app}{VOL}\s+(?:(?P<n>\d{{1,3}})\s*(?:%|percent|taka)?(?:\s+{IN})?\s+(?:set\s+)?(?:{DO}|rakho|rakh\s+do|rakhjo)|(?P<u>{UP})|(?P<d>{DOWN})|(?P<o>band|bandh|mute)\s+{DO})"):
         return f"set the volume of {x['a']} to {x['n']}" if x["n"] else f"mute {x['a']}" if x["o"] else f"turn {x['a']} {'up' if x['u'] else 'down'}"
+    if m(r"(?:ek\s+baar\s+)?(?:(?:ph?ir|fir)(?:\s+se)?|dobara|dubara|fari(?:\s*thi)?|pach[hu]+)\s+(?:bol(?:o|iye|na|jo)?|kaho|kahiye|bata(?:o|na)|kaho\s+ne)|(?:tumne|aapne|tame)?\s*(?:abhi\s+)?(?:kya|shu)\s+(?:bola|kaha|kahyu|bolya)"):
+        return "say that again"
+    units = r"(?:acres?|gunthas?|hectares?|gaj|vaar|kms?|kilomet(?:er|re)s?|miles?|met(?:er|re)s?|feet|foot|ft|inch(?:es)?|kgs?|kilos?|grams?|pounds?|quintals?|(?:sq\.?|square)\s*(?:ft|feet|foot|yards?|m|met(?:er|re)s?))"
+    if x := m(rf"(?P<n>(?:\d[\d.,]*(?:\s*(?:lakh|crore))?|ek|one)\s*{units})\s+{IN}\s+(?:kitn[aei]|ketl[aiu])\s+(?P<b>{units})(?:\s+(?:hot[aei]|thay|hai|hain|he|che|chhe|ho))*"):
+        return "how many " + x["b"] + " in " + re.sub(r"^ek\b", "one", x["n"], flags=re.I)
+    if m(r"(?:tum|aap|tu|tame)\s+(?:mere\s+liye\s+)?(?:kya|shu)(?:\s+(?:kya|shu))?\s+(?:kar|kari)\s+(?:sakt[aei]|shak[oae]|sako)(?:\s+(?:ho|hai|cho|chho|che|chhe))?"):
+        return "what can you do"
     if m(rf"{VOL}\s+{UP}"):
         return "volume up"
     if m(rf"{VOL}\s+{DOWN}"):
@@ -393,6 +406,11 @@ def _one(words, said, now):
     if m(r"(?:(?:mer[aie]|mar[aiu]|ye|yeh|aa|apna)\s+)?(?:laptop|computer|pc|system)\s+(?:(?:itn[aie]|aatl[aiu]|bahut|bohot|bahu|kyu|kyun|kyon|kem)\s+)*(?:slow|dheem[aiou]|hang)(?:\s+(?:kyu|kyun|kyon|kem))?"
          r"(?:\s+(?:chal\s+rah[aie]|chale|ho\s+(?:raha|gaya|gayi)|thai\s+gay[ou]|thay))?(?:\s+(?:hai|he|chhe|che))?"):
         return "why is my laptop so slow"
+    if m(r"(?:(?:mer[aie]|mar[aiu])\s+)?(?:(?:laptop|pc|computer)\s+(?:k[aei]|n[aiou])\s+)?battery\s+(?:(?:itn[aie]|aatl[aiu]|bahut|bohot|bahu|jaldi|kyu|kyun|kyon|kem)\s+)+(?:khatam|khatm|khali|down|utar|utri|puri)(?:\s+(?:ho|thai|kyu|kyun|kyon|kem))*"
+         r"(?:\s+(?:rah[aie]|jaat?[aie]|jay|jaay|jati|hoti|thay|gayi|gai))*(?:\s+(?:hai|he|chhe|che))?"):
+        return "why is my battery draining so fast"
+    if m(r"(?:(?:mer[aie]|mar[aiu]|ye|yeh|aa)\s+)?(?:laptop|computer|pc)\s+(?:(?:itn[aie]|aatl[aiu]|bahut|bohot|bahu|kyu|kyun|kyon|kem)\s+)+garam(?:\s+(?:kyu|kyun|kyon|kem|ho|thai|thay|rah[aie]|hota|jata|jay))*(?:\s+(?:hai|he|chhe|che))?"):
+        return "why is my laptop so hot"
     if m(r"(?:(?:mer[aie]|mar[aiu])\s+)?(?:(?:laptop|pc|computer)\s+(?:k[aei]|n[aiou])\s+)?battery\s+(?:(?:abhi|aur|haju|have)\s+)*(?:(?:kitn[aei]|ketl[aiou])\s+(?:der|time|samay|var|vaar|ghante|kalak)|kab\s+tak|kya\s+sudhi)\s+(?:aur\s+|tak\s+)?"
          r"(?:chalegi|chalega|chalshe|tikegi|tikshe|rahegi|raheshe)"):
         return "how long will the battery last"
@@ -421,9 +439,11 @@ def _one(words, said, now):
         return "unmute"
     if x := m(rf"(?:play\s+)?(?P<w>{MUSIC}|video|movie|film)(?:\s+(?:ko|ne))?\s+{STOP}|pause\s+{DO}"):
         return f"pause the {'video' if re.match('video|movie|film', x['w'] or '', re.I) else 'music'}"
-    if x := m(rf"(?:(?P<w>{MUSIC}|video)\s+)?(?:wapas|vapas|fir\s?se|phir\s?se|dobara|pachhu|resume)\s+(?:{PLAY}|{RUN}|{START}|{DO})"):
+    if (x := m(rf"(?:(?P<w>{MUSIC}|video)\s+)?(?:wapas|vapas|fir\s?se|phir\s?se|dobara|pachhu|resume)\s+(?:{PLAY}|{RUN}|{START}|(?P<do>{DO}))")) and (not x["do"] or x["w"] or "resume" in x[0].lower()):  # ("dobara karo": do what again? not said)
         return f"resume the {'video' if (x['w'] or '').lower() == 'video' else 'music'}"
-    if m(rf"{MUSIC}\s+(?:{PLAY}|{RUN}|{HEAR}|{START})"):
+    if m(r"(?:is|iss|aa|current)\s+(?:page|website|site|video)\s*(?:ka|ki|ko|ni|no|nu)\s+(?:link|url)\s+copy\s+(?:kar(?:o|do|\s+do|na|jo|iye)?|kari\s+do)"):
+        return "copy the link of this page"
+    if m(rf"(?:{MUSIC}|kuch\s+bhi)\s+(?:{PLAY}|{RUN}|{HEAR}|{START})"):
         return "play music"
     # reminders, timers, alarms: what to remember stays in the owner's words
     if x := m(rf"(?:(?P<b>.*?)\s+)?{REMIND}(?:\s+(?P<e>.+))?"):
@@ -604,7 +624,10 @@ if __name__ == "__main__":  # python -m core.hinglish
      ("gaana wapas chalao", "resume the music"), ("agla gaana", "next song"), ("agla gaana lagao", "next song"), ("pichla gaana lagao", "previous song"),
      ("10 minute baad chrome band karo", "close chrome in 10 minutes"), ("shaam 6 baje lofi bajao", "play lofi at 6 pm"), ("chrome 10 minute baad band karo", "close chrome in 10 minutes"),
      ("9 baje ki news chalao", "play 9 baje ki news"), ("Das baje lofi bajao", "play lofi at 10"), ("Saadhe 5 baje lofi bajao", "play lofi at 5:30"),
-     ("volume kam karo", "volume down"), ("brightness kam karo", "brightness down"), ("screen ki brightness badhao", "brightness up"), ("brightness 40 karo", "set brightness to 40"), ("awaaz badhao", "volume up"), ("awaaz thodi kam karo", None), ("volume zyada karo", "volume up"), ("volume 40 karo", "set volume to 40"),
+     ("volume kam karo", "volume down"), ("brightness kam karo", "brightness down"), ("screen ki brightness badhao", "brightness up"), ("brightness 40 karo", "set brightness to 40"), ("awaaz badhao", "volume up"), ("awaaz thodi kam karo", "volume down"), ("volume thoda kam karo", "volume down"), ("thoda volume badhao", "volume up"), ("awaj thodo ochho karo", "volume down"), ("brightness thodi si kam karo", "brightness down"),
+     ("phir se bolo", "say that again"), ("ek baar phir bolo", "say that again"), ("fari thi bolo", "say that again"), ("tumne kya kaha", "say that again"), ("tum kya kya kar sakte ho", "what can you do"), ("tame shu kari shako cho", "what can you do"), ("tum kya kar rahe ho", None), ("2 acre mein kitne square feet hote hain", "how many square feet in 2 acre"), ("ek acre ma ketla guntha thay", "how many guntha in one acre"), ("drawer mein kitne chamche hai", None), ("hum kya kar sakte hai", None), ("tum kya kya kar sakte ho?", "what can you do"), ("mera laptop slow kyun hai?", "why is my laptop so slow"),
+     ("battery kitni hai?", "how much battery is left"), ("gaana band karu?", None), ("gaana band karo?", None), ("Chrome kholo?", None), ("तुम क्या क्या कर सकते हो", "what can you do"), ("phir se Chrome kholo bolo", None), ("mummy ne kya kaha", None),
+     ("kuch gaana bajao", "play music"), ("kuch bhi bajao", "play music"), ("kuch kuch hota hai bajao", None), ("thoda music chalao", "play music"), ("thoda sa gaana laga do", "play music"), ("dobara karo", None), ("is page ka link copy karo", "copy the link of this page"), ("aa page ni link copy kari do", "copy the link of this page"), ("is link ko copy karo", None), ("gaana dobara karo", "resume the music"), ("resume karo", "resume the music"), ("volume zyada karo", "volume up"), ("volume 40 karo", "set volume to 40"),
      ("volume 30 percent par kar do", "set volume to 30"), ("awaaz full karo", "set volume to 100"), ("awaaz band karo", "mute"), ("mute karo", "mute"), ("awaaz chalu karo", "unmute"),
      ("band karo", "stop"), ("ruko", "stop"), ("bas karo", "stop"), ("chup ho jao", "be quiet"),
      ("screenshot lo", "take a screenshot"), ("screenshot le lo", "take a screenshot"), ("ek screenshot lelo", "take a screenshot"),
@@ -639,7 +662,8 @@ if __name__ == "__main__":  # python -m core.hinglish
      ("5 plus 7 kitna hota hai", "what is 5 plus 7"),
      ("is window ka screenshot lo", "take a screenshot of this window"), ("C drive kyun bhari hai", "why is my c drive full"), ("c drive mein kya bhara hai", "why is my c drive full"),
      ("disk kyun full hai", "why is my disk full"), ("laptop itna slow kyun chal raha hai", "why is my laptop so slow"), ("mera laptop slow kyun hai", "why is my laptop so slow"),
-     ("maru laptop kem slow chale chhe", "why is my laptop so slow"), ("battery kitni hai", "how much battery is left"), ("laptop ki battery kitni bachi hai", "how much battery is left"), ("battery ketli chhe", "how much battery is left"), ("kitni battery baki hai", "how much battery is left"),
+     ("maru laptop kem slow chale chhe", "why is my laptop so slow"), ("battery kitni hai", "how much battery is left"), ("battery itni jaldi kyun khatam ho rahi hai", "why is my battery draining so fast"), ("mari battery kem jaldi utri jay chhe", "why is my battery draining so fast"),
+     ("laptop itna garam kyun ho raha hai", "why is my laptop so hot"), ("phone ki battery jaldi khatam ho rahi hai", None), ("laptop ki battery kitni bachi hai", "how much battery is left"), ("battery ketli chhe", "how much battery is left"), ("kitni battery baki hai", "how much battery is left"),
      ("phone ki battery kitni hai", None), ("battery kitne ki hai", None), ("battery kitni badi hai", None), ("battery kitni der chalegi", "how long will the battery last"), ("battery ketlo time chalshe", "how long will the battery last"), ("chrome aur notepad side by side rakho", "put chrome and notepad side by side"), ("aakhri pdf kholo", "open the last pdf"), ("mera agla alarm kab hai", "what's my next alarm"),
      ("mera internet chal raha hai kya", "is my internet working"), ("15 august 2027 ko kaunsa din hai", "what day is 15 august 2027"), ("christmas mein kitne din baaki hai", "how many days until christmas"),
      ("har mahine 5 tareekh ko rent bharna yaad dilana", "remind me every month on the 5th to rent bharna"), ("har mahine ki 1 tareekh ko subah 9 baje EMI yaad dilana", "remind me every month on the 1st at 9 am to EMI"),

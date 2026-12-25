@@ -253,6 +253,11 @@ _VOICE = [  # (op, rule); the generic "use the <words> voice" is last
     ("slower", re.compile(r"^(?:(?:make\s+(?:your\s+)?voice|speak|talk)\s+(?:a\s+(?:bit|little)\s+)?slower|slow\s+down(?:\s+your\s+(?:voice|speech))?)$", re.I)),
     ("higher", re.compile(r"^(?:make\s+(?:your\s+)?voice|speak)\s+(?:a\s+(?:bit|little)\s+)?higher(?:\s+pitched)?$", re.I)),
     ("lower", re.compile(r"^(?:make\s+(?:your\s+)?voice|speak)\s+(?:a\s+(?:bit|little)\s+)?(?:lower|deeper)(?:\s+pitched)?$", re.I)),
+    # Its last answer once more (2026-12-25): "read that out loud" turned spoken replies on instead, "say that again" had a chat AI write it anew.
+    ("again", re.compile(r"^(?:say\s+(?:that|it)(?:\s+(?:again|once\s+more|one\s+more\s+time|out\s+loud|aloud))+|repeat\s+that(?:\s+again)?|"
+                         r"(?:say|repeat|read)\s+(?:again\s+)?(?:what\s+you\s+(?:just\s+)?said|your\s+(?:last\s+)?(?:answer|reply))(?:\s+(?:again|once\s+more|out\s+loud|aloud|to\s+me))*|"
+                         r"read\s+that\s+(?:to\s+me\s+)?(?:out\s+loud|aloud)(?:\s+to\s+me)?|what\s+did\s+you\s+(?:just\s+)?say|"
+                         r"(?:sorry,?\s+)?(?:i\s+)?(?:didn'?t|did\s+not|couldn'?t)\s+(?:hear|catch)\s+(?:that|you|what\s+you\s+said))$", re.I)),
     ("mute", re.compile(r"^(?:mute\s+(?:yourself|your\s+voice)|turn\s+off\s+(?:your\s+)?voice|(?:stop|don'?t)\s+(?:speaking|reading)\s+(?:your\s+)?(?:replies|out\s+loud|aloud))$", re.I)),
     ("unmute", re.compile(r"^(?:unmute\s+(?:yourself|your\s+voice)|turn\s+on\s+(?:your\s+)?voice|speak\s+(?:your\s+)?(?:replies\s+)?(?:out\s+loud|aloud)|talk\s+to\s+me\s+again)$", re.I)),
     # How long a pause may last before the owner has finished (the old pages' endpointing), and follow-up listening.
@@ -979,12 +984,13 @@ _PC = r"(?:(?:the|my|this|your|our)\s+)?(?:pc|computer|laptop|machine|system|des
 _NO = r"^(?:no[,.!]?\s+)?"
 _POWER_DELAY = (r"(?:\s+in\s+(?P<n>\d{1,4}|half\s+an|an?|one|two|three|five|ten|fifteen|twenty|thirty)\s*"
                 r"(?P<u>s(?:ec(?:ond)?s?)?|m(?:in(?:ute)?s?)?|h(?:(?:ou)?rs?)?)\b)?")
+_POWER_WHEN = rf"(?:{_POWER_DELAY}|(?:\s+tonight)?\s+(?=at\b)(?P<till>{remind._CLOCK})(?:\s+tonight)?)"  # ("shut down my laptop at 11 pm", 2026-12-25)
 _FOR_TIME = _POWER_DELAY.replace(r"\s+in\s+", r"\s+for\s+(?:the\s+next\s+)?", 1)
 _PC_OR_SCREEN = rf"(?:{_PC}|(?:(?:the|my|this)\s+)?(?:screen|display|monitor))"
 _POWER = (
     ("shutdown", re.compile(rf"{_NO}(?:(?:shut\s*down|shut\s+off|turn\s+off|power\s+(?:off|down)|switch\s+off)\s+{_PC}|"
-                            rf"(?:shut|turn|power|switch)\s+{_PC}\s+(?:down|off)){_POWER_DELAY}$", re.I)),
-    ("restart", re.compile(rf"{_NO}(?:(?:restart|reboot)\s+{_PC}|reboot){_POWER_DELAY}$", re.I)),
+                            rf"(?:shut|turn|power|switch)\s+{_PC}\s+(?:down|off)){_POWER_WHEN}$", re.I)),
+    ("restart", re.compile(rf"{_NO}(?:(?:restart|reboot)\s+{_PC}|reboot){_POWER_WHEN}$", re.I)),
     ("sign_out", re.compile(rf"{_NO}(?:(?:sign|log)\s+(?:me\s+)?(?:out|off)\s+(?:of\s+|from\s+)?(?:windows|{_PC}|my\s+(?:windows\s+)?(?:account|session))|"
                             rf"log\s*off)$", re.I)),
     ("hibernate", re.compile(rf"{_NO}hibernate(?:\s+{_PC})?$", re.I)),
@@ -1053,7 +1059,7 @@ def power_tail(t):
     return None
 
 
-def power_step(c):
+def power_step(c, alone=False):
     """One clause about this PC's power -> its step for core/power.py ({"delay": seconds} for a shutdown or restart), else None."""
     for action, rx in _POWER:
         m = rx.match(c)
@@ -1062,13 +1068,25 @@ def power_step(c):
         g = m.groupdict()
         n = g.get("n")
         delay = int((int(n) if n.isdigit() else _DELAY_WORDS[re.sub(r"\s+", " ", n.lower())]) * {"s": 1, "m": 60, "h": 3600}[g["u"][0].lower()]) if n else 0
-        if g.get("till"):  # ("until 6 pm": the clock time to come)
-            delay = max(60, round(remind.when(g["till"], time.time())[0] - time.time()))
+        if g.get("till"):  # ("until 6 pm", "at 11 pm": the clock time to come. ponytail: a length from now, so a shutdown allowed three minutes later comes three minutes later; its answer names the time)
+            try:
+                at = remind.when(g["till"], time.time())[0]
+            except ValueError:
+                return None  # ("at 25:00": this raised out of route(), and Monday set about repairing itself)
+            if re.fullmatch(r"(?:at|by)\s+(?:12(?:[:.]\d\d)?|twelve)(?:\s+o'?\s?clock)?", g["till"].strip(), re.I) and at - time.time() > 43200:
+                at -= 43200  # ("at 12", said at ten in the evening: midnight, not tomorrow's noon)
+            if re.search(r"\btonight\b", c, re.I):
+                at += 43200 if 5 <= time.localtime(at).tm_hour < 17 else 0  # ("at 11 tonight", said at nine in the morning)
+                if at - time.time() > 18 * 3600:
+                    return None  # (tonight's is over)
+            delay = max(60, round(at - time.time()))
+            if action != "awake" and not alone:
+                return None  # ("close Chrome and shut down my pc at 11 pm": the time is both commands', so nothing starts now)
         if not power.ACTIONS[action]["delay"]:
             return step("power", action, power.ACTIONS[action]["label"])
         if delay > power.MAX_DELAY_S:
             return None  # more than a day ahead isn't an exact command: Jev reads it, and the chat can say so
-        return step("power", action, power.ACTIONS[action]["label"] + (f" {'for' if action == 'awake' else 'in'} {power.span(delay)}" if delay else ""), delay=delay)
+        return step("power", action, power.ACTIONS[action]["label"] + (f" at {power.clock(at)}" if g.get("till") and action != "awake" else f" {'for' if action == 'awake' else 'in'} {power.span(delay)}" if delay else ""), delay=delay)
     return None
 _WAIT = re.compile(r"^wait\s+(?:for\s+)?(?P<n>\d{1,2}|a|one|two|three|five)?\s*(?:seconds?|secs?|s)?$", re.I)
 _KEYS = r"(?:ctrl|control|alt|shift|win|windows|enter|return|escape|esc|tab|space|backspace|delete|del|home|end|page\s*up|page\s*down|up|down|left|right|f\d{1,2}|[a-z0-9])"
@@ -1236,6 +1254,8 @@ _CLIP_BACK = re.compile(rf"^(?:put|copy|get|bring)\s+(?:back\s+)?(?:(?:what|the\
 _CLIP_CLEAR = re.compile(r"^(?:clear|empty|wipe)(?:\s+out)?\s+(?:my|the)\s+clipboard$", re.I)
 _CLIP_SET = re.compile(r"^(?:copy|put)\s+(?:[\"“](?P<q>.+?)[\"”]|(?P<text>.+?))\s+(?:to|on|onto|into)\s+(?:the|my)\s+clipboard$", re.I)
 _CLIP_ANSWER = re.compile(r"^(?:copy|put)\s+(?:(?:your|that|the|this)\s+(?:last\s+|previous\s+)?(?:answer|reply|response)|what\s+you\s+(?:just\s+)?said)(?:\s+(?:to|on|onto|into)\s+(?:the|my)\s+clipboard)?$", re.I)
+_CLIP_LINK = re.compile(r"^(?:copy|get(?:\s+me)?|grab)\s+(?:(?:the\s+)?(?:link|url|web\s?address|address(?=\s+\S+\s+(?:this|the)\s+(?:current\s+)?(?:web\s?)?(?:page|tab)\b))\s+(?:of|to|for)\s+(?:this|the)\s+(?:current\s+)?(?:web\s?)?(?:page|site|tab|video|article)|"
+                        r"(?:this|the)\s+(?:current\s+)?(?:web\s?)?(?:page|site|tab|video|article)(?:'?s)?\s+(?:link|url|web\s?address|(?<=page\s)address|(?<=page's\s)address)|(?:the|this)\s+(?:current\s+)?url)(?:\s+(?:to|on)\s+(?:the|my)\s+clipboard)?$", re.I)
 _CLIP_THING = re.compile(r"^(?:the|this|that|my|these|those|all(?:\s+the)?)\s+(?:[\w'-]+\s+){0,3}(?:paragraph|sentence|line|word|link|url|address|number|title|name|table|code|image|picture|"
                          r"photo|page|email|message|list|file|path|post|comment|answer|reply)s?(?:\s+(?:from|in|on|of|at)\s+.+)?$", re.I)
 _CLIP_PICKED = re.compile(r"it|this|that|(?:(?:the|this|that|my)\s+)?(?:selected\s+)?(?:text|selection)|what(?:'s|\s+is|\s+i(?:'ve|\s+have)?)\s+selected", re.I)
@@ -1263,6 +1283,11 @@ _PC = r"(?:my\s+|this\s+|the\s+)?(?:laptop|computer|pc|system|machine)"
 _SO_SLOW = r"(?:(?:so|very|really|this|too|running|working|getting|being|that)\s+)*(?:slow(?:ly|er)?|lagg(?:y|ing)|hanging|sluggish|stuttering)"
 _SLOW = re.compile(rf"^(?:why\s+(?:is|does)\s+{_PC}\s+(?:{_SO_SLOW}|hang(?:s|ing)?|lag(?:s|ging)?|run\s+{_SO_SLOW})|(?:what(?:'s|\s+is)\s+)(?:making|slowing)\s+(?:down\s+)?{_PC}(?:\s+(?:down|{_SO_SLOW}))?|"
                    rf"{_PC}\s+(?:is|has\s+become|has\s+got(?:ten)?|became)\s+{_SO_SLOW})(?:\s+(?:today|now|right\s+now|again|lately|these\s+days))?$", re.I)
+_DRAIN = re.compile(rf"^(?:(?:what(?:'s|\s+is)|what\s+apps?\s+(?:is|are)|which\s+(?:apps?|programs?)\s+(?:is|are))\s+(?:draining|eating|using|killing)\s+(?:up\s+)?(?:(?:the\s+most|most\s+of|all)\s+)?(?:of\s+)?(?:(?:my|the)\s+)?(?:laptop(?:'s)?\s+)?battery|"
+                    r"why\s+(?:is|does)\s+(?:(?:my|the)\s+)?(?:laptop(?:'s)?\s+)?battery\s+(?:drain(?:s|ing)?|dying|die|empty(?:ing)?|(?:go(?:ing)?|run(?:ning)?)\s+(?:out|down))(?:\s+(?:so|this|too|very))?(?:\s+(?:fast|quick(?:ly)?|soon))?|"
+                    r"(?:my|the)\s+(?:laptop(?:'s)?\s+)?battery\s+(?:is\s+)?(?:drain(?:s|ing)|dying|dies|(?:going|running|runs|goes)\s+(?:out|down))\s+(?:(?:so|this|too|very|really)\s+)?(?:fast|quick(?:ly)?|soon)|"
+                    rf"why\s+(?:is|does)\s+{_PC}\s+(?:(?:so|this|too|very|getting|running|get)\s+)*(?:hot|warm|loud|noisy)|"
+                    r"why\s+(?:is|are)\s+(?:the|my)\s+(?:laptop(?:'s)?\s+)?fans?\s+(?:(?:so|this|too|very|always|running|spinning)\s+)*(?:loud|noisy|fast|on|running|spinning))(?:\s+(?:today|now|right\s+now|again|lately))?$", re.I)
 _IS_RUNNING = re.compile(r"^is\s+(?P<name>.+?)\s+(?:still\s+)?(?:running|open)(?:\s+right\s+now)?$", re.I)
 _INSPECT = re.compile(r"^(?:inspect|examine)\s+(?:this|the|my)?\s*(?P<x>.+?)(?:\s+window)?$|"
                       r"^what\s+(?:buttons|controls|options|menus)\s+(?:are|does\s+it\s+have|can\s+i\s+(?:use|click))\s+(?:there\s+)?(?:on|in)\s+(?:this|the)\s+(?P<y>.+?)$", re.I)
@@ -1519,7 +1544,8 @@ def parse_step(c, projects=(), first=True):
         n = min(int(m["lvl"] or m["by"]), 100) if m["lvl"] or m["by"] else None
         return step("computer", "brightness", f"Set the brightness to {n}%" if op == "set" else {"max": "Brightness to the top", "min": "Brightness to the bottom", "up": "Make the screen brighter",
                                                                                              "down": "Make the screen darker"}[op], op=op, level=n)
-    m = next(filter(None, (rx.match(c) for rx in _APP_VOLUME)), None)
+    one = re.sub(r"\s+(?:only|alone)$", "", re.sub(r"\b(?:only|just)\s+", "", c, flags=re.I), flags=re.I)  # ("mute only chrome")
+    m = next(filter(None, (rx.match(one) for rx in _APP_VOLUME)), None)
     if m:
         g = m.groupdict()
         app, n = re.sub(r"\s+", " ", g["app"]), min(int(g["n"]), 100) if g.get("n") else None
@@ -1623,6 +1649,8 @@ def parse_step(c, projects=(), first=True):
         return step("computer", "clipboard", "Clear the clipboard", op="clear")
     if _CLIP_ANSWER.match(c):
         return step("computer", "clipboard", "Copy my last answer to the clipboard", op="set", content="last_reply")
+    if first and _CLIP_LINK.match(c):  # (after "open example.com and": which page is the agent's to see)
+        return step("computer", "clipboard", "Copy the link of the page open in the browser", op="link")
     m = _CLIP_SET.match(c)
     if m and m["text"] and _CLIP_THING.match(m["text"]):
         return None  # (something on the screen, by what it is: it has to be found first)
@@ -1660,6 +1688,9 @@ def parse_step(c, projects=(), first=True):
                     sort="cpu" if res == "cpu" else "memory")
     if _SLOW.match(c):
         return step("computer", "processes", "Answer why this computer is slow from its memory, processor and disk right now", sort="slow")
+    if _DRAIN.match(c):  # (the plan's sentence names what was asked: Jev judges it, 0.12-0.42 for one sentence about both, 0.49-0.62 for each its own)
+        return step("computer", "processes", "Answer what is using this laptop's battery right now, app by app" if re.search(r"\bbattery\b", c, re.I) else
+                    "Find out why this laptop is hot and its fan loud: which apps work it hardest right now", sort="battery")
     m = _IS_RUNNING.match(c)
     if m and not re.search(rf"\b{_AGENT_WORD}\b|\bTASK-", m["name"], re.I):  # "is Claude Code running" asks about Monday's task
         return step("computer", "processes", f"Check whether {m['name']} is running", query=m["name"])
@@ -2887,6 +2918,35 @@ def goal_cmd(c):
     return next(({"op": op} for op, rx in _GOAL_OPS if re.match(rx, c, re.I)), None)
 
 
+# What Monday says it can do (2026-12-25: a free AI answered "what can you do", 4-15 s, from a prompt that knew nothing of what was new). Only sentences the
+# rules carry out as they stand: _selfcheck routes every one, so the list can't promise what isn't there. (heading, words that ask for this group alone, examples)
+CAN_DO = (
+    ("Apps and windows", r"apps?|windows?|programs?", ("open Chrome and Notepad side by side", "close all the Notepads", "why is my laptop so slow")),
+    ("Files", r"files?|folders?|documents?", ("find my resume pdf", "show me the largest files in Downloads", "what is taking up space on my C drive")),
+    ("Web and screen", r"web|internet|browser|chrome|screen|pages?|websites?", ("search the web for today's news", "translate this page to Hindi", "what's on my screen")),
+    ("Music", r"music|songs?|spotify|youtube", ("open YouTube and play lofi", "pause the music in 20 minutes")),
+    ("Time", r"time|reminders?|timers?|alarms?", ("remind me at 5 to call the bank", "set a timer for 10 minutes", "start a stopwatch")),
+    ("Lists and notes", r"lists?|notes?", ("add milk to my shopping list", "what's on my shopping list", "save that as a note")),
+    ("Meetings and drawings", r"meetings?|drawings?|diagrams?|whiteboard", ("record this meeting", "draw me a mind map of the solar system")),
+    ("Code", r"code|coding|projects?|tests?", ("run the tests and tell me what's wrong",)),
+    ("My voice", r"voice", ("say that again", "speak slower")),
+)
+_CAN_DO = re.compile(r"^(?:(?:so|and|hey|hi|ok(?:ay)?)[\s,]+)?(?:(?:(?:can|could)\s+you\s+)?(?:tell|show)\s+me\s+)?(?:what\s+(?:all\s+|else\s+|things\s+)?(?:can|could)\s+(?:you\s+(?:all\s+)?do|i\s+(?:say|ask)(?=\s+(?:to\s+)?you\b))"
+                     r"(?:\s+(?:to\s+)?you)?(?:\s+for\s+(?:me|us))?|what\s+(?:all\s+)?(?:things\s+)?you\s+can\s+do(?:\s+for\s+(?:me|us))?|how\s+can\s+you\s+help(?:\s+(?:me|us))?|"
+                     r"what\s+are\s+(?:all\s+)?your\s+(?:features|abilities|capabilities)|help(?!\s+with\b))(?:\s+with\s+(?:my\s+|the\s+)?(?P<x>" + "|".join(g[1] for g in CAN_DO) + r"))?$", re.I)
+CAN_DO_SPOKEN = "I can open and arrange your apps, find files, play music, set reminders, keep your lists and notes, read your screen and write a meeting's minutes. The chat has sentences to try."
+
+
+def can_do(topic=None):
+    """What Monday can do, with sentences that work as they stand; one group alone when it was asked about. -> (the text, what is said aloud)"""
+    one = [g for g in CAN_DO if topic and re.fullmatch(g[1], topic, re.I)]
+    groups = one or CAN_DO
+    return ("These work just as they stand here. Your own words are fine too:\n\n" +
+            "\n".join(f"- **{name}:** " + ", ".join(f"“{x}”" for x in examples) for name, _, examples in groups) +
+            "\n\nI ask you first before I delete a file or shut this PC down. Longer jobs go to one of my agents, and you see each step.",
+            "Try: " + ", or: ".join(one[0][2]) + "." if one else CAN_DO_SPOKEN)
+
+
 def _fast(t, projects):
     """Exact commands that never need Jev or a model: voice, time, status, AI tools, UI, defaults."""
     c = _clause(t)
@@ -2903,6 +2963,9 @@ def _fast(t, projects):
                     "provider": _TTS_PROVIDER.get(re.sub(r"\s+", " ", (g.get("prov") or "").lower())) or None}
     if _TIME.match(c):
         return {"intent": "TIME", "rule": "time"}
+    m = _CAN_DO.match(c)
+    if m:
+        return {"intent": "HELP", "rule": "help", "topic": m["x"]}
     if research.reckon(c):
         return {"intent": "TIME", "rule": "sum", "sum": c}  # (worked out by core/research.py, never by a language model)
     if remind.CHANCE.match(c):
@@ -3324,7 +3387,7 @@ def route_words(text, projects, default_coder="deepseek_harness", name="Monday",
         return {**d, "intent": "UNLOCK", "agent": None, "rule": "unlock", **{k: kept if kept != t else without_password(d[k]) for k in ("request", "prompt")}}
     if _APPLY_FIX.match(_clause(t)):  # the owner's yes to Monday's own verified fix (Monday.apply_fix; never kept without it, 2026-11-12)
         return {**d, "intent": "APPLY_FIX", "agent": None, "rule": "apply-fix"}
-    pw = power_step(_base_verb(_clause(t)))  # before _STOP: "cancel the shutdown" is Windows' shutdown, not Monday's tasks
+    pw = power_step(_base_verb(_clause(t)), alone=True)  # before _STOP: "cancel the shutdown" is Windows' shutdown, not Monday's tasks
     if pw:
         return {**d, "intent": "TOOL", "agent": "computer", "rule": "fast-path", "steps": [pw], "tool": "power"}
     if _STOP_SERVER.match(t):
@@ -3480,6 +3543,7 @@ AGREES = {
     "REPAIR": {"monday_settings", "coding", "task_control", "system_info", "computer", "terminal"},
     "ASK_AI": {"conversation", "research", "monday_settings", "memory", "project_knowledge", "unknown"},
     "ROUTING": {"monday_settings"}, "UI": {"monday_settings", "project_knowledge", "memory"},
+    "HELP": {"conversation", "monday_settings", "system_info", "voice", "memory", "project_knowledge", "research", "task_control", "unknown"},
     "VOICE": {"voice", "monday_settings"}, "TIME": {"system_info", "conversation"}, "SYSTEM": {"system_info", "computer", "voice"},
     "RECORD": {"task_control", "computer", "monday_settings", "system_info", "conversation", "project_knowledge", "unknown"},
     "MINUTES": {"task_control", "computer", "monday_settings", "system_info", "conversation", "memory", "project_knowledge", "unknown"},
@@ -3500,7 +3564,7 @@ def reflex(d):
     # (and UNLOCK, 2026-11-12: a refusal in code, never re-read by a model into a step that types a password)
     # (and REMIND, 2026-12-23: a timer runs from the moment it is asked for, and no model may answer one with a promise)
     # (and the notch's focus timer and focus mode, 2026-12-23: a timer too, and a switch the whole sentence names)
-    return d["intent"] in ("STOP", "SLEEP", "WAKE", "SHARE", "MINUTES", "BOARD", "REMIND", "CHATS", "UNLOCK", "APPLY_FIX") or d["intent"] == "UI" and d.get("page") in FOCUS_SAID or (d["intent"] == "VOICE" and d.get("op") in ("stop_speaking", "pause", "resume", "filming_on", "filming_off",
+    return d["intent"] in ("STOP", "SLEEP", "WAKE", "SHARE", "MINUTES", "BOARD", "REMIND", "CHATS", "UNLOCK", "APPLY_FIX") or d["intent"] == "UI" and d.get("page") in FOCUS_SAID or (d["intent"] == "VOICE" and d.get("op") in ("stop_speaking", "pause", "resume", "again", "filming_on", "filming_off",
                                                                                  "mode_pure", "mode_debug", "mode_assistant"))
 
 
@@ -3895,7 +3959,7 @@ def plan_words(steps):
             out.append(f"find “{a['query']}” in the owner's own music or video app and play it" if not a.get("app") else
                        f"play “{a['query']}” in {a['app']}" if out else f"open {a['app']} and play “{a['query']}” in it")  # (an app opened by the step before: not twice)
         elif (t, act) == ("computer", "volume") and a.get("app"):
-            out.append({"mute": f"mute only {a['app']}'s sound", "unmute": f"turn only {a['app']}'s sound back on", "set": f"set only {a['app']}'s volume to {a.get('level')}%"}.get(a["op"], f"turn only {a['app']}'s volume {a['op']}" + (f" by {a['level']} points" if a.get("level") else "")))
+            out.append({"mute": f"turn off the sound of the program {a['app']}", "unmute": f"turn only {a['app']}'s sound back on", "set": f"set only {a['app']}'s volume to {a.get('level')}%"}.get(a["op"], f"turn only {a['app']}'s volume {a['op']}" + (f" by {a['level']} points" if a.get("level") else "")))
         elif (t, act) == ("computer", "volume"):
             out.append("read how loud this PC's volume is now, and tell the owner" if a.get("op") == "get" else (_VOLUME_WORDS.get(a.get("op")) or "") + (f", by {a['level']} points" if a.get("level") and a.get("op") in ("up", "down") else "") or f"set this PC's volume to {a.get('level')}%")
         elif (t, act) == ("computer", "brightness"):
@@ -5263,6 +5327,17 @@ if __name__ == "__main__":  # python -m core.router  -> self-check of the routin
     assert r["intent"] == "GRAPHIFY_UPDATE", r
     r = pol("can I talk to you from my phone", J(intent="monday_settings", system_action="pair_device", system_action_confidence=0.9))
     assert (r["intent"], r["topic"]) == ("HELP", "pair_device"), r
+    for x in ("what can you do", "What can you do?", "what all can you do for me", "help", "what can I say to you?", "hey, what can I ask you", "show me what you can do", "how can you help me", "what are your features",
+              "what else can you do", "tum kya kya kar sakte ho", "tame shu kari shako cho"):
+        assert (route(x, P)["intent"], route(x, P)["rule"]) == ("HELP", "help"), (x, route(x, P))
+    assert route("what can you do with files", P)["topic"] == "files" and can_do("files")[0].count("- **") == 1 and can_do("files")[1].startswith("Try: find my") and can_do("other")[0].count("- **") == can_do()[0].count("- **") == len(CAN_DO)
+    for x in ("help me write a letter", "help me", "what can you do about this error", "what can I do for my back pain", "what can you do with 100 rupees", "what can I say to my boss", "what can python do", "how can you help Amit",
+              "help with my homework", "show me what you did", "can you help with my code", "I want you to help with the project", "what else can I say", "what can I ask"):
+        assert route(x, P)["rule"] != "help", x
+    _said = [x for g in CAN_DO for x in g[2]]
+    assert all(route(x, P)["intent"] not in ("CHAT", "TASK") for x in _said), ("an example Monday doesn't do itself", [x for x in _said if route(x, P)["intent"] in ("CHAT", "TASK")])
+    assert all(permit(route(x, P)["steps"][0])["decision"] == "ASK" for x in ("delete the file notes.txt", "shut down my pc")), "what the list says is asked first"
+    assert policy(route("what can you do", P), {"status": "ok", "intent": "conversation", "confidence": 0.97}, P)["intent"] == "HELP", "Jev's sure 'conversation' is this too"
     r = pol("what did we decide about the navbar", J(intent="memory"))
     assert r["intent"] == "MEMORY" and r["agent"] is None, r
     r = pol("how is the router wired in Monday Core", J(intent="project_knowledge"))
@@ -5719,6 +5794,26 @@ if __name__ == "__main__":  # python -m core.router  -> self-check of the routin
     assert tool("copy hello world to the clipboard") == [("computer", "clipboard", {"op": "set", "text": "hello world"})]
     assert tool("copy this to the clipboard") == tool("copy the selected text to my clipboard") == tool("copy this") == [("computer", "key", {"keys": ["ctrl", "c"]})]
     assert route("copy the last paragraph to the clipboard", P)["intent"] != "TOOL" and route("copy the link on this page to my clipboard", P)["intent"] != "TOOL"
+    for x in ("copy the link of this page", "copy this page's link", "copy the url", "copy the link to this video", "get me the link of this page", "copy the page url to my clipboard", "is page ka link copy karo"):
+        assert tool(x) == [("computer", "clipboard", {"op": "link"})], (x, route(x, P))
+    for x in ("copy this link", "copy the link on this page to my clipboard", "copy the first link", "open the link of this page", "get the address of the hotel", "get me the address of the site", "copy the site address", "open example.com and copy the link of this page", "copy the last link I copied again"):
+        assert not any((s["args"] or {}).get("op") == "link" for s in route(x, P).get("steps") or []), x
+    assert [(s["args"]["op"], s["args"]["app"]) for x in ("mute only chrome", "turn down spotify only", "mute just discord") for s in route(x, P)["steps"]] == [("mute", "chrome"), ("down", "spotify"), ("mute", "discord")]
+    for x in ("shut down my laptop at 11 pm", "shut down the pc tonight at 11 pm", "restart my computer at 23:30", "turn off the laptop at 11 pm tonight", "switch off my pc at midnight"):
+        s = route(x, P)["steps"]
+        assert len(s) == 1 and s[0]["tool"] == "power" and s[0]["action"] == ("restart" if "restart" in x else "shutdown") and 60 <= s[0]["args"]["delay"] <= 86400, (x, s)
+    _now, _nine = time.time, time.mktime(time.strptime("2026-12-28 09:00", "%Y-%m-%d %H:%M"))
+    try:
+        for hour, x, want in ((0, "shut down my laptop at 11 tonight", "23:00"), (0, "shut down my laptop tonight at 10", "22:00"), (0, "shut down my pc at 12 tonight", "00:00"), (0, "shut down my pc tonight at midnight", "00:00"),
+                              (0, "shut down my pc at 11", "11:00"), (0, "shut down my pc at 11 pm", "23:00"), (12, "restart my pc at 2 tonight", "02:00"), (13, "shut down my pc at 12", "00:00"), (13, "shut down my pc at 12 tonight", "00:00"), (4, "shut down my pc at 12 tonight", "00:00"), (4, "shut down my pc at 12", "00:00"), (14.5, "shut down my pc at 11 tonight", None)):
+            time.time = lambda: _nine + hour * 3600  # noqa: B023
+            s = power_step(x, alone=True)
+            assert (s and s["label"].endswith(f" at {want}") and time.strftime("%H:%M", time.localtime(time.time() + s["args"]["delay"])) == want) if want else s is None, (hour, x, s)
+    finally:
+        time.time = _now
+    assert not any(power_step(x, alone=True) for x in ("shut down my pc at 24:00", "shut down my pc at 25", "restart my computer at 11:75", "keep my pc awake until 25:00"))
+    assert not route("close chrome and shut down my pc at 11 pm", P).get("steps") and len(route("close chrome and shut down my pc in 20 minutes", P)["steps"]) == 2
+    assert not any(s["tool"] == "power" for x in ("shut down my laptop at work", "why did my pc shut down at 11 pm", "shut down my pc at") for s in route(x, P).get("steps") or [])
     assert tool("copy your last answer to the clipboard") == tool("copy that reply") == [("computer", "clipboard", {"op": "set", "content": "last_reply"})]
     assert tool("paste") == [("computer", "key", {"keys": ["ctrl", "v"]})] and tool("select all")[0][2] == {"keys": ["ctrl", "a"]}
     assert tool("drag the file icon to the recycle bin") == [("computer", "drag", {"source": "file icon", "target": "recycle bin"})]
@@ -5726,6 +5821,12 @@ if __name__ == "__main__":  # python -m core.router  -> self-check of the routin
     assert all(tool(x) == [("computer", w, {"op": "get"})] for x, w in (("how loud is the volume", "volume"), ("what's my volume", "volume"), ("what is the brightness", "brightness"), ("how bright is my screen", "brightness")))
     assert tool("what's using the most memory") == [("computer", "processes", {"sort": "memory"})] == tool("which app is using the most memory")
     assert tool("is chrome running") == [("computer", "processes", {"query": "chrome"})]
+    for x in ("what's draining my battery", "why is my battery draining so fast", "my battery is draining fast", "which app is using the most battery", "what is using my battery", "why is my laptop so hot", "why is the fan so loud",
+              "why does my battery run out so quickly", "battery itni jaldi kyun khatam ho rahi hai", "maru laptop kem garam thay chhe"):
+        r = route(x, P)
+        assert r["intent"] == "TOOL" and r["steps"][0]["args"].get("sort") == "battery" and permit(r["steps"][0])["decision"] == "SAFE", (x, r)
+    for x in ("what's draining my phone battery", "why is my battery not charging", "how much battery is left", "why is my phone so hot", "why is it so hot", "why is my fan not working", "what is a battery", "is my battery ok"):
+        assert not any(s["args"].get("sort") == "battery" for s in route(x, P).get("steps") or []), x
     for x in ("why is my laptop so slow", "my laptop is slow", "why is this pc lagging", "what is slowing down my laptop", "what's making my computer slow", "why is my computer running so slowly today"):
         assert tool(x) == [("computer", "processes", {"sort": "slow"})], x
     for x in ("how long will the battery last", "how much battery time is left", "when will the battery run out", "how long until my laptop is fully charged", "how long until it is charged", "when will it be fully charged",
@@ -5859,6 +5960,12 @@ if __name__ == "__main__":  # python -m core.router  -> self-check of the routin
     assert route("give me the full seo report for garbacircle.in", P)["intent"] == "CHAT", "a lone request for writing isn't a plan: Jev routes it"
     assert tool("open chrome and search for TypeSafe JEV and summarize it")[-1][:2] == ("analysis", "explain"), "'summarize it' still reads the page"
     assert route("open WhatsApp and message Sam that I'm late", P)["intent"] == "TASK", "a message is still never a plan step"
+    for x in ("say that again", "Say it again please", "repeat that", "what did you say?", "can you repeat what you said", "I didn't hear that", "read that out loud", "read your last answer to me",
+              "phir se bolo", "fari thi bolo"):
+        assert (route(x, P)["intent"], route(x, P).get("op")) == ("VOICE", "again") and reflex(route(x, P)), x
+    for x in ("say hello again", "repeat that song", "repeat that every day at 9", "say that again tomorrow at 9", "read that file out loud", "what did you say to Amit", "what did you do today", "read this page out loud", "try again",
+              "do that again", "say it in hindi", "speak out loud"):
+        assert route(x, P).get("op") != "again", x
     fast = {"Monday, stop.": ("STOP", None), "Monday, cancel that.": ("STOP", None), "never mind": ("STOP", None),
             "stop talking": ("VOICE", "stop_speaking"), "pause": ("VOICE", "pause"), "hush": ("VOICE", "stop_speaking"),
             "Monday, that's all.": ("VOICE", "stop_speaking"), "enough": ("VOICE", "stop_speaking"),"Monday, change your voice.": ("VOICE", "change"),

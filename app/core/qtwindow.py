@@ -1451,6 +1451,10 @@ class Window(QMainWindow):
             self._explain(d)
         elif t == "VOICE_PANEL" and d.get("open") and self.isVisible():  # "change your voice": the choices, where this window is open anyway
             self.show_page("voice")
+        elif t == "VOICE_CONTROL" and d.get("op") == "again":  # "say that again" (Monday.cmd_voice): the owner asked to hear it, so in every mode; never over a call or a MOM
+            if d.get("text") and self.speaker and self.speaker.enabled() and self.call is None and not self.mom_on:
+                self.speaker.say(d["text"])
+                self._answering = True
         elif t == "VOICE_CONTROL" and self.speaker:
             self.speaker.control(d.get("op"))
             if d.get("op") == "stop_speaking" and self.notch is not None:  # ("stop talking": the marks it was explaining go too)
@@ -18552,6 +18556,13 @@ def _check():
         bridge.settle()
     check("voice: an answer said to its end lets the ear open again only when that is on, and not after one that was cut off", got9 == [0, 0, 1] and _told9() == 1
           and len(win.speaker.said9) == 3, (got9, win.speaker.said9))
+    k9, mom9 = len(win.speaker.said9), win.mom_on
+    win.voice = {"interaction_mode": "pure_agent"}
+    win.on_event({"type": "VOICE_CONTROL", "data": {"op": "again", "text": "It is 42."}})
+    win.mom_on = True
+    win.on_event({"type": "VOICE_CONTROL", "data": {"op": "again", "text": "Not now."}})
+    win.mom_on = mom9
+    check("voice: “say that again” says the answer once more in every mode, and nothing while a meeting is recorded", win.speaker.said9[k9:] == ["It is 42."], win.speaker.said9[k9:])
     # (2026-12-23) an answer that comes within 2 s of the last words waits its moment and is said, once; a sentence that is over doesn't hold it at all
     n9 = len(win.speaker.said9)
     win.voice = {"interaction_mode": "assistant"}

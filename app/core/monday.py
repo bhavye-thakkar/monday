@@ -3564,6 +3564,7 @@ class Monday:
             doubt = await self._gesture_doubt(text, began and began / 1000,
                                               getattr(getattr(self, "ear", None), "named_wake", lambda u: False)(utterance))
             if doubt:  # let in by a clap, a snap or the bare name, and not said to Monday: the room's talk, left alone like the rest of it
+                print(time.strftime("%H:%M:%S"), "left alone:", doubt.split(", so I left it")[0], f"({len(text)} characters, not kept)", flush=True)  # (never the words)
                 return {"message": None, "ignored": doubt, "gesture": True}
             spoken = "woke"
             by_gesture, self._let_in_by = getattr(self, "_let_in_by", None), None
@@ -3807,6 +3808,8 @@ class Monday:
             computer_agent = self.db.setting("default_computer_agent", "hermes")
             text = await self.right_site(text, msg["id"], dry)
             d = router.route(text, projects, coder, self.name, computer_agent, words=self.learn.words())  # (the owner's words learned: ADR-0013)
+            if d["rule"] == "help" and _bot.get():  # (asked of a bot: what it can do is its own to say)
+                d = {**d, "intent": "CHAT", "agent": "chat", "rule": "fallback"}
             d = router.after_opened(d, earlier)  # "…and | write hello there" after an early "open Notepad": typed into Notepad
             default_browser = self.learn.browser_default()
             if default_browser and router.needs_browser(d.get("steps") or []) is not None:  # the owner answered the browser question the same way three times
@@ -3842,7 +3845,7 @@ class Monday:
                             feedback.record(self.db, "false_completion", task_id=last["id"], project_id=last["project_id"], agent=last["agent"], by="owner")
                 except Exception as e:
                     print("feedback record error:", repr(e))
-            if dry:  # (the owner's open questions are theirs to answer: a benchmark's words neither answer nor end them)
+            if dry or d.get("rule") == "voice:again":  # (the owner's open questions are theirs to answer: a benchmark's words neither answer nor end them, nor does asking to hear one again)
                 asked = choice = offered = None
             else:
                 asked, self.browser_question = self.browser_question, None  # a question lasts for one reply: anything else said lets it go
@@ -4002,7 +4005,7 @@ class Monday:
             self.db.mark(msg["id"], route_end=ms())
             self._tag(msg, intent=d["intent"], route=router.route_summary(d))
             if not dry:
-                self.last_route = d
+                self.last_route = d if d.get("rule") != "voice:again" else self.last_route  # ("what did you say?", then "open it": still the file found before)
                 self.emit("ROUTED", {"route": d})
         except Exception as e:
             if dry:  # (a benchmark's crash is its result: never a self-repair of Monday's code)
@@ -4118,7 +4121,7 @@ class Monday:
         if spoken != "room":
             return False
         was = str(d.get("overrode") or "")
-        exact = router.exact(d) if not str(d.get("rule", "")).startswith("jev:") else \
+        exact = router.exact(d) and d.get("rule") != "voice:again" if not str(d.get("rule", "")).startswith("jev:") else \
             bool(was) and router.exact({"intent": "TASK", "rule": was}) and was != "fallback"
         return not exact and not router.named(said or d.get("request") or "", self.name)
 
@@ -4664,7 +4667,9 @@ class Monday:
                 self.reply("No security sensors are connected to Monday (no camera, presence or owner recognition), "
                            "so I can't tell who is at the computer. Nothing was checked.")
             elif intent == "HELP":
-                self.reply(await self.help_text(d.get("topic")))
+                words = None if d["rule"] == "help" else await self.help_text(d.get("topic"))
+                words, aloud = (words, None) if words else router.can_do(d.get("topic"))
+                self.reply(words, meta={"speak": aloud} if aloud else {})
             else:
                 if d.get("remember"):  # Jev rated it worth remembering: keep it as a fact, and still answer it
                     self.cmd_remember("fact", d["request"], msg, quiet=True)
@@ -6594,7 +6599,7 @@ class Monday:
         """The app or agent request "try again" would run again (setting last_request), when it is the owner's message right before `mid`; else None.
         2026-12-23: a reminder, a timer or the news keeps none, so "that's not right, try again" after one ran whatever came before it, even yesterday's."""
         last = self.db.setting("last_request")
-        before = self.db.one("SELECT MAX(id) AS id FROM messages WHERE role='user' AND id<?", mid)["id"]
+        before = self.db.one("SELECT MAX(id) AS id FROM messages WHERE role='user' AND id<? AND COALESCE(json_extract(meta, '$.route.rule'), '') != 'voice:again'", mid)["id"]
         return last if last and before and last.get("message_id") == before else None
 
     async def restart(self, what=None):
@@ -7503,6 +7508,22 @@ class Monday:
             if op != "stop_speaking":
                 await self.media_reflex(op)
             return
+        if op == "again":  # "say that again" (2026-12-25): the window says the answer that stands there. Never as a new message: the chat's AI would read it, the camera's too (chat_rows)
+            last = self.db.one("SELECT kind, text, meta FROM messages WHERE role='monday' AND kind IN ('text', 'completion', 'error', 'options', 'permission') AND source IS NOT ? AND id > ? "
+                               f"AND NOT COALESCE(json_extract(meta, '$.quiet'), 0) AND {bots.CONV_SQL} = ? ORDER BY id DESC LIMIT 1", TEST, 0 if self.conv() else self.chat_since(), self.conv())
+            from .native import ANSWER_MAX, speakable
+            m = last["meta"] if last and isinstance(last["meta"], dict) else {}
+            whole = re.search(r"\b(?:read|aloud|out\s+loud)\b", d.get("request") or "", re.I)  # ("read that out loud": the answer itself, not the short line said of it)
+            words = (not whole and m.get("speak") or speakable(last["text"], ANSWER_MAX)) if last else ""
+            if last and last["kind"] == "options" and m.get("options"):
+                words += f" The options are {', '.join(str(o) for o in m['options'])}."
+            cant = ("I can only say it aloud in my own chat on the PC. On your phone, press the speaker under my answer." if not FROM_OWNER.get() else "I haven't said anything here yet." if not last
+                    else "I asked for your permission: it's on the screen." if last["kind"] == "permission" else "There is nothing in my last answer I can read out: it's on the screen." if not words
+                    else "My voice is off. Say “turn on your voice” and ask me again." if cur.get("enabled") is False
+                    else "A meeting is being recorded, so I stay quiet. My answer is on the screen." if self.minutes.on else None)
+            if not cant:
+                self.emit("VOICE_CONTROL", {"op": op, "text": words}, persist=False)
+            return self.reply(cant or "Once more, out loud.", meta={"quiet": True, "op": op})
         if op == "sample":  # "use this recording as your voice": the file attached to the sentence (core/speech.py Custom)
             audio = next((f for f in files or [] if str(f.get("mime") or "").startswith("audio/")
                           or re.search(r"\.(?:wav|flac|mp3|m4a|ogg|webm)$", str(f.get("name") or f.get("path") or ""), re.I)), None)
@@ -8167,11 +8188,7 @@ class Monday:
             "pair_device": "In my window: Settings, then Phone. Turn Phone access on, press “Show a pairing code”, and scan or type it in the Monday app on your phone.",
             "voice": "In my window: Ctrl+M or the Mic button to talk, Esc to stop. Say “stop speaking replies” or “speak replies "
                      "out loud” to turn my voice off or on.",
-        }.get(topic, "I can open and close apps, websites and projects, read and screenshot the screen, click and type, run "
-                     "tests, commands and dev servers, hand code work to Claude Code, Codex, Gemini CLI or Kilo Code, report status, "
-                     "stop tasks, set reminders and timers, look at and add to your calendar, record a meeting and write its minutes, remember "
-                     "decisions in Obsidian, change my voice and switch chat models, and take all that from your phone too. Try “open Chrome” or "
-                     "“run the tests and tell me what's wrong”.")
+        }.get(topic)  # (None: router.can_do says what there is)
 
     # -- chat (Ollama) -------------------------------------------------------------------------
     async def chat_candidates(self, tier=None, wait=True):
@@ -9701,6 +9718,64 @@ if __name__ == "__main__":  # python -m core.monday: the pure rules here (the re
             assert "fixing a fault" in str(e), e
     asyncio.run(_mic_check())
 
+    since = [0]
+
+    async def _again_check():  # (2026-12-25) "say that again": the last answer of this conversation that isn't a quiet one or a test's, said by the window and kept nowhere else
+        a = _ty.SimpleNamespace(db=DB(Path(tempfile.mkdtemp(prefix="monday-again-")) / "t.db"), said=[], out=[], v={"enabled": True}, minutes=_ty.SimpleNamespace(on=False), conv=lambda: "", chat_since=lambda: since[0])
+        a.voice_settings, a.reply = (lambda: a.v), (lambda text, **k: a.said.append((text, k["meta"])))
+        a.emit = lambda kind, data, **k: a.out.append((kind, data, k))
+        put = lambda role, text, meta=None, source=None, kind="text": a.db.c.execute("INSERT INTO messages(role, kind, text, meta, source, created_at) VALUES(?, ?, ?, ?, ?, ?)",  # noqa: E731
+                                                                                      (role, kind, text, json.dumps(meta or {}), source, time.time())).lastrowid
+
+        async def ask(mine=True, said="say that again"):
+            tok = FROM_OWNER.set(mine)
+            try:
+                await Monday.cmd_voice(a, {"op": "again", "request": said})
+            finally:
+                FROM_OWNER.reset(tok)
+            return a.out[-1][1]["text"] if a.out else None
+        try:
+            await ask()
+            assert not a.out and "haven't said" in a.said[-1][0], a.said
+            for role, text, meta, source in (("monday", "It is 42.", {}, None), ("monday", "Volume down.", {"quiet": True}, None), ("monday", "ok", {}, TEST), ("monday", "From a bot.", {"bot": "Scout"}, None),
+                                             ("user", "say that again", {}, None)):
+                put(role, text, meta, source)
+            await ask()
+            assert a.out == [("VOICE_CONTROL", {"op": "again", "text": "It is 42."}, {"persist": False})] and a.said[-1][1] == {"quiet": True, "op": "again"}, (a.out, a.said)
+            a.minutes.on = True
+            await ask()
+            a.minutes.on, a.v = False, {"enabled": False}
+            await ask()
+            assert len(a.out) == 1 and "meeting" in a.said[-2][0] and "voice is off" in a.said[-1][0], (a.out, a.said)
+            a.v = {"enabled": True}
+            await ask(False)
+            assert len(a.out) == 1 and "chat on the PC" in a.said[-1][0], "asked on the phone: nothing is read out in the PC's room"
+            put("monday", "Found lease.pdf in Documents.", {"quiet": False, "speak": "I found lease. Shall I read it?"})  # (a task's answer: 241 of them carry quiet: false)
+            assert await ask() == "I found lease. Shall I read it?" and await ask(said="read that out loud") == "Found lease.pdf in Documents."
+            asked, _ = put("user", "what did you say?", {"route": {"rule": "voice:again"}}), put("monday", "Once more, out loud.", {"quiet": True, "op": "again"})
+            assert bots.just_said(a.db, 1 << 62)[1] == "Found lease.pdf in Documents.", "remember that: not the asking again"
+            a.db.set_setting("last_request", {"message_id": put("user", "open notepad"), "prompt": "open notepad"})
+            put("user", "what did you say?", {"route": {"rule": "voice:again", "op": "again"}})
+            assert Monday.last_request(a, 1 << 62)["prompt"] == "open notepad", "try again: what came before it"
+            _, _ = put("user", "snooze", {"route": {"rule": "remind:again", "op": "again"}}), put("monday", "I'll ring again in 10 minutes.")
+            assert Monday.last_request(a, 1 << 62) is None and bots.just_said(a.db, 1 << 62)[:2] == ("snooze", "I'll ring again in 10 minutes."), "a snooze is a request of its own"
+            put("monday", "That didn't work: the page is gone.", kind="error")
+            assert await ask() == "That didn't work: the page is gone."
+            put("monday", "Which one?", {"options": ["A", "B"]}, kind="options")
+            assert await ask() == "Which one? The options are A, B."
+            n = len(a.out)
+            put("monday", "Run it?", kind="permission")
+            await ask()
+            since[0] = put("monday", "```\ncode\n```")
+            await ask()  # (the chat begins after it: nothing said in it)
+            assert len(a.out) == n and "permission" in a.said[-2][0] and "haven't said" in a.said[-1][0], a.said
+            since[0] = 0
+            await ask()
+            assert len(a.out) == n and "nothing in my last answer" in a.said[-1][0], a.said
+        finally:
+            a.db.c.close()
+    asyncio.run(_again_check())
+
     async def _wake_cmd():  # Monday.command with the wake phrase on: what isn't for Monday is never stored, run or answered
         g = _ty.SimpleNamespace(name="Monday", _awake_until=0.0, warm=lambda: True, _woke=OrderedDict(), _early_closed=OrderedDict(), _early={},
                                 voice_settings=lambda: {"wake": True})
@@ -9757,7 +9832,10 @@ if __name__ == "__main__":  # python -m core.monday: the pure rules here (the re
         assert await Monday._gesture_doubt(g, "open notepad", named=True) is None, "...and said to Monday: let in"
         assert await Monday._gesture_doubt(g, "and I will repeat it", named=False) is None, "after “okay Monday”, and said to Monday (94 %): let in"
         g.a = 0.3
-        r = await Monday.command(g, "and I will repeat it to all of them", timing=mic, utterance="ok")
+        import io
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            r = await Monday.command(g, "and I will repeat it to all of them", timing=mic, utterance="ok")
+        assert "left alone: Heard after my name, but not said to me (Jev: 30%) (35 characters" in out.getvalue() and "repeat" not in out.getvalue(), ("the log says why, never the words", out.getvalue())
         assert r["message"] is None and "Heard after my name, but not said to me (Jev: 30%)" in r["ignored"], ("the ear's own wake, not said to Monday", r)
         g.prepass = lambda *a, **k: asyncio.sleep(0, {"status": "off", "numbers": {}})
         assert await Monday._gesture_doubt(g, "and I will repeat it", named=False) is None, "Jev off: the phrase's sentence is let in, as before"
@@ -9789,6 +9867,7 @@ if __name__ == "__main__":  # python -m core.monday: the pure rules here (the re
     room = lambda rule, intent="TOOL", said="and Powerpoint.", **k: Monday.room_talk(me, {"intent": intent, "rule": rule, **k}, "room", said)  # noqa: E731
     assert all(room(r) for r in ("jev:office", "jev:watch", "jev:power", "jev:open", "jev:show")) and room("jev:mcp", overrode="coding-verb") \
         and room("jev:redo", "REROUTE") and room("jev:ambiguous", "CLARIFY") and room("fallback", "CHAT"), "Jev's readings of the room"
+    assert room("voice:again", "VOICE", "What did you say?", op="again") and not room("voice:again", "VOICE", "Monday, what did you say?", op="again") and not room("voice:pause", "VOICE", "pause", op="pause"), "said to each other"
     assert not room("fast-path") and not room("jev:mcp", overrode="fast-path") and not room("jev:office", said="Monday, make a deck") \
         and not Monday.room_talk(me, {"intent": "TOOL", "rule": "jev:office"}, "held", "and Powerpoint."), "exact, named or held: it runs"
 

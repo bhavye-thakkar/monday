@@ -477,8 +477,12 @@ def serve_card():
     emit(why=None)
     for line in commands:
         cmd = json.loads(line)
-        segs = model.transcribe(np.frombuffer(commands.read(cmd["n"]), np.float32), **cmd["how"])[0]
-        emit(segs=[{k: getattr(g, k) for k in ("text", "no_speech_prob", "avg_logprob", "compression_ratio")} for g in segs])
+        try:
+            segs = model.transcribe(np.frombuffer(commands.read(cmd["n"]), np.float32), **cmd["how"])[0]
+            emit(segs=[{k: getattr(g, k) for k in ("text", "no_speech_prob", "avg_logprob", "compression_ratio")} for g in segs])
+        except Exception as e:  # the card is full: said, before it ends (its stderr goes nowhere)
+            emit(failed=str(e)[:160])
+            return 1
     return 0
 
 
@@ -495,16 +499,26 @@ class Card:
         self.why = self._answer(120).get("why")
 
     def _answer(self, seconds):
-        late = threading.Timer(seconds, self.p.kill)  # a card that hangs must not take the ear with it
+        late, since = threading.Timer(seconds, self.p.kill), time.monotonic()  # a card that hangs must not take the ear with it
         late.start()
         try:
             line = self.p.stdout.readline()
         finally:
             late.cancel()
         if not line:
+            took = time.monotonic() - since
             self.close()
-            raise RuntimeError("the card's reader ended")
-        return json.loads(line)
+            if took >= seconds:
+                raise RuntimeError(f"no answer within {seconds} s: switched off")
+            try:
+                code = self.p.wait(1)
+            except subprocess.TimeoutExpired:  # (its end takes seconds on a PC short of memory)
+                code = "not known yet"
+            raise RuntimeError(f"the card's reader ended by itself after {took:.1f} s, exit code {code}")
+        got = json.loads(line)
+        if got.get("failed"):
+            raise RuntimeError(f"the card's reader: {got['failed']}")
+        return got
 
     def transcribe(self, audio, **how):
         with self.lock:
@@ -826,6 +840,8 @@ class Engine:
             s.left = float("inf") if s.ep.heard else len(self.gap) + round(WAKE_S * RATE / CHUNK)  # (from here on, not from what was heard while the name was read; the owner's own began 1.1 to 5.4 s after it)
             s.awake, s.named, self.awake_until, s.voice_due = True, self.awake_named, 0.0, self.voice_due
             emit(type="wake", sid=sid, carried=True, **({"named": True} if s.named else {}))
+        if hold or s.wake and s.awake:  # (not every session of an ear without a wake phrase)
+            self._warm()
         self.voice_due = None
         self._lock_gate(s)
         emit(type="log", text=f"ear: session open (patience {patience or 'normal'}, end after {s.ep.end_s} s of silence, "
@@ -843,8 +859,25 @@ class Engine:
                 s.left = float("inf") if s.ep.speaking else round(float(seconds or WAKE_S) * RATE / CHUNK)
                 self._lock_gate(s)
                 emit(type="wake", sid=s.sid, carried=True)
+                self._warm()
             else:
                 self.awake_until, self.awake_named, self.voice_due = time.monotonic() + float(seconds or WAKE_S), False, None
+
+    def _warm(self):
+        """The owner is let in and about to speak: the card's reader gets its memory back now (it lies with Windows since the loading: give_back), not while their words
+        wait for it: 0.3 to 1.4 s on a free PC, over 8 s on a full one (three times on 2026-12-25)."""
+        card = self.fast
+
+        def touch():
+            try:
+                if not card.lock.locked():
+                    card.transcribe(self.np.zeros(RATE, self.np.float32), language="en", beam_size=BEAM_COMMIT, temperature=0.0, without_timestamps=True)
+            except Exception as e:  # (too slow or gone: the processor reads, and mind_card starts another within seconds, not only after the next sentence met this one)
+                if self.fast is card:
+                    self.fast = None
+                    emit(type="log", text=f"ear: the graphics card didn't wake up ({str(e)[:120]}); the processor reads until it is back")
+        if card:
+            threading.Thread(target=touch, name="ear-warm", daemon=True).start()
 
     def lock(self, on, voiceprint=None):
         """Core: the PC locked or unlocked (Monday._lock_watch). Locked, the open sentence lets in only the owner's voice too."""
@@ -927,6 +960,7 @@ class Engine:
             if k == "speech":
                 if s.left < 0:  # too late for the name said before it (2026-12-25: 15 s after a room's "Buddy", its talk was answered)
                     s.awake, s.named, s.voice_due = False, False, None
+                    emit(type="log", text=f"ear: left alone: it began {WAKE_S - s.left * CHUNK / RATE:.0f} s after the ear opened for it ({WAKE_S:.0f} s at most after the name, a clap or an answer)")
                 s.left = float("inf")
                 s.n["speech"] += 1
                 s.look = 2
@@ -1085,6 +1119,8 @@ class Engine:
                 emit(type="log", text=f"ear: woken by “{(woke.group(0) if woke else '?').strip(' ,.!?')}” "
                                       f"({'on the second look' if second else 'at a glance'}, in a phrase of {len(audio) / RATE:.1f} s, "
                                       f"{'words after it' if rest else 'alone'})")
+                if not rest:
+                    self._warm()
                 heard = rest[:1].upper() + rest[1:]
                 if not heard and not s.ep.speaking:  # "okay Monday" alone: the same sentence waits for the rest (no gap between sessions)
                     s.bare, s.ep.end_s = True, max(s.ep.end_s, WAKE_S)
@@ -2099,6 +2135,9 @@ if __name__ == "__main__":
             for p in much(again or 0, 0.0) + much(1.5, 1.0):
                 eng._feed(s, x, p)
             assert s.n["speech"] == 1 and s.awake is begins, (clap, before, quiet, again, s.awake, s.left, s.n)
+            why = [e["text"] for e in got if "left alone" in e.get("text", "")]  # said in the log when it is, and only then: how late, never its words
+            assert ([f"it began {quiet:.0f} s after" in w for w in why] == ([] if begins else [True])), (quiet, begins, why)
+            got[:] = [e for e in got if "left alone" not in e.get("text", "")]
             eng.cancel("n1c")
         mic, eng.mic = eng.mic, SimpleNamespace(want=lambda: [eng._feed(eng.cur, x, p) for p in much(1, 1.0)] and None)  # it speaks before `start` is through:
         eng.awake_until, eng.awake_named = time.monotonic() + WAKE_S, True  # begun is begun, however long it goes on
@@ -2110,6 +2149,50 @@ if __name__ == "__main__":
         eng.cancel("n1c")
         eng.jobs.clear()
         got[:] = [e for e in got if e.get("sid") != "n1c"]
+        # let in and not speaking yet: the card is touched once, by the name alone, a clap, the key; not for the room, and a card that fails harms nothing (2026-12-25)
+        was, touched = eng.fast, []
+        eng.fast = SimpleNamespace(lock=threading.Lock(), transcribe=lambda x, **k: touched.append(len(x)) or ([], None))
+
+        def warmed(n):
+            until = time.monotonic() + 10
+            while len(touched) < n and time.monotonic() < until:
+                time.sleep(0.01)
+            time.sleep(0.05)
+            return len(touched) == n and not touched.clear()
+        eng.start("n1w", "normal", None, "whisper", "en-IN", "Monday")
+        assert warmed(0), "the room's session: the card is left alone"
+        eng.awake(WAKE_S)
+        assert warmed(1), "a clap"
+        eng.cancel("n1w")
+        eng.awake_until, eng.awake_named = time.monotonic() + WAKE_S, True
+        eng.start("n1w", "normal", None, "whisper", "en-IN", "Monday")
+        assert warmed(1), "the sentence after the name"
+        eng.cancel("n1w")
+        eng.start("n1w", "hold", None, "whisper", "en-IN", "Monday")
+        assert warmed(1), "the key"
+        eng.cancel("n1w")
+        eng.start("n1w", "normal", None, "whisper", "en-IN", None)
+        assert warmed(0), "an ear without a wake phrase opens all day"
+        eng.cancel("n1w")
+        heard = iter(["Monday."])
+        eng.start("n1w", "normal", None, "whisper", "en-IN", "Monday")
+        eng._do(("commit", eng.cur, chunk))
+        assert eng.cur.awake and warmed(1), "the name alone"
+        eng.cancel("n1w")
+        eng.fast.transcribe = lambda x, **k: 1 / 0
+        eng.start("n1w", "hold", None, "whisper", "en-IN", "Monday")
+        until = time.monotonic() + 10
+        while eng.fast and time.monotonic() < until:
+            time.sleep(0.01)
+        assert eng.cur.awake and eng.fast is None, "a card that fails is given up (mind_card starts another), and the sentence goes on"
+        eng.cancel("n1w")
+        new, gone = object(), threading.Event()
+        eng.fast = SimpleNamespace(lock=threading.Lock(), transcribe=lambda x, **k: (setattr(eng, "fast", new), gone.set(), 1 / 0))
+        eng.start("n1w", "hold", None, "whisper", "en-IN", "Monday")
+        assert gone.wait(10) and not time.sleep(0.05) and eng.fast is new, "the old card fails after the new one is there: the new one stays"
+        eng.cancel("n1w")
+        eng.fast = was
+        got[:] = [e for e in got if e.get("sid") != "n1w"]
         # 2026-11-26: a wake says whether Monday's own name woke it (`own`), and only that starts Wispr Flow (core/native.py Ear); a carried
         # wake (the next sentence, a clap) and another name ("Hey Buddy" in room talk) don't say it
         assert [e.get("own") for e in got if e["type"] == "wake"] == [True, None], ("“Monday.” is `own`; the carried one isn't", got)
@@ -2322,6 +2405,16 @@ if __name__ == "__main__":
         _enc = once(lambda x: _made.append(1) or len(_made))
         assert [_enc(_a), _enc(_a.copy()), _enc(_b), _enc(_a)] == [1, 1, 2, 3] and "once(m.encode)" in inspect.getsource(load_model), _made
         assert room() is None or room() > 0
+        for _line, _late, _says in ((b"", False, "ended by itself after 0.0 s, exit code 7"), (b"", True, "no answer within 0.2 s"),  # why it went, for the log (2026-12-25: "ended" said
+                                    (b'{"failed": "out of memory"}', False, "the card's reader: out of memory")):  # neither whether our limit did it nor what was wrong)
+            _gone = threading.Event()
+            _p = SimpleNamespace(kill=_gone.set, wait=lambda t: 7, stdout=SimpleNamespace(readline=lambda: (_late and _gone.wait(10), _line)[1]))
+            _c = SimpleNamespace(p=_p, close=_p.kill)
+            try:
+                Card._answer(_c, 0.2)
+                raise AssertionError("a card without an answer passed for one with")
+            except RuntimeError as _e:
+                assert _says in str(_e), (_says, str(_e))
         Card.close(SimpleNamespace(p=SimpleNamespace(kill=lambda: _closed.append(2))))  # (kills, and waits for nothing)
         assert _closed == [1, 2], _closed
         print("hear self-check: OK")

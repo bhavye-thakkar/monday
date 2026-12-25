@@ -1136,7 +1136,7 @@ async def _play_in(core, run, s):
 
 
 # What tells the owner's clipboard or notes. ponytail: a list they name ("what's on my shopping list") and what is added from the phone aren't held back
-PERSONAL_STEPS = {("computer", "clipboard"): lambda a: a.get("op", "get") in ("get", "history", "restore"), **{("notes", x): lambda a: True for x in ("find", "delete", "restore")}}
+PERSONAL_STEPS = {("computer", "clipboard"): lambda a: a.get("op", "get") in ("get", "history", "restore", "link"), **{("notes", x): lambda a: True for x in ("find", "delete", "restore")}}
 
 
 def phone_right(core, run, right):

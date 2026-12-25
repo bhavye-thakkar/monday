@@ -163,6 +163,7 @@ def just_said(db, before, conv=""):
     """What "that" is in "remind me about that", "write that down", "remember that" (2026-12-24): what was said last in this conversation before message `before`
     -> (the owner's words, Monday's after them, that answer came from the owner's own file, screen, mail or a connector). Monday spoke by itself (a ring, a notice): no owner's words."""
     rows = db.all("SELECT role, text, meta, task_id FROM messages WHERE id < ? AND created_at > ? AND kind IN ('text', 'completion') AND text != '' "
+                  "AND COALESCE(json_extract(meta, '$.route.rule'), '') != 'voice:again' AND NOT (role = 'monday' AND COALESCE(json_extract(meta, '$.op'), '') = 'again') "  # ("what did you say?", then "remember that")
                   f"AND source IS NOT 'preflight' AND {CONV_SQL} = ? ORDER BY id DESC LIMIT 2", before, time.time() - THAT_S, conv or "")
     if not rows:
         return "", "", False

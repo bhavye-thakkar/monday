@@ -801,7 +801,7 @@ def process_table(cpu=False, memory=True, over=0.4):
     return procs
 
 
-_ITS_NAME = {"msmpeng": "Windows' virus scanner", "svchost": "Windows' own services", "dwm": "Windows' desktop", "explorer": "Windows Explorer", "node": "Node helpers", "searchindexer": "Windows' search index", "system": "Windows itself",
+_ITS_NAME = {"crossdeviceservice": "Windows' link to your phone", "phoneexperiencehost": "Phone Link", "audiodg": "Windows' sound", "msmpeng": "Windows' virus scanner", "svchost": "Windows' own services", "dwm": "Windows' desktop", "explorer": "Windows Explorer", "node": "Node helpers", "searchindexer": "Windows' search index", "system": "Windows itself",
              "memory compression": "Windows making room in memory", "memcompression": "Windows making room in memory"}
 
 
@@ -825,17 +825,32 @@ def by_app(procs):
     return out
 
 
+def _known_as(g):
+    """An app as the owner knows it: "Chrome", "Windows' virus scanner", "Claude with its helpers"."""
+    bare = re.sub(r"\.exe$", "", g["name"], flags=re.I)
+    return _ITS_NAME.get(bare.lower(), bare.capitalize()) + (" with its helpers" if g.get("helpers") else "")
+
+
+def battery_words(busy, groups, b):
+    """“What's draining my battery?”, “why is the fan so loud?”: who works the hardest right now. Windows tells no app's share of the battery, so none is claimed. b: psutil's battery, or None."""
+    load = [g for g in sorted(groups, key=lambda g: -g["cpu"])[:4] if g["cpu"] >= 1]
+    said = (f"{_known_as(load[0])} works the hardest right now" + (", then " + ", ".join(_known_as(g) for g in load[1:]) if load[1:] else "") + ". Of the whole processor: "
+            + ", ".join(f"{_known_as(g)} {g['cpu']:.0f}%" for g in load) + f"; {busy:.0f}% is in use in all." if load else f"No app works hard right now: {busy:.0f}% of the processor is in use.")
+    if not b:
+        return said
+    return said + (f" It is plugged in, at {b.percent:.0f}%." if b.power_plugged else f" The battery is at {b.percent:.0f}%. Closing what you don't need of that saves the most, and a darker screen does too: say “brightness down”.")
+
+
 def slow_words(busy, free, total, groups, disk, days, on_battery):
     """“Why is my laptop so slow?” from what is measured now: the reason first (the first sentence is the one said aloud), and what to do about it. free, total and disk (drive C) in GB.
     An app's memory is all it holds (`own`), also what Windows squeezed or wrote away: 65 Node helpers held 7 GB with 0.2 of it in memory (2026-12-25)."""
     apps = [g for g in groups if g["name"].lower() not in ("system", "registry", "memcompression", "memory compression", "secure system")]
-    name = lambda g: _ITS_NAME.get(re.sub(r"\.exe$", "", g["name"].lower()), re.sub(r"\.exe$", "", g["name"], flags=re.I).capitalize()) + (" with its helpers" if g.get("helpers") else "")  # noqa: E731
     held, load = sorted(apps, key=lambda g: -g["own"])[:3], [g for g in sorted(groups, key=lambda g: -g["cpu"])[:3] if g["cpu"] >= 3]
     why = []
     if free < max(1.5, total / 10):
-        why.append(f"Memory is nearly full: {free:.1f} of {total:.0f} GB is free. The most is held by " + ", ".join(f"{name(g)} ({g['own'] / 1024:.1f} GB)" for g in held) + ". Closing what you don't need of that helps most.")
+        why.append(f"Memory is nearly full: {free:.1f} of {total:.0f} GB is free. The most is held by " + ", ".join(f"{_known_as(g)} ({g['own'] / 1024:.1f} GB)" for g in held) + ". Closing what you don't need of that helps most.")
     if busy >= 70:
-        why.append(f"The processor is {busy:.0f}% busy" + (": mostly " + ", ".join(f"{name(g)} ({g['cpu']:.0f}%)" for g in load) if sum(g["cpu"] for g in load) >= busy / 2 else "") + ".")
+        why.append(f"The processor is {busy:.0f}% busy" + (": mostly " + ", ".join(f"{_known_as(g)} ({g['cpu']:.0f}%)" for g in load) if sum(g["cpu"] for g in load) >= busy / 2 else "") + ".")
     if disk < 8:
         why.append(f"Drive C has only {disk:.1f} GB free, and Windows needs room there to work.")
     if days >= 7:
@@ -1125,6 +1140,21 @@ def _focused():
         from System.Windows.Automation import AutomationElement, ValuePattern
         _UIA[:] = [AutomationElement, ValuePattern]
     return _UIA[0].FocusedElement
+
+
+def page_address(w):
+    """The web address of the page a browser's window shows, as the page itself tells Windows (no keys, nothing brought to the front: 2026-12-25; 0.1 to 0.3 s). None: it tells none
+    (a page of the browser's own, another program). A page can hold others (a frame, the side panel): the one the window's title names, else the first. Blocking."""
+    try:
+        _focused()
+        from System import IntPtr
+        from System.Windows.Automation import ControlType, PropertyCondition, TreeScope
+        found = _UIA[0].FromHandle(IntPtr(w.hwnd)).FindAll(TreeScope.Descendants, PropertyCondition(_UIA[0].ControlTypeProperty, ControlType.Document))
+        pages = [(found[i].Current.Name or "", found[i].GetCurrentPattern(_UIA[1].Pattern).Current.Value or "") for i in range(found.Count)]
+    except Exception:
+        return None
+    u = next((u for name, u in pages if name and _title_starts(w.title, name)), pages[0][1] if pages else "")
+    return u if re.match(r"https?://\S+$", u, re.I) else None
 
 
 def focus_text():
@@ -1942,6 +1972,7 @@ class Computer:
         """The window the owner is using: the one in front (or the one its dialog belongs to); with Monday's own in front, the top one that isn't
         kept always on top (2026-12-23: a video in a corner took "close this" and "press Enter")."""
         mine = [w for w in windows() if not self.is_own(w)]
+        mine = [w for w in mine if user32.MonitorFromWindow(w.hwnd, 0)] or mine  # (Monday's own Chrome waits left of every screen: never the one meant, 2026-12-25)
         if not mine:
             return None
         now = user32.GetAncestor(user32.GetForegroundWindow(), 3)
@@ -3135,12 +3166,23 @@ class Computer:
                     verified=None, window=w.view())
 
     async def clipboard(self, op, text=None):
-        """get: what the clipboard holds (never read out if it looks like a password or key); set: put text on it; clear: nothing left to paste."""
+        """get: what the clipboard holds (never read out if it looks like a password or key); set: put text on it; link: the address of the page in front; clear: nothing left to paste."""
         if op == "set":
             if looks_secret(text):
                 return failed("That looks like a password, card number or key, and Monday never puts those on the clipboard.")
             set_clipboard(text)
             return done(f"Copied “{text[:80]}” to the clipboard.", verified=clipboard_text() == text)
+        if op == "link":  # the address of the page in front: an address asked for by name is copied as it is
+            w = self.front()
+            b = w and browser_of_process(w.process)
+            if not b:
+                return failed("The window in front isn't a browser, so there is no page whose link I could copy. Bring the page to the front and say it again.")
+            u = await asyncio.to_thread(page_address, w)
+            if not u:
+                return failed(f"{b['name']} doesn't tell me this page's address, so nothing was copied. Click the address bar and press Ctrl+C.")
+            set_clipboard(u)
+            from urllib.parse import urlsplit
+            return done(f"Copied the link of this page on {urlsplit(u).hostname}.", verified=clipboard_text() == u)  # (the address only on the clipboard: one can hold a sign-in, and an answer is said and kept)
         if op == "clear":
             _open_clipboard()
             try:
@@ -3234,8 +3276,9 @@ class Computer:
             # window titles in a sentence of their own: the spoken line (its first sentence) never reads out "Inbox - me@…"
             return done(f"Yes, {query} is running: {len(hits)} process{'es' if len(hits) != 1 else ''} using {mb:.0f} MB."
                         + (f" Windows: {', '.join(wins)}." if wins else ""), verified=True, running=True, processes=hits[:20])
-        if sort == "slow":  # (the processor and who keeps it busy over the same second)
-            busy, procs = await asyncio.gather(asyncio.to_thread(psutil.cpu_percent, 1.0), asyncio.to_thread(process_table, True, True, 1.0))
+        if sort in ("slow", "battery"):  # (the processor and who keeps it busy over the same second; three for the battery: one alone is chance)
+            over = 1.0 if sort == "slow" else 3.0
+            busy, procs = await asyncio.gather(asyncio.to_thread(psutil.cpu_percent, over), asyncio.to_thread(process_table, True, True, over))
         else:
             procs = await asyncio.to_thread(process_table, sort == "cpu")  # every process's memory: off the event loop
         key = "cpu" if sort == "cpu" else "mb"
@@ -3246,6 +3289,8 @@ class Computer:
             g["count"] += 1
             g["mb"] += x["mb"]
             g["cpu"] += x.get("cpu", 0.0)
+        if sort == "battery":
+            return done(battery_words(busy, by_app(procs).values(), psutil.sensors_battery()), verified=True)
         if sort == "slow":
             groups = by_app(procs)
             m, d, b = psutil.virtual_memory(), shutil.disk_usage(os.environ.get("SystemDrive", "C:") + os.sep if sys.platform == "win32" else "/"), psutil.sensors_battery()
@@ -3897,6 +3942,20 @@ if __name__ == "__main__":  # python -m core.computer [--live]
             assert say_("set", 20, "edge")[0] and _lv["msedge.exe"] == 0.2 and _lv["msedgewebview2.exe"] == 0.9, _lv  # (the web view plays inside other apps)
         finally:
             _mx.programs, _mx.app_volume, _mx.app_muted = _real
+        _g, _w, _cl = globals(), _ty.SimpleNamespace(hwnd=5, pid=6, title="Lake house - Brave", process="brave.exe"), []  # the page's link (2026-12-25)
+        _was = {k: _g[k] for k in ("page_address", "browser_of_process", "set_clipboard", "clipboard_text")}
+        _g.update(page_address=lambda w: _ad[0], browser_of_process=lambda n: {"name": "Brave"} if n == "brave.exe" else None, set_clipboard=_cl.append, clipboard_text=lambda: _cl[-1])
+        try:
+            _ad, _xc.front = ["https://example.com/lake?id=7"], lambda: _w
+            _r = asyncio.run(_xc.clipboard("link"))
+            assert _r["ok"] and _r["verified"] and _cl == ["https://example.com/lake?id=7"] and "example.com." in _r["text"] and "lake" not in str(_r), _r
+            _ad[0] = None
+            assert not asyncio.run(_xc.clipboard("link"))["ok"] and len(_cl) == 1, "no address told: said so, the clipboard untouched"
+            _w.process = "winword.exe"
+            assert "isn't a browser" in asyncio.run(_xc.clipboard("link"))["text"] and len(_cl) == 1
+        finally:
+            _g.update(_was)
+            del _xc.front
         _xc.open = lambda t: asyncio.sleep(0, done("Opened Notepad.", verified=True))
         _xc.typing_target = lambda t: asyncio.sleep(0, (_ty.SimpleNamespace(hwnd=3, pid=4, title="Untitled - Notepad"), None))
         _xc.type = lambda text, w=None: (_typed.append(text), asyncio.sleep(0, done(f"Pasted {len(text)} characters into Untitled - Notepad.",
@@ -4122,16 +4181,16 @@ if __name__ == "__main__":  # python -m core.computer [--live]
     _fc.own_name = lambda: "Monday"
     _real_u, _fg, _root = user32, [0], {}
     user32 = _types.SimpleNamespace(GetForegroundWindow=lambda: _fg[0], GetAncestor=lambda h, how: _root.get(h, h), GetWindowLongW=lambda h, i: 0x8 if h == 1 else 0,
-                             WindowFromPoint=lambda p: 8, GetWindowThreadProcessId=lambda h, r: 0)
-    windows = lambda: [Win(1, 1, "Picture in picture", "chrome.exe"), Win(2, 2, "Behind - Notepad", "Notepad.exe"), Win(3, 3, "Report - Word", "WINWORD.EXE")]  # noqa: E731
+                             WindowFromPoint=lambda p: 8, GetWindowThreadProcessId=lambda h, r: 0, MonitorFromWindow=lambda h, f: h != 4)
+    windows = lambda: [Win(1, 1, "Picture in picture", "chrome.exe"), Win(4, 4, "Monday's own Chrome, left of the screen", "chrome.exe"), Win(2, 2, "Behind - Notepad", "Notepad.exe"), Win(3, 3, "Report - Word", "WINWORD.EXE")]  # noqa: E731
     try:
         _fg[0] = 3
         assert _fc.front().hwnd == 3, "the window in use"
         _fg[0], _root[8] = 8, 3
         assert _fc.front().hwnd == 3 and in_front(3) and not in_front(2), "its own dialog in front: still that window"
-        assert covers(windows()[2], (5, 5)) and not covers(windows()[1], (5, 5)), "what lies under a point"
+        assert covers(windows()[3], (5, 5)) and not covers(windows()[2], (5, 5)), "what lies under a point"
         _fg[0] = 99
-        assert _fc.front().hwnd == 2, "Monday's own window in front: the next one that isn't kept on top"
+        assert _fc.front().hwnd == 2, "Monday's own window in front: the next one that isn't kept on top, and that a screen shows"
     finally:
         user32, windows = _real_u, _real_windows
     # a force close says what it couldn't end, and what it will end
@@ -4141,6 +4200,10 @@ if __name__ == "__main__":  # python -m core.computer [--live]
     _G = [{"name": "chrome.exe", "count": 30, "mb": 1000.0, "own": 3072.0, "cpu": 31.0}, {"name": "MsMpEng.exe", "count": 1, "mb": 1300.0, "own": 300.0, "cpu": 40.0}, {"name": "MemCompression", "count": 1, "mb": 9000.0, "own": 9000.0, "cpu": 0.0}]
     assert slow_words(85, 0.8, 15.7, _G, 100, 1, False) == ("Memory is nearly full: 0.8 of 16 GB is free. The most is held by Chrome (3.0 GB), Windows' virus scanner (0.3 GB). Closing what you don't need of that helps most. "
                                                              "The processor is 85% busy: mostly Windows' virus scanner (40%), Chrome (31%).")
+    _bat = lambda pct, plugged: types.SimpleNamespace(percent=pct, power_plugged=plugged)  # noqa: E731
+    _busy = [{"name": "chrome.exe", "own": 1.0, "cpu": 5.2}, {"name": "CrossDeviceService.exe", "own": 1.0, "cpu": 3.6}, {"name": "Monday.exe", "own": 1.0, "cpu": 4.0}, {"name": "idle.exe", "own": 1.0, "cpu": 0.4}]
+    assert battery_words(17, _busy, _bat(46.4, False)).startswith("Chrome works the hardest right now, then Monday, Windows' link to your phone. Of the whole processor: Chrome 5%, Monday 4%, Windows' link to your phone 4%; 17% is in use in all. The battery is at 46%.")
+    assert battery_words(2, _busy[3:], _bat(80, True)) == "No app works hard right now: 2% of the processor is in use. It is plugged in, at 80%." and "battery" not in battery_words(9, _busy, None)
     assert slow_words(90, 8, 15.7, _G[:1] + [{"name": "System", "own": 1.0, "cpu": 5.0}], 100, 1, False) == "The processor is 90% busy.", "mostly only when it is most of it"
     assert slow_words(12, 8, 15.7, _G, 100, 1, False).startswith("Nothing stands out right now") and "Drive C has only 3.0 GB" in slow_words(12, 8, 15.7, _G, 3, 9, True) and "9 days" in slow_words(12, 8, 15.7, _G, 3, 9, True)
     if sys.platform == "win32":  # the idle time is no process, and Windows' one answer says what psutil says of this one

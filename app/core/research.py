@@ -235,10 +235,13 @@ def _sum(x, code):
 
 # Sums (2026-12-24): "17% of 2340", "234 times 56", "add 18% gst to 2500". Words become signs, and one word that is left over makes it no sum at all: then the chat answers, as before.
 _ASKS_SUM = re.compile(r"^(?:(?P<sure>calculate|compute|work\s+out|solve)|(?:and\s+)?(?:what(?:'s|\s+is|\s+are)|how\s+much\s+(?:is|are)|tell\s+me))\s+(?:(?:what|how\s+much)\s+(?:is\s+)?)?", re.I)
+_ON_TOP = r"(?:gst|vat|tax|tip|brokerage|commission|stamp\s+duty)"
 _SUM_SAID = [(re.compile(a, re.I), b) for a, b in (
     (r"[₹$€£]|\brs\.?(?=\s|\d)|\b(?:rupees|dollars|euros|pounds)\b|\bthe\b", " "), (r"\b(?:per\s+cent|percent)\b", "%"),
     (r"^what\s*%(?:age)?\s+of\s+(.+?)\s+is\s+(.+)$", r"(\2)/(\1)*100"), (r"^(.+?)\s+as\s+(?:a\s+)?(?:%|percentage)\s+of\s+(.+)$", r"(\1)/(\2)*100"),
     (r"^add\s+(.+?)\s+(?:gst\s+|tax\s+|tip\s+)?to\s+(.+)$", r"(\2)+\1"), (r"^(?:subtract|take)\s+(.+?)\s+from\s+(.+)$", r"(\2)-\1"),
+    (rf"^(\d+(?:\.\d+)?\s*%)\s+{_ON_TOP}\s+(?:on|of)\s+([^-]+)$", r"\1*(\2)"), (rf"^{_ON_TOP}\s+(?:on|of)\s+([^-]+?)\s+(?:at|@)\s+(\d+(?:\.\d+)?\s*%)$", r"\2*(\1)"),  # ("18 percent gst on 45000": 2026-12-25)
+    (rf"^(.+?)(?<![%\s])\s*(?:\+|\b(?:plus|with|and)\b)\s*(\d+(?:\.\d+)?\s*%)\s+{_ON_TOP}$", r"(\1)+\2"),
     (r"^(.+?%)\s+(?:off|discount)\s+(?:on\s+|of\s+)?(.+)$", r"(\2)-\1"), (r"^(.+?)\s+(?:with|after)\s+(.+?%)\s+(?:off|discount)$", r"(\1)-\2"),
     (r"^(?:divide|split)\s+(.+?)\s+(?:by|between|among)\s+(\S+)(?:\s+(?:people|persons|friends|ways))?$", r"(\1)/\2"), (r"^multiply\s+(.+?)\s+(?:by|with|and)\s+(.+)$", r"(\1)*\2"),
     (r"%\s*of\b", "%*"), (r"\b(?:a\s+)?half\s+of\b", "(1/2)*"), (r"\b(?:a|one)\s+third\s+of\b", "(1/3)*"), (r"\b(?:a|one)\s+quarter\s+of\b", "(1/4)*"),
@@ -301,10 +304,64 @@ def _worked_out(tokens):
     return v
 
 
+def _told(v, indian, fine=6):
+    """A worked-out number in words: "8,100", "about 8.05", "2,40,000"."""
+    near = round(v, fine)
+    exact = near == v
+    near = near if exact else round(v, 2) if abs(v) >= 1 else round(v, 4)
+    if abs(v) >= 10 ** 18 or v and not near:
+        return "about " + f"{float(v):.4g}".replace("e+", " × 10^").replace("e-0", " × 10^-").replace("e-", " × 10^-")
+    whole, _, part = f"{abs(float(near)):.6f}".partition(".") if near.denominator != 1 else (str(abs(near.numerator)), "", "")
+    whole = re.sub(r"(?<=\d)(?=(?:\d\d)+\d$)", ",", whole) if indian else f"{int(whole):,}"
+    return "about " * (not exact) + "-" * (near < 0) + whole + (f".{part.rstrip('0')}" if part.rstrip("0") else "")
+
+
+# Units (2026-12-25): "2 acres in square feet" was a free AI's guess at arithmetic. (kind, how it is said, how many of the kind's first, its name in the answer). What isn't the same
+# everywhere (a bigha, a gallon) stays the chat's.
+_SQ = r"(?:sq\.?|square)\s*"
+_UNITS = [(kind, re.compile(said, re.I), Fraction(n), Fraction(off), name) for kind, said, n, off, name in (
+    ("length", r"m|met(?:er|re)s?", "1", 0, "metres"), ("length", r"kms?|kilomet(?:er|re)s?", "1000", 0, "km"), ("length", r"cms?|centimet(?:er|re)s?", "0.01", 0, "cm"), ("length", r"mm|millimet(?:er|re)s?", "0.001", 0, "mm"),
+    ("length", r"ft|foot|feet|'", "0.3048", 0, "feet"), ("length", r"in|inch|inches", "0.0254", 0, "inches"), ("length", r"yards?|yds?", "0.9144", 0, "yards"), ("length", r"miles?", "1609.344", 0, "miles"),
+    ("area", _SQ + r"(?:m|met(?:er|re)s?)", "1", 0, "square metres"), ("area", _SQ + r"(?:ft|foot|feet)", "0.09290304", 0, "square feet"), ("area", _SQ + r"(?:yards?|yds?)|gaj|vaar", "0.83612736", 0, "square yards"),
+    ("area", r"acres?", "4046.8564224", 0, "acres"), ("area", r"hectares?", "10000", 0, "hectares"), ("area", r"gunthas?", "101.17141056", 0, "guntha"),
+    ("weight", r"kgs?|kilos?|kilograms?", "1", 0, "kg"), ("weight", r"g|gms?|grams?", "0.001", 0, "grams"), ("weight", r"lbs?|pounds?", "0.45359237", 0, "pounds"), ("weight", r"oz|ounces?", "0.028349523125", 0, "ounces"),
+    ("weight", r"quintals?", "100", 0, "quintals"), ("weight", r"tonnes?", "1000", 0, "tonnes"),
+    ("heat", r"c|celsius|centigrade", "1", 0, "°C"), ("heat", r"f|fahrenheit", "5/9", "-160/9", "°F"))]
+_UNIT = r"(?:degrees?\s+|°\s*)?(?P<%s>" + "|".join(u[1].pattern for u in _UNITS) + ")"
+_MANY = r"(?P<said>(?P<n>\d[\d,]*(?:\.\d+)?|\.\d+|an?|one)\s*(?P<k>k\b|thousand|lakhs?|lacs?|crores?|million)?\s*" + _UNIT % "a" + r"(?:\s*(?P<i>\d\d?(?:\.\d+)?)(?:\s*(?:inch|inches|in(?=\s+(?:in|to)\b)|\"))?)?)"
+_CONVERT = [re.compile(x, re.I) for x in (
+    r"^(?:convert\s+|(?:what(?:'s|\s+is|\s+are)|how\s+much\s+(?:is|are))\s+)?" + _MANY + r"\s+(?:in|to|into|(?:is|are)\s+how\s+many)\s+" + _UNIT % "b" + "$",
+    r"^how\s+many\s+" + _UNIT % "b" + r"\s+(?:(?:are|is)\s+(?:there\s+)?)?(?:in\s+)?" + _MANY + "$")]
+_EMI = re.compile(r"^(?:(?:what(?:'s|\s+is|\s+would\s+be)|calculate|how\s+much\s+(?:is|would\s+be))\s+)?(?:the\s+|my\s+)?emi\s+(?:on|for|of)\s+(?:an?\s+)?(?:loan\s+of\s+)?(?:₹|rs\.?|rupees)?\s*(?P<n>\d[\d,]*(?:\.\d+)?)\s*"
+                  r"(?P<k>thousand|lakhs?|lacs?|crores?)?(?:\s+rupees)?(?:\s+(?:home\s+|car\s+)?loan)?\s+at\s+(?P<r>\d+(?:\.\d+)?)\s*(?:%|per\s?cent)(?:\s+interest)?\s+(?:for|over)\s+(?P<t>\d+)\s*(?P<y>years?|yrs?|months?)$", re.I)
+
+
+def convert(text):
+    """"2 acres in square feet" -> "2 acres is 87,120 square feet."; "emi on 20 lakh at 8.5% for 20 years" -> the month's sum and the interest in all; None: neither."""
+    many = lambda n, k: (Fraction(1) if n[0].isalpha() else Fraction(n.replace(",", ""))) * _SUM_BIG.get((k or "").lower().rstrip("s"), 1)  # noqa: E731
+    m = _EMI.match(text)
+    if m:
+        p, r, months = float(many(m["n"], m["k"])), float(m["r"]) / 1200, int(m["t"]) * (12 if m["y"][0] in "yY" else 1)
+        if not (p and r and 0 < months <= 600):
+            return None
+        pay = p * r / (1 - (1 + r) ** -months)
+        return f"That's about ₹{_sum(round(pay), 'INR')} a month: ₹{_sum(round(pay * months - p), 'INR')} of interest on top of the ₹{_sum(p, 'INR')}, at the same rate all the way."
+    m = next(filter(None, (rx.match(text) for rx in _CONVERT)), None)
+    a, b = ((next(u for u in _UNITS if u[1].fullmatch(m[g])) for g in "ab") if m else (None, None))
+    if not m or a[0] != b[0] or a is b or m["i"] and a[4] != "feet":
+        return None
+    v = ((many(m["n"], m["k"]) + (Fraction(m["i"]) / 12 if m["i"] else 0)) * a[2] + a[3] - b[3]) / b[2]
+    said = m["said"].strip()
+    return f"{said[0].upper()}{said[1:]} is {_told(v, bool(re.search(r'lakh|lac|crore|[0-9],[0-9][0-9],[0-9]{3}', said, re.I)), 3)} {b[4]}."
+
+
 def reckon(text):
     """"what's 17% of 2340" -> "17% of 2340 is 397.8."; None: this isn't a sum, or could be something else ("9/11", "24/7", "1920x1080", "2024-25")."""
-    if len(text) > 120 or not re.search(r"\d|\b(?:plus|minus|times|divided|percent|root)\b", text):
+    if len(text) > 120 or not re.search(r"\d|\bhow\s+many\b|\b(?:plus|minus|times|divided|percent|root)\b", text):
         return None
+    unit = convert(text)
+    if unit:
+        return unit
     ask = _ASKS_SUM.match(text)
     said = re.sub(r"\s*(?:=|\bequals?(?:\s+to)?|\bmakes?)\s*\??$|\?$", "", text[ask.end():] if ask else text, flags=re.I).strip()
     sure = bool(ask and ask["sure"]) or text.rstrip(" ?").endswith("=")
@@ -331,18 +388,9 @@ def reckon(text):
         return "Nothing can be divided by zero."
     except (ValueError, OverflowError, RecursionError):
         return None
-    near = round(v, 6)
-    exact = near == v
-    near = near if exact else round(v, 2) if abs(v) >= 1 else round(v, 4)
-    if abs(v) >= 10 ** 18 or v and not near:
-        out, exact = f"{float(v):.4g}".replace("e+", " × 10^").replace("e-0", " × 10^-").replace("e-", " × 10^-"), False
-    else:
-        whole, _, part = f"{abs(float(near)):.6f}".partition(".") if near.denominator != 1 else (str(abs(near.numerator)), "", "")
-        indian = re.search(r"\b(?:lakhs?|lacs?|crores?|rs|rupees)\b|₹|\d,\d\d,\d{3}", text, re.I)
-        whole = re.sub(r"(?<=\d)(?=(?:\d\d)+\d$)", ",", whole) if indian else f"{int(whole):,}"
-        out = "-" * (near < 0) + whole + (f".{part.rstrip('0')}" if part.rstrip("0") else "")
+    out = _told(v, bool(re.search(r"\b(?:lakhs?|lacs?|crores?|rs|rupees)\b|₹|\d,\d\d,\d{3}", text, re.I)))
     share = "%" if re.search(r"\b(?:what\s+(?:%|percent(?:age)?|per\s+cent)\s+of|as\s+(?:a\s+)?percent(?:age)?\s+of)\b", text, re.I) else ""
-    return (f"{said} is " if said[0].isdigit() and not share else "That's ") + "about " * (not exact) + out + share + "."
+    return (f"{said} is " if said[0].isdigit() and not share else "That's ") + out + share + "."
 
 
 async def money(n, a, b, c=None):
@@ -1072,7 +1120,17 @@ if __name__ == "__main__":
             return httpx.Response(200, json={"date": "2026-12-23", "rates": {params["symbols"]: 92.85}}, request=httpx.Request("GET", url))
     assert asyncio.run(money(100, "USD", "INR", _Bank())).startswith("100 US dollars = 9,285 Indian rupees, at the European Central Bank's rate of 23 December: 1 USD = 92.85 INR.")
     assert asyncio.run(money(1, "USD", "INR", _Bank())).startswith("1 US dollar = 92.85 Indian rupees,")
-    for _q, _a in {"what's 17% of 2340": "17% of 2340 is 397.8.", "234 times 56": "234 times 56 is 13,104.", "how much is 100 divided by 8": "100 divided by 8 is 12.5.", "what is 5 x 6": "5 x 6 is 30.",
+    assert not any(reckon(x) for x in ("what is gst", "gst on 45000", "18% gst on the flat", "how much tax on 12 lakh", "tax on 45000 at 6 pm", "what is 9% plus 9% gst", "what are 5% and 18% gst", "30% tax for 2024-25", "30% tax on 2024-25", "what is 9% plus 9% gst on 45000", "gst on 45000 at 9% plus 9%", "45000 plus 9% plus 9% gst")), "no rate or no amount said: the chat's"
+    for _q, _a in {"2 acres in square feet": "2 acres is 87,120 square feet.", "convert 1200 sq ft to sq m": "1200 sq ft is about 111.48 square metres.", "how many square feet in 500 square yards": "500 square yards is 4,500 square feet.",
+                   "how many guntha in an acre": "An acre is 40 guntha.", "convert 5 miles to km": "5 miles is about 8.05 km.", "how much is 70 kg in pounds": "70 kg is about 154.32 pounds.", "what is 5 feet 8 inches in cm": "5 feet 8 inches is 172.72 cm.",
+                   "5 feet 8 in cm": "5 feet 8 is 172.72 cm.", "what is 98.6 fahrenheit in celsius": "98.6 fahrenheit is 37 °C.", "100 degrees celsius to fahrenheit": "100 degrees celsius is 212 °F.",
+                   "how many sq ft are there in 2.5 lakh sq m": "2.5 lakh sq m is about 26,90,977.6 square feet.", "200 gaj to sq ft": "200 gaj is 1,800 square feet.", "1125 grams in kg": "1125 grams is 1.125 kg.", "૫ km in miles": "૫ km is about 3.11 miles.", "3 acres is how many hectares": "3 acres is about 1.21 hectares.",
+                   "what's the emi on 20 lakh at 8.5% for 20 years": "That's about ₹17,356 a month: ₹21,65,552 of interest on top of the ₹20,00,000, at the same rate all the way.",
+                   "5 miles to kg": None, "what is 5 in hindi": None, "how many people are in india": None, "how many feet does a spider have": None, "3 bigha in square feet": None, "emi on 20 lakh": None, "5 kg 3 in pounds": None,
+                   "open 5 in chrome": None, "how many miles to mumbai": None, "how many kilometres is it to surat": None, "5 feet to 6 feet": None}.items():
+        assert reckon(_q) == _a, (_q, reckon(_q), _a)
+    for _q, _a in {"what is 18 percent gst on 45000": "18 percent gst on 45000 is 8,100.", "4.9% stamp duty on 45 lakh": "4.9% stamp duty on 45 lakh is 2,20,500.", "45000 plus 18% gst": "45000 plus 18% gst is 53,100.",
+                   "how much is gst on 45000 at 18%": "That's 8,100.", "2% brokerage on 1.2 crore": "2% brokerage on 1.2 crore is 2,40,000.", "what's 17% of 2340": "17% of 2340 is 397.8.", "234 times 56": "234 times 56 is 13,104.", "how much is 100 divided by 8": "100 divided by 8 is 12.5.", "what is 5 x 6": "5 x 6 is 30.",
                    "add 18% gst to 2500": "That's 2,950.", "20% off 1500": "20% off 1500 is 1,200.", "what is 1500 minus 20 percent": "1500 minus 20 percent is 1,200.", "100 / 3": "100 / 3 is about 33.33.",
                    "what percent of 200 is 25": "That's 12.5%.", "what is 25 as a percentage of 200": "That's 12.5%.", "square root of 144": "That's 12.", "what's the square root of 2": "That's about 1.41.",
                    "2 to the power of 10": "2 to the power of 10 is 1,024.", "what is 12 squared": "12 squared is 144.", "split 2400 between 5 people": "That's 480.", "calculate 9/3": "9/3 is 3.", "12+30-5": "12+30-5 is 37.",

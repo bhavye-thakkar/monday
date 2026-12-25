@@ -51,6 +51,7 @@ class Call:
     def __init__(self, target, act, clock=time.monotonic, short=lambda t: t):
         self.target, self.act, self.clock, self.short = target, act, clock, short  # short: a reply as it is said (native.speakable)
         self.phase, self.heard, self.note, self.step = "listening", "", "", ""
+        self.last = None
         self.queue, self.saying = [], None              # what is still to be said, and what is being said: (text, bot)
         self.mine, self.early, self.ended = set(), [], set()  # the owner's messages of this call; replies that came before their number did; rounds over
         self.tasks, self.due = set(), False             # its tasks still going; a reply (or a room's turn) still owed
@@ -90,6 +91,9 @@ class Call:
         self.heard, self.note, self.fails = text, "", 0
         if HANG_UP.fullmatch(text):
             return self.hang_up()
+        from .router import route
+        if any(route(text, [], name=n).get("rule") == "voice:again" for n in ("Monday", *(self.target.get("members") or [self.target["name"]]))):  # "(Scout,) what did you say?": the call's own
+            return self._say(*(self.last or ("I haven't said anything in this call yet.", "")))                                             # last words, asked of nobody (2026-12-25)
         if self.ask:
             return self._answered(text)
         if self.room:
@@ -235,7 +239,7 @@ class Call:
         if self.queue:
             if self.phase == "listening":
                 self.act.hush()
-            self.saying = self.queue.pop(0)
+            self.saying = self.last = self.queue.pop(0)
             self._to("speaking")
             self.act.say(*self.saying)
         elif self.ask or not (self.tasks or self.due):
@@ -302,6 +306,11 @@ def _check():
     c.said("forty two")
     assert act.take() == [] and c.heard != "forty two", "its own voice is never taken as the owner's"
     c.spoken()
+    assert act.take() == [("listen",)] and c.phase == "listening"
+    for said in ("what did you say?", "Scout, say that again"):
+        c.said(said)
+        assert act.take()[-1] == ("say", "42.", "Scout") and c.phase == "speaking", "its own last words, sent to nobody"
+        c.spoken()
     assert act.take() == [("listen",)] and c.phase == "listening"
     say(9, "The morning brief.", to=1)
     assert act.take() == [], "another request's reply isn't this call's"
