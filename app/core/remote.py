@@ -219,6 +219,33 @@ INPUT_RECEIPT_S = 10.0           # the owner's input from the phone: one receipt
 SCROLL_PER_HEIGHT = 15.0         # wheel notches for a drag across the picture's whole height (the finger down: up the page)
 
 
+def keep_doors(proactor=None):
+    """A visitor that breaks off while it is being let in no longer closes the door for everyone. Windows' asyncio closes the LISTENING socket
+    on such an error (WinError 64; proactor_events._start_serving): on 2026-12-25, 22:27, Core ran on for ten minutes and nothing reached it.
+    Holds for every listener of this process: Core's own and the phone's."""
+    if not proactor:
+        if sys.platform != "win32":
+            return
+        from asyncio.windows_events import IocpProactor as proactor
+    real = proactor.accept
+
+    async def again(self, listener):
+        pause, told = 0, False
+        while True:
+            try:
+                return await real(self, listener)
+            except OSError as e:
+                if listener.fileno() == -1:  # (closed on purpose: Monday quits)
+                    raise
+                if not told:  # (once for a row of them)
+                    print(time.strftime("%H:%M:%S"), f"a connection broke off while it was let in ({e}): the door stays open", flush=True)
+                told = True
+                if getattr(e, "winerror", None) != 64:  # (a visitor that is gone: the next one at once, 300 in a row kept the door shut for minutes. An error
+                    pause = min(pause * 2 or 0.05, 2)   # that stays, on a PC out of memory, must not spin)
+                    await asyncio.sleep(pause)
+    proactor.accept = lambda self, listener: self._loop.create_task(again(self, listener))
+
+
 def _log(text):
     print(time.strftime("%H:%M:%S"), f"phone companion: {text}", flush=True)
 
@@ -1835,7 +1862,42 @@ class Remote:
 
 
 # -- self-check ---------------------------------------------------------------------------------------------------------------------------
+async def _doors():
+    """keep_doors on a stand-in: 300 visitors that break off, the next comes in without a wait; an error that stays is waited out; a door closed on purpose stays closed."""
+    import contextlib
+    import io
+    left = [OSError(22, "gone", None, 64)] * 300 + ["a visitor"]
+
+    class Door:
+        _loop, open = asyncio.get_running_loop(), 5
+
+        def accept(self, listener):
+            f, x = self._loop.create_future(), left.pop(0)
+            f.set_exception(x) if isinstance(x, OSError) else f.set_result(x)
+            return f
+
+        def fileno(self):
+            return self.open
+    keep_doors(Door)
+    d = Door()
+    with contextlib.redirect_stdout(io.StringIO()) as said:
+        assert await asyncio.wait_for(d.accept(d), 5) == "a visitor" and not left, len(left)
+    assert said.getvalue().count("the door stays open") == 1, ("one line for a row", said.getvalue()[:300])
+    left += [OSError(22, "no resources", None, 1450)] * 3 + ["a visitor"]
+    t = time.monotonic()
+    with contextlib.redirect_stdout(io.StringIO()) as said:
+        assert await asyncio.wait_for(d.accept(d), 5) == "a visitor" and time.monotonic() - t > 0.3 and len(said.getvalue().splitlines()) == 1, ("waits longer each time", time.monotonic() - t)
+    left.append(OSError(995, "closed"))
+    d.open = -1
+    try:
+        await asyncio.wait_for(d.accept(d), 5)
+        raise AssertionError("a closed door was opened again")
+    except OSError as e:
+        assert e.errno == 995, e
+
+
 def _selfcheck():
+    asyncio.run(_doors())
     import tempfile
     import types
     from fastapi.testclient import TestClient

@@ -1507,7 +1507,9 @@ if __name__ == "__main__":
                         _gate.wait(5)  # (its stream ends late: after the next sentence opened)
                     else:
                         _gate.set()
-                        time.sleep(0.3)
+                        _until = time.monotonic() + 5
+                        while not _ended and time.monotonic() < _until:  # (the first one's end, not a guess at how long it takes: 0.3 s was too short on a full PC, 2026-12-25)
+                            time.sleep(0.02)
                         yield from ('data: {"type": "final", "text": "Atlas, hello"}', "")
                     yield from ('data: {"type": "end"}', "")
                 yield types.SimpleNamespace(iter_lines=lines, raise_for_status=lambda: None)

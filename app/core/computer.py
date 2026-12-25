@@ -17,10 +17,12 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import time
 import urllib.parse
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 
 import psutil
@@ -829,6 +831,51 @@ def _known_as(g):
     """An app as the owner knows it: "Chrome", "Windows' virus scanner", "Claude with its helpers"."""
     bare = re.sub(r"\.exe$", "", g["name"], flags=re.I)
     return _ITS_NAME.get(bare.lower(), bare.capitalize()) + (" with its helpers" if g.get("helpers") else "")
+
+
+def power_changes(hours=24):
+    """When mains power came (True) and went (False), the newest first -> [(time, came)]. [] when Windows doesn't say."""
+    q = f"*[System[Provider[@Name='Microsoft-Windows-Kernel-Power'] and (EventID=105) and TimeCreated[timediff(@SystemTime) <= {hours * 3600000}]]]"
+    try:
+        out = subprocess.run(["wevtutil", "qe", "System", f"/q:{q}", "/c:200", "/rd:true", "/f:xml"], capture_output=True, timeout=10, creationflags=0x08000000).stdout.decode("utf-8", "replace")
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return []
+    return [(datetime.fromisoformat(t[:19] + "+00:00").timestamp(), on == "true") for t, on in re.findall(r"SystemTime='([^']+)'.*?Name='AcOnline'>(true|false)<", out, re.S)]
+
+
+def charging():
+    """Does the battery take charge right now? None: Windows doesn't say."""
+    s = (ctypes.c_ubyte * 12)()
+    return bool(s[1] & 8) if WIN and ctypes.windll.kernel32.GetSystemPowerStatus(s) and s[1] != 255 else None
+
+
+def charger_words(b, changes, takes=None, now=None):
+    """“Is my charger working?”: what arrives, not what is plugged in (2026-12-25: the plug was in, and for three hours nothing came). b: psutil's battery; takes: charging()."""
+    if not b:
+        return "Windows reports no battery on this PC."
+    now, on = now or time.time(), bool(b.power_plugged)
+    since = ""
+    if changes and changes[0][1] == on:
+        t = datetime.fromtimestamp(changes[0][0])
+        since = f" since {t:%H:%M}" + ("" if t.date() == datetime.fromtimestamp(now).date() else " yesterday")
+    gone = sum(not came for _, came in changes)
+    often = f" The power went away {gone} times in the last 24 hours: if that wasn't you pulling the plug, the socket, the plug or the cable is loose." if gone >= 3 else ""
+    if on:
+        return f"Power {'has been' if since else 'is'} arriving{since}. The battery is at {b.percent:.0f}%" + (" and charging." if takes else ", but it isn't charging right now: many laptops stop at a limit set in the maker's app, or while they are hot." if takes is False and b.percent < 95 else ".") + often
+    left = getattr(b, "secsleft", 0) or 0
+    return (f"No power {'has reached' if since else 'reaches'} this laptop{since}. The battery is at {b.percent:.0f}%" + (f", about {max(1, round(left / 60))} minutes left" if 0 < left < 5400 else "")
+            + ". If the charger is plugged in, try another socket and push both ends of the cable in firmly." + often)
+
+
+def charger_text():
+    return charger_words(psutil.sensors_battery(), power_changes(), charging())
+
+
+def uptime_text(started=None, now=None):
+    started, now = started or psutil.boot_time(), now or time.time()
+    t, m = datetime.fromtimestamp(started), max(1, round((now - started) / 60))
+    long = [f"{n} {w}{'s' if n != 1 else ''}" for n, w in ((m // 1440, "day"), (m % 1440 // 60, "hour"), (m % 60, "minute")) if n][:2]
+    return f"Windows last started fresh on {t:%A}, {t.day} {t:%B} at {t:%H:%M}: {' and '.join(long)} ago."
 
 
 def battery_words(busy, groups, b):
@@ -4277,6 +4324,19 @@ if __name__ == "__main__":  # python -m core.computer [--live]
     assert slow_words(85, 0.8, 15.7, _G, 100, 1, False) == ("Memory is nearly full: 0.8 of 16 GB is free. The most is held by Chrome (3.0 GB), Windows' virus scanner (0.3 GB). Closing what you don't need of that helps most. "
                                                              "The processor is 85% busy: mostly Windows' virus scanner (40%), Chrome (31%).")
     _bat = lambda pct, plugged: types.SimpleNamespace(percent=pct, power_plugged=plugged)  # noqa: E731
+    # the charger: what arrives and since when; one that comes and goes is told
+    _day = datetime(2026, 12, 25, 21, 43).timestamp()
+    _went = [(_day - 3 * 3600, False), (_day - 4 * 3600, True), (_day - 5 * 3600, False), (_day - 6 * 3600, True), (_day - 24 * 3600, False)]
+    _cw = charger_words(types.SimpleNamespace(percent=38, power_plugged=False, secsleft=600), _went, False, _day)
+    assert _cw.startswith("No power has reached this laptop since 18:43. The battery is at 38%, about 10 minutes left. If the charger is plugged in,") and "went away 3 times" in _cw, _cw
+    assert charger_words(_bat(54, True), [(_day - 600, True), (_day - 900, False)], True, _day) == "Power has been arriving since 21:33. The battery is at 54% and charging."
+    assert "isn't charging right now" in charger_words(_bat(60, True), [], False, _day) and charger_words(_bat(100, True), [], False, _day) == "Power is arriving. The battery is at 100%."
+    assert charger_words(_bat(60, True), [(_day - 23 * 3600, True)], True, _day).startswith("Power has been arriving since 22:43 yesterday.") and "since" not in charger_words(_bat(60, False), [(_day, True)], None, _day)
+    assert charger_words(None, []) == "Windows reports no battery on this PC."
+    assert uptime_text(_day - 2 * 86400 - 3 * 3600 - 300, _day) == "Windows last started fresh on Wednesday, 23 December at 18:38: 2 days and 3 hours ago.", uptime_text(_day - 2 * 86400 - 3 * 3600 - 300, _day)
+    if WIN:
+        _pchg = power_changes()
+        assert isinstance(_pchg, list) and _pchg == sorted(_pchg, reverse=True) and charging() in (True, False, None), _pchg
     _busy = [{"name": "chrome.exe", "own": 1.0, "cpu": 5.2}, {"name": "CrossDeviceService.exe", "own": 1.0, "cpu": 3.6}, {"name": "Monday.exe", "own": 1.0, "cpu": 4.0}, {"name": "idle.exe", "own": 1.0, "cpu": 0.4}]
     assert battery_words(17, _busy, _bat(46.4, False)).startswith("Chrome works the hardest right now, then Monday, Windows' link to your phone. Of the whole processor: Chrome 5%, Monday 4%, Windows' link to your phone 4%; 17% is in use in all. The battery is at 46%.")
     assert battery_words(2, _busy[3:], _bat(80, True)) == "No app works hard right now: 2% of the processor is in use. It is plugged in, at 80%." and "battery" not in battery_words(9, _busy, None)

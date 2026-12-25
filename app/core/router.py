@@ -296,6 +296,7 @@ _WAKE = re.compile(r"^(?:wake\s+up|good\s+morning|rise\s+and\s+shine|are\s+you\s
 _UNTIL = re.compile(rf"^how\s+(?:long|much\s+(?:time|longer)|many\s+(?:hours|minutes))\s+(?:is\s+(?:it|there)\s+|do\s+i\s+have\s+|(?:is\s+|are\s+)?left\s+)?(?:until|till|to|before)\s+(?P<x>{remind._CLOCK})$", re.I)
 _WHICH_DAY = re.compile(rf"^(?:how\s+(?:many\s+days|long|much\s+time)\s+(?:is\s+(?:it|there)\s+|(?:is\s+|are\s+(?:there\s+)?)?(?:left\s+|to\s+go\s+)?)?(?:until|till|to|before)\s+|"
                         rf"(?:what|which)\s+(?:week)?day(?:\s+of\s+the\s+week)?\s+(?:is|was|will|does|did)\s+(?:it\s+(?:be\s+)?on\s+)?)(?P<x>{remind.SOME_DAY})(?:\s+(?:be|fall)(?:\s+on)?|\s+on)?$", re.I)
+_WEEKS_TILL = re.compile(rf"^how\s+many\s+(?P<n>weeks|days)\s+(?:is\s+it\s+|(?:are\s+(?:there\s+)?)?(?:left\s+|to\s+go\s+)?)?(?:until|till|to|before)\s+(?:(?P<x>{remind.SOME_DAY})|(?:the\s+(?:start|beginning)\s+of\s+)?(?P<mon>{remind._MON}))$", re.I)
 _NEAR_DATE = re.compile(rf"^(?:what(?:'?s|\s+is|\s+was|\s+will\s+be)\s+the\s+date|(?:what|which)\s+date\s+(?:is|was|will)(?:\s+it)?(?:\s+be)?|(?:what|which)\s+day\s+(?:is|was|will)(?:\s+it)?(?:\s+be)?(?=\s+(?:tom|yes|the\s+day|day|in\s|\w+\s+(?:day|week|month|year)s?\s+(?:from|ago))))"
                         rf"\s+(?:on\s+|of\s+)?(?P<x>{remind.NEAR_DAY})$", re.I)
 _DATE_FROM = re.compile(rf"^(?:(?:what|when)(?:'?s|\s+is|\s+was|\s+will\s+be)\s+)(?P<x>(?=\w+\s+(?:day|week|month|year)s?\s+(?:from|ago)\b){remind.NEAR_DAY})$", re.I)  # ("what's 45 days from today" told the processor's load)
@@ -317,6 +318,17 @@ _BATTERY = (r"(?:(?:how\s+much|what(?:'s|\s+is))\s+(?:is\s+)?(?:the\s+|my\s+)?(?
             r"(?:when\s+will|how\s+long\s+(?:until|till|before))\s+(?:it(?:'s)?|(?:the|my|this)\s+(?:laptop|computer|pc))\s+(?:(?:is|be)\s+)?(?:fully\s+)?charged|"
             r"how\s+much\s+battery\s+(?:time|life)\s+(?:is\s+|do\s+i\s+have\s+)?(?:left|remaining)|"
             r"(?:laptop\s+|my\s+)?battery(?:\s+(?:level|percentage|status))?|is\s+(?:my|the)\s+(?:laptop|computer|pc)\s+(?:charging|plugged\s+in))")
+# Does power arrive, since when, was it restarted: this PC's own facts (2026-12-25: "is my charger working" was a chat AI's guess)
+_THIS_PC = r"(?:my|the|this)\s+(?:laptop|computer|pc)"
+_CHARGER = re.compile(rf"^(?:is\s+(?:my|the)\s+charger\s+(?:working|connected|plugged\s+in|charging|on|ok(?:ay)?|fine|broken|dead|loose)|(?:check|test)\s+(?:my|the)\s+charger|"
+                      rf"is\s+(?:{_THIS_PC}|(?:my|the)\s+(?:laptop\s+)?battery)\s+(?:charging|plugged\s+in|on\s+(?:battery|mains|charge)|(?:getting|receiving)\s+(?:any\s+)?(?:power|charge|current|electricity))|"
+                      rf"(?:why\s+(?:is|does)(?:n'?t)?\s+)?(?:{_THIS_PC}|(?:my|the)\s+(?:laptop\s+|laptop's\s+)?(?:battery|charger))\s+(?:(?:is|does)\s*n(?:o|')?t\s+|not\s+)?(?:charg(?:ing|e)|getting\s+(?:any\s+)?(?:power|charge))|"
+                      rf"(?:why\s+is(?:n'?t)?\s+)?(?:my|the)\s+(?:laptop\s+)?charger\s+(?:is\s*n(?:o|')?t\s+|not\s+)?working|"
+                      rf"(?:(?:my|the)\s+)?(?:(?:laptop\s+)?charger|cable|laptop)\s+is\s+(?:plugged\s+in|connected|in)\s*,?\s+(?:but|and|yet)\s+(?:it|{_THIS_PC}|(?:my|the)\s+battery)(?:(?:\s+is|'?s)\s+(?:still\s+)?not|\s+(?:still\s+)?(?:is|does)n'?t)\s+(?:still\s+)?charg(?:ing|e)|"
+                      rf"when\s+(?:was\s+(?:{_THIS_PC}|(?:my|the)\s+battery)\s+last\s+(?:charged|plugged\s+in)|did\s+i\s+last\s+(?:charge|plug\s+in)\s+{_THIS_PC})|"
+                      rf"(?:since\s+when|how\s+long)\s+(?:has|is)\s+{_THIS_PC}\s+(?:been\s+)?(?:charging|plugged\s+in|on\s+battery|unplugged))(?:\s+(?:right\s+)?now)?$", re.I)
+_UPTIME = re.compile(rf"^(?:(?:how\s+long|since\s+when)\s+(?:has|is)\s+{_THIS_PC}\s+(?:been\s+)?(?:on|up|running)|when\s+(?:did\s+i\s+last\s+(?:restart|reboot|turn\s+on)\s+{_THIS_PC}|was\s+{_THIS_PC}\s+last\s+(?:restarted|rebooted|turned\s+on))|"
+                     rf"(?:what(?:'s|\s+is)\s+)?(?:my|the|this)\s+(?:(?:pc|laptop|computer)(?:'s)?\s+)?uptime)$", re.I)
 _SOUND_ASK = re.compile(r"^(?:is\s+(?:my|the)\s+mic(?:rophone)?\s+(?:working|on|ok(?:ay)?|connected|muted|fine)|(?:check|test)\s+(?:my|the)\s+mic(?:rophone)?|"
                         r"(?:which|what)\s+(?:mic(?:rophone)?|(?P<out>speakers?|headphones?|(?:audio|sound|output)\s+(?:device|output)))\s+(?:am\s+i\s+using|(?:is|are)\s+(?:in\s+use|being\s+used|connected|on)))(?:\s+now)?$", re.I)
 # (which programs start with Windows is Windows' own list, never a chat AI's guess: 2026-12-24)
@@ -1324,7 +1336,7 @@ _PLACE = re.compile(rf"^(?:(?:snap|move|put|send|dock)\s+{_NOT_A_WINDOW}(?P<x1>.
                     rf"make\s+{_NOT_A_WINDOW}(?P<x4>.+?)\s+(?P<size>smaller|bigger|larger)|"
                     rf"(?:move|nudge|shift)\s+{_NOT_A_WINDOW}(?P<x5>.+?)\s+(?P<dir>up|down|left|right)(?:\s+a\s+(?:bit|little(?:\s+bit)?)|\s+slightly)?)$", re.I)
 _MOUSE = re.compile(r"^move\s+(?:the\s+)?(?:mouse|cursor|pointer)\s+(?:to\s+|over\s+)?(?:(?P<x>\d{1,5})\s*[, ]\s*(?P<y>\d{1,5})|(?:the\s+)?(?P<target>.+))$", re.I)
-_PROCS = re.compile(r"^(?:what(?:'s|\s+is)\s+(?:using|eating|hogging|taking|filling)\s+(?:up\s+)?(?:the\s+most\s+|all\s+(?:my\s+|the\s+)?|my\s+)?(?P<res>memory|ram|cpu)|"
+_PROCS = re.compile(r"^(?:free\s+up\s+(?:some\s+|my\s+|the\s+|more\s+)*(?:memory|ram)|(?:why\s+is\s+)?(?:my|the)\s+(?:laptop's\s+|pc's\s+)?(?:memory|ram)\s+(?:is\s+)?(?:(?:so|too|almost|nearly|always|very)\s+)*(?:full|high)|what(?:'s|\s+is)\s+(?:using|eating|hogging|taking|filling)\s+(?:up\s+)?(?:the\s+most\s+|all\s+(?:my\s+|the\s+)?|my\s+)?(?P<res>memory|ram|cpu)|"
                     r"(?:list|show)\s+(?:me\s+)?(?:the\s+|all\s+(?:the\s+)?)?(?:running\s+)?processes|what\s+processes\s+are\s+running|"
                     r"which\s+(?:apps?|programs?|process(?:es)?)\s+(?:uses?|are\s+using|is\s+using)\s+(?:the\s+most\s+)?(?P<res2>memory|ram|cpu))$", re.I)
 # (2026-12-25: a chat AI answered this with general tips; what fills the memory and keeps the processor busy is measured here)
@@ -2339,14 +2351,14 @@ def its_file(prev):
     return {}
 
 
-_ITS_BATTERY = re.compile(r"\b(?:battery|it)\b.*\b(?:last|hold|runs?\s+out|dies?|full|empty|charged)\b", re.I)
+_ITS_BATTERY = re.compile(r"\b(?:battery|it)\b.*\b(?:last|hold|runs?\s+out|dies?|full|empty|charg(?:ed|ing))\b", re.I)
 _OTHER_DEVICE = re.compile(r"\b(?:i?phones?|tablets?|ipads?|watch|cars?|evs?|scooters?|bikes?|earbuds|airpods|headphones?|cameras?|macbooks?|subscription|payment|card)\b", re.I)
 
 
 def page_ask(d, prev, text):
     """"Give me the top 10 news from this", said after "go to X": of the page just opened (live 2026-12-20: "What link, article, or page should I read?", 25 s
     after Monday had opened it). The route stands for anything else."""
-    if d.get("rule") == "system-status" and prev and prev.get("intent") == "CHAT" and _ITS_BATTERY.search(text) and _OTHER_DEVICE.search(prev.get("request") or "") \
+    if d.get("rule") in ("system-status", "system-power") and prev and prev.get("intent") == "CHAT" and _ITS_BATTERY.search(text) and _OTHER_DEVICE.search(prev.get("request") or "") \
             and not re.search(r"\b(?:my|this|laptop|computer|pc)\b", text, re.I):  # (talked about a phone or a car just now: that battery, 2026-12-25)
         return {**d, "intent": "CHAT", "agent": "chat", "rule": "fallback"}
     c = _clause(text)
@@ -3032,6 +3044,9 @@ def _fast(t, projects):
     m = _LEFT_IN.match(c) or _TIME_THEN.match(c)
     if m and (m.re is _LEFT_IN or 1 <= remind.seconds(m["a"] or m["b"]) <= 3650 * 86400):
         return {"intent": "TIME", "rule": "time", "until": f"end of the {m['x']}" if m.re is _LEFT_IN else f"in {m['a'] or m['b']}"}
+    m = _WEEKS_TILL.match(c)
+    if m and remind.day_of(m["x"] or f"1 {m['mon']}"):
+        return {"intent": "TIME", "rule": "time", "until": m["x"] or f"1 {m['mon']}", "weeks": m["n"].lower() == "weeks"}
     m = _UNTIL.match(c) or _WHICH_DAY.match(c)
     if m and (m.re is _UNTIL or remind.day_of(m["x"])):
         return {"intent": "TIME", "rule": "time", "until": m["x"]}
@@ -3041,6 +3056,8 @@ def _fast(t, projects):
     m = _TIME_IN.match(c)
     if m and remind.zones_of(m["x"]):  # (a place this PC doesn't know is the chat's)
         return {"intent": "TIME", "rule": "time", "place": m["x"]}
+    if _CHARGER.match(c) or _UPTIME.match(c):
+        return {"intent": "SYSTEM", "rule": "system-power", "power": "charger" if _CHARGER.match(c) else "uptime"}
     if _SYSTEM.match(c):
         return {"intent": "SYSTEM", "rule": "system-status"}
     m = _SOUND_ASK.match(c)
@@ -5904,10 +5921,11 @@ if __name__ == "__main__":  # python -m core.router  -> self-check of the routin
     for x in ("copy this link", "copy the link on this page to my clipboard", "copy the first link", "open the link of this page", "get the address of the hotel", "get me the address of the site", "copy the site address", "open example.com and copy the link of this page", "copy the last link I copied again"):
         assert not any((s["args"] or {}).get("op") == "link" for s in route(x, P).get("steps") or []), x
     assert [(s["args"]["op"], s["args"]["app"]) for x in ("mute only chrome", "turn down spotify only", "mute just discord") for s in route(x, P)["steps"]] == [("mute", "chrome"), ("down", "spotify"), ("mute", "discord")]
+    _now, _nine = time.time, time.mktime(time.strptime("2026-12-28 09:00", "%Y-%m-%d %H:%M"))
+    time.time = lambda: _nine  # (the check's own clock: from 23:00 on "tonight at 11 pm" is over, and it failed every night, 2026-12-25)
     for x in ("shut down my laptop at 11 pm", "shut down the pc tonight at 11 pm", "restart my computer at 23:30", "turn off the laptop at 11 pm tonight", "switch off my pc at midnight"):
         s = route(x, P)["steps"]
         assert len(s) == 1 and s[0]["tool"] == "power" and s[0]["action"] == ("restart" if "restart" in x else "shutdown") and 60 <= s[0]["args"]["delay"] <= 86400, (x, s)
-    _now, _nine = time.time, time.mktime(time.strptime("2026-12-28 09:00", "%Y-%m-%d %H:%M"))
     try:
         for hour, x, want in ((0, "shut down my laptop at 11 tonight", "23:00"), (0, "shut down my laptop tonight at 10", "22:00"), (0, "shut down my pc at 12 tonight", "00:00"), (0, "shut down my pc tonight at midnight", "00:00"),
                               (0, "shut down my pc at 11", "11:00"), (0, "shut down my pc at 11 pm", "23:00"), (12, "restart my pc at 2 tonight", "02:00"), (13, "shut down my pc at 12", "00:00"), (13, "shut down my pc at 12 tonight", "00:00"), (4, "shut down my pc at 12 tonight", "00:00"), (4, "shut down my pc at 12", "00:00"), (14.5, "shut down my pc at 11 tonight", None)):
@@ -5995,6 +6013,17 @@ if __name__ == "__main__":  # python -m core.router  -> self-check of the routin
         assert not any(s["args"].get("sort") == "battery" for s in route(x, P).get("steps") or []), x
     for x in ("why is my laptop so slow", "my laptop is slow", "why is this pc lagging", "what is slowing down my laptop", "what's making my computer slow", "why is my computer running so slowly today"):
         assert tool(x) == [("computer", "processes", {"sort": "slow"})], x
+    for x in ("charger is plugged in but it is not charging", "my charger is connected but my laptop isn't charging", "is my charger working", "is the charger connected?", "is my laptop charging", "why is my laptop not charging", "why isn't my laptop charging", "my charger is not working", "my laptop isn't charging", "is my laptop getting any power", "when was my laptop last charged",
+              "since when is my laptop on battery", "is my laptop on battery right now", "charger chal raha hai kya", "laptop charge nahi ho raha hai"):
+        assert route(x, P).get("power") == "charger", (x, route(x, P))
+    assert page_ask(route("is the battery charging", P), {"intent": "CHAT", "request": "my phone gets hot"}, "is the battery charging")["intent"] == "CHAT" and page_ask(route("is the battery charging", P), {"intent": "CHAT", "request": "tell me a joke"}, "is the battery charging")["intent"] == "SYSTEM"
+    for x in ("how long has my pc been on", "when did i last restart my laptop", "what's my uptime"):
+        assert route(x, P).get("power") == "uptime", (x, route(x, P))
+    for x in ("is my phone charging", "why is my phone not charging", "which charger should I buy", "is my charger good for a macbook", "why is my charger so hot", "how long has the war been on", "is the battery in my car charging", "charge my card", "how long does charging take"):
+        assert not route(x, P).get("power"), (x, route(x, P))
+    assert tool("free up some memory") == tool("my ram is full") == [("computer", "processes", {"sort": "memory"})] and not route("clear your memory", P).get("steps") and not route("my memory is bad", P).get("steps")
+    for x, until, weeks in (("how many weeks until march", "1 march", True), ("how many weeks until 15 march", "15 march", True), ("how many days until april", "1 april", False), ("how many days until christmas", "christmas", False)):
+        assert (route(x, P).get("until"), bool(route(x, P).get("weeks"))) == (until, weeks), (x, route(x, P))
     for x in ("how long will the battery last", "how much battery time is left", "when will the battery run out", "how long until my laptop is fully charged", "how long until it is charged", "when will it be fully charged",
               "how long does my laptop battery last", "how long will my laptop last on battery", "how long until the battery is full"):
         assert route(x, P)["intent"] == "SYSTEM", (x, route(x, P)["intent"])

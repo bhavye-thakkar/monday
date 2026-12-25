@@ -106,8 +106,9 @@ def hidden_only_with_token(request):
 def quiet_resets(loop, ctx):
     """The event loop's error reports, less one: Windows' proactor telling of a client that hung up (WinError 10054 in
     _call_connection_lost, CPython gh-83191) with a traceback, 74 of core.log's 81 by 2026-10-26, nothing broken. Any other goes on."""
-    if isinstance(ctx.get("exception"), ConnectionResetError) and "_call_connection_lost" in repr(ctx.get("handle")):
-        return
+    e = ctx.get("exception")
+    if isinstance(e, ConnectionResetError) and "_call_connection_lost" in repr(ctx.get("handle")) or getattr(e, "winerror", None) == 64 and "accept_coro" in repr(ctx.get("future")):
+        return  # (the second: told in one line by remote.keep_doors)
     loop.default_exception_handler(ctx)
 
 
@@ -146,6 +147,8 @@ async def daily_copies():
 async def lifespan(app):
     global core, window_token
     asyncio.get_running_loop().set_exception_handler(quiet_resets)
+    from .remote import keep_doors
+    keep_doors()  # (before the server opens its door)
     core = Monday()
     here = os.path.dirname(os.path.abspath(__file__))
     LOADED.update({f: os.stat(f).st_mtime for f in (getattr(m, "__file__", None) for m in list(sys.modules.values()))

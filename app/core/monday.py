@@ -4602,12 +4602,14 @@ class Monday:
                 await self.cmd_judge_demo()
             elif intent == "TIME":
                 if d.get("until"):
-                    return self.reply(remindmod.time_until(d["until"]))
+                    return self.reply(remindmod.time_until(d["until"], weeks=bool(d.get("weeks"))))
                 if d.get("sum"):
                     return self.reply(research.reckon(d["sum"]))
                 if d.get("chance"):
                     return self.reply(remindmod.chance(d["chance"]))
                 self.reply(remindmod.time_there(d["place"], remindmod.zones_of(d["place"])) if d.get("place") else time.strftime("It's %H:%M on %A, %d %B %Y.").replace(" 0", " "))
+            elif intent == "SYSTEM" and d.get("power"):
+                self.reply(await asyncio.to_thread(computer.charger_text if d["power"] == "charger" else computer.uptime_text))
             elif intent == "SYSTEM" and d.get("sound"):
                 from . import audio
                 self.reply(await asyncio.to_thread(audio.told, d["sound"], bool(getattr(self, "mic_off", False))))

@@ -87,6 +87,7 @@ PHRASE_MAX_S = 24.0                 # a phrase with no pause this long is commit
 WAIT_S = 120.0                      # a session with no speech this long ends quietly (the window opens the next)
 HOLD_END_S = 60.0                   # push-to-talk (patience "hold"): the release ends the sentence (finish); a minute of silence anyway
 MIC_IDLE_S = 3.0                    # the microphone closes when no sentence has wanted it this long
+MIC_OPEN_S = 3.0                    # how long Windows gets to open the microphone, and the one before it to close
 MIC_RETRY_S = 15.0                  # after a lasting microphone failure (none, muted, blocked) the ear tries it again this often by itself
 #                                     (2026-10-27; until then the window stood down and the owner had to press Ctrl+M)
 GAP_MAX_S = 30.0                    # what is said between one sentence's end and the next one's start is kept this long (in memory, with
@@ -550,12 +551,13 @@ def load_fast():
 
 def mind_card(eng, say, wait=time.sleep):
     """The card's reader comes and goes with the PC's memory, for as long as the ear runs. `say` hears each change once."""
-    told = None
+    told, nap, came = None, 60, 0.0
     while True:
         card, left, pause = eng.fast, room(), 30
         if card is None:
             t = time.monotonic()
             eng.fast, why = load_fast()
+            came = time.monotonic()
             now = f"not the graphics card: {why}" if why else f"{FAST_DIR.name} on the graphics card reads what is said to Monday now ({time.monotonic() - t:.1f} s to load)"
             if now.split("(")[0] != told:
                 told = now.split("(")[0]
@@ -564,7 +566,9 @@ def mind_card(eng, say, wait=time.sleep):
             eng.fast = None
             with card.lock:  # (the reading under way ends first)
                 card.close()
-            told, pause = None, 120  # (the PC is full: not loaded again and again while it swings; twice in a minute, 2026-12-23)
+            # (the PC is full: not loaded again and again while it swings; twice in a minute, 2026-12-23. 2026-12-25: 12 of 17 lives were under ten minutes, 583 s of loading in a day: each short one doubles the pause)
+            nap = min(nap * 2, 900) if time.monotonic() - came < 600 else 120
+            told, pause = None, nap
             say(f"ear: {left} MB of memory left on the PC: the graphics card's reader is put away, the processor reads until there is room")
         if wait(5 if eng.fast else pause):
             return
@@ -1359,6 +1363,7 @@ class Mic:
     def __init__(self, engine):
         self.engine, self.thread, self.wanted, self.decided, self.error = engine, None, 0.0, threading.Event(), None
         self.retry = None  # the thread trying a lost microphone again (MIC_RETRY_S)
+        self.lock, self.open = threading.Lock(), False  # open: it hears now and goes on hearing, so a sentence may count on it
 
     def _lost(self):
         """A lasting refusal (no microphone, muted, blocked): tried again every MIC_RETRY_S on a thread of its own, until it opens and gives
@@ -1382,44 +1387,55 @@ class Mic:
 
     def want(self):
         """Open (or keep open) the microphone for a sentence -> None, or (code, words) when Windows refuses it."""
-        self.wanted = time.monotonic()
+        with self.lock:
+            self.wanted = time.monotonic()
+            if self.open:
+                return None
+        if self.thread:  # still trying to open, or closing: it ends first. (Any living thread counted as an open microphone: on a PC short of
+            self.thread.join(MIC_OPEN_S)  # memory the ear was deaf for 20 minutes, behind a sentence that said it was listening, 2026-12-25)
         if not (self.thread and self.thread.is_alive()):
             self.decided.clear()
             self.error = None
             self.thread = threading.Thread(target=self._run, name="ear-mic", daemon=True)
             self.thread.start()
-            if not self.decided.wait(3):
-                return "network", "The microphone didn't answer Windows within 3 s."
-        return self.error
+            if self.decided.wait(MIC_OPEN_S):
+                return self.error
+        return "network", f"The microphone didn't answer Windows within {MIC_OPEN_S:g} s."
 
     def _run(self):
         """The shared capture (core/audio.py: WASAPI since 2026-11-07, winmm before), open while a sentence wants it."""
         clean = Cleaner(self.engine.np, suppress=False)  # the high-pass (ADR-0032: a spectral suppressor costs the readers as many words as it saves)
         cap = Capture("mic", lambda c, _t: self.engine.feed(clean(c))).start()
-        cap.first_error.wait(3)
+        cap.first_error.wait(MIC_OPEN_S)
         if cap.state != "on":
             self.error = ("audio-capture", f"The microphone didn't open: {cap.why or 'Windows gave no answer'}.")
             self.decided.set()
             cap.stop()
             self._lost()
             return
+        self.open = True
         self.decided.set()
         emit(type="log", text=f"ear: microphone open ({cap.name})")
         try:
             while True:
-                if self.engine.cur is not None or self.engine.finishing is not None:
-                    self.wanted = time.monotonic()  # a sentence is open, or over and being read: the next one is heard meanwhile (gap)
-                elif time.monotonic() - self.wanted >= MIC_IDLE_S:
-                    break
+                with self.lock:
+                    if self.engine.cur is not None or self.engine.finishing is not None:
+                        self.wanted = time.monotonic()  # a sentence is open, or over and being read: the next one is heard meanwhile (gap)
+                    elif time.monotonic() - self.wanted >= MIC_IDLE_S:
+                        self.open = False  # (before it closes, which takes up to 2 s; and below, before the sentence hears of it: the next one opens it anew)
+                        break
                 if cap.state == "lost":
+                    self.open = False
                     self.engine.mic_failed("network", f"The microphone stopped ({cap.why}).")
                     return
                 if cap.state == "silent" and self.engine.cur is not None:
+                    self.open = False
                     self.engine.mic_failed("audio-capture", cap.why)
                     self._lost()
                     return
                 time.sleep(0.05)
         finally:
+            self.open = False
             cap.stop()
             self.engine.gap.clear()  # nothing heard is kept while no one listens
             emit(type="log", text="ear: microphone closed")
@@ -2373,10 +2389,61 @@ if __name__ == "__main__":
         m._lost()
         time.sleep(0.1)
         assert m.retry.is_alive() and m.error is not None and sum(e["type"] == "microphone" for e in got) == 1, got
-        m.thread = threading.Thread(target=lambda: time.sleep(0.2), daemon=True)
+        _open = threading.Event()  # (open until the retry has seen it: 0.2 s were over before it looked, on a full PC, 2026-12-25)
+        m.thread = threading.Thread(target=_open.wait, args=(30,), daemon=True)
         m.thread.start()
-        m.retry.join(2)
+        m.retry.join(10)
+        _open.set()
         assert not m.retry.is_alive(), "a sentence opened the microphone meanwhile: the retry ends"
+        # a microphone as slow as on a PC short of memory: a sentence that comes while it is still trying to open, or closing, gets one that hears, or is told
+        class _Slow:
+            made, closing = [], threading.Event()
+
+            def __init__(self, _kind, _feed):
+                self.state, self.why, self.name, self.first_error = "off", None, "a slow microphone", threading.Event()
+                _Slow.made.append(self)
+
+            def start(self):
+                if self is not _Slow.made[0]:  # (Windows never answers the first try)
+                    self.state = "on"
+                    self.first_error.set()
+                return self
+
+            def stop(self):
+                self.state = "off"
+                _Slow.closing.set()
+                time.sleep(0.3)
+
+        def _ask():  # as the window does: told that it failed, it asks again -> does the microphone it was promised hear?
+            for _ in range(60):
+                if m.want() is None:
+                    return m.open and _Slow.made[-1].state == "on"
+        _was, _told = (Capture, MIC_OPEN_S, MIC_IDLE_S, MIC_RETRY_S), []
+        Capture, MIC_OPEN_S, MIC_IDLE_S, MIC_RETRY_S = _Slow, 0.5, 0.05, 60  # noqa: F811
+        _eng = SimpleNamespace(np=eng.np, cur="a sentence", finishing=None, gap=deque(), feed=lambda c: None)
+        Cleaner(eng.np, suppress=False)  # (loaded before, as serve() does: the first time took over 30 s on a full PC)
+        m = Mic(_eng)
+        _eng.mic_failed = lambda code, _w: _told.append(m.open)
+        assert m.want() is not None and not m.open, "Windows didn't open it in time: the sentence is told"
+        assert _ask() and len(_Slow.made) == 2, ("the next one, while the first try still closes", m.open, len(_Slow.made))
+        _Slow.closing.clear()
+        _eng.cur = None  # (nobody wants it: it closes)
+        assert _Slow.closing.wait(10)
+        _eng.cur = "a sentence"
+        assert _ask() and len(_Slow.made) == 3, "a sentence that comes while it closes"
+        assert m.want() is None and len(_Slow.made) == 3, "open and hearing: the next sentence goes on with it"
+        for _n, _st in enumerate(("lost", "silent"), 4):
+            _Slow.made[-1].state = _st
+            for _ in range(1000):
+                if _told:
+                    break
+                time.sleep(0.01)
+            assert _told == [False], f"{_st}: taken back before the sentence hears of it, so the next one opens it anew"
+            _told.clear()
+            assert _ask() and len(_Slow.made) == _n, (_st, len(_Slow.made))
+        _eng.cur = None
+        m.thread.join(10)
+        Capture, MIC_OPEN_S, MIC_IDLE_S, MIC_RETRY_S = _was
         import subprocess  # Core gone (its end of the pipe closed): the ear ends at its next word, with no traceback (core.log 2026-10-17)
         r = subprocess.run([sys.executable, "-c", "import sys; sys.path.insert(0, sys.argv[1]); import core.hear as h; h.OUT.close(); "
                             "h.Card.now = type('C', (), {'close': lambda s: print('card ended', file=sys.stderr, flush=True)})(); h.emit(type='ready'); print('still here')", str(Path(__file__).resolve().parents[1])],
@@ -2402,6 +2469,23 @@ if __name__ == "__main__":
         mind_card(_eng, _said.append, _next)
         globals().update(room=_g["room"], load_fast=_g["load_fast"])
         assert _had == [False, True, True, False, False, True] and _closed == [1] and len(_said) == 5 and _waits == [30, 5, 5, 120, 30, 5], (_had, _closed, _said, _waits)
+        # one that is put away soon after it came waits longer each time; one that lasted starts over
+        _left[:], _waits[:], _clock, _real = [5000, 700] * 6 + [5000], [], [0.0], time.monotonic
+        time.monotonic = lambda: _clock[0]
+        try:
+            globals().update(room=lambda: _left[0], load_fast=_fake)
+
+            def _tick(_s):
+                _waits.append(_s)
+                _clock[0] += 700 if len(_waits) == 9 else _s
+                _left.pop(0)
+                return not _left
+            mind_card(SimpleNamespace(fast=None), _said.append, _tick)
+        finally:
+            time.monotonic = _real
+            globals().update(room=_g["room"], load_fast=_g["load_fast"])
+        assert _waits[1::2] == [120, 240, 480, 900, 120, 240], _waits
+        _closed[:] = [1]
         import numpy as _np  # the second look at a phrase starts from the first's encoder answer; another sound never does
         _made, _a, _b = [], _np.zeros((2, 3), _np.float32), _np.ones((2, 3), _np.float32)
         _enc = once(lambda x: _made.append(1) or len(_made))

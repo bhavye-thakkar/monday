@@ -317,6 +317,10 @@ def near_day(text, now=None):
     return today + timedelta(days=fixed) if fixed is not None else datetime.fromtimestamp(when(re.sub(r"^(?:this\s+)?(?:coming|this)\s+", "", t) + " at 11:59 pm", now)[0]).replace(hour=0, minute=0, second=0, microsecond=0)
 
 
+def say_n(n, word):
+    return f"{n} {word}{'s' if n != 1 else ''}"
+
+
 def day_of(text, now=None):
     """The date a day is on: "15 august 2027", "christmas" (the next one, when no year is said). None when the calendar has no such date."""
     today, t = datetime.fromtimestamp(now or time.time()).replace(hour=0, minute=0, second=0, microsecond=0), _in_words(text.lower())
@@ -729,13 +733,15 @@ def zones_of(place):
     return _zones().get(re.sub(r"\s+", " ", str(place or "").strip().lower()), ())
 
 
-def time_until(text, now=None):
+def time_until(text, now=None, weeks=False):
     """"3 hours 52 minutes until 18:00.", for a clock time as `when` reads it; for a day "Sunday, 15 August 2027: 234 days from now."."""
     now = now or time.time()
     if re.fullmatch(rf"{SOME_DAY}|{NEAR_DAY}", text.strip(), re.I):
         d = day_of(text, now) if re.fullmatch(SOME_DAY, text.strip(), re.I) else near_day(text, now)
         n = (d.date() - datetime.fromtimestamp(now).date()).days
         far = {0: "today", 1: "tomorrow", -1: "yesterday"}.get(n) or f"{abs(n):,} days {'from now' if n > 0 else 'ago'}"
+        if weeks and n >= 7:
+            far = f"{say_n(n // 7, 'week')}{' and ' + say_n(n % 7, 'day') if n % 7 else ''} from now"
         return f"{d.strftime('%A')}, {d.day} {d.strftime('%B')} {d.year}: {far}."
     if re.fullmatch(rf"in\s+{_DUR}", text.strip(), re.I):  # ("what time will it be in 90 minutes")
         there = datetime.fromtimestamp(now + seconds(text))
@@ -1011,6 +1017,8 @@ def _selfcheck():
     assert parse("remind me to renew my passport on 15 august 2028 at 10 am", noon_)["what"] == "renew my passport"
     assert "already passed" in parse("remind me on 3 january 2026 at 9 am to pay rent", noon_)["why"] and "no such date" in parse("remind me on 31 june 2027 at 9 am to pay rent", noon_)["why"]
     assert say_time(datetime(2028, 8, 15, 10).timestamp(), noon_) == "on 15 August 2028 at 10:00" and say_time(datetime(2027, 1, 5, 9).timestamp(), noon_) == "on 5 January at 09:00"
+    assert time_until("1 march", datetime(2026, 12, 25, 12).timestamp(), weeks=True) == "Monday, 1 March 2027: 9 weeks and 3 days from now.", time_until("1 march", datetime(2026, 12, 25, 12).timestamp(), weeks=True)
+    assert time_until("1 january", datetime(2026, 12, 25, 12).timestamp(), weeks=True) == "Friday, 1 January 2027: 1 week from now." and time_until("christmas", datetime(2026, 12, 24, 12).timestamp(), weeks=True) == "Friday, 25 December 2026: tomorrow."
     for said_, want_ in (("15 august 2027", "Sunday, 15 August 2027: 234 days from now."), ("christmas", "Friday, 25 December 2026: tomorrow."), ("15 august 1947", "Friday, 15 August 1947: 28,986 days ago."),
                          ("24 december", "Thursday, 24 December 2026: today."), ("new year's day", "Friday, 1 January 2027: 8 days from now.")):
         assert time_until(said_, noon_) == want_, (said_, time_until(said_, noon_))

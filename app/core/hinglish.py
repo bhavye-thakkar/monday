@@ -413,6 +413,10 @@ def _one(words, said, now):
         return "flip a coin"
     if m(rf"(?:is|aa|yeh?)\s+window\s+(?:ka|ki|no|nu)\s+(?:ek\s+)?screenshot\s+{TAKE}"):
         return "take a screenshot of this window"
+    if m(r"(?:kya\s+)?(?:(?:mer[aie]|mar[aiou]|my)\s+)?(?:(?:laptop|pc|computer)\s+k[aei]\s+)?charger\s+(?:(?:theek|thik|sahi)\s+se\s+)?(?:nahi\s+)?(?:(?:kaam|kam)\s+(?:nahi\s+)?kar\s+rah[ai]|chal\s+rah[ai]|laga|lagela|chalu|connected|connect)(?:\s+(?:hua|hai|he|chhe|che|kya|ke|nahi|nathi))*"):
+        return "is my charger working"
+    if m(r"(?:kya\s+)?(?:(?:mer[aie]|mar[aiou]|my)\s+)?(?:laptop|pc|computer)\s+(?:charge|charging)\s+(?:(?:kyu|kyun|kyon|kem)\s+)?(?:(?:nahi|nathi)\s+)?(?:ho\s+rah[aei]|thay|thatu|thai\s+rahyu)(?:\s+(?:hai|he|chhe|che|kya|ke|nahi|nathi))*"):
+        return "is my laptop charging"
     # why it is slow, how long the battery lasts (2026-12-25)
     if m(r"(?:(?:mer[aie]|mar[aiu]|ye|yeh|aa|apna)\s+)?(?:laptop|computer|pc|system)\s+(?:(?:itn[aie]|aatl[aiu]|bahut|bohot|bahu|kyu|kyun|kyon|kem)\s+)*(?:slow|dheem[aiou]|hang)(?:\s+(?:kyu|kyun|kyon|kem))?"
          r"(?:\s+(?:chal\s+rah[aie]|chale|ho\s+(?:raha|gaya|gayi)|thai\s+gay[ou]|thay))?(?:\s+(?:hai|he|chhe|che))?"):
