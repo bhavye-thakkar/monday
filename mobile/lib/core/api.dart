@@ -217,6 +217,7 @@ class RemoteApi {
   Credentials creds;
   late final IOClient _client;
   String? _good; // the address that answered last
+  Duration stall = const Duration(seconds: 30); // no byte of a download for this long: its connection is gone (a test waits less)
 
   void close() => _client.close();
 
@@ -561,11 +562,14 @@ class RemoteApi {
     final sink = to.openWrite();
     var got = 0;
     try {
-      await for (final chunk in r.stream) {
+      await for (final chunk in r.stream.timeout(stall)) {
         sink.add(chunk);
         got += chunk.length;
         progress?.call(got, r.contentLength);
       }
+    } on Exception {
+      // (lost, or quiet for too long. The pages tell an ApiException's words; ClientException's own hold the PC's address, 2026-12-24)
+      throw const ApiException(0, 'The connection to the PC was lost before all of it came. Try again.');
     } finally {
       await sink.close();
     }

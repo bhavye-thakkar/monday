@@ -86,6 +86,42 @@ def clips_now():
     return [e for e in found if e.get("kind") == "files" or not clips.looks_secret(e.get("text"))]  # (kept before the rule, or before it knew this pattern)
 
 
+def past_copies(a):
+    """The owner's request for a copy before the one on the clipboard (router._CLIP_BEFORE and its neighbours), from the copies the notch keeps: told
+    ("history"), or put back on the clipboard ("restore"). -> a step's result. Pictures and files are told by their size and name."""
+    kind, skip, n = a.get("kind"), int(a.get("skip") or 0), int(a.get("n") or 1)
+    found = sorted((e for e in clips_now() if not computer.looks_secret(str(e.get("text") or ""))), key=lambda e: e.get("at") or 0, reverse=True)
+    if skip and found and found[0].get("kind") not in ("image", "files"):
+        on = computer.clipboard_text()  # what is on the clipboard may not have been kept (a password): then the newest kept one is the one before it
+        if on is not None and on.strip() != str(found[0].get("text") or "").strip():
+            skip -= 1
+    day = time.strftime("%Y%m%d")
+    found = [e for e in found if (not kind or (e.get("kind") or "text") == kind) and (not a.get("today") or time.strftime("%Y%m%d", time.localtime(e.get("at") or 0)) == day)][skip:skip + n]
+    name = {"link": "link", "image": "picture", "files": "file"}.get(kind, "copy")
+    if not found:
+        return computer.done(f"I don't have {'an earlier copy' if skip else f'a {name} you copied'}{' today' if a.get('today') else ''}. I keep copies from when this PC started, and never one that looks like a password or key.", verified=True)
+    when = lambda e: (lambda s: "just now" if s == "now" else s if s == "yesterday" else f"{s} ago")(island.ago(e.get("at") or 0))  # noqa: E731
+    e = found[0]
+    if a.get("op") == "restore":
+        if e.get("kind") == "files":
+            return computer.failed(f"That copy was {clips.words_of(e)}, and I can only put words and pictures back. Pick it on the clipboard page of my notch instead.")
+        if e.get("kind") == "image":
+            p = clip_picture(e)
+            if not p:
+                return computer.failed("I don't have that picture any more.")
+            from PIL import Image
+            with Image.open(p) as img:
+                computer.set_clipboard_picture(img)
+            return computer.done(f"The picture you copied {when(e)} is on the clipboard again.", verified=True)
+        computer.set_clipboard(str(e.get("text") or ""))
+        return computer.done(f"On the clipboard again: “{clips.words_of(e)}”.", verified=computer.clipboard_text() == str(e.get("text") or ""))
+    if n == 1:
+        words = clips.words_of(e) if e.get("kind") in ("image", "files") else str(e.get("text") or "")
+        return computer.done(f"{'Before that you copied' if a.get('skip') else f'The last {name} you copied'} ({when(e)}):\n{words[:1500]}{'…' if len(words) > 1500 else ''}", verified=True)
+    many = f"The {len(found)} {name.replace('copy', 'thing')}s you copied last" if len(found) > 1 else f"The only {name} I have"
+    return computer.done(f"{many}{', today' if a.get('today') else ''}:\n" + "\n".join(f"{i}. {clips.words_of(x)} · {when(x)}" for i, x in enumerate(found, 1)), verified=True)
+
+
 def clip_row(e):
     text = "" if e.get("kind") in ("image", "files") else str(e.get("text") or "")
     return {"id": e.get("id"), "kind": e.get("kind") or "text", "at": e.get("at"), "pinned": bool(e.get("pinned")), "line": clips.words_of(e),
@@ -406,6 +442,7 @@ def _selfcheck():
     import psutil
     global clips_file
     real = clips_file, clips.CLIPS_DIR, computer.set_clipboard, media.now_playing, media.control, mixer.master
+    real_text = computer.clipboard_text
     try:
         kept, clips.CLIPS_DIR = folder / "clips.json", folder / "clips"
         clips_file = lambda: kept  # noqa: E731
@@ -438,6 +475,21 @@ def _selfcheck():
         finally:
             island.clips_load = load
         assert kept.read_text(encoding="utf-8") == whole, "nothing here writes the copies"
+
+        # a request for an earlier copy (2026-12-24), beside a clipboard of its own
+        board_ = ["newest"]
+        computer.clipboard_text, computer.set_clipboard = lambda: board_[0], lambda t: board_.__setitem__(0, t)
+        island.clips_save(kept, psutil.boot_time(), [{"id": "1", "kind": "text", "at": now, "text": "newest"}, {"id": "k", "kind": "text", "at": now - 60, "text": "sk-" + "a1B2" * 8}, {"id": "2", "kind": "text", "at": now - 300, "text": "the one before"},
+                                                     {"id": "3", "kind": "link", "at": now - 7200, "text": "https://example.com/a"}, *entries[-1:]])
+        told = lambda **a: past_copies({"op": "history", **a})["text"]  # noqa: E731
+        assert told(skip=1).endswith(":\nPlan.docx · Document · 9 B") or "the one before" in told(skip=1), told(skip=1)
+        assert told(kind="link") == "The last link you copied (2 h ago):\nhttps://example.com/a" and "sk-" not in told(n=10) and told(n=10).count("\n") == 4, told(n=10)
+        assert told(kind="image").startswith("I don't have a picture you copied.")
+        board_[0] = "Kite7-Lamp3"  # a password was copied last: it isn't kept, so the newest kept one is the one before it
+        assert "newest" in told(skip=1) and "Lamp3" not in told(skip=1)
+        assert past_copies({"op": "restore", "kind": "link"}) == {"ok": True, "text": "On the clipboard again: “https://example.com/a”.", "verified": True} and board_[0] == "https://example.com/a"
+        assert not past_copies({"op": "restore", "kind": "files"})["ok"] and board_[0] == "https://example.com/a", "files aren't put back: said so"
+        computer.clipboard_text = real_text
 
         put = []
         computer.set_clipboard = put.append
@@ -510,6 +562,7 @@ def _selfcheck():
         assert c.get("/remote/media", headers=all_).json() == {"media": None, "volume": None, "muted": None}, "what Windows can't say is null, never a 0"
     finally:
         clips_file, clips.CLIPS_DIR, computer.set_clipboard, media.now_playing, media.control, mixer.master = real
+        computer.clipboard_text = real_text
 
     # writing to one of the owner's own agents
     r = c.post("/remote/agents/say", json={"id": "watched:k1", "text": " run the tests "}, headers=all_)

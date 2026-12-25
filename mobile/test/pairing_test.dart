@@ -226,6 +226,43 @@ void main() {
     expect((await asked()).waits, isTrue);
   });
 
+  // 2026-12-24: the update page went on saying "Downloading", and Files showed "ClientException" with the PC's address
+  test('a download whose connection is lost, or goes quiet, says so in words without the address', () async {
+    final ctx = SecurityContext()
+      ..useCertificateChainBytes(utf8.encode(_pcCert))
+      ..usePrivateKeyBytes(utf8.encode(_pcKey));
+    var quiet = false;
+    final open = <Socket>[];
+    final server = await HttpServer.bindSecure('127.0.0.1', 0, ctx);
+    server.listen((req) async {
+      req.response.contentLength = 100;
+      final s = await req.response.detachSocket();
+      s.add(List.filled(10, 1)); // 10 of the 100 it promised
+      await s.flush();
+      quiet ? open.add(s) : s.destroy();
+    });
+    final dir = Directory.systemTemp.createTempSync('monday-lost-test');
+    addTearDown(() async {
+      for (final s in open) {
+        s.destroy();
+      }
+      await server.close(force: true);
+      dir.deleteSync(recursive: true);
+    });
+    final api = RemoteApi(Credentials(
+        deviceId: '1',
+        secret: 's',
+        pc: const PcInfo(id: 'pc', name: 'Test PC', version: 't'),
+        fingerprint: _fp(_pcCert),
+        lanUrl: 'https://127.0.0.1:${server.port}'))
+      ..stall = const Duration(milliseconds: 300);
+    addTearDown(api.close);
+    final told = throwsA(isA<ApiException>().having((e) => e.reason, 'reason', allOf(contains('connection to the PC was lost'), isNot(contains('127.0.0.1')))));
+    await expectLater(api.downloadApp(File('${dir.path}/app.apk')).timeout(const Duration(seconds: 5)), told);
+    quiet = true;
+    await expectLater(api.download('a.txt', File('${dir.path}/a.txt')).timeout(const Duration(seconds: 5)), told, reason: 'no byte and no error: it ends by itself');
+  });
+
   test('11 digits: refused before any connection', () async {
     await expectLater(PairingClient.pair(address: 'https://127.0.0.1:9', code: code.substring(1), deviceName: 'Test'),
         throwsA(isA<ApiException>().having((e) => e.reason, 'reason', contains('12 digits'))));

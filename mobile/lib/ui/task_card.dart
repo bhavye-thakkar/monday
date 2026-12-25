@@ -89,7 +89,8 @@ class TaskCard extends StatelessWidget {
       };
 }
 
-/// The steps the PC counted, and what Monday is doing now (docs/adr/0023); nothing for a task that is over and was never counted.
+/// The steps the PC counted, what Monday is doing now (docs/adr/0023) and how the tests of the code it changed stand; nothing for a task that
+/// is over and was never counted nor tested.
 class TaskProgress extends StatelessWidget {
   const TaskProgress(this.task, {super.key});
   final Task task;
@@ -109,6 +110,10 @@ class TaskProgress extends StatelessWidget {
         if (task.live && (task.now.isNotEmpty || total <= 0)) ...[
           SizedBox(height: total > 0 ? 4 : 8),
           Text(task.now.isNotEmpty ? task.now : 'Working…', style: t.bodySmall?.copyWith(color: stateColor('running'))),
+        ],
+        if (task.testsLine?.isNotEmpty ?? false) ...[
+          const SizedBox(height: 8),
+          Text(task.testsLine!, style: t.bodySmall),
         ],
       ],
     );

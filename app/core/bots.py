@@ -11,9 +11,10 @@ a role, standing instructions and the agent that does its work; it is Monday und
 Stored in settings.bots (SQLite). Self-check: python -m core.bots
 """
 import re
+import time
 import unicodedata
 
-from . import router, side
+from . import caution, router, side
 from .db import ACTIVE
 
 KEY = "bots"
@@ -153,6 +154,29 @@ RUNS = "runs"  # the conversation a bot's routine and webhook runs go to
 # The conversation a message belongs to, in SQL over its meta: "" the main chat's, "Scout" a bot's first, "Scout/1f2e" another of its, "room:<id>" a room's
 CONV_SQL = ("COALESCE('room:' || json_extract(meta, '$.chatroom'), COALESCE(json_extract(meta, '$.to_bot'), json_extract(meta, '$.bot'), '') || "
             "COALESCE('/' || NULLIF(json_extract(meta, '$.thread'), ''), ''))")
+
+
+THAT_S = 3600  # "that" is what was said within the hour
+
+
+def just_said(db, before, conv=""):
+    """What "that" is in "remind me about that", "write that down", "remember that" (2026-12-24): what was said last in this conversation before message `before`
+    -> (the owner's words, Monday's after them, that answer came from the owner's own file, screen, mail or a connector). Monday spoke by itself (a ring, a notice): no owner's words."""
+    rows = db.all("SELECT role, text, meta, task_id FROM messages WHERE id < ? AND created_at > ? AND kind IN ('text', 'completion') AND text != '' "
+                  f"AND source IS NOT 'preflight' AND {CONV_SQL} = ? ORDER BY id DESC LIMIT 2", before, time.time() - THAT_S, conv or "")
+    if not rows:
+        return "", "", False
+    answer = rows[0] if rows[0]["role"] != "user" else None
+    asked = rows[-1] if rows[-1]["role"] == "user" else rows[0] if not answer else None
+    return (asked["text"].strip() if asked else ""), (answer["text"].strip() if answer else ""), bool(answer and from_inside(db, answer))
+
+
+def from_inside(db, reply):
+    """Did this answer of Monday's come from the owner's own file, their screen, their mail or a connector? Then its words aren't for a cloud AI unasked."""
+    did = (db.one("SELECT steps FROM tasks WHERE id=?", reply["task_id"]) or {}).get("steps") if reply.get("task_id") else None
+    meta = reply.get("meta") or {}
+    return bool(meta.get("from_file") or meta.get("share") or any(  # (share: an answer about the shared screen)
+        s and (s.get("tool") in ("mcp", "notes") or caution.READ_STEPS.get((s.get("tool"), s.get("action")), "page") not in ("page", "search")) for s in did or ()))
 
 
 def conv(name, thread=""):

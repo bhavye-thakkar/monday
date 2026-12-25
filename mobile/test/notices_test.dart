@@ -65,6 +65,10 @@ void main() {
     await tester.pump();
     expect(rung.map((r) => (r['key'], r['title'], r['text'], r['page'])), [('T-2', 'Done: T-2', 'Saved.', 'tasks')]);
     expect(await CredentialStore().seen(), 8);
+    s.apply(ev(8, 'T-2'));  // (2026-12-25: rung by the 15-minute check already, brought again by the stream)
+    s.apply(ev(5, 'T-0'));
+    await tester.pump();
+    expect((rung.length, await CredentialStore().seen()), (1, 8));
   });
 
   test('the check: the first one only learns where the list stands, the next rings for what came after', () async {

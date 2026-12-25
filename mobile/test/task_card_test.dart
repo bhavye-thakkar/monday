@@ -76,6 +76,26 @@ void main() {
     expect(tester.widget<Text>(find.text('No such window.')).style?.color, Tokens.redText);
   });
 
+  // 2026-12-24: "Done", and nothing of the tests written before the agent began (docs/adr/0064)
+  testWidgets("a coding task's tests, in the PC's words; from an older PC, or with no code changed, nothing", (tester) async {
+    const line = '✓  Hidden tests passed · 6 of 6, written first by Claude Code';
+    Task task(Map<String, dynamic> more) => Task.fromJson({'id': 'T6', 'prompt': 'add VAT to the shop', 'status': 'done', 'agent': 'codex', ...more});
+    final session = Session();
+    addTearDown(session.dispose);
+    Future<void> show(Widget w) => tester.pumpWidget(ChangeNotifierProvider.value(value: session, child: MaterialApp(theme: mondayTheme(), home: w)));
+    for (final older in [task({}), task({'tests_line': null}), task({'tests_line': ''})]) {
+      await show(Scaffold(body: TaskCard(task: older)));
+      expect(find.textContaining('ests'), findsNothing);
+    }
+    await show(Scaffold(body: TaskCard(task: task({'tests_line': line}))));
+    expect(find.text(line), findsOneWidget);
+    session.apply(RemoteEvent.fromJson({'type': 'TASK_PROGRESS', 'data': {'id': 'T6', 'prompt': 'add VAT to the shop', 'status': 'running', 'agent': 'codex', 'tests_line': line}}));
+    await show(const TaskScreen(taskId: 'T6'));
+    await tester.pump();
+    expect(find.text(line), findsOneWidget, reason: 'on its own page too, while it runs');
+    await tester.pumpWidget(const SizedBox());
+  });
+
   // the owner's 👍 / 👎 (2026-12-01): on finished tasks only, the PC's verdict lit, a failed send said, never a silent "noted"
   testWidgets('a finished task offers thumbs; a running one does not', (tester) async {
     final session = Session();

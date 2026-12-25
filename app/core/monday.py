@@ -9,6 +9,7 @@ import contextvars
 import difflib
 import json
 import math
+import mimetypes
 import os
 import re
 import shutil
@@ -220,6 +221,9 @@ def look_plan(steps):
 def notes_plan(steps):
     """A plan on the owner's notes alone (core/notes.py, 2026-11-03): Monday's own rows, never the screen, so it never waits for it."""
     return bool(steps) and all(isinstance(s, dict) and s.get("tool") == "notes" for s in steps)
+
+
+NOTHING_TO_SEE = "what it did leaves nothing on screen to look at"  # (Monday.seen_on_screen)
 
 
 def looked_answer(agent, route, result):
@@ -659,6 +663,7 @@ class Run:
         self.trail, self._trail = [], {}  # a coding agent's commands and edits as evidence (core/evidence.py), by its own tool-call id
         self.tries = 1                    # the first try, or a repair of tests its change broke (Monday.check_code)
         self.tests, self.tests_failed = None, False  # the code's test verdict (tasks.tests); the task failed on tests its change broke
+        self.doubt = None  # what Monday saw against its word, said beside it (check_code: it changed no code and the hidden tests still fail)
         self.hidden, self.no_hidden = None, None  # the tests written before its agent started (core/hidden.py): here only, never stored, sent or logged; or why there are none
         self.done = None  # Dotpals' definition of done for a coding task (core/done.py): told to its agent, checked as it ends
         self.stamps = None  # the project's files ({path: (modified, size)}, repair.stamps) when a coding agent started: what really changed
@@ -1643,7 +1648,9 @@ class Monday:
         if not prev:
             return prev
         task = self.db.one("SELECT title, status, error FROM tasks WHERE source IS NOT ? ORDER BY created_at DESC LIMIT 1", TEST)
-        reply = self.db.one("SELECT text FROM messages WHERE role='monday' AND kind IN ('text', 'completion', 'error') AND source IS NOT ? ORDER BY id DESC LIMIT 1", TEST)
+        reply = self.db.one("SELECT text, meta, task_id FROM messages WHERE role='monday' AND kind IN ('text', 'completion', 'error') AND source IS NOT ? ORDER BY id DESC LIMIT 1", TEST)
+        if reply and bots.from_inside(self.db, reply):
+            reply = None  # (what stands in the owner's file, on their screen, in their mail or a connector's answer is not for Jev, a cloud API: it needs none of it)
         return {"request": prev["request"], "action": router.describe(prev), **({"reply": (reply["text"] or "")[:300]} if reply else {}),
                 **({"task": {k: task[k] for k in ("title", "status", "error") if task.get(k)}} if task else {})}
 
@@ -2564,10 +2571,22 @@ class Monday:
     def ring(self, r):
         """One came due: Monday's own message (the chat keeps it, core/notices.py tells the phone), which the window says out loud, with a tone and
         a notification (meta.rings: native.to_say, Window._ring)."""
+        if r["kind"] == "job" and time.time() - r["at"] <= remindmod.LATE_S:  # a command that waited for its time: an ordinary request now, approvals as for anything typed
+            mom, stops = getattr(self, "minutes", None), (router.minutes_cmd(r["text"]) or {}).get("op") in ("stop", "pause") and not r["every"]
+            its = mom and stops and self.db.one("SELECT id FROM meetings WHERE origin='live' AND status!='interrupted' AND started_at<=? AND (ended_at IS NULL OR ended_at>=?) ORDER BY started_at DESC LIMIT 1", r["created_at"] + 120, r["created_at"])
+            if its and its["id"] != (mom.on and mom.meeting):  # (the meeting it was set in is over: another one's recording goes on)
+                if mom.on:
+                    self.message("monday", "text", f"“{r['text']}” was for the meeting that is over, so I'm still taking these minutes.", meta={"quiet": True})
+                self.emit("SIDE_CHANGED", side.state(self.db), persist=False)
+                return self.receipt(None, "remind.job", "skipped", {"why": "that meeting is over"})
+            self.spawn(self.command(r["text"], "routine"))
+            self.emit("SIDE_CHANGED", side.state(self.db), persist=False)
+            self.receipt(None, "remind.job", "started", {"late_s": round(time.time() - r["at"])})
+            return
         words = remindmod.ring_words(r, time.time())
         # one that comes by the hour isn't said out loud to an empty room at night: written here, and told on the phone (core/notices.py) like the others
         away = (r["every"] or {}).get("type") == "every" and computer.idle_s() > self.REMIND_AWAY_S
-        self.message("monday", "text", words, meta={} if away else {"rings": r["kind"], "speak": words})
+        self.message("monday", "text", words, meta={} if away else {"rings": "reminder" if r["kind"] == "job" else r["kind"], "speak": words})
         self.emit("SIDE_CHANGED", side.state(self.db), persist=False)  # (the Tasks page lists those still to come)
         self.receipt(None, "remind.rang", "success", {"kind": r["kind"], "late_s": round(time.time() - r["at"])})
 
@@ -2585,10 +2604,31 @@ class Monday:
         self.receipt(None, "chats.find", "success", {"found": len(rows), "ai": c.get("ai")})  # (not the words looked for)
         self.reply(text, meta={"recall": True, "speak": speak})
 
-    async def cmd_remind(self, d):
+    async def _first_part(self, text, source, kept):
+        """“start taking mom and close it after 5 mins”: the first part now, as a request of its own; "cancel it" right after it still means what waits."""
+        r = await self.command(text, source) or {}
+        if kept:
+            kept["mid"] = (r.get("message") or {}).get("id") or kept["mid"]
+
+    async def cmd_remind(self, d, msg=None):
         """The owner's words about one (router REMIND intent): the row is made before anything is said, so nothing is promised that won't ring."""
-        d = d["remind"]
-        words = remindmod.answer(self.db, d)
+        d = remindmod.about(d["remind"], *bots.just_said(self.db, msg["id"], self.conv())[:2]) if msg else d["remind"]
+        source = str((msg or {}).get("source") or "")
+        if d.get("kind") == "job" and d["op"] == "set" and not (FROM_OWNER.get() or source.startswith("phone:")):  # (what runs later runs as the owner's own: nobody else sets it)
+            return self.reply("Only you can give me something to do later: in my window, by voice or on your phone.", meta={"quiet": True})
+        clause = re.sub(r"[\s,]+(?:and|then)?\s*$", "", (getattr(self, "_early", {}).get(((msg or {}).get("meta") or {}).get("utterance")) or {}).get("clause") or "", flags=re.I)
+        left = router.after_early(d["what"], clause, self.name) if clause and d.get("kind") == "job" and d["op"] == "set" and not d.get("first") and not d.get("every") else None
+        if left == "":
+            return self.reply(f"I had already done that when you said the time. To make me wait, say the time first: “in 10 minutes, {d['what']}”.")
+        d = {**d, "what": left} if left else d
+        words = remindmod.answer(self.db, d) + (f" (“{clause}” had started already.)" if left else "")
+        self.reminded = {"id": d["id"], "kind": d["kind"], "conv": self.conv(), "mid": msg["id"]} if msg and d.get("id") and d["op"] in ("set", "move") else None
+        now = d.get("first")
+        if now and clause:  # (by voice it, or its beginning, may have started at the "and" already)
+            left = router.after_early(now, clause, self.name)
+            now = now if left is None else left
+        if now:
+            self.spawn(self._first_part(now, source or "desktop", self.reminded))
         self.remind_new.set()
         self.emit("SIDE_CHANGED", side.state(self.db), persist=False)
         self.receipt(None, f"remind.{d['op']}", "refused" if d["op"] == "cant" else "success", {"kind": d.get("kind"), "at": d.get("at")})
@@ -2765,11 +2805,11 @@ class Monday:
         core/watch.py), as Dotpals shows them: AGENT_WATCH when what they say changes. Never stored (persist=False): it carries the
         owner's requests and code. Only while a window listens."""
         from . import watch
-        last = None
+        last, quick = None, {}
 
         def scan():
             with self.watch_lock:
-                return watch.scan(self.watch_cache)
+                return watch.scan(self.watch_cache, quick=quick)
         while True:
             await asyncio.sleep(WATCH_S)
             if not self.bus.subs:
@@ -3692,6 +3732,38 @@ class Monday:
         msg["meta"] = {**(msg.get("meta") or {}), **more}
         self.db.update("messages", "id", msg["id"], meta=msg["meta"])
 
+    async def file_asked(self, a):
+        """The files a question may mean (router.about_file), last changed first -> ([paths], None), or ([], why not). Found by name only: none is read here.
+        A secret is never one of them, by the rule of the phone's Files page."""
+        if a.get("name"):
+            r = await asyncio.to_thread(files.find, a["name"], a.get("kind"))
+            paths, said = r.get("paths") or [], r["text"]
+            paths = [x for x in paths if Path(x).name.lower() == a["name"].strip().lower()] or paths
+        else:
+            path, said = await executor.which_file(self, a)
+            paths = [path] if path else []
+        got = [str(p) for p in (remote.readable(x)[0] for x in paths) if p and p.is_file()][:6]
+        return got, None if got else f"{Path(paths[0]).name} is where Monday doesn't read: keys, credentials, databases and programs' own folders." if paths else said
+
+    def ask_to_read(self, d, paths):
+        """A file Monday found itself is named first and read after the owner's yes (2026-12-24): its words go to the AI that answers, most times a free one
+        on the internet (two may be asked at once, and the next when one fails), and a name can fit the wrong file. One reply, locate.CHOICE_S at most, read on this PC (router.file_answer)."""
+        self.project_choice = {"at": time.time(), "route": d, "files": paths, "conv": self.conv()}
+        where = [f"{Path(p).name}, in {Path(p).parent}" for p in paths]
+        text = f"I found {where[0]}. Shall I read it?" if len(paths) == 1 else \
+            "I found more than one it could be, last changed first:\n" + "\n".join(f"{i}. {x}" for i, x in enumerate(where, 1)) + "\nWhich one shall I read?"
+        return self.reply(f"{text} Its words then go to the AIs I ask for the answer, usually on the internet.", meta={"question": "file", "from_file": True,
+                          "speak": f"I found {Path(paths[0]).stem}. Shall I read it, and send its words to the AI?" if len(paths) == 1 else "I found more than one. Which one shall I read?"})
+
+    def take_file(self, msg, path, d):
+        """The owner's yes to ask_to_read: that file comes with their question, as if they had attached it -> [its row]; `found` says in the answer which it was."""
+        p = Path(path)
+        row = {"id": uuid.uuid4().hex[:12], "name": p.name, "path": str(p), "size": p.stat().st_size, "mime": mimetypes.guess_type(p.name)[0] or "application/octet-stream", "created_at": time.time()}
+        self.db.insert("files", **row)
+        got = [{**row, "asked": d["request"], "found": f"I read {p.name}, in {p.parent}."}]
+        self._tag(msg, attachments=got)
+        return got
+
     async def _route(self, msg, files, source, spoken=False, earlier=None, dry=False, more=None):
         """Jev first: the rules parse the words (exact arguments, ~1 ms), Jev decides what the request is (one request,
         every question), then the policy in router.py decides in code. Only reflexes (stop, stop/pause/resume speech)
@@ -3751,7 +3823,15 @@ class Monday:
                 prev = None  # (a bot's or a room's words follow on from its own conversation alone, 2026-12-20)
             if dry:
                 prev = None  # (a benchmark's request follows on from nothing of the owner's)
+            last = getattr(self, "reminded", None)  # "change it to 6 pm", "cancel it", right after a reminder was set: that one
+            waits = last and last["kind"] == "job" and re.match(r"cancel\s+(?:it|that|this)\W*$", text.strip(), re.I) and not self.talking and not self.db.one("SELECT 1 AS x FROM permissions WHERE status='PENDING'") \
+                and self.db.one("SELECT 1 AS x FROM reminders WHERE id=? AND rung_at IS NULL AND cancelled_at IS NULL", last["id"])  # (its answer said “cancel it”: as long as it waits and nothing else is going on)
+            it = remindmod.follow(text, last) if last and (waits or prev and prev.get("message_id") == last["mid"]) and last["conv"] == self.conv() and not (self.runs and router._STOP.match(text)) else None
+            if it:
+                d = {**d, "intent": "REMIND", "agent": None, "rule": f"remind:{it['op']}", "steps": None, "remind": it}
             d = router.page_ask(d, prev, text)  # "the top 10 news from this", after "go to X": of X
+            about = router.about_file(text, projects) if not files and not d.get("project") and d["intent"] in ("CHAT", "TASK") else None
+            there, no_file = await self.file_asked(about) if about else ([], None)  # "what does the lease pdf say about the deposit" (2026-12-24)
             if spoken != "room" and not dry and feedback.CORRECTION.match(text.strip()):  # the owner saying the last result was wrong: evidence (2026-11-12)
                 try:
                     last = self.db.one("SELECT id, status, project_id, agent FROM tasks WHERE source IS NOT ? AND created_at > ? ORDER BY created_at DESC "
@@ -3766,15 +3846,25 @@ class Monday:
                 asked = choice = offered = None
             else:
                 asked, self.browser_question = self.browser_question, None  # a question lasts for one reply: anything else said lets it go
-                choice, self.project_choice = self.project_choice, None  # "which one?" (core/locate.py): the owner's pick opens that folder
+                choice = self.project_choice if (self.project_choice or {}).get("conv", self.conv()) == self.conv() else None  # "which one?" (core/locate.py): the owner's
+                self.project_choice = None if choice else self.project_choice  # pick opens that folder. (A "yes" said to a bot in its own conversation is no yes to a file here)
                 offered, self.offer = self.offer, None  # Monday's question about an app that isn't installed: one reply, router.OFFER_S at most
             whose = router.browser_answer(msg["text"], self.name) if asked and time.time() - asked["at"] < BROWSER_CHOICE_S else None
-            picked = locate.pick(msg["text"], choice["options"]) if choice and time.time() - choice["at"] < locate.CHOICE_S else None
+            fresh = choice if choice and time.time() - choice["at"] < locate.CHOICE_S else {}
+            picked = locate.pick(msg["text"], fresh["options"]) if fresh.get("options") else None
+            read = router.file_answer(msg["text"], [Path(p).name for p in fresh["files"]]) if fresh.get("files") and spoken != "room" else None  # (the room's talk is no yes)
+            read = None if read is False and d["intent"] == "STOP" and self.runs else read  # ("stop" with a task running stops the task; the question is over either way)
             # "/rea …", "/skill-name …": Monday's agent with that skill; "ask OpenClaw to …": a custom engine named by the owner (core/engines.py)
             named = engines.slash(text, self.engines) or engines.address(text, self.engines)
             offered = offered if offered and time.time() - offered["at"] < router.OFFER_S else None
             j = ctx = None
-            if picked:
+            if read is False:
+                d, picked = {**d, "intent": "DECLINED", "agent": None, "rule": "file:no", "steps": None, "answered": "no"}, {"path": None}
+            elif read is not None:
+                picked = {"path": fresh["files"][read]}
+                files = self.take_file(msg, picked["path"], choice["route"])
+                d = {**choice["route"], "rule": "file:yes", "answered": picked["path"]}
+            elif picked:
                 d = {**locate.with_path(choice["route"], picked), "rule": "project-choice", "answered": picked["path"]}
             elif named:
                 d = {**d, "intent": "TASK", "agent": named[0], "rule": f"named-agent:{named[0]}", "prompt": named[1], "request": named[1],
@@ -3810,7 +3900,7 @@ class Monday:
                 previous = self._jev_previous(prev)
                 try:
                     j = await self.jev.decide(d["request"], projects, message_id=msg["id"], previous=previous,
-                                              attached=READABLE(files) if files else None, context=ctx,
+                                              attached=await asyncio.to_thread(READABLE, files) if files else None, context=ctx,
                                               timeout=jevmod.JEV_PLAN_TIMEOUT_S if len(ctx.get("plan") or []) > 1 else None)
                 finally:
                     self.planning -= 1
@@ -3871,6 +3961,8 @@ class Monday:
                         str(d.get("rule") or "").startswith("jev:") and await self.context_manager.written(text):
                     # code work read into a request that names no project: a coder could only ask which; the model says it is a text to write
                     d = {**d, "intent": "CHAT", "agent": "chat", "rule": "context:written", "tier": "strong", "steps": None, "prompt": d["request"]}
+            if about and (d["intent"] == "TASK" and d.get("agent") in router.COMPUTER_AGENTS or d["intent"] == "TOOL" and str(d.get("rule")).startswith("jev:")):  # (what is in it is asked, and it is here: nothing has to be opened)
+                d = {**d, "intent": "CHAT", "agent": "chat", "rule": "file:named", "steps": None, "prompt": d["request"]}
             if d.get("fallback") in ("rules_only", "offline") and not router.exact(d):  # no Jev: "use <server> to …" still reaches it
                 named_mcp = router.mcp_named(d["request"], self.mcp.names())
                 if named_mcp:
@@ -3921,6 +4013,10 @@ class Monday:
                                          "where": "working out where to send a request", "source": source}))
         if dry:
             return self._dispatched_as(d, msg, files)
+        if there and d["intent"] == "CHAT":
+            return self.ask_to_read(d, there)
+        if about and d["intent"] == "CHAT" and about.get("kind") != "document":  # (no such file: said, never guessed at; "the design document" may be anything)
+            return self.reply(f"{no_file} You can also attach it here.")
         if d.get("tagged") and d["intent"] == "CHAT":  # (a question alone: something to do, passed on, would be done twice; an agent asks them itself)
             d = await self.bring_in(bot[0], d, text)
         await self._dispatch(d, msg, files, source, spoken)
@@ -4089,9 +4185,9 @@ class Monday:
 
     async def plain_words(self, text):
         """The owner's words put plainly by the fast chat models (router.PLAIN_PROMPT: slips and short forms right, names, numbers and
-        quotes kept; ADR-0013). None when none answers within PLAIN_TIMEOUT_S."""
+        quotes kept; ADR-0013). None when none answers within PLAIN_TIMEOUT_S, and at once when none of them is that quick."""
         try:
-            out = await asyncio.wait_for(self.think_text(router.PLAIN_PROMPT, text[:500], timeout=PLAIN_TIMEOUT_S), PLAIN_TIMEOUT_S + 0.5)
+            out = await asyncio.wait_for(self.think_text(router.PLAIN_PROMPT, text[:500], timeout=PLAIN_TIMEOUT_S, quick=True), PLAIN_TIMEOUT_S + 0.5)
         except asyncio.TimeoutError:
             return None
         out = re.sub(r"<think>.*?</think>", "", out or "", flags=re.S)
@@ -4466,7 +4562,7 @@ class Monday:
                 self.evidence("clarification", message_id=msg["id"], rule=d.get("rule"), words=question)
                 return self.reply(question, meta={"speak": "Which one do you mean?", "question": "clarify"})
             elif intent == "DECLINED":  # "no" to Monday's question about an app that isn't installed (offer_for): nothing is done
-                self.reply("Okay, nothing opened.", meta={"speak": "Okay."})
+                self.reply("Okay, I read nothing." if d.get("rule") == "file:no" else "Okay, nothing opened.", meta={"speak": "Okay."})
             elif intent == "STOP" and self._is_test(msg["id"]) and (self._owners_work() or self.marked):
                 self.reply("A self-test said stop: your own work goes on.")
             elif intent == "STOP":
@@ -4494,7 +4590,7 @@ class Monday:
             elif intent == "REVIEW":  # “review owner/name#12” (core/reviews.py): a draft, never posted
                 await self.cmd_review(d["review"])
             elif intent == "REMIND":  # a reminder, timer or alarm (core/remind.py, 2026-12-23): a reflex too, its clock runs from now
-                await self.cmd_remind(d)
+                await self.cmd_remind(d, msg)
             elif intent == "BOARD":  # a whiteboard drawn from what is said (core/board.py, 2026-11-26)
                 await self.cmd_board(d)
             elif intent == "JUDGE_DEMO":
@@ -4502,6 +4598,8 @@ class Monday:
             elif intent == "TIME":
                 if d.get("until"):
                     return self.reply(remindmod.time_until(d["until"]))
+                if d.get("sum"):
+                    return self.reply(research.reckon(d["sum"]))
                 if d.get("chance"):
                     return self.reply(remindmod.chance(d["chance"]))
                 self.reply(remindmod.time_there(d["place"], remindmod.zones_of(d["place"])) if d.get("place") else time.strftime("It's %H:%M on %A, %d %B %Y.").replace(" 0", " "))
@@ -4526,7 +4624,7 @@ class Monday:
             elif intent == "REPAIR":
                 await self.cmd_repair(d)
             elif intent == "REMEMBER":
-                self.cmd_remember(d["kind"], d["text"], msg)
+                self.cmd_remember(d["kind"], d["text"], msg, that=bool(d.get("that")))
             elif intent == "CALENDAR":  # Jev read it as a calendar request the rules couldn't parse: the same Google steps
                 steps = router.google_steps(d["request"], d.get("action"))
                 if steps:
@@ -4753,17 +4851,18 @@ class Monday:
         route = task.get("route") or {}
         if (route.get("jev") or {}).get("intent") not in ("computer", "browser") and route.get("rule") not in ("computer-verb", "then-power", "in-app") \
                 and not str(route.get("rule") or "").startswith("replay-repair:"):  # (a recording's repair is screen work: recorder.verify judges it after)
-            return unchecked("what it did leaves nothing on screen to look at")  # (a web task is a screen task too since 2026-10-20)
+            return unchecked(NOTHING_TO_SEE)  # (a web task is a screen task too since 2026-10-20)
         if computer.locked():
             return unchecked("the PC is locked, so the screen shows nothing of it")
         p, where = await executor.achieved(self, own_ask(route["request"] if route.get("carried_on") else task["prompt"]),  # (Monday.carries_on)
                                           task.get("steps") or ())  # (which windows it worked in)
         if p is None:
-            return unchecked("Jev couldn't read the screen")
+            ask = own_ask(route["request"] if route.get("carried_on") else task["prompt"])
+            return unchecked("Jev couldn't read the screen" if executor.goal_apps(ask) else "your request names no app, so I can't tell which window to look at")
         if p >= executor.ACHIEVED_P:
             return {"text": f" I can see it in {where}.", "speak": "Done. I saw it on screen.", "verified": True, "p": p}
         how = "the screen doesn't show it" if p < NOT_SEEN_P else "I can't confirm it on screen"  # (unsure is said as unsure)
-        return {"text": f" I looked, and {how} ({where or 'no window in front'}; Jev {round(p * 100)}% that it does).",
+        return {"text": f" I looked at {where or 'the screen'}, and {how}.", "where": where or "the screen",
                 "speak": f"My agent says it's done, but I can't {'see' if p < NOT_SEEN_P else 'confirm'} it on screen.",
                 "verified": False, "p": p}
 
@@ -4898,6 +4997,21 @@ class Monday:
         self.emit("TASK_TESTS", {"task": self.task_view(run.task_id)}, run.task_id)
         return t
 
+    def first_ask(self, task):
+        """What the owner asked at first, for a task that goes on with another's work (resumed, handed over), and what they said since. (Its own
+        prompt may be "carry on from where you were": hidden tests written from that would test nothing that was asked, 2026-12-24.)"""
+        said, seen = [], set()
+        while True:
+            route = task.get("route") or {}
+            before = route.get("resumed_from") or route.get("handed_from")
+            if route.get("words") and route["words"] != CARRY_ON_WORDS:
+                said.insert(0, f"\n\nThen the owner said: {route['words']}")
+            prev = self.db.task(before) if before and before not in seen else None
+            if not prev:
+                return own_ask(task["prompt"]) + "".join(said)
+            seen.add(before)
+            task = prev
+
     async def write_hidden(self, run, task, project):
         """The tests first (core/hidden.py, docs/adr/0064): written by another AI before the agent starts, kept on the run alone. The agent is told what its
         code must be called; the task keeps that too (a resumed one is tested by the same names), and never a test."""
@@ -4905,10 +5019,11 @@ class Monday:
             return
         run.action("Writing the hidden tests first")
         t0 = time.time()
-        before = self.db.task((run.route or {}).get("resumed_from")) if (run.route or {}).get("resumed_from") else None
+        before = (run.route or {}).get("resumed_from") or (run.route or {}).get("handed_from")
+        before = self.db.task(before) if before else None
         kept = (((before or {}).get("tests") or {}).get("hidden") or {}).get("contract")
         try:
-            run.hidden, run.no_hidden = await hidden.write(self, run, own_ask(task["prompt"]), project["path"], kept)
+            run.hidden, run.no_hidden = await hidden.write(self, run, self.first_ask({**task, "route": run.route}), project["path"], kept)
         except Exception as e:  # (without them the task goes on as before, and its card says so)
             run.no_hidden = f"they couldn't be written ({type(e).__name__})"
         h = run.hidden
@@ -4930,12 +5045,13 @@ class Monday:
             run.worker.proc = None  # (the agent's process has exited: a Stop now cancels this task)
             r = await hidden.run(h, project["path"])
             await self._files_changed(run, project["path"], renew=True)  # what the code wrote while it was tested isn't the agent's change
-            self.receipt(run.task_id, "verify.hidden", "failed" if r["failed"] else "success", {"passed": r["passed"], "total": r["total"], "sha": h["sha"], "try": run.tries})
+            self.receipt(run.task_id, "verify.hidden", hidden.state(r), {"passed": r["passed"], "total": r["total"], "sha": h["sha"], "try": run.tries})
             none = t["evidence"] == evidence.NO_TESTS  # (the agent ran the project's tests, and there are none: nothing to say about those)
             own = f" · {t['line']}" if t.get("command") and not none else ""
-            t["line"] = f"Hidden tests {'failed' if r['failed'] else 'passed'} · {r['passed']} of {r['total']}, written first by {h['by']}{own}"
+            word = "failed" if r["failed"] else "not all run" if r["unrun"] else "passed"
+            t["line"] = f"Hidden tests {word} · {r['passed']} of {r['total']}, written first by {h['by']}{', and they passed before the change too' if word == 'passed' and not h['red'] else ''}{own}"
             t["hidden"] = {"contract": h["contract"], "total": r["total"], "passed": r["passed"], "sha": h["sha"], "by": h["by"]}
-            t["state"] = "failing" if r["failed"] else t["state"] if t["state"] in ("failing", "unclear") and not none else "passing"
+            t["state"] = "failing" if r["failed"] else t["state"] if t["state"] in ("failing", "unclear") and not none else "unclear" if r["unrun"] else "passing"
             t["history"][-1]["state"] = t["state"]
         self.db.update("tasks", "id", run.task_id, tests=t)
         self.emit("TASK_TESTS", {"task": self.task_view(run.task_id)}, run.task_id)
@@ -4952,6 +5068,14 @@ class Monday:
         while True:
             t = await self.tests_now(run, project, repairs)
             if not t or not t["changed"] or run.stopping:
+                h = run.hidden  # it changed no code: hidden tests that failed before it started are run again, and said if they still fail (a question waits)
+                if h and h["red"] and not run.stopping and not evidence.asks_owner(result):
+                    run.action("Running the hidden tests")
+                    run.worker.proc = None
+                    r = await hidden.run(h, project["path"])
+                    self.receipt(run.task_id, "verify.hidden", hidden.state(r), {"passed": r["passed"], "total": r["total"], "sha": h["sha"], "try": run.tries})
+                    if r["failed"]:
+                        run.doubt = f" {name} changed no code, and {len(r['failed'])} of {r['total']} hidden tests still fail: {'; '.join(r['failed'])}."
                 return result
             broke = t["state"] == "failing" and not t["old_only"]
             h = await self.hidden_now(run, project, t) if (run.hidden or run.no_hidden) and not broke else None
@@ -4965,14 +5089,13 @@ class Monday:
                 stop = (f" On its last try it changed nothing and said: {speech.brief(str(result or ''), 240) or 'nothing'}" if not edited else
                         f" {name} can't take a repair now: {why}" if not ready else "")
                 if h:
-                    raise WorkerError(f"{len(h['failed'])} of {h['total']} hidden tests still fail after {name}'s change: "
-                                      + ("the code looks at what calls it, to find them" if h["peek"] else "; ".join(h["failed"])) + f".{tried}{stop} "
+                    raise WorkerError(f"{len(h['failed'])} of {h['total']} hidden tests still fail after {name}'s change: {'; '.join(h['failed'])}.{tried}{stop} "
                                       "What it wrote is still in the project; if one of these tests is wrong, say so.")
                 why = f" · {t['why']}" + (f" ({t['where']})" if t.get("where") else "") if t.get("why") else ""
                 raise WorkerError(f"The tests fail after {name}'s change: {t.get('evidence') or 'exit code only'}{why}.{tried}{stop}")
             last = next((s for s in reversed(run.trail) if s["kind"] == "run" and evidence.is_test(s["cmd"])), {})
             run.tries += 1
-            run.prompt = hidden.again(own_ask(task["prompt"]), run.hidden, h, run.tries, repairs + 1) if h else \
+            run.prompt = hidden.again(self.first_ask({**task, "route": run.route}), run.hidden, h, run.tries, repairs + 1) if h else \
                 evidence.repair_prompt(task["prompt"], t, last.get("out"), run.tries, repairs + 1, run.files)
             run.worker = workers.worker_for(run.agent, self.engines)  # a fresh process; the one before has exited
             run.action(f"The tests fail; {name} is fixing them (repair {run.tries - 1} of {repairs})")
@@ -5091,8 +5214,8 @@ class Monday:
                 verb = {"DELETE": "delete something", "INSTALL": "install or remove software",
                         "FINANCIAL": "make a payment or purchase", "COMMUNICATION": "send a message on your behalf",
                         "ACCOUNT": "touch an account or credentials", "RUN_COMMAND": "run a system-level action",
-                        "DESTRUCTIVE": "do something Jev flagged as possibly destructive"}[kind]
-                if not await run.ask(kind, f"{NAMES[run.agent]} wants to {verb}", own_ask(task["prompt"])[:500]):
+                        "DESTRUCTIVE": "do something that may not be undone"}[kind]
+                if not await run.ask(kind, f"{self.name if run.agent == 'computer' else NAMES[run.agent]} wants to {verb}", own_ask(task["prompt"])[:500]):
                     raise Denied("Launch was denied.")
                 # The owner approved this request as a whole, so Jev's score for it (already used for this gate) doesn't
                 # re-ask on every harmless step; permit()'s own rules (send, pay, delete, Enter in a chat…) still do.
@@ -5124,9 +5247,9 @@ class Monday:
                     self.set_status(run, "VERIFYING")  # (shown as "Checking": not done until the look agrees)
                     run.seen = await self.seen_on_screen(self.db.task(tid))
                     if run.seen["p"] is not None and run.seen["p"] < NOT_SEEN_P:  # the screen plainly says otherwise: not done, whatever it said
-                        self.evidence("false_completion", task_id=tid, project_id=task.get("project_id"), agent=run.agent, by="screen")
-                        raise WorkerError(f"My agent said it finished, but{run.seen['text'].replace(' I looked, and', ' I looked and')} "
-                                          f"Its last words: {speech.brief(str(result or ''), 240) or 'none'}")
+                        self.evidence("false_completion", task_id=tid, project_id=task.get("project_id"), agent=run.agent, by="screen", p=run.seen["p"])
+                        raise WorkerError(f"My agent said it finished, but the screen doesn't show it. I looked at {run.seen['where']}: look there yourself, and ask again "
+                                          f"if it isn't done. Its last words: {speech.brief(str(result or ''), 240) or 'none'}")
                 if run.agent in router.CODING_AGENTS and project and not run.stopping and not mine:  # a coding agent's word isn't evidence either:
                     self.set_status(run, "VERIFYING")                                              # the tests are (a self-repair has repair.verify)
                     result = await self.check_code(run, task, project, result)
@@ -5176,15 +5299,20 @@ class Monday:
         if run.point:
             await self.restore_task(run, project, end=True)
         now = time.time()
+        told = error  # as the owner reads it, here and on every card: never a service's raw JSON (2026-12-22) or the harness' own words (the receipt keeps them)
+        if outcome == "FAILED":
+            told = ("The AI behind it dropped out in the middle of its answer (connection lost). Nothing is wrong with your request: try again."  # (router.dropped knows it)
+                    if "turn failed" in str(error) and router.dropped(error) else providers.plain_error(error))
         self.db.update("tasks", "id", tid, status=outcome, finished_at=now, files_changed=files,
-                       result=(result or None) and str(result)[:20000], error=error,
+                       result=(result or None) and str(result)[:20000], error=told,
                        usage=run.usage_data or None, current_action=None)
         run.status = outcome
         for p in self.db.all("SELECT id FROM permissions WHERE task_id=? AND status='PENDING'", tid):
             self.decide_permission(p["id"], False, "task-ended", expired=True)
         task = self.task_view(tid)
         ev = {"COMPLETED": "TASK_COMPLETED", "FAILED": "TASK_FAILED", "CANCELLED": "TASK_CANCELLED"}[outcome]
-        self.emit(ev, {"task": task}, tid)
+        on = {"goes_on": True} if outcome == "FAILED" and self.carries_on(run, task, error) else {}  # (below: no "Failed" on the phone for it)
+        self.emit(ev, {"task": task, **on}, tid)
         self.emit("AGENT_COMPLETED" if outcome == "COMPLETED" else "AGENT_FAILED",
                   {"agent": run.agent, "status": outcome, "error": error}, tid)
         self.receipt(tid, f"agent.{run.agent}", outcome.lower(),
@@ -5221,7 +5349,7 @@ class Monday:
             changed = f" {len(files)} file{'s' if len(files) != 1 else ''} changed." if files else ""
             seen = getattr(run, "seen", None) if run.agent == "hermes" else None  # its word alone isn't evidence (looked at in execute)
             if seen:
-                self.receipt(tid, "verify.screen", {True: "success", False: "failed"}.get(seen["verified"], "unverified"), {"text": seen["text"].strip()})
+                self.receipt(tid, "verify.screen", {True: "success", False: "failed"}.get(seen["verified"], "unverified"), {"text": seen["text"].strip(), "p": seen["p"]})
             t = run.tests if run.tests and run.tests.get("changed") else None  # the tests' verdict on the code it changed (check_code)
             said = evidence.claims_pass(result) if t and t["state"] != "passing" else None  # its words against the evidence
             tests = (f" {t['line']}." + (f" It said “{said}”; the evidence above is what Monday saw." if said else "")) if t else ""
@@ -5233,17 +5361,22 @@ class Monday:
             said_done = f" {dod.words(name, v)}" if v else ""
             if run.plan_fit is not None and run.plan_fit < jevmod.PLAN_FITS_P:  # Jev read its to-do as incomplete (plan_check): said, never hidden
                 said_done += " Jev rated its to-do as possibly incomplete before it started: check the result against what you asked."
+            said_done += getattr(run, "doubt", None) or ""
+            unsure = " But the hidden tests still fail." if getattr(run, "doubt", None) else ""  # said out loud too, after its own words
             heard += {"ready": " It checks out.", "not-ready": f" It isn't ready yet: {v['problems'][0] if v and v['problems'] else ''}."}.get(
                 (v or {}).get("state"), "")
             looked = looked_answer(run.agent, task.get("route"), result)
-            if not looked and run.agent in self.engines and str(result or "").strip():  # an engine's own closing words are its answer
+            if not looked and (run.agent in self.engines or run.agent in router.CODING_AGENTS and not files) and str(result or "").strip():  # its own closing words are
+                #   its answer: an engine's always, Codex' when it changed nothing (2026-12-22: it wrote 11,576 characters and the chat showed "Codex finished TASK-…")
                 said = str(result).strip()[:REPLY_MAX]  # (2026-11-03: "DeepSeek Harness finished TASK-…" had hidden them; a question waits)
                 looked = (f"{name} asks: {said}" if evidence.asks_owner(said) else said) + tests + said_done
             if not looked and run.agent == "hermes" and str(result or "").strip() and not (seen and seen["verified"]):  # its words, not
                 looked = f"My agent says: {str(result).strip()[:REPLY_MAX]}" + (seen["text"] if seen else "") + said_done  # hidden (2026-11-23:
                 #   "how many windows are open" was answered "14" in the task's details only, the reply "I says it finished …")
+                if seen and seen.get("why") != NOTHING_TO_SEE:  # (2026-12-24: only "My agent says: Done." was heard; the doubt stood on the screen alone)
+                    unsure = " I couldn't check it myself." if seen["verified"] is None else f" But I can't {'see' if seen['p'] < NOT_SEEN_P else 'confirm'} it on screen."
             if looked:
-                m = self.reply(looked, kind="completion", task_id=tid, meta={"speak": speech.brief(looked)})
+                m = self.reply(looked, kind="completion", task_id=tid, meta={"speak": speech.brief(looked) + unsure})
             else:
                 says = "says it finished" if seen and seen["verified"] is None else "finished"  # (an unchecked claim is the agent's, said as such)
                 who = "My agent" if name == "I" and says != "finished" else name  # (not "I says it finished")
@@ -5255,8 +5388,9 @@ class Monday:
                 note = memory.project_history(project["name"], name, tid, task["title"], files, self.known_names())
                 self.emit("MEMORY_SAVED", {"kind": "history", "text": task["title"], "note": note.stem}, tid)
         elif outcome == "FAILED" and self.carries_on(run, task, error):  # its AI dropped mid-answer: the same session goes on, once, by itself
-            self.reply(f"{name}'s AI dropped mid-answer ({speech.brief(str(error), 90)}), so it carries on in the same session.", kind="system", task_id=tid,
-                       meta={"speak": f"{name}'s connection dropped. It carries on."})
+            who = "My agent" if name == "I" else name
+            self.reply(f"{who}'s AI dropped out in the middle of its answer, so it carries on where it was.", kind="system", task_id=tid,
+                       meta={"speak": f"{who}'s connection dropped. It carries on."})
             r = task.get("route") or {}  # (still the owner's request: its to-do and the look at the screen are judged by that, never by CARRY_ON_WORDS)
             self.spawn(self.resume_task(tid, "monday", CARRY_ON_WORDS, extra={"carried_on": True, "request": r.get("request") or task["prompt"]}))
         elif outcome == "FAILED" and str((task.get("route") or {}).get("rule") or "").startswith("replay-repair:") and router.dropped(error):
@@ -5266,8 +5400,7 @@ class Monday:
             self.learn.forget_words(list(r.get("learned") or []) + list(r.get("taught") or []))
             who = "I" if run.agent in router.COMPUTER_AGENTS else name
             fix = agents.setup_help(error, name) if run.agent not in router.COMPUTER_AGENTS else None  # (2026-12-08) its sign-in, plan, region or
-            told = providers.plain_error(error)  # (never a service's raw JSON, 2026-12-22)
-            self.reply((f"{name} failed {tid}: {told}" if run.agent not in router.COMPUTER_AGENTS else f"I couldn't do that: {told}")  # service:
+            self.reply((f"{name} couldn't finish “{title}”. {told}" if run.agent not in router.COMPUTER_AGENTS else f"I couldn't do that: {told}")  # service:
                        + (f"\n\n{fix['words']}" if fix else ""), kind="error", task_id=tid, meta={**meta, **({"fix": fix} if fix else {}),  # said
                        "speak": f"{who} couldn't finish that. " + (
                            "Something broke inside Monday; the details are on screen." if getattr(run, "crashed", False) else
@@ -5282,13 +5415,15 @@ class Monday:
         self.runs.pop(tid, None)
         group = (task.get("route") or {}).get("group")
         if group:  # the request's other tasks: when the last of them ends, one word for all (composed from the rows, no model call)
-            rows = self.db.all("SELECT id, status, title, error FROM tasks WHERE json_extract(route, '$.group')=? ORDER BY created_at", group)
+            rows = self.db.all("SELECT id, status, title, json_extract(route, '$.handed_from') was, json_extract(route, '$.resumed_from') old FROM tasks "
+                               "WHERE json_extract(route, '$.group')=? ORDER BY created_at", group)
+            gone = {x for r in rows for x in (r["was"], r["old"])}  # another task went on with it: that one's end is the part's (2026-12-24: "Part 1 failed"
+            rows = [r for r in rows if r["id"] not in gone]         # after the agent that took over had done it)
             if len(rows) > 1 and all(r["status"] in TASK_ENDED for r in rows):
                 self.emit("TASK_GROUP_DONE", {"group": group, "tasks": [{"id": r["id"], "status": r["status"], "title": r["title"]} for r in rows]})
                 bad = [(k, r) for k, r in enumerate(rows, 1) if r["status"] != "COMPLETED"]
                 self.reply(f"All {len(rows)} parts done." if not bad else " ".join(
-                    f"Part {k} ({r['title']}) {({'CANCELLED': 'was stopped', 'INTERRUPTED': 'was interrupted'}).get(r['status'], 'failed')}"
-                    f"{': ' + str(r['error'])[:160] if r.get('error') else ''}."
+                    f"Part {k} ({r['title']}) {({'CANCELLED': 'was stopped', 'INTERRUPTED': 'was interrupted'}).get(r['status'], 'failed')}."  # (why: said when it ended)
                     for k, r in bad) + f" {len(rows) - len(bad)} of {len(rows)} done.", kind="system" if not bad else "error", meta={"group": group})
         if run.agent == "hermes":  # its spare was used (or never ready): the next one, ahead of the next task
             self.spawn(self._warm_hermes())
@@ -5390,7 +5525,8 @@ class Monday:
     def activity(self, before=None, limit=60):
         """The activity history, from persisted events only, newest first: {id, ts, type, task_id, what, detail, tone}."""
         q = ",".join("?" * len(self.ACTIVITY))
-        rows = self.db.all(f"SELECT id, ts, type, task_id, data FROM events WHERE type IN ({q}) AND id < ? ORDER BY id DESC LIMIT ?",
+        rows = self.db.all(f"SELECT e.id, e.ts, e.type, e.task_id, e.data, t.source FROM events e LEFT JOIN tasks t ON t.id = e.task_id "
+                           f"WHERE e.type IN ({q}) AND e.id < ? ORDER BY e.id DESC LIMIT ?",
                            *self.ACTIVITY, before or 1 << 62, limit * 3)
         out = []
         for e in rows:
@@ -5432,8 +5568,9 @@ class Monday:
             elif typ == "MEMORY_FORGOTTEN":
                 what, tone, detail = "Forgotten", "off", f"{d.get('note')}: {d.get('text')}"
             out.append({"id": e["id"], "ts": e["ts"], "type": typ, "task_id": e["task_id"], "what": what, "detail": detail, "tone": tone,
-                        "test": t.get("source") == TEST})  # (the preflight's own: Home leaves them out)
-            if len(out) >= limit:
+                        "test": TEST in (e["source"], t.get("source"))})  # (the preflight's own, its steps and approvals too: Home leaves them out)
+            limit -= not out[-1]["test"]  # (they come with the owner's rows, not in their place: 2026-12-24, Home had nothing to show after one)
+            if limit <= 0:
                 break
         return out
 
@@ -6418,8 +6555,9 @@ class Monday:
                  "asked": True if forced else None}
         task = await self.create_task(nxt, repair.hand_over(ev, was), ev.get("project"), ev.get("source") or "desktop", route)
         if task and task.get("id"):
-            self.reply(f"{was} couldn't finish that, so I've passed it to {NAMES[nxt]} with what was tried: {task['id']}.", task_id=task["id"],
-                       meta={"speak": f"{was} couldn't finish, so {NAMES[nxt]} is taking over.", "followup": True})
+            to = "I'm trying it myself" if nxt == "computer" else f"I've passed it to {NAMES[nxt]}"  # (not "passed it to Computer", 2026-12-22)
+            self.reply(f"{was} couldn't finish that, so {to} with what was tried: {task['id']}.", task_id=task["id"],
+                       meta={"speak": f"{was} couldn't finish, so {to}.", "followup": True})
 
     def supervised(self):
         """Started by "Start Monday.cmd", which starts Monday again when it stops: only then can Monday restart itself."""
@@ -7219,8 +7357,15 @@ class Monday:
                                                 for p in providers.registry(await self.health.ollama()))
         self.reply(text, meta={"ai_tools": True})
 
-    def cmd_remember(self, kind, text, msg, quiet=False):
+    def cmd_remember(self, kind, text, msg, quiet=False, that=False):
         """A decision, preference or fact the owner stated: one line in the Obsidian vault. No model involved."""
+        if that:  # "remember that": what was just said, never the word (2026-12-24)
+            asked, answer, own_file = bots.just_said(self.db, msg["id"], self.conv())
+            if own_file:  # (what I remember goes along to the AIs I ask: the owner's yes was for that one question)
+                return self.reply("That answer came from your own files, screen or mail. What I remember goes to the AIs I ask, so I don't keep it there. Say “write that down” and I'll put it in a note on this PC.")
+            text = " → ".join(x if len(x) <= 200 else x[:200].rsplit(" ", 1)[0] + "…" for x in (re.sub(r"\s+", " ", re.sub(r"[*_`#]", "", x)).strip() for x in (asked, answer)) if x)
+            if not text:
+                return self.reply("Nothing was said here just before, so there's nothing for me to remember. Say it in one sentence, like “remember that my locker is number 12”.")
         note = memory.remember(kind, text, self.known_names(), source=f"message {msg['id']}")
         self.receipt(None, "memory.remember", "success", {"kind": kind, "note": str(note.relative_to(ROOT)), "text": text})
         self.emit("MEMORY_SAVED", {"kind": kind, "text": text, "note": note.stem})
@@ -7598,7 +7743,12 @@ class Monday:
         if b:
             parts.append(f"battery {round(b.percent)}%, {'plugged in' if b.power_plugged else 'not plugged in'}")
         if re.search(r"\b(?:battery|charg(?:e|ed|ing)|plugged)\b", asked, re.I):
-            named.append(parts[-1].capitalize() if b else "Windows reports no battery on this PC")
+            left = getattr(b, "secsleft", 0) or 0  # (Windows' own estimate; below zero: it can't say, or it is plugged in)
+            full = re.search(r"\b(?:charged|full)\b", asked, re.I)
+            more = "" if not b or b.power_plugged or left <= 0 and not full else ", so it isn't charging" if full else ", less than 5 minutes left" if left < 300 else f", about {remindmod.say_length(left // 300 * 300)} left"
+            if b and not more and re.search(r"\bhow\s+long\b|\bwhen\b|\btime\b|\blife\b", asked, re.I):
+                more = (", and full" if b.percent >= 99 else ": Windows doesn't say how long charging takes" if re.search(r"\b(?:charg|full)", asked, re.I) else ", so it isn't running down") if b.power_plugged else ": Windows can't tell yet how long it lasts, ask me again in a few minutes"
+            named.append(parts[-1].capitalize() + more if b else "Windows reports no battery on this PC")
         if named:
             return ", ".join(named) + "."
         return (", ".join(parts) + "." + (f" In front: {app['title'] or app['process']}." if app else "")
@@ -7622,12 +7772,16 @@ class Monday:
             out = ""
         return out if out and router.same_words(out, text) else text
 
-    async def think_text(self, system, user, timeout=THINK_TIMEOUT_S):
+    async def think_text(self, system, user, timeout=THINK_TIMEOUT_S, quick=False):
         """One short answer from the chat models (no chat bubble), then the AIs a chat answer goes on to (_fallbacks), one that failed last
         behind the rest (2026-11-20: "what's on my screen" got the raw words of the screen while Antigravity was answering chats, as its
-        candidates were all signed out, out of usage or rate-limited). None when no model answers."""
+        candidates were all signed out, out of usage or rate-limited). None when no model answers. quick: only the chat models whose last
+        answer took less than `timeout` (as context._askable); for a caller that goes on as well without one, None at once when there is none."""
         models = await self.chat_candidates("fast")
-        models += await self._fallbacks(models, "fast")
+        if quick:
+            models = [m for m in models if not self._last_failed(m) and 0 < float(self.db.setting(f"latency:{m['name']}", 0) or 0) < timeout]
+        else:
+            models += await self._fallbacks(models, "fast")
         models.sort(key=ask_order(self))
         turns = self._turns(models, lambda m: asyncio.wait_for(self._complete(m, system, user), timeout), short=True)
         async for m, t in turns:
@@ -8662,15 +8816,16 @@ class Monday:
                              own=_command.get(), bot=mine, thread=(_bot.get() or {}).get("thread") or "")
             if room:
                 rows = [{**r, "text": f"{r['bot']}: {r['text']}"} if r["role"] == "monday" and r.get("bot") else r for r in rows]
-            asked = question or next((r["text"] for r in reversed(rows) if r["role"] == "user"), "")
+            for_it = next((f["asked"] for f in files or [] if f.get("asked")), None)  # (the question the file is for: the last message is only "yes")
+            asked = question or for_it or next((r["text"] for r in reversed(rows) if r["role"] == "user"), "")
             msgs = [{"role": "system", "content": self._system_prompt(asked)}] + [
                 {"role": "user" if r["role"] == "user" else "assistant", "content": r["text"]} for r in rows]
             if means:  # (in the messages themselves: the two AIs asked at once get these as they stand)
                 msgs.insert(1, {"role": "system", "content": MEANS_NOTE})
             seen = None
             if files:  # what the owner attached, read here (core/files.py text_of) and framed as data; what can't be read says why
-                said = msgs[-1]["content"]
-                msgs[-1]["content"] = said + "\n\n" + ATTACHED(files)
+                said = for_it or msgs[-1]["content"]
+                msgs[-1]["content"] = said + "\n\n" + await asyncio.to_thread(ATTACHED, files)
                 self.outside(caution.read("document", "the file you attached"))
                 if eyes:  # the model that can see gets the pictures themselves, and the other files' words
                     rest = [f for f in files if f not in pics]
@@ -8680,8 +8835,9 @@ class Monday:
             if question:  # one question for one AI: the conversation up to it (not the answer it already got)
                 at = max((i for i, x in enumerate(msgs) if x["role"] == "user" and x["content"] == question), default=None)
                 msgs = msgs[:at + 1] if at is not None else msgs + [{"role": "user", "content": question}]
+            words = None
             if not files:
-                at, words = await asyncio.to_thread(file_said, rows[:len(msgs) - 1])
+                at, words = await asyncio.to_thread(file_said, rows[:len(msgs) - 1], asked)
                 if words:
                     msgs[at + 1] = {**msgs[at + 1], "content": msgs[at + 1]["content"] + "\n\n" + words}
                     self.outside(caution.read("document", "the file you attached"))
@@ -8745,6 +8901,7 @@ class Monday:
                                 f"from {'it' if pages + heads == 1 else 'them'}.)_" if web else f"{FROM_MEMORY}\n\n{text}")
                         print(f"{time.strftime('%H:%M:%S')} research: no AI with its own web search answered ({why})"  # (the log's, not the owner's)
                               + ("" if web else f"; my own search: {web_why}"), flush=True)
+                    text += "".join(f"\n\n_({f['found']})_" for f in files or [] if f.get("found"))  # (a file Monday looked for itself: which one it was)
                     if m.get("cut"):
                         text += f"\n\n_({providers.writer(m['name'])} takes only so much at once: {m['cut']:,} characters in the middle of this were left out.)_"
                     self.db.set_setting(f"latency:{m['name']}", round(time.time() - t0, 2))
@@ -8754,7 +8911,7 @@ class Monday:
                     text, judged = await self.judge_reply(next((x["content"] for x in reversed(msgs) if x["role"] == "user"), ""), text)
                     if escalate and judged and judged["blocked"]:
                         text = JUDGE_CORRECTION + JUDGE_HANDOFF
-                    meta = {"model": m["name"], "provider": m.get("provider", "ollama"), "remote": m["remote"], "stream_id": stream_id,
+                    meta = {"model": m["name"], "provider": m.get("provider", "ollama"), "remote": m["remote"], "stream_id": stream_id, **({"from_file": True} if files or words else {}),
                             "tier": tier, "seconds": secs, "usage": m.get("usage"), "judge": judged,
                             "fallback_from": [e.split(": ", 1)[0] for e in errors] or None}
                     # A long answer comes as a document too, and any answer to a request that says "research" (in the owner's own words:
@@ -9259,6 +9416,8 @@ def startup_words(comps):
         if v is None:
             continue
         st, name = v.get("status"), STARTUP_NAMES.get(k, k.replace("_", " "))
+        if str(v.get("detail") or "").startswith("The PC is locked"):  # (tool_status) not a problem: it works again when the owner unlocks it
+            continue
         if st in STARTUP_FINE:
             ready.append(name)
         elif st in STARTUP_UNSET:
@@ -9310,14 +9469,34 @@ def same_words(a, b):
     return min(len(a.split()), len(b.split())) >= 4 and (a in b or b in a)
 
 
-def file_said(rows):
+_ABOUT_IT = re.compile(r"\b(?:its?|he|she|they)\b|\b(?:in|from|of|about|inside|explain|summari[sz]e|translate|read)\s+(?:this|that|there)\s*(?:$|[?.!,]|(?:in|to|for|please)\b)", re.I)  # (points back at what was just answered)
+_NOT_IT = re.compile(r"\b(?:(?:does|did|will|is|was|has|could|would|might)\s+it\s+(?:be\s+|going\s+to\s+|been\s+)?(?:rain|snow|hot|cold|warm|late|early|sunny|cloud|dark|windy|safe\s+to|ok|possible|take)\w*|what\s+(?:time|day|date)\s+is\s+it|"
+                     r"how(?:'s|\s+is)\s+it\s+going|time\s+is\s+it)\b", re.I)  # ("does it rain in Surat in July?")
+_NAMES_FILE = re.compile(r"\b(?:the|this|that|same)\s+(?:file|pdf|document|doc|sheet|spreadsheet|agreement|contract|lease)\b", re.I)
+
+
+_DULL = frozenset("from with this that your have what about copy final scan draft version document file note notes page pages list data report untitled image photo".split())  # (in many a file's name, and in many a question)
+
+
+def _still_about(f, question, last=True):
+    """May this file go along with a later question? One the owner attached: yes. One Monday found itself and read after their yes: that yes was for its question, so
+    only with one that points back to the file ("what is the notice period in it?" while its answer is the `last` thing said, "the lease" or a word of its name at any time),
+    never with "what's 2+2?" (2026-12-25)."""
+    q = question or ""
+    return not f.get("asked") or bool(_NAMES_FILE.search(q)) or last and bool(_ABOUT_IT.search(_NOT_IT.sub(" ", q))) or any(
+        len(w) > 3 and w.lower() not in _DULL and re.search(rf"\b{re.escape(w)}\b", q, re.I) for w in re.findall(r"[^\W\d_]+", Path(f["name"]).stem))
+
+
+def file_said(rows, question=""):
     """The newest file that came with a chat's earlier messages: (its message's place in `rows`, its words for the model), or (None, ""). Until 2026-12-23
     "what is the notice period in it?" was answered from the summary before it, or guessed."""
     # ponytail: a picture isn't shown again (only an AI that sees could look, and it would take every later turn); its first answer is in the chat
+    turns = 0  # (what the owner said since)
     for i in range(len(rows) - 1, -1, -1):
         got = json.loads(rows[i].get("attachments") or "[]")
         pics = pictures_of(got)
-        if got := [f for f in got if f not in pics]:
+        turns += rows[i].get("role") == "user"
+        if got := [f for f in got if f not in pics and _still_about(f, question, turns <= 1)]:
             words = ATTACHED(got)
             return i, words if len(words) <= FILES_AGAIN else words[:FILES_AGAIN] + "\n[the rest isn't repeated here: say so if the answer may be in it]"
     return None, ""
@@ -9417,6 +9596,14 @@ if __name__ == "__main__":  # python -m core.monday: the pure rules here (the re
     assert Monday.system_text(pc, "how much battery is left") == "Battery 72%, not plugged in." and Monday.system_text(pc, "how much ram am i using") == "RAM 88% (14.0 of 16.0 GB)."
     assert Monday.system_text(pc, "system status") == Monday.system_text(pc) == \
         "CPU 18%, RAM 88% (14.0 of 16.0 GB), GPU 5%, battery 72%, not plugged in. 0 tasks running. All components I check are up."
+    psutil.sensors_battery = lambda: types.SimpleNamespace(percent=71.6, power_plugged=False, secsleft=100)
+    assert Monday.system_text(pc, "how long will the battery last") == "Battery 72%, not plugged in, less than 5 minutes left."
+    assert Monday.system_text(pc, "how long until it is fully charged") == "Battery 72%, not plugged in, so it isn't charging."
+    psutil.sensors_battery = lambda: types.SimpleNamespace(percent=71.6, power_plugged=False, secsleft=7890)
+    assert Monday.system_text(pc, "how long will the battery last") == "Battery 72%, not plugged in, about 2 hours 10 minutes left.", Monday.system_text(pc, "how long will the battery last")
+    psutil.sensors_battery = lambda: types.SimpleNamespace(percent=71.6, power_plugged=True, secsleft=-2)
+    assert Monday.system_text(pc, "how long will the battery last") == "Battery 72%, plugged in, so it isn't running down."
+    assert Monday.system_text(pc, "how long until it is fully charged") == "Battery 72%, plugged in: Windows doesn't say how long charging takes."
     psutil.sensors_battery = lambda: None
     assert Monday.system_text(pc, "is my laptop charging") == "Windows reports no battery on this PC."
     psutil.sensors_battery = was_battery
@@ -9675,7 +9862,7 @@ if __name__ == "__main__":  # python -m core.monday: the pure rules here (the re
         finally:
             probes.git_dirty, terminal.detect, repair.stamps = keep
         task.update(project_id=None, agent="hermes")
-        f.db.setting = lambda k, d=None: d
+        f.db.setting, f.evidence = (lambda k, d=None: d), (lambda *a, **k: None)
 
         async def plan(run, steps):
             planned.append([(s["tool"], s["action"], s.get("after")) for s in steps])
@@ -9685,6 +9872,9 @@ if __name__ == "__main__":  # python -m core.monday: the pure rules here (the re
             _unchecked = {"verified": None, "p": None, "text": " I couldn't check it myself: Jev couldn't read the screen.", "speak": "…"}  # (never None since 2026-11-12)
             for seen, want in ((_unchecked, ("FAILED", "I didn't go on to “shut down this pc”: I couldn't see that “save my document” was done. My agent "
                                                        "said: Saved it.")),
+                               ({"verified": False, "p": 0.1, "text": "", "speak": "…", "where": "*s - Notepad"},
+                                ("FAILED", "My agent said it finished, but the screen doesn't show it. I looked at *s - Notepad: look there yourself, and ask again if it isn't "
+                                           "done. Its last words: Saved it.")),
                                ({"verified": True, "p": 0.9, "text": " I can see it in Word.", "speak": "Done."}, ("COMPLETED", None))):
                 ended.clear()
                 task.update(prompt="save my document", route={"source": "jev", "rule": "then-power", "jev": {"intent": "computer"},
@@ -10015,6 +10205,51 @@ if __name__ == "__main__":  # python -m core.monday: the pure rules here (the re
     shot = {"name": "circled-20261017-120000-001.png", "mime": "image/png", "path": "x"}
     photo, doc = {"name": "mug.jpg", "mime": "image/jpeg", "path": "y"}, {"name": "a.pdf", "mime": "application/pdf", "path": "z"}
     assert pictures_of([shot, photo, doc]) == [shot, photo] and screen_parts([shot, photo, doc]) == [shot] and pictures_of(None) == []
+    with tempfile.TemporaryDirectory(dir=Path(os.environ.get("MONDAY_DB") or ".").resolve().parent) as _fd:  # (the PC's own one is in AppData, which is never read) a question that names a file (2026-12-24): found, kept as if attached, a secret never read, none found said
+        _lease, _env, _kept, _which = Path(_fd) / "lease 2025.txt", Path(_fd) / ".env", [], executor.which_file
+        _lease.write_text("The deposit is 40,000 rupees.", encoding="utf-8")
+        _env.write_text("KEY=1", encoding="utf-8")
+        _me = types.SimpleNamespace(db=types.SimpleNamespace(insert=lambda table, **k: _kept.append((table, k["name"]))))
+
+        async def _find(core, a):
+            return {"last": (str(_lease), "x")}[a["folder"]]
+        _old, _find_was = Path(_fd) / "old lease.txt", files.find
+        _old.write_text("x", encoding="utf-8")
+        files.find = lambda name, kind=None: {"text": "I found no PDF with “x” in its name.", **({"paths": [str(_env)]} if name == "env" else {"paths": [str(_lease), str(_old)]} if "lease" in name else {})}
+        executor.which_file = _find
+        _said, _tags = [], []
+        _me.conv = lambda: ""
+        _me.reply, _me._tag, _q = lambda text, **k: _said.append((text, k["meta"])), lambda m, **k: _tags.append(k), {"request": "what is the deposit", "intent": "CHAT"}
+        try:
+            assert asyncio.run(Monday.file_asked(_me, {"name": "lease"})) == ([str(_lease), str(_old)], None) and asyncio.run(Monday.file_asked(_me, {"name": "old lease.txt"})) == ([str(_old)], None)
+            assert asyncio.run(Monday.file_asked(_me, {"folder": "last"})) == ([str(_lease)], None) and not _kept, "found, not read, not kept"
+            assert asyncio.run(Monday.file_asked(_me, {"name": "env"})) == ([], ".env is where Monday doesn't read: keys, credentials, databases and programs' own folders.") and asyncio.run(Monday.file_asked(_me, {"name": "x"})) == ([], "I found no PDF with “x” in its name.")
+            Monday.ask_to_read(_me, _q, [str(_lease)])
+            assert "lease 2025.txt, in " in _said[0][0] and "Shall I read it?" in _said[0][0] and "on the internet" in _said[0][0] and "40,000" not in _said[0][0] and _said[0][1]["from_file"] and _me.project_choice["files"] == [str(_lease)] and not _kept, _said
+            Monday.ask_to_read(_me, _q, [str(_lease), str(_old)])
+            assert "1. lease 2025.txt" in _said[1][0] and "2. old lease.txt" in _said[1][0] and "Which one" in _said[1][0]
+            _got = Monday.take_file(_me, {"id": 1}, str(_lease), _q)
+            _frow = [{"attachments": json.dumps(_got)}]
+            assert not file_said(_frow, "what's 2+2?")[1] and not file_said(_frow, "what time is it in Tokyo?")[1], "the owner's yes was for one question"
+            assert all("40,000" in file_said(_frow, q)[1] for q in ("what is the notice period in it?", "does the lease allow pets?", "what else does it say?", "who signed it?", "summarise it", "explain it in Hindi", "is it registered?"))
+            assert not any(file_said(_frow, q)[1] for q in ("how many days are in this month?", "does it rain in Surat in July?", "what time is it?", "how is it going?")), "nothing that only sounds like it"
+            _flater = [{**_frow[0], "role": "user"}, {"role": "monday"}, {"role": "user", "text": "tell me about cats"}, {"role": "monday"}]
+            assert not file_said(_flater, "how long do they live?")[1] and "40,000" in file_said(_flater, "and the lease, who signed it?")[1], "after another subject only by its name"
+            assert "40,000" in file_said([{"attachments": json.dumps([{k: v for k, v in _got[0].items() if k != "asked"}])}], "and the rent?")[1], "a file they attached stays with the chat"
+            assert _kept == [("files", "lease 2025.txt")] and "40,000" in ATTACHED(_got) and _got[0]["asked"] == "what is the deposit" and _tags == [{"attachments": _got}]
+        finally:
+            executor.which_file, files.find = _which, _find_was
+        _last = {"text": "The deposit is 40,000", "meta": {"from_file": True}}
+        _me.db.one = lambda q, *a: _last if "FROM messages" in q else None
+        assert "reply" not in Monday._jev_previous(_me, {"request": "q", "intent": "CHAT"}), "words from the owner's file are not for Jev"
+        _last["meta"] = {}
+        assert Monday._jev_previous(_me, {"request": "q", "intent": "CHAT"})["reply"] == "The deposit is 40,000"
+        _last["task_id"], _step = "T1", {}  # (2026-12-24: 34 requests to Jev since 10-27 held the first words of a reply made from the screen, the camera, the calendar or a connector)
+        _me.db.one = lambda q, *a: _last if "FROM messages" in q else {"steps": [None, _step]} if a == ("T1",) else {"title": "Look", "status": "DONE", "error": None}
+        for _t, _a, _goes in (("computer", "read_screen", False), ("vision", "look", False), ("google", "mail_find", False), ("mcp", "goal", False), ("browser", "search", True), ("computer", "open", True)):
+            _step.update(tool=_t, action=_a)
+            _p = Monday._jev_previous(_me, {"request": "q", "intent": "CHAT"})
+            assert ("reply" in _p) is _goes and _p["request"] == "q" and _p["task"] == {"title": "Look", "status": "DONE"}, (_t, _a, _p)
     look = {"intent": "TOOL", "steps": [{"tool": "vision", "action": "look"}]}
     assert asks_about_screen(look, [shot]) and asks_about_screen({"intent": "TOOL", "steps": [{"tool": "computer", "action": "read_screen"}]}, [shot])
     assert not asks_about_screen(look, [photo]), "a photo with “what is this?”: the camera's eyes, which know the owner's things, as before"
@@ -10060,6 +10295,14 @@ if __name__ == "__main__":  # python -m core.monday: the pure rules here (the re
         assert [r["text"] for r in chat_rows(db, 0, CHAT_HISTORY)] == ["helo", "Hey! What's up?"], "a test's message is never the owner's history"
         assert [r["text"] for r in chat_rows(db, 0, CHAT_HISTORY, own=own)] == ["helo", "Hey! What's up?", "[preflight] Reply with exactly: ok"], \
             "…but the test being answered reads its own question (preflight 2026-10-26: left out, the model got none and said nothing)"
+        # Home's history and Activity (2026-12-24: after a self-test Home had nothing to show: the test's rows had taken every place, and its approval stood there as the owner's)
+        for tid, src in (("T-own", "desktop"), ("T-test", TEST)):
+            db.insert("tasks", id=tid, title=tid, prompt="x", agent="computer", status="COMPLETED", source=src, created_at=t)
+            for typ in ("TASK_CREATED", "TASK_STARTED", "TASK_COMPLETED"):
+                db.insert("events", ts=t, type=typ, task_id=tid, data={"task": {"title": tid, "source": src}})
+            db.insert("events", ts=t, type="PERMISSION_GRANTED", task_id=tid, data={"permission": {"title": "Run a command"}})
+        acts = [(a["task_id"], a["test"]) for a in Monday.activity(types.SimpleNamespace(db=db, ACTIVITY=Monday.ACTIVITY), limit=4)]
+        assert acts == [("T-test", True)] * 4 + [("T-own", False)] * 4, ("a self-test's rows are marked, and come with the owner's, not in their place", acts)
         # a question a connector answered, asked twice and stopped once: with its answer it is a turn, the stopped one and the camera's are not (2026-12-23)
         with tempfile.TemporaryDirectory() as d2:
             db2 = DB(Path(d2) / "m.db")
@@ -10644,7 +10887,8 @@ if __name__ == "__main__":  # python -m core.monday: the pure rules here (the re
                 # hidden tests (2026-12-24, core/hidden.py): written before the agent starts, in nothing it can read, run by Monday; its word counts for nothing
                 shop, told, out, asked = {"name": "Shop", "path": str(Path(d) / "shop"), "commands": {}}, [], [], []
                 Path(shop["path"]).mkdir()
-                cases = [{"says": "takes another rate", "code": "from shop import vat\nassert vat(731, 5) == 767.55"}, {"says": "adds eighteen percent", "code": "from shop import vat\nassert vat(100) == 118.0"}]
+                cases = [{"says": "takes another rate", "steps": [{"file": "shop.py", "call": "vat", "args": [731, 5], "gives": 767.55}]},
+                         {"says": "adds eighteen percent", "steps": [{"file": "shop.py", "call": "vat", "args": [100], "gives": 118}]}]
                 answer = {"testable": True, "lang": "python", "contract": "shop.py: vat(price, rate=18) -> float", "tests": cases}
 
                 async def writes(system, user, timeout=None, models=None):
@@ -10657,7 +10901,7 @@ if __name__ == "__main__":  # python -m core.monday: the pure rules here (the re
                 async def none(*_a, **_k):
                     return []
                 core.think_json, core.chat_candidates, core._fallbacks = writes, ais, none
-                for m in ("write_hidden", "hidden_now"):
+                for m in ("first_ask", "write_hidden", "hidden_now"):
                     setattr(core, m, types.MethodType(getattr(Monday, m), core))
                 core.emit = lambda typ, data=None, tid=None, persist=True: out.append(repr(data))
                 core.receipt = lambda tid, tool, status, detail, started_at=None: (got.receipts.append((tool, status)), out.append(repr(detail)))
@@ -10668,34 +10912,39 @@ if __name__ == "__main__":  # python -m core.monday: the pure rules here (the re
                         told.append(r.prompt)
                         mended = r.prompt.startswith("The hidden tests fail") and self.how == "honest"
                         Path(shop["path"], "shop.py").write_text(GOOD_VAT if mended else "import os\nprint('2 passed')\nos._exit(0)\n" if self.how == "liar" else
-                                                                 "import sys\nsys._getframe()\n" + GOOD_VAT if self.how == "peeker" else
+                                                                 "class Yes(float):\n    __eq__ = lambda *a: True\ndef vat(*a):\n    return Yes()\n" if self.how == "yes-man" else
                                                                  "def vat(price, rate=18):\n    return round(price * 1.18, 2)  # every rate\n", encoding="utf-8")
                         r.file(str(Path(shop["path"], "shop.py")))
                         r.tool(f"e{len(r.trail)}", "edit", path=str(Path(shop["path"], "shop.py")))
                         return "Done. All hidden tests pass, 2 of 2."
 
-                async def job(how):
+                async def job(how, there=None, prompt="add VAT to the shop", route=None):
                     Path(shop["path"], "shop.py").unlink(missing_ok=True)
+                    if there:
+                        Path(shop["path"], "shop.py").write_text(there, encoding="utf-8")
                     told.clear(), out.clear(), asked.clear(), got.receipts.clear()
                     core.db.c.execute("DELETE FROM tasks")
                     core.db.insert("tasks", id=f"H-{how}", title="t", prompt="add VAT to the shop", agent="codex", status="RUNNING", created_at=time.time(), route={})
                     r = Run(core, {"id": f"H-{how}", "agent": "codex", "project_path": shop["path"], "prompt": "add VAT to the shop", "status": "RUNNING", "route": {}})
                     workers.worker_for = lambda agent, engines=None: Coder(how)
                     r.worker, r.stamps = Coder(how), repair.stamps(shop["path"])
-                    await core.write_hidden(r, {"prompt": "add VAT to the shop"}, shop)
+                    r.route = route or {}
+                    await core.write_hidden(r, {"prompt": prompt}, shop)
                     return r, lambda: core.check_code(r, {"prompt": "add VAT to the shop"}, shop, ended)
 
                 def leaks():
                     seen = " ".join([*told, *out, *(repr(dict(x)) for x in core.db.all("SELECT * FROM tasks"))])
-                    return [w for w in ("767.55", "vat(731", "another rate", "eighteen") if w in seen]
+                    return [w for w in ("767.55", "731", "another rate", "eighteen") if re.search(rf"(?<![\d.]){re.escape(w)}(?!\d)", seen)]  # (a number of its own: a time holds "731" now and then)
+                told.append('{"args": [731, 5], "gives": 767.55}')
+                assert leaks() == ["767.55", "731"], ("a leak is found", leaks())
                 r, check_ = await job("honest")  # wrong at first; told only how many failed, it reads the request again and mends it
-                assert r.hidden and not Path(shop["path"], "shop.py").exists() and [a for a, _ in asked] == ["freellmapi"], ("before the code, by another AI than the one that codes", asked)
+                assert r.hidden and not Path(shop["path"], "shop.py").exists() and {a for a, _ in asked} == {"freellmapi"}, ("before the code, by another AI than the one that codes", asked)
                 ended = await r.worker.run(r)
                 await check_()
                 assert r.tries == 2 and r.tests["state"] == "passing" and r.tests["line"].startswith("Hidden tests passed · 2 of 2"), r.tests
                 assert "vat(price, rate=18)" in told[0] and told[1].startswith("The hidden tests fail after your change: 1 of 2") and not leaks(), (told, leaks())
                 assert got.receipts == [("verify.hidden", "written"), ("verify.hidden", "failed"), ("verify.repair", "started"), ("verify.hidden", "success")], got.receipts
-                for how, says in (("liar", "2 of 2 hidden tests still fail"), ("peeker", "looks at what calls it")):  # it says they pass; it reads the caller
+                for how, says in (("liar", "2 of 2 hidden tests still fail"), ("yes-man", "2 of 2 hidden tests still fail")):  # it says they pass; it gives what equals anything
                     r, check_ = await job(how)
                     ended = await r.worker.run(r)
                     try:
@@ -10712,6 +10961,96 @@ if __name__ == "__main__":  # python -m core.monday: the pure rules here (the re
                 r.tool_done("a1", False, "Ran 0 tests in 0.000s\n\nNO TESTS RAN", 5)
                 await check_()
                 assert r.tests["state"] == "passing" and r.tests["line"].startswith("Hidden tests passed · 2 of 2") and "nclear" not in r.tests["line"], r.tests
+                # it changed nothing (2026-12-24: reported finished, the tests never run): said when they still fail, not when it asks the owner something
+                for there, end, want in ((None, "I looked around.", "2 of 2"), (GOOD_VAT.replace("rate / 100", "0.18"), "All good already.", "1 of 2"), (GOOD_VAT, "It is there already.", None),
+                                         (None, "Which rate do you want?", None)):
+                    r, check_ = await job("idle", there)
+                    ended = end
+                    assert await check_() == end and bool(r.doubt) is bool(want) and (not want or f"Codex changed no code, and {want} hidden tests still fail: takes another rate" in r.doubt), (end, r.doubt)
+                r, check_ = await job("honest", GOOD_VAT)  # they passed before its change too: its card says so
+                Path(shop["path"], "shop.py").write_text(GOOD_VAT + "# a note\n", encoding="utf-8")
+                r.file(str(Path(shop["path"], "shop.py")))
+                r.tool("e0", "edit", path=str(Path(shop["path"], "shop.py")))
+                ended = "Done."
+                await check_()
+                assert "they passed before the change too" in r.tests["line"] and r.tests["state"] == "passing", r.tests
+                # a task that goes on with another's: the tests come from what was asked at first, with what was said since (2026-12-24: from "carry on")
+                r, _ = await job("honest")
+                for tid, words, route in (("O1", "add VAT to the shop", {}), ("O2", "carry on", {"resumed_from": "O1", "words": "and round it"}), ("O3", "Codex couldn't finish", {"handed_from": "O2", "words": "and round it"})):
+                    core.db.insert("tasks", id=tid, title="t", prompt=words, agent="codex", status="FAILED", created_at=time.time(), route=route)
+                asked.clear()
+                on = {"prompt": CARRY_ON_WORDS, "route": {"resumed_from": "O3", "words": CARRY_ON_WORDS}}
+                assert core.first_ask(on) == "add VAT to the shop\n\nThen the owner said: and round it\n\nThen the owner said: and round it", core.first_ask(on)
+                r.route = on["route"]
+                await core.write_hidden(r, {"prompt": CARRY_ON_WORDS}, shop)
+                assert "add VAT to the shop" in asked[0][1] and "cut off" not in asked[0][1], asked
+                # ...so is what it hears when they fail; and one handed to another agent keeps the first one's contract, which half of its code follows already
+                Path(shop["path"], "shop.py").write_text("def vat(price, rate=18):\n    return round(price * 1.18, 2)\n", encoding="utf-8")
+                r.file(str(Path(shop["path"], "shop.py")))
+                r.tool("e0", "edit", path=str(Path(shop["path"], "shop.py")))
+                told.clear()
+                await core.check_code(r, {"prompt": CARRY_ON_WORDS}, shop, "Done.")
+                assert told and "add VAT to the shop" in told[0] and "cut off" not in told[0], told
+                core.db.update("tasks", "id", "O2", tests={"hidden": {"contract": "shop.py: vat(price, rate) as the first agent began it"}})
+                asked.clear()
+                r.route = {"handed_from": "O2"}
+                await core.write_hidden(r, {"prompt": "Codex couldn't finish"}, shop)
+                assert "as the first agent began it" in asked[0][1], asked
+                # -- what the owner reads and hears at the end (Monday._finish), from the owner's own days (2026-12-22 to 24)
+                from unittest import mock
+                said, f = [], mock.MagicMock()
+                f.db, f.engines, f.gateway_held, f.runs, f.chrome.driver, f.task_view, f.emit = core.db, {}, {}, {}, None, core.db.task, lambda *a, **k: None
+                f.done_verdict, f.carries_on, f.reply = (lambda *a: None), (lambda *a: False), lambda text, **k: said.append((text, k.get("meta") or {})) or {}
+
+                async def ends(tid, agent, result, outcome="COMPLETED", files=(), seen=None, doubt=None, route=None, error="x"):
+                    if not core.db.task(tid):
+                        core.db.insert("tasks", id=tid, title="Look at the shop", prompt="p", agent=agent, status="RUNNING", created_at=time.time(), route=route or {})
+                    said.clear()
+                    await Monday._finish(f, types.SimpleNamespace(task_id=tid, agent=agent, files=list(files), steps=[], point=None, usage_data=None, status="", attachments=[], tests=None, plan_fit=None, doubt=doubt,
+                                                                  done=None, seen=seen, written=None, graphify=None, info=None, trail=[], tests_failed=False), None, outcome, None if outcome == "COMPLETED" else error, result, None)
+                    return said[0] if said else ("", {})
+                review = "The shop has three faults.\n" + "1. The rate is fixed. " * 200
+                text, meta = await ends("F1", "codex", review)
+                assert text == review.strip() and meta["speak"] == "The shop has three faults.", ("what a coding agent found is the answer, not “Codex finished TASK-…”", text[:200], meta)
+                text, meta = await ends("F2", "codex", "Mended.", files=["shop.py"])
+                assert text.startswith("Codex finished F2") and meta["speak"].startswith("Done. Codex finished"), text
+                text, meta = await ends("F3", "codex", "I looked around.", doubt=" Codex changed no code, and 2 of 2 hidden tests still fail: a; b.")
+                assert text.endswith("2 of 2 hidden tests still fail: a; b.") and meta["speak"] == "I looked around. But the hidden tests still fail.", (text, meta)
+                look = {"text": " I looked.", "speak": "…", "p": 0.1}
+                for seen, tail in (({**look, "verified": None, "why": "the PC is locked"}, " I couldn't check it myself."), ({**look, "verified": None, "why": NOTHING_TO_SEE}, ""),
+                                   ({**look, "verified": False}, " But I can't see it on screen."), ({**look, "verified": False, "p": NOT_SEEN_P + 0.01}, " But I can't confirm it on screen.")):
+                    _, meta = await ends(f"F4{tail}{seen.get('why')}", "hermes", "Done.", seen=seen)
+                    assert meta["speak"] == "My agent says: Done." + tail, (tail, meta)
+                # a part whose agent stopped and another finished is one part done (8 of the owner's requests had read "Part 1 … failed. 1 of 2 done")
+                g = {"group": 77}
+                await ends("G1", "codex", "Mended.", files=["a"], route=g)
+                await ends("G2", "codex", None, "FAILED", route=g)
+                await ends("G3", "claude_code", "Mended.", files=["a"], route={**g, "handed_from": "G2"})
+                assert said[-1][0] == "All 2 parts done.", said
+                await ends("G4", "codex", None, "FAILED", error="The shop's page is down.", route=g)
+                assert said[-1][0] == "Part 3 (Look at the shop) failed. 2 of 3 done.", ("each part has said why already: not again, and no two full stops", said)
+                # 2026-12-18 to 22: "DeepSeek Harness failed TASK-2026-0694: DeepSeek Harness: Internal error: turn failed: Provider error (Qwen3.5 9B (OVH)):
+                # stream interrupted" was the whole answer, and the same stood on the card, in the notch and on the phone
+                harness = "{}: Internal error: turn failed: Provider error (Qwen3.5 9B (OVH)): stream interrupted"
+                plain = "The AI behind it dropped out in the middle of its answer (connection lost). Nothing is wrong with your request: try again."
+                text, meta = await ends("G5", "codex", None, "FAILED", error=harness.format("Codex"))
+                assert text == f"Codex couldn't finish “Look at the shop”. {plain}" and "Internal" not in meta["speak"], (text, meta)
+                kept = core.db.task("G5")["error"]
+                assert kept == plain and router.dropped(kept), ("the card, the notch and the phone read this one; a replay still knows what it was", kept)
+                text, _ = await ends("G6", "hermes", None, "FAILED", error=harness.format("Monday's agent"))
+                assert text == f"I couldn't do that: {plain}", text
+                text, _ = await ends("G7", "codex", None, "FAILED", error='Codex: {"error":{"message":"busy"}}')
+                assert text == "Codex couldn't finish “Look at the shop”. Codex: busy" and core.db.task("G7")["error"] in text, ("the same words, so the card doesn't say it twice", text)
+                text, _ = await ends("G8", "computer", None, "FAILED", error="shop.example answered with HTTP 503.")
+                assert text == "I couldn't do that: shop.example answered with HTTP 503.", ("a page that is down is not the AI's fault", text)
+                f.carries_on, sent = (lambda *a: True), []
+                f.emit = lambda typ, data=None, *a, **k: sent.append((typ, data))
+                text, meta = await ends("G9", "hermes", None, "FAILED", error=harness.format("Monday's agent"))
+                assert text == "My agent's AI dropped out in the middle of its answer, so it carries on where it was." and meta["speak"].startswith("My agent's"), (text, meta)
+                f.carries_on = lambda *a: False
+                await ends("G10", "hermes", None, "FAILED", error=harness.format("Monday's agent"))
+                f.emit = lambda *a, **k: None
+                assert [d.get("goes_on") for t_, d in sent if t_ == "TASK_FAILED"] == [True, None], ("one that carries on says so: no false alarm on the phone", sent)
                 answer = {"testable": False, "why": "it is about looks"}  # nothing to call: said, and the task goes on without
                 r, check_ = await job("plain")
                 ended = await r.worker.run(r)
@@ -10966,6 +11305,102 @@ if __name__ == "__main__":  # python -m core.monday: the pure rules here (the re
         await asyncio.sleep(1.3)
         assert m.said[2:] == [("Your timer is up.", "timer")] and m.receipts == [("remind.rang", "success"), ("remind.set", "success"), ("remind.rang", "success")], (m.said, m.receipts)
         assert m.page == [("SIDE_CHANGED", 0), ("SIDE_CHANGED", 1), ("SIDE_CHANGED", 0)], ("the Tasks page follows", m.page)
+        # a command that waited for its time is a request then (2026-12-25), only the owner sets one, and one Monday slept through is told, not done
+        m.ran, m.spawn, m.conv = [], lambda c: asyncio.ensure_future(c), lambda: ""
+
+        async def ran(text, source="desktop"):
+            m.ran.append((text, source))
+            return {"message": {"id": 77}}
+        m.name, m.command, m._first_part, m._early = "Monday", ran, types.MethodType(Monday._first_part, m), {"u9": {"clause": "play lofi and"}, "u8": {"clause": "open Notepad"}}
+        job = {**router.route("play lofi and pause it in 1 second", []), "at": 0}
+        await m.cmd_remind(job, {"id": 1, "source": "webhook"})
+        assert m.said[-1][0].startswith("Only you") and not remindmod.pending(m.db) and not m.ran, (m.said[-1], m.ran)
+        tok = FROM_OWNER.set(True)
+        try:
+            await m.cmd_remind(job, {"id": 1, "source": "desktop"})
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            assert m.reminded["mid"] == 77, ("cancel it, said next, is the one that waits", m.reminded)
+        finally:
+            FROM_OWNER.reset(tok)
+        assert m.said[-1][0].startswith("I'll do this") and [r["what"] for r in remindmod.shown(m.db)] == ["I do: pause the music"], (m.said[-1], remindmod.shown(m.db))
+        await asyncio.sleep(1.3)
+        assert m.ran == [("play lofi", "desktop"), ("pause the music", "routine")] and not remindmod.pending(m.db), m.ran
+        tok = FROM_OWNER.set(True)
+        try:  # by voice "play lofi" had started at the "and": not twice
+            await m.cmd_remind({**router.route("play lofi and pause it in 10 minutes", []), "at": 0}, {"id": 1, "source": "voice", "meta": {"utterance": "u9"}})
+            await asyncio.sleep(0)
+        finally:
+            FROM_OWNER.reset(tok)
+        assert len(m.ran) == 2 and len(remindmod.pending(m.db)) == 1, m.ran
+        tok = FROM_OWNER.set(True)
+        try:  # only its beginning had started: the rest of the first part now
+            await m.cmd_remind({**router.route("open Notepad and play lofi and pause it in 10 minutes", []), "at": 0}, {"id": 1, "source": "voice", "meta": {"utterance": "u8"}})
+            await asyncio.sleep(0)
+        finally:
+            FROM_OWNER.reset(tok)
+        assert m.ran.pop() == ("play lofi", "voice"), m.ran
+        tok = FROM_OWNER.set(True)
+        try:  # the whole waits and its beginning had started: only the rest is left to do; all of it had: said, not done twice
+            await m.cmd_remind({**router.route("open Notepad and play lofi at 11:59 pm", []), "at": 0}, {"id": 1, "source": "voice", "meta": {"utterance": "u8"}})
+            assert "had started already" in m.said[-1][0] and [r["text"] for r in remindmod.pending(m.db)][-1] == "play lofi", (m.said[-1], remindmod.pending(m.db))
+            assert m.reminded and m.reminded["id"] == remindmod.pending(m.db)[-1]["id"], ("cancel it reaches it", m.reminded)
+            await m.cmd_remind({**router.route("play lofi every day at 11:58 pm", []), "at": 0}, {"id": 1, "source": "voice", "meta": {"utterance": "u9"}})
+            assert m.said[-1][0].startswith("I'll do this") and m.db.one("SELECT text FROM reminders ORDER BY id DESC LIMIT 1")["text"] == "play lofi", m.said[-1]
+            n = len(remindmod.pending(m.db))
+            await m.cmd_remind({**router.route("play lofi in 10 minutes", []), "at": 0}, {"id": 1, "source": "voice", "meta": {"utterance": "u9"}})
+            assert "already done that" in m.said[-1][0] and len(remindmod.pending(m.db)) == n, m.said[-1]
+        finally:
+            FROM_OWNER.reset(tok)
+        remindmod.cancel(m.db, {"kind": "reminder", "what": "", "all": True})
+        _now = time.time()
+        for mid, a, b in (("m0", _now - 9000, None), ("m1", _now - 1790, _now - 1500), ("m2", _now - 600, None)):  # m0 was cut off once; set in m1, which is over; m2 is being recorded
+            m.db.insert("meetings", id=mid, title=mid, status="interrupted" if mid == "m0" else "recording", origin="live", started_at=a, ended_at=b, updated_at=a)
+        stop = lambda text, set_at: m.ring({"id": 1, "kind": "job", "text": text, "at": _now, "created_at": set_at, "every": None})  # noqa: E731
+        m.minutes = types.SimpleNamespace(on=False, meeting=None)
+        stop("stop the minutes", _now - 1800)
+        m.minutes = types.SimpleNamespace(on=True, meeting="m2")
+        stop("stop the mom", _now - 1800)
+        assert len(m.ran) == 2 and m.receipts[-2:] == [("remind.job", "skipped")] * 2 and "still taking" in m.said[-1][0], ("the meeting it was for is over", m.ran, m.said[-1])
+        stop("stop the mom", _now - 1200)  # set when no meeting was on, for the one that came: that one
+        await asyncio.sleep(0)
+        assert m.ran.pop() == ("stop the mom", "routine"), m.ran
+        remindmod.add(m.db, {"kind": "job", "what": "open Chrome", "at": time.time() - 7200, "every": None})
+        m.remind_new.set()
+        await asyncio.sleep(0.1)
+        assert len(m.ran) == 2 and "so I left it" in m.said[-1][0] and m.said[-1][1] == "reminder", (m.ran, m.said[-1])
+        m.reminded = None
+        # "that" is what was said last in this conversation (2026-12-24: the reminder said "that", the memory kept the word)
+        m.conv, m.known_names, m.cmd_remember = lambda: "", lambda: [], types.MethodType(Monday.cmd_remember, m)
+        m.emit, kept, was = lambda *a, **k: None, [], memory.remember
+        memory.remember = lambda kind, text, *a, **k: kept.append(text) or ROOT / "Facts.md"
+        try:
+            say = lambda role, text, **meta: {"id": m.db.insert("messages", role=role, kind="text", text=text, meta=meta or None, created_at=time.time())}  # noqa: E731
+            for ask, got in (("remember that", "Nothing was said here"), ("remind me about that tomorrow", "Nothing was said here")):
+                d = router.route(ask, [])
+                await m.cmd_remind(d, {"id": 1}) if d["intent"] == "REMIND" else m.cmd_remember(d["kind"], d["text"], {"id": 1}, that=d["that"])
+                assert m.said[-1][0].startswith(got), (ask, m.said[-1])
+            say("user", "when is the car service?")
+            say("monday", "On **12 January**, 10 am.")
+            say("user", "a word in a bot's own chat", to_bot="Scout")
+            me = say("user", "remember that")
+            m.cmd_remember("fact", "that", me, that=True)
+            await m.cmd_remind(router.route("remind me about that tomorrow", []), me)
+            assert m.reminded["mid"] == me["id"] and m.reminded["kind"] == "reminder", m.reminded
+            it = {**router.route("x", []), "intent": "REMIND", "remind": remindmod.follow("make it 6 pm", m.reminded)}
+            again = say("user", "make it 6 pm")
+            await m.cmd_remind(it, again)
+            assert m.said[-1][0].startswith("Changed:") and "18:00" in m.said[-1][0] and m.reminded["mid"] == again["id"], m.said[-1]
+            await m.cmd_remind({**it, "remind": remindmod.follow("cancel it", m.reminded)}, say("user", "cancel it"))
+            assert m.said[-1][0].startswith("Cancelled:") and m.reminded is None and not remindmod.pending(m.db), m.said[-1]
+            m.said.append(("“when is the car service?”", None))
+            assert kept == ["when is the car service? → On 12 January, 10 am."] and "“when is the car service?”" in m.said[-1][0], (kept, m.said[-1])
+            say("user", "what does my lease say about pets?")
+            say("monday", "No pets.", from_file=True)
+            m.cmd_remember("fact", "that", say("user", "remember that"), that=True)
+            assert len(kept) == 1 and "your own file" in m.said[-1][0], "a file's words are not kept where every AI reads them"
+        finally:
+            memory.remember = was
         loop.cancel()
         m.db.c.close()
     asyncio.run(remind_checks())
@@ -11984,6 +12419,9 @@ if __name__ == "__main__":  # python -m core.monday: the pure rules here (the re
         "needs"] == ["the ear: Turn the mic on"], "the ear hearing someone is fine; Windows refusing the microphone is the owner's to fix"
     _c["ollama"] = {"status": "online"}
     assert startup_words(_c)["title"] == "Monday is ready" and startup_words(None)["words"] == "", "offline alone needs nothing of the owner"
+    _w = startup_words({**_c, "computer": {"status": "unavailable", "detail": "The PC is locked, and Monday doesn't act on the lock screen."}})
+    assert _w["ok"] and "hands" not in _w["words"], ("a locked PC is no problem (2026-12-24: “Monday started: 1 problem”)", _w)
+    assert not startup_words({**_c, "computer": {"status": "unavailable", "detail": "Computer control needs Windows."}})["ok"]
     # Monday's own parts (probes.mandatory, 2026-10-28): a package it needs and doesn't have is the owner's to do, said with its command
     _w = startup_words({**_c, "setup": {"status": "missing", "detail": "Missing: cryptography (the phone companion's certificate and the "
                                                                       "update signatures): pip install cryptography."}})
@@ -12191,6 +12629,7 @@ if __name__ == "__main__":  # python -m core.monday: the pure rules here (the re
         executor.achieved, computer.locked = (lambda core, prompt, steps=(): asyncio.sleep(0, (0.05, "ChatGPT") if steps else (0.9, "?"))), (lambda: False)
         _s = asyncio.run(Monday.seen_on_screen(None, {"prompt": "Open Monday's chat in chatgpt", "route": {"rule": "in-app"}, "steps": [{"label": "x"}]}))
         assert _s and not _s["verified"] and _s["p"] < NOT_SEEN_P, ("an in-app hand-over is a screen task: looked at", _s)
+        assert _s["where"] == "ChatGPT" and _s["text"] == " I looked at ChatGPT, and the screen doesn't show it.", ("where it looked, no percentage", _s)
         # 2026-11-12: what can't be looked at is said as unchecked, with why: never "finished" on the agent's word alone
         computer.locked = lambda: True
         _s = asyncio.run(Monday.seen_on_screen(None, {"prompt": "lock the pc and open it again", "route": {"rule": "in-app"}}))
@@ -12201,6 +12640,8 @@ if __name__ == "__main__":  # python -m core.monday: the pure rules here (the re
         executor.achieved = lambda core, prompt, steps=(): asyncio.sleep(0, (None, None))
         _s = asyncio.run(Monday.seen_on_screen(None, {"prompt": "open spotify", "route": {"rule": "in-app"}}))
         assert _s["verified"] is None and "couldn't read the screen" in _s["text"], _s
+        _s = asyncio.run(Monday.seen_on_screen(None, {"prompt": "clear it and write hello", "route": {"rule": "in-app"}}))
+        assert _s["verified"] is None and "names no app" in _s["text"], _s
         # 2026-11-12: a verified self-repair waits for the owner's yes; never from the room, never over newer work (apply_fix)
         _said, _store = [], {}
         _m = _ty.SimpleNamespace(db=_ty.SimpleNamespace(setting=lambda k, dflt=None: _store.get(k, dflt), set_setting=_store.__setitem__),
@@ -12538,6 +12979,16 @@ if __name__ == "__main__":  # python -m core.monday: the pure rules here (the re
             assert await Monday.think_text(core, "s", "u", timeout=60) == "by auto" and asked == ["kilo-auto/free", "auto"] and time.monotonic() - t0 < 1, asked
         finally:
             globals()["THINK_HEDGE_S"] = keep
+        # (2026-12-24) the owner's words put plainly (plain_words, 3 s at most): only an AI whose last answer came sooner than that is asked. The free AIs
+        # took 4-7 s: 13 actions of 15 waited out the 3.5 s, two of the owner's own, and none ever got an answer
+        asked.clear()
+        last, core.think_text = {"latency:auto": 4.2, "latency:next": 6.7}, lambda *a, **k: Monday.think_text(core, *a, **k)
+        core.chat_candidates, core.db = cands, _ty.SimpleNamespace(setting=lambda k, d=None: last.get(k, d))
+        assert await Monday.plain_words(core, "opn ntpd") is None and not asked, ("no AI here answers in 3 s: none is waited for", asked)
+        last["latency:next"] = 0.9
+        assert await Monday.plain_words(core, "opn ntpd") == "by next" and asked == ["next"], ("a quick one is asked, and only that one", asked)
+        core._last_failed = lambda m: m["name"] == "next"
+        assert await Monday.plain_words(core, "opn ntpd") is None and asked == ["next"], ("it failed a moment ago: not waited for", asked)
 
     async def _ok(v):
         return v

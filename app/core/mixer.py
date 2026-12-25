@@ -186,6 +186,17 @@ def app_volume(exes, level=None, sessions=_sessions):
     return max(got) if got else None
 
 
+def programs(sessions=_sessions):
+    """The programs Windows' mixer lists now ("spotify.exe", lower case)."""
+    return {s.exe for s in sessions() if s.exe} if available() or sessions is not _sessions else set()
+
+
+def app_muted(exes, to, sessions=_sessions):
+    """The programs named in exes muted or heard again, read back; None when none has sound."""
+    got = [bool(s.muted(to)) for s in sessions() if s.exe and s.exe in exes] if available() or sessions is not _sessions else []
+    return all(got) if got else None
+
+
 def level_of(peak):
     """A meter's peak (0..1) as a bar's height (0..1): -50 dB and under is 0."""
     return min(1.0, max(0.0, (20 * math.log10(max(peak, 1e-5)) + 50) / 50))
@@ -372,6 +383,7 @@ def _selfcheck():
 
     assert [round(level_of(x), 3) for x in (1, 0, .1, 5)] == [1.0, 0.0, 0.6, 1.0]
     a, b = Fake("spotify.exe", vol=.3), Fake("brave.exe", 8, vol=.9)
+    assert programs(lambda: [a, b, Fake("")]) == {a.exe, b.exe} and app_muted({"no-such.exe"}, True, lambda: [a, b]) is None
     assert app_volume({"no-such.exe"}, sessions=lambda: [a, b]) is None and app_volume({""}, sessions=lambda: [Fake("")]) is None
     assert app_volume({"spotify.exe"}, sessions=lambda: [a, b]) == .3 and app_volume({"spotify.exe"}, 7, lambda: [a, b]) == 1.0 and b._v == .9
 

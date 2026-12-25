@@ -162,6 +162,28 @@ _REDUCED = None
 PAL_MOTION = True         # the owner's pet choice, for what only decorates ("Still" turns it off); the window sets it (Window.keep)
 
 
+BEHIND_MS = 250           # a frame timer's look at whether its window is in sight again
+
+
+def behind(w) -> bool:
+    """Is w's window wholly behind another app's (core/fullscreen.py), where nobody sees it move? Asked of Windows once for all that moves in it. Qt can't
+    say: a window that came up behind another app's (a restart) is its active one until it is clicked, and a banner cost 10-15 % of a core there (2026-12-24)."""
+    from . import fullscreen
+    top, now = w.window(), time.monotonic()
+    was = getattr(top, "_behind", None)
+    if was is None or now - was[0] >= BEHIND_MS / 1000 * 0.8:
+        top._behind = was = (now, fullscreen.behind(int(top.winId())))
+    return was[1]
+
+
+def rests(t: QTimer, w, ms: int) -> bool:
+    """A frame timer's step, first thing: is there nothing to draw because w is out of sight? The timer goes on at BEHIND_MS then, else at its own ms."""
+    out = behind(w)
+    if t.interval() != (want := BEHIND_MS if out else ms):
+        t.setInterval(want)
+    return out
+
+
 def reduced_motion() -> bool:
     """The OS's animations-off / reduce-motion setting (read once), or MONDAY_REDUCED_MOTION=1: then things jump, never glide."""
     global _REDUCED
@@ -1674,7 +1696,8 @@ class Pet(QWidget):
         self.setAccessibleName(name)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self._t = QTimer(self)
-        self._t.setInterval(ms)  # (a gallery of many pets: 200, enough for their blinks)
+        self._ms = ms  # (a gallery of many pets: 200, enough for their blinks)
+        self._t.setInterval(ms)
         self._t.timeout.connect(self._tick)
         self._key = None
 
@@ -1691,6 +1714,8 @@ class Pet(QWidget):
         if not self._moves():  # (set to Still while it shows: drawn once more, as the picture)
             self._t.stop()
             return self.update()
+        if rests(self._t, self, self._ms):
+            return
         if self.watch:  # (asked for, not tracked: the widgets over the window keep the mouse's moves to themselves)
             at, over = QCursor.pos(), self.window().frameGeometry()
             d = at - self.mapToGlobal(self.rect().center())
@@ -3174,6 +3199,8 @@ class Hero(QWidget):
     def _step(self):
         if not self._moving():
             return self._quiet()
+        if rests(self._t, self, int(1000 / PAL_FPS)):
+            return
         self.ground.goal = min(1.0, max(0.0, self.heard() or 0.0)) if self.heard else 0.0
         now = time.monotonic()
         dt, self._last = min(0.1, now - self._last), now
@@ -3377,6 +3404,33 @@ def own_clipboard():
     QGuiApplication.clipboard = staticmethod(lambda: clip)
 
 
+def clean_copy(cb):
+    """What was just copied out of Monday, without the zero-width spaces that let a long path or link fold on the screen (notch.breakable)."""
+    if cb.ownsClipboard() and "\u200b" in cb.text():
+        cb.setText(cb.text().replace("\u200b", ""))
+
+
+GC_EVERY_MS = 1000  # the young generation, on the UI thread
+GC_FULL_EVERY = 60  # ticks: a full collection once a minute (3.14's collect(1) never reaches the old generation)
+
+
+def collect_on_ui_thread(app):
+    """Python's cycle collector, on the UI thread only (2026-12-01): run automatically it fires on whichever thread is allocating, a
+    core-call worker or the event reader, while the UI thread is inside Qt's painting with the GIL released, and frees PySide-wrapped Qt
+    objects there: all 5 of the window's access violations (desktop.log, desktop-faults.log) were "Garbage-collecting" on a worker, and on
+    11-30 Monday was gone ~1.5 h. make_app calls it, so a self-check has it too (2026-12-24: one fell in 7 full checks). -> the timer (kept by the app)."""
+    import gc
+    gc.disable()  # ponytail: a timer, not a lock: a worker can still free a cycle by refcount, never by a collection; a full pass a minute
+    t, ticks = QTimer(app), [0]
+
+    def tick():
+        ticks[0] += 1
+        gc.collect(2 if ticks[0] % GC_FULL_EVERY == 0 else 1)
+    t.timeout.connect(tick)
+    t.start(GC_EVERY_MS)
+    return t
+
+
 def make_app(argv=None) -> QApplication:
     """The one QApplication: Fusion (the same controls on every OS), dark (Windows and macOS draw dark title bars for it), the
     platform's UI face, the style sheet above, Monday's icon."""
@@ -3400,6 +3454,9 @@ def make_app(argv=None) -> QApplication:
     png = os.path.join(APP, "static", "monday-256.png")
     if os.path.isfile(png):
         app.setWindowIcon(QIcon(png))
+    collect_on_ui_thread(app)
+    cb = QGuiApplication.clipboard()
+    cb.dataChanged.connect(lambda: clean_copy(cb))
     return app
 
 
@@ -3614,6 +3671,26 @@ def _check():
     logo.hide()
     PAL_MOTION = was
     check("a decorating pet's clock stops at Still and when hidden", runs == [True, False, True] and not logo._t.isActive(), str(runs))
+    from . import fullscreen
+    was, PAL_MOTION, real, hid, seen = PAL_MOTION, True, getattr(fullscreen, "behind", None), [True], []
+    fullscreen.behind = lambda _h: hid[0]
+    banner = Hero("H", "Words", pals=("white",))
+    banner._moving = lambda: True
+    for w in (logo, banner):
+        w.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+        w.show()
+        w._t.start()
+        w.update, step, drew = (lambda: drew.append(1)), getattr(w, "_tick", None) or w._step, []
+        for hid[0] in (True, False):
+            w.window()._behind = None  # (as if BEHIND_MS had passed)
+            drew.clear()
+            step()
+            seen.append((len(drew), w._t.isActive(), w._t.interval()))
+        w.hide()
+        del w.update
+    fullscreen.behind, PAL_MOTION = real, was
+    check("behind another app's window the logo and a banner aren't drawn, only looked at now and then; in sight again they move at their own pace",
+          seen == [(0, True, 250), (1, True, 33), (0, True, 250), (1, True, 33)], str(seen))
     acts = QWidget()
     acts.setFixedSize(374, 32)
     tight = Hero("H", "Words", action=acts, compact=False)
@@ -3847,6 +3924,23 @@ def _check():
     check("pals: a pixel pet throws too, and its picture changes while they fly", shot(px_, 5.3) != shot(px_, 9.0) and px_.frame_key(5.3, "idle") != px_.frame_key(5.4, "idle")
           and px_.pixel_state(5.0, "thinking") == "thinking" and px_.px.frame_at("thinking", 0.0) is not None)
     fam, mono = _families()
+    class Board:
+        def __init__(self, ours, words):
+            self.ours, self.words, self.sets = ours, words, 0
+
+        def ownsClipboard(self):
+            return self.ours
+
+        def text(self):
+            return self.words
+
+        def setText(self, words):
+            self.words, self.sets = words, self.sets + 1
+    boards = [Board(True, "E:\\a\u200bb.txt"), Board(True, "plain"), Board(False, "another\u200bapp's")]
+    for b in boards:
+        clean_copy(b)
+    check("text copied out of Monday carries none of the marks that fold a long path (2026-12-25: Windows found no such file); another app's copy isn't touched",
+          [(b.words, b.sets) for b in boards] == [("E:\\ab.txt", 1), ("plain", 0), ("another\u200bapp's", 0)], [ascii(b.words) for b in boards])
     check("fonts resolved", bool(fam and mono), f"{fam} / {mono}")
     app.processEvents()
     return ok

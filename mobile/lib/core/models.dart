@@ -76,6 +76,9 @@ class Hello {
   }
 }
 
+/// A file on the PC that came with an answer.
+typedef PcFile = ({String name, String path, int? size, String mime});
+
 class Message {
   final int id;
   final String role; // user | assistant | system
@@ -88,10 +91,12 @@ class Message {
   final int?
       replyTo; // the prompt this row answers, as the PC linked them (docs/adr/0023)
   bool streaming;
+  String? writer; // the AI writing it just now, while it streams: when another takes over, it starts over
   String intent; // a prompt the PC took up: what it read it as (CHAT, RESEARCH, TOOL…); '' until the PC says (PROMPT_ROUTED)
   List<String> reactions; // the owner's reactions on it (2026-12-18)
   final int? editOf; // a new version (an edit, Regenerate) of the owner's message with this id
   final List<int> hides; // what was said after the version it replaced: gone with that one (2026-12-20)
+  final List<PcFile> files; // an answer's own files, on the PC (2026-12-24)
   Message({
     required this.id,
     required this.role,
@@ -107,6 +112,7 @@ class Message {
     this.reactions = const [],
     this.editOf,
     this.hides = const [],
+    this.files = const [],
   });
   factory Message.fromJson(Map<String, dynamic> j) => Message(
         id: _i(j['id']) ?? 0,
@@ -122,6 +128,10 @@ class Message {
         reactions: [for (final e in (j['reactions'] as List? ?? const [])) _s(e)],
         editOf: _i(j['edit_of']),
         hides: [for (final e in (j['hides'] as List? ?? const [])) if (_i(e) != null) _i(e)!],
+        files: [
+          for (final e in (j['files'] as List? ?? const []))
+            if (e is Map && e['path'] is String) (name: _s(e['name']), path: e['path'] as String, size: _i(e['size']), mime: _s(e['mime']))
+        ],
       );
 }
 
@@ -184,6 +194,7 @@ class Task {
   final String
       now; // what Monday is doing right now, as the PC said it ('' when it didn't)
   final List<String> files; // what the task made or changed on the PC: paths only, never contents
+  final String? testsLine; // a coding task's tests, in the PC's words; null: no code changed, or a PC that doesn't send it (2026-12-24)
   String? verdict; // the owner's 👍 'good' / 👎 'bad' on it, as the PC keeps it (2026-12-01); null when not rated
   Task({
     required this.id,
@@ -201,6 +212,7 @@ class Task {
     this.source = '',
     this.now = '',
     this.files = const [],
+    this.testsLine,
     this.verdict,
   });
   factory Task.fromJson(Map<String, dynamic> j) {
@@ -221,6 +233,7 @@ class Task {
       source: _s(j['source']),
       now: _s(j['now']),
       files: _sl(j['files']),
+      testsLine: j['tests_line'] == null ? null : _s(j['tests_line']),
       verdict: j['verdict'] == null ? null : _s(j['verdict']),
     );
   }

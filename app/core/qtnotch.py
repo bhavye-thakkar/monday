@@ -1270,6 +1270,8 @@ class Pill(QWidget):
         super().__init__()
         # its program's own logo (the owner, 2026-10-17: "each IDE's own logo"), from the OS; without one its outline on its colour (K.app_mark,
         # 2026-10-30: a pal stood in for another app until then)
+        if isinstance(state, str):  # (a session's, as notch.agent_places says it)
+            state = {"working": ("info", "working"), "done": ("ok", "done"), "idle": ("off", "idle")}.get(state)
         more = bool(re.fullmatch(r"\d+ more", str(name)))  # ("4 more": the dock's rest, its outline the "more" one)
         self.name, self.art, self.logo, self.color, self.state = name, K.app_mark(name, color=color, glyph="more" if more else None), None, color, state
         self.badge = None  # Notch.pill_badge: "ask" (the 2026-10-26 recording's orange "!"), or how its session ended, "done" or "failed"
@@ -1633,9 +1635,10 @@ class ModelPanel(QWidget):
         if self.note.text():  # (a wrapped label asks for the height of a narrow one: told its real width, the menu is as tall as its words)
             self.note.setFixedHeight(self.note.heightForWidth(self.width() if self.width() > 100 else CHAT_W))
         self.link.setVisible(self.provider == "_unset")
+        from .chat import writer
         for m in usable:
             now_ = bool(auto_now) and auto_now in (m.get("id"), m.get("name"))
-            row = ModelRow(m.get("name") or m.get("id"), color, on=bool(m.get("selected")), local=is_local(m), now=now_,
+            row = ModelRow(writer(m.get("name") or m.get("id")), color, on=bool(m.get("selected")), local=is_local(m), now=now_,
                            name=f"{m.get('name') or m.get('id')}" + (", on this PC" if is_local(m) else "") + (" (in use)" if m.get("selected") else "")
                            + (" (Automatic's choice now)" if now_ else ""))
             row.clicked.connect(lambda _=False, i=m.get("id"): self.n.pick_model(i))
@@ -1756,9 +1759,9 @@ def _md_line(text):
         elif part[0] == "`":
             out.append(f'<span style="{_md_font(11.5, True)} color: #C8CDD4; background-color: #26282C;">&nbsp;'
                        f'{html.escape(breakable(part[1:-1]))}&nbsp;</span>')
-        elif part[0] == "[":
+        elif part[0] in "[h":  # (a link by its name, or an address as it stands)
             m = re.match(r"\[([^\]]+)\]\((\S+)\)", part)
-            url, words = web_link(m.group(2)), html.escape(breakable(m.group(1)))
+            url, words = web_link(m.group(2) if m else part), html.escape(breakable(m.group(1) if m else part))
             out.append(f'<a href="{html.escape(url)}" style="color: #60A5FA;">{words}</a>' if url else words)
         elif part[:2] in ("**", "__"):
             out.append(f'<b style="color: #E8E9EC;">{html.escape(breakable(part[2:-2]))}</b>')
@@ -2158,6 +2161,7 @@ class Notch(QWidget):
         self.lined = self.p["lined"]                  # swiped up: the closed bar folded to a thin line (LINE), as the owner left it
         self._fs = (-1e9, False)                      # (when Windows was last asked whether a full-screen app has the screen, its answer)
         self._full, self.tucked = False, False        # a full-screen app has this notch's screen; the notch left it for that (_full_look)
+        self.quiet_until = 0.0                        # the owner wants no disturbance until then (remind.quiet_until; Core tells it, the clock ends it)
         self._hover_from = QPoint()                   # where the pointer came to rest (_hover_arm)
         self._phones_hid = set()                      # the phones' cards the owner put away, (id, since): the red light stays (home_card_now)
         self._yawned = -1e9
@@ -4441,6 +4445,8 @@ class Notch(QWidget):
         was_asks, was_waiting = set(self.state.asks), bool(self.state.asks or self.state.perms)
         self.state.feed(ev)
         d = ev.get("data") or {}
+        if k == "SIDE_CHANGED":
+            self._got_quiet(d, None)
         if k == "MESSAGE_DELTA":  # a reply's next few words: kept, and drawn by _live_t (never everything redrawn for each few words)
             if d.get("stream_id") and not d.get("chatroom"):
                 sid = d["stream_id"]
@@ -4488,7 +4494,7 @@ class Notch(QWidget):
         elif k == "UPDATE_AVAILABLE" and d.get("action") in ("install", "restart"):  # a newer Monday (docs/adr/0010): said once, on Home
             self._got_update(d, None)
             self._sound("update")
-            if not self._full:  # (over a film it can wait: Home shows it at the next opening)
+            if not self._full and not self.quiet():  # (over a film it can wait: Home shows it at the next opening)
                 self.open("home")
         elif k == "TASK_CREATED":
             self._sound("prompt")
@@ -4681,8 +4687,8 @@ class Notch(QWidget):
             self.quieter.restore()
 
     def _sound(self, tone):
-        """One of the sounds that tell the owner something (core/chimes.py); while a full-screen app has the screen only OVER_FILM's."""
-        if self.p["sounds"] and not (self._full and not self.opened and tone not in OVER_FILM):
+        """One of the sounds that tell the owner something (core/chimes.py); while a full-screen app has the screen, or they want no disturbance, only OVER_FILM's."""
+        if self.p["sounds"] and not ((self._full and not self.opened or self.quiet()) and tone not in OVER_FILM):
             self._tone_at = time.monotonic()
             play_tone(tone, self.p["volume"])
 
@@ -4724,10 +4730,10 @@ class Notch(QWidget):
         now = now or time.time()
         if k == "AGENT_ALERT" and d.get("text"):
             who = f"{d.get('agent') or 'An agent'}" + (f" · {d['project']}" if d.get("project") else "")
-            self._toast(f"{who} may be stuck" if d.get("kind") == "stuck" else "Two agents, one file", d["text"])
+            self._news(f"{who} may be stuck" if d.get("kind") == "stuck" else "Two agents, one file", d["text"])
             self._sound("alert")
         elif k == "AGENT_LOOP" and d.get("kind") in LOOP_NOTIFY and d.get("text"):
-            self._toast(LOOP_TITLES[d["kind"]], d["text"])
+            self._news(LOOP_TITLES[d["kind"]], d["text"])
             self._sound("alert")
         elif k == "AGENT_WATCH":
             self._watch_notes(d.get("sessions") or [], now)
@@ -4743,9 +4749,9 @@ class Notch(QWidget):
         elif k in ("TASK_COMPLETED", "TASK_FAILED") and d.get("task"):
             t = d["task"]
             took = (t.get("finished_at") or now) - (t.get("started_at") or t.get("created_at") or now)
-            if took >= LONG_TASK_S and self.tell_once(t.get("id")):
-                self._toast(f"{'Done' if k == 'TASK_COMPLETED' else 'Failed'} · {t.get('title') or 'a task'}",
-                            _line(t.get("result") or t.get("error") or "", 200) or f"It took {round(took / 60)} min.")
+            if took >= LONG_TASK_S and not d.get("goes_on") and self.tell_once(t.get("id")):
+                self._news(f"{'Done' if k == 'TASK_COMPLETED' else 'Failed'} · {t.get('title') or 'a task'}",
+                           _line(t.get("error") or t.get("result") or "", 200) or f"It took {round(took / 60)} min.")
 
     def _watch_notes(self, sessions, now=None):
         """Dotpals' notes on the owner's sessions as they change (2026-12-05): one that finished says so (a request of LONG_TASK_S or more, or
@@ -4758,10 +4764,11 @@ class Notch(QWidget):
             who = s.get("name") or s.get("agent") or "An agent"
             if was:
                 if was["state"] == "working" and s.get("state") == "done" and ((s.get("took") or 0) >= LONG_TASK_S or self.hidden()):
-                    self._toast(f"{who} is done", next(iter(s.get("lines") or []), "") or (s.get("title") or ""))
+                    self._news(f"{who} is done", next(iter(s.get("lines") or []), "") or (s.get("title") or ""))
                 if ctx is not None and ctx >= CTX_FULL > (was["ctx"] or 0):
-                    self._toast(f"{who}: context {round(ctx * 100)}% full", "Copy /compact in the notch gives it a note on what to keep.")
-                    self._sound("needs")
+                    self._news(f"{who}: context {round(ctx * 100)}% full", "Copy /compact in the notch gives it a note on what to keep.")
+                    if not self.quiet():
+                        self._sound("needs")
                 elif ctx is not None and ctx >= CTX_WARN > (was["ctx"] or 0):
                     self.state.agent_result = ("alert", f"Context {round(ctx * 100)}% full", f"{who}: Copy /compact gives it a note on what to keep.",
                                                time.monotonic(), RESULT_S)
@@ -4780,6 +4787,18 @@ class Notch(QWidget):
         told.append(task_id)
         del told[:-200]
         return True
+
+    def _got_quiet(self, d, err):
+        if not err and "quiet_until" in (d or {}):
+            self.quiet_until = d["quiet_until"] or 0.0
+
+    def quiet(self):
+        """The owner said "don't disturb me": no news and no sounds but OVER_FILM's; what needs their OK still shows and is still told."""
+        return time.time() < self.quiet_until
+
+    def _news(self, title, words):
+        if not self.quiet():
+            self._toast(title, words)
 
     def _toast(self, title, words):
         if self.toast and self.p.get("notify", True):
@@ -4992,6 +5011,7 @@ class Notch(QWidget):
         self.bridge.get("/api/ai-tools", self._got_tools)  # (the pills' states: what Core last found for each agent and tool)
         self.bridge.get("/api/tasks?status=COMPLETED,FAILED,CANCELLED&limit=1", self._got_last)  # (the AI tile's "Last: …")
         self.bridge.get("/api/update", self._got_update)  # (a newer Monday Core found before this notch started: its card)
+        self.bridge.get("/api/side", self._got_quiet)  # ("don't disturb me", said before this notch started)
         if self._recap_due():
             self.bridge.get("/api/stats?span=week", self._got_recap)
         # the owner's own sessions as Core has them now: Core sends AGENT_WATCH only when they change, so a window that just connected
@@ -6330,7 +6350,8 @@ class Notch(QWidget):
         self.models = d or {}
         sel = next((m for m in (d or {}).get("models") or [] if m.get("selected")), None)
         eff = (d or {}).get("effective")
-        name = "N/A" if err or not sel else (f"auto · {eff}" if sel.get("id") == "auto" and eff else sel.get("name") or sel.get("id"))
+        from .chat import writer
+        name = "N/A" if err or not sel else (f"auto · {writer(eff)}" if sel.get("id") == "auto" and eff else writer(sel.get("name") or sel.get("id")))
         self._model_name = name
         self._fit_chat_row()
         # its provider's own dot (the recording's "● claude-opus-5" in Anthropic's orange); red when Core says it can't answer
@@ -6403,7 +6424,7 @@ class Notch(QWidget):
         draw = md_html if rich else breakable  # (a long path wraps too)
         lb = label("", 12.5, 400, TEXT if mine else SAID, wrap=True, select=True)
         lb.setTextFormat(Qt.TextFormat.RichText if rich else Qt.TextFormat.PlainText)
-        if rich and "](http" in t["text"]:  # (a link: by the mouse, and by Tab and Enter)
+        if rich and "://" in t["text"]:  # (a link: by the mouse, and by Tab and Enter)
             lb.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse | Qt.TextInteractionFlag.LinksAccessibleByMouse
                                        | Qt.TextInteractionFlag.LinksAccessibleByKeyboard)
             lb.linkActivated.connect(lambda u: web_link(u) and self._open_url(web_link(u)))  # (as the window's chat: web addresses only)
@@ -10505,6 +10526,28 @@ def _check_taps(check, n, bridge, core):
     check("Sounds when I press: off at first and with Sound off; on, the owner's own opening, view, answers, words sent and closing; never a glance, a fold by the clock or "
           "Monday's own opening, nor just after a tone that tells something, into a listening microphone, or in a MOM",
           off[:2] == mute[:2] == ([], []) and on == (["open", "blip", "blip", "approve", "deny", "send", "close"], [], False) and over == ["needs", "done"], f"{off} {mute} {on} {over}")
+    # "don't disturb me" (2026-12-24): news and its sounds wait, what needs the owner doesn't; it ends by the clock, no second event
+    told, keep_toast, n.win.ear, n.waits = [], n.toast, None, {}
+    n.toast, n.p = (lambda title, words: told.append(title)), {**n.p, "notify": True}
+
+    def hears(until):
+        told.clear(), heard.clear()
+        n.on_event({"type": "SIDE_CHANGED", "data": {"quiet_until": until}})
+        for t in ("done", "remind"):
+            n._sound(t)
+        n._notify({"type": "AGENT_ALERT", "data": {"agent": "Codex", "kind": "stuck", "text": "The same edit five times"}})
+        n._watch_seen["q"] = {"state": "working", "ctx": 0.1}
+        n._watch_notes([{"key": "q", "agent": "Codex", "state": "done", "took": 9999, "meters": [{"kind": "context", "of": 0.99}]}])
+        n.waits["p1"] = (0, "Codex wants to run a command")
+        n._waits_due()
+        return list(heard), list(told)
+    still, after = hears(time.time() + 600), hears(time.time() - 1)
+    n.on_event({"type": "SIDE_CHANGED", "data": {"todos": []}})
+    check("Don't disturb: no news and none of its sounds until then, by the clock; a reminder still rings and what needs your OK is still told; a list's change leaves it",
+          still == (["remind"], ["Needs your OK"]) and after[0] == ["done", "remind", "alert", "needs"] and after[1] == ["Codex may be stuck", "Codex is done", "Codex: context 99% full", "Needs your OK"]
+          and not n.quiet() and 0 < n.quiet_until < time.time(), f"{still} {after}")
+    n.toast, n.quiet_until = keep_toast, 0.0
+    n._watch_seen.pop("q", None)
     globals()["play_tone"], n.win.ear, n.win.command = real, ear, command
     n.state.heard, n.state.heard_at, n.state.asked_text, n.state.result = "", float("-inf"), None, None
     n.state.asked.clear()
@@ -11278,6 +11321,14 @@ def _check_new_widgets(check, n, bridge, core):
     n.state.asks["q78"] = {"id": "q78", "agent": "VS Code", "what": "edit", "detail": "a.py"}
     ag.fill()
     check("…the one whose agent asks wears the recording's orange \"!\"", [p.alert for p in ag.pills][:1] == [True])
+    dots = {}
+    for word in ("working", "done", "idle", "odd"):  # (a session's state, as notch.agent_places says it)
+        one = Pill("X", "#10A37F", state=word)
+        one.resize(120, PILL_H)
+        pic = one.grab().toImage()
+        dots[word] = pic.pixelColor(round(109 * pic.devicePixelRatio()), round(PILL_H / 2 * pic.devicePixelRatio())).name(), one.accessibleName()
+    check("…a session's dot: blue at work, green when done, grey when idle, none for a state it doesn't know (2026-12-24: all were black)", dots == {
+        **{w: (QColor(K.Dot.COLORS[k]).name(), f"X: {w}") for w, k in (("working", "info"), ("done", "ok"), ("idle", "off"))}, "odd": ("#0e0f11", "X")}, str(dots))
     n.state.asks.clear()
     ag.fill()
     # how a session ended, on its pill (2026-12-03)
@@ -13349,6 +13400,9 @@ def _check():
     check("Chat: a reply's words are never markup: escaped, no picture loaded, a link to a web address only; one without markdown stays plain",
           not re.search(r"<(img|script)|file:|<b>", bad) and re.findall(r'href="([^"]+)"', bad) == ["https://e.com/a.png", "https://e.com/?a=1&amp;b=2"]
           and "&lt;/td&gt;&lt;b&gt;" in bad and not marked("It's 9:41.") and marked("a `b`"), bad)
+    plain_ = n._bubble({"who": "Monday", "text": "It is at https://a.example/b?c=1&d=2.", "key": "k"}, True)[1]
+    check("Chat: a web address as it stands in a reply opens too, by the mouse and the keyboard", '<a href="https://a.example/b?c=1&amp;d=2"' in plain_.text() and "</a>." in plain_.text()
+          and bool(plain_.textInteractionFlags() & Qt.TextInteractionFlag.LinksAccessibleByKeyboard), plain_.text())
     news = "Here is what the page says:\n\n" + "\n".join(f"- [Headline number {i} of the day](https://news.example.com/{'x' * 300}{i})" for i in range(40))
     cut, long_line = md_start(news, 600), md_start("words " * 99 + f"[a link](https://e.com/{'y' * 300}) end", 600)
     check("Chat: a long reply is shortened by what is read, never in the middle of a link (raw addresses stood in the thread, 2026-12-23)",
@@ -13356,6 +13410,16 @@ def _check():
           and "](" not in long_line and long_line.endswith("…") and md_start("short [a](https://e.com/" + "z" * 900 + ")", 600).endswith(")"), (cut[-80:], long_line[-40:]))
     check("Chat: the model chip says Core's choice (automatic, and which model that is now)", "auto · gpt-oss" in n.model_chip.text(),
           n.model_chip.text())
+    was_models, said_ = n.models, []
+    for doc_ in ({"effective": "default", "models": [{"id": "auto", "name": "Automatic", "selected": True, "available": True}]},
+                 {"models": [{"id": "freellmapi/auto", "provider": "freellmapi", "provider_label": "FreeLLMAPI", "name": "auto", "selected": True, "available": True}]}):
+        n._got_models(doc_, None)
+        said_.append(n._model_name)
+    n.model_panel.fill(doc_)
+    said_ += [r_.text() for r_ in n.model_panel.findChildren(ModelRow) if not r_.isHidden()]
+    n._got_models(was_models, None)
+    n.model_panel.fill(was_models)
+    check("Chat: a model its maker only calls “default” or “auto” goes by its AI's name, in the menu too (2026-12-24)", said_ == ["auto · Codex", "FreeLLMAPI", "FreeLLMAPI"], str(said_))
     check("Chat: the voice chip says whose voice speaks (the owner's own), no row of provider chips over the thread (2026-10-20)",
           n.voice_chip.text().startswith("Your voice") and not hasattr(n, "providers"), n.voice_chip.text())
     h0, keep_talk = n.height(), list(n.talk)
@@ -13558,6 +13622,12 @@ def _check():
                                                             "finished_at": t0, "result": "Built."}}})
     check("notifications: an alert at once, an approval only after it waited, a long task's end", early == 1
           and [t for t, _w in toasts] == ["Codex · shop may be stuck", "Needs your OK", "Done · Long build"], str(toasts))
+    n.on_event({"type": "TASK_FAILED", "data": {"task": {"id": "T10", "status": "FAILED", "title": "Long note", "created_at": t0 - 600, "finished_at": t0,
+                                                         "result": "Done.", "error": "The screen doesn't show it."}}})
+    check("…a failed one says why, not its agent's “Done.” (2026-12-22)", toasts.pop() == ("Failed · Long note", "The screen doesn't show it."), str(toasts))
+    n.on_event({"type": "TASK_FAILED", "data": {"goes_on": True, "task": {"id": "T11", "status": "FAILED", "title": "Long read", "created_at": t0 - 600, "finished_at": t0,
+                                                                          "error": "Its AI dropped."}}})
+    check("…and one that carries on by itself isn't told as failed (2026-12-24)", not any("Long read" in str(x) for x in toasts), str(toasts))
     n.p = prefs({**n.p, "notify": False})
     n.on_event({"type": "AGENT_ALERT", "data": {"kind": "stuck", "agent": "Codex", "text": "Still nothing."}})
     check("notifications off: none", len(toasts) == 3)

@@ -27,6 +27,7 @@ class _FakePc extends RemoteApi {
   _FakePc() : super(const Credentials(deviceId: '1', secret: 's', pc: PcInfo(id: 'pc', name: 'Test PC', version: 't'), fingerprint: ''));
   final sent = <({String kind, double x, double y, double dy})>[];
   final _frames = StreamController<Uint8List>();
+  ApiException? away; // it can't be reached
 
   @override
   Future<bool?> screenInput(String kind, double x, double y, {double dy = 0}) async {
@@ -36,12 +37,58 @@ class _FakePc extends RemoteApi {
 
   @override
   Future<({Stream<Uint8List> frames, void Function() cancel})> screen({int w = 720, int q = 55, double every = 0.7}) async {
+    if (away != null) throw away!;
     _frames.add(Uint8List.fromList(_jpeg));
     return (frames: _frames.stream, cancel: () => _frames.close());
   }
 }
 
 void main() {
+  // 2026-12-24: one line, off the edge of the phone: only the address could be read
+  testWidgets('why there is no picture can be read whole on a small phone with large text; "Live" stays a small chip', (tester) async {
+    tester.view.physicalSize = const Size(360, 780);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    const why = 'No answer from https://192.168.1.20:8790 in 12 s. This phone may be on another Wi-Fi, or Windows Firewall on the PC keeps it out.';
+    final pc = _FakePc()..away = const ApiException(0, why);
+    final session = Session()..api = pc;
+    await tester.pumpWidget(ChangeNotifierProvider.value(
+        value: session, child: MaterialApp(home: MediaQuery.withClampedTextScaling(minScaleFactor: 1.5, child: const Scaffold(body: ScreenLive())))));
+    await tester.pump();
+    final words = tester.getRect(find.text(why));
+    expect((words.left >= 0, words.right <= 360, words.bottom <= 780), (true, true, true), reason: '$words');
+    pc.away = null;
+    await tester.pump(const Duration(seconds: 3)); // (it asks again by itself)
+    await tester.pump(const Duration(milliseconds: 50));
+    final chip = tester.getRect(find.ancestor(of: find.text('Live'), matching: find.byType(Container)).first);
+    expect(chip.width, lessThan(110), reason: '$chip');
+    expect((chip.left, chip.bottom), (8, 772), reason: 'where it was');
+    await tester.pumpWidget(const SizedBox());
+    session.dispose();
+  });
+
+  // 2026-12-24: 26 x 26, so a near miss opened the page
+  testWidgets('the small window: its ✕ takes a finger, the rest opens the page, and a screen reader hears both', (tester) async {
+    final reader = tester.ensureSemantics();
+    final session = Session()..api = _FakePc();
+    var hidden = 0;
+    await tester.pumpWidget(ChangeNotifierProvider.value(value: session, child: MaterialApp(home: Scaffold(body: ScreenPip(onHide: () => hidden++)))));
+    await tester.pump();
+    final close = find.bySemanticsLabel('Hide the screen window');
+    expect(tester.getSize(close), const Size(48, 48));
+    await tester.tapAt(tester.getBottomLeft(close) + const Offset(2, -2));
+    await tester.pump();
+    expect((hidden, find.byType(ScreenPage).evaluate().length), (1, 0));
+    expect(tester.getSemantics(find.bySemanticsLabel("The PC's screen")), containsSemantics(isButton: true, hasTapAction: true));
+    await tester.tapAt(tester.getTopLeft(find.byType(ScreenLive)) + const Offset(40, 60));
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 1));
+    expect((hidden, find.byType(ScreenPage).evaluate().length), (1, 1));
+    reader.dispose();
+    await tester.pumpWidget(const SizedBox());
+    session.dispose();
+  });
+
   testWidgets('a tap clicks there, a drag scrolls, two fingers only zoom', (tester) async {
     tester.view.physicalSize = const Size(1080, 2400); // the owner's phone
     tester.view.devicePixelRatio = 2.625;

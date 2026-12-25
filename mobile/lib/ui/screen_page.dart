@@ -108,15 +108,19 @@ class _ScreenLiveState extends State<ScreenLive> {
       if (widget.caption)
         Positioned(
           left: 8,
+          right: 8, // (why there is no picture may take several lines, 2026-12-24)
           bottom: 8,
-          child: Container(
-            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-            decoration: BoxDecoration(color: Colors.black54, borderRadius: BorderRadius.circular(Tokens.radiusChip)),
-            child: Row(mainAxisSize: MainAxisSize.min, children: [
-              Container(width: 7, height: 7, decoration: BoxDecoration(color: live ? Tokens.green : Tokens.amber, shape: BoxShape.circle)),
-              const SizedBox(width: 6),
-              Text(words, style: Theme.of(context).textTheme.labelSmall?.copyWith(color: Tokens.onBlack)),
-            ]),
+          child: Align(
+            alignment: Alignment.bottomLeft,
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+              decoration: BoxDecoration(color: Colors.black54, borderRadius: BorderRadius.circular(Tokens.radiusChip)),
+              child: Row(mainAxisSize: MainAxisSize.min, children: [
+                Container(width: 7, height: 7, decoration: BoxDecoration(color: live ? Tokens.green : Tokens.amber, shape: BoxShape.circle)),
+                const SizedBox(width: 6),
+                Flexible(child: Text(words, style: Theme.of(context).textTheme.labelSmall?.copyWith(color: Tokens.onBlack))),
+              ]),
+            ),
           ),
         ),
     ]);
@@ -401,9 +405,8 @@ class _KeyboardState extends State<_Keyboard> {
           icon: const Icon(Icons.keyboard_hide_outlined),
         ),
       ]),
-      const SizedBox(height: 6),
       SizedBox(
-        height: 36,
+        height: 48, // (a finger high; the chips look as they did: the room over them is part of it)
         child: ListView.separated(
           scrollDirection: Axis.horizontal,
           itemCount: _keys.length,
@@ -575,51 +578,64 @@ class _ScreenPipState extends State<ScreenPip> {
         Positioned(
           left: pos.dx,
           top: pos.dy,
-          child: GestureDetector(
-            onTap: () => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => const ScreenPage())),
-            onLongPressStart: (_) {
-              HapticFeedback.selectionClick();
-              setState(() {
-                _dragging = true;
-                _from = pos;
-              });
-            },
-            onLongPressMoveUpdate: (d) => setState(() => _pos = clamp(_from! + d.offsetFromOrigin)),
-            onLongPressEnd: (_) => setState(() => _dragging = false),
-            child: AnimatedScale(
-              scale: _dragging ? 1.06 : 1,
-              duration: const Duration(milliseconds: 120),
-              child: Container(
-                width: _w,
-                height: _h,
-                decoration: BoxDecoration(
-                  color: Colors.black,
-                  borderRadius: BorderRadius.circular(10),
-                  border: Border.all(color: _dragging ? Tokens.orange : Tokens.edge, width: 1.5),
-                  boxShadow: const [BoxShadow(color: Colors.black54, blurRadius: 14, offset: Offset(0, 6))],
-                ),
-                clipBehavior: Clip.antiAlias,
-                child: Stack(children: [
-                  const ScreenLive(width: 336, every: 1.0, caption: false),
-                  Positioned(
-                    right: 0,
-                    top: 0,
-                    child: Semantics(
-                      button: true,
-                      label: 'Hide the screen window',
-                      child: GestureDetector(
-                        onTap: widget.onHide,
-                        child: Container(
-                          width: 26,
-                          height: 26,
-                          alignment: Alignment.center,
-                          decoration: const BoxDecoration(color: Colors.black45, borderRadius: BorderRadius.only(bottomLeft: Radius.circular(8))),
-                          child: const Icon(Icons.close, size: 14, color: Tokens.onBlack),
+          child: Semantics(
+            container: true,
+            button: true,
+            label: "The PC's screen",
+            child: GestureDetector(
+              onTap: () => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => const ScreenPage())),
+              onLongPressStart: (_) {
+                HapticFeedback.selectionClick();
+                setState(() {
+                  _dragging = true;
+                  _from = pos;
+                });
+              },
+              onLongPressMoveUpdate: (d) => setState(() => _pos = clamp(_from! + d.offsetFromOrigin)),
+              onLongPressEnd: (_) => setState(() => _dragging = false),
+              child: AnimatedScale(
+                scale: _dragging ? 1.06 : 1,
+                duration: const Duration(milliseconds: 120),
+                child: Container(
+                  width: _w,
+                  height: _h,
+                  decoration: BoxDecoration(
+                    color: Colors.black,
+                    borderRadius: BorderRadius.circular(10),
+                    border: Border.all(color: _dragging ? Tokens.orange : Tokens.edge, width: 1.5),
+                    boxShadow: const [BoxShadow(color: Colors.black54, blurRadius: 14, offset: Offset(0, 6))],
+                  ),
+                  clipBehavior: Clip.antiAlias,
+                  child: Stack(children: [
+                    const ScreenLive(width: 336, every: 1.0, caption: false),
+                    Positioned(
+                      right: 0,
+                      top: 0,
+                      child: Semantics(
+                        button: true,
+                        label: 'Hide the screen window',
+                        child: GestureDetector(
+                          behavior: HitTestBehavior.opaque,
+                          onTap: widget.onHide,
+                          // 26 to see, 48 to touch: a near miss opened the page (2026-12-24)
+                          child: SizedBox.square(
+                            dimension: 48,
+                            child: Align(
+                              alignment: Alignment.topRight,
+                              child: Container(
+                                width: 26,
+                                height: 26,
+                                alignment: Alignment.center,
+                                decoration: const BoxDecoration(color: Colors.black45, borderRadius: BorderRadius.only(bottomLeft: Radius.circular(8))),
+                                child: const Icon(Icons.close, size: 14, color: Tokens.onBlack),
+                              ),
+                            ),
+                          ),
                         ),
                       ),
                     ),
-                  ),
-                ]),
+                  ]),
+                ),
               ),
             ),
           ),

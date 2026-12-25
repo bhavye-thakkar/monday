@@ -47,6 +47,7 @@ WARM_S = 180              # this long after Core first answers, a read it was to
 CONTENT_W = 1240          # a page's column at most: it fills the panel in a window as wide as the owner's screen (1534), and stands in the
 #                           middle of a wider one (Coucou's own stops at 1100 and leaves the rest empty at the right)
 NARROW = 762              # a page this narrow or narrower lays its columns under each other (Coucou's max-width: 1000px, less the rail)
+WHERE_NAMES = {"chatgpt": "ChatGPT", "youtube": "YouTube", "whatsapp": "WhatsApp", "vs code": "VS Code", "powerpoint": "PowerPoint"}  # (what .title() gets wrong)
 WHERE_OPENED, WHERE_AGENTS = 5, 3   # Statistics' "Where Monday worked": the most opened, then the agents most used
 WINDOW_SIZE = (1280, 800)  # the first time; then where the owner left it (data/desktop.json "rect")
 MIN_SIZE = (900, 600)
@@ -60,7 +61,7 @@ LOOK_VOICE_WAIT_MS = 12000  # a look's explanation not heard within this: its ma
 REFRESH_S = 10.0          # a page's numbers, at most this often when events say they changed
 SEARCH_MS = 300           # typing in a search box: Core is asked this long after the last key
 HISTORY_ROWS = 12         # Home's history: the newest this many
-HISTORY_ASK = 60          # ...from this many of Core's: a task's created, started, steps and end are one row there (told_once)
+HISTORY_ASK = 200         # ...from this many of Core's: a task's created, started, steps and end are one row there (told_once)
 FOUND = 30                # the rail's search: at most this many rows
 GREETINGS = ((12, "Good morning"), (18, "Good afternoon"), (24, "Good evening"))  # as the notch's brief (Notch._brief)
 READERS = (("flow", "Wispr Flow (your dictation app)", "After its name, Monday starts Flow listening with Flow's own shortcut and takes what Flow "
@@ -178,6 +179,8 @@ class Bridge(QObject):
         self._later.emit(fn)
 
     def call(self, method, path, body=None, done=None, timeout=None):
+        if self._stop:  # (closed: a page's timer may still ask)
+            return
         self.pending += 1
         self._pool.submit(self._run, method, path, body, done, timeout)
 
@@ -2135,7 +2138,7 @@ class HomeScreen(Screen):
         self.ask = Button("Ask Monday", "primary", dot=True, name="Ask Monday: open the chat")
         self.ask.clicked.connect(lambda: self.win.show_page("chat") if "chat" in self.win.screens else None)
         self.ask.setEnabled("chat" in [c.key for c in SCREENS])
-        self.hero = Hero(greeting(), "Say what you want. Monday does it on this computer, and shows you what really happened.", "warm",
+        self.hero = Hero(greeting(), "Say what you want. Monday does it on this computer and shows you what happened.", "warm",
                          ("white", "orange", "pink"), action=self.ask, compact=False)  # (Home's banner alone is tall)
         self.page.add(self.hero)
         from .mixer import Level
@@ -2600,7 +2603,7 @@ class StatsScreen(Screen):
             if w:
                 w.deleteLater()
         from .native import AGENT_NAMES
-        rows = [(o["target"] if "." in o["target"] else o["target"].title(), o["n"], "opened") for o in d["opened"][:WHERE_OPENED]] + \
+        rows = [(o["target"] if "." in o["target"] else WHERE_NAMES.get(o["target"].lower(), o["target"].title()), o["n"], "opened") for o in d["opened"][:WHERE_OPENED]] + \
             [(AGENT_NAMES.get(a["agent"], words(a["agent"]).title()), a["n"], "tasks") for a in t["by_agent"][:WHERE_AGENTS]]
         top = max([n for _t, n, _k in rows] + [1])
         for target, n, kind in rows:
@@ -2876,7 +2879,7 @@ class IntegrationsScreen(Screen):
         self.page.add(self.hero)
         self.keys_card = Card("Keys", "A key goes into Monday's .env file on this computer, never anywhere else, and is never shown "
                                       "here again. A saved key counts as set; it is proven the first time Monday uses it.", out=True)
-        self.keys = Form(lines=True)
+        self.keys, self.key_names = Form(lines=True), []
         self.keys_card.lay.addWidget(self.keys)
         self.keys_note = Notice("", "red")
         self.keys_card.lay.addWidget(self.keys_note)
@@ -2936,9 +2939,14 @@ class IntegrationsScreen(Screen):
             self._got_status({"components": (ev.get("data") or {}).get("components") or {}}, None)
 
     # keys
+    def reflow(self, narrow):  # (a small window's room is the box's, where the key is pasted; its label says the technical name too)
+        for w in self.key_names:
+            w.setVisible(not narrow)
+
     def _got_tools(self, d, err):
         from .native import key_choices
         self.keys.clear()
+        self.key_names = []
         if err:
             return self.keys_note.say(f"The keys couldn't be read: {err}")
         self.keys_note.say("")
@@ -2949,17 +2957,20 @@ class IntegrationsScreen(Screen):
                     "CLOUDFLARE_ACCOUNT_ID": ("Cloudflare's browsers: account", None, "Browser Run reads research pages in Cloudflare's browsers"),
                     "CLOUDFLARE_API_TOKEN": ("Cloudflare's browsers: token", None, "an API token with Browser Rendering access"),
                     "FISH_AUDIO_API_KEY": ("Fish Audio", None, "clones your recording into Monday's voice (Settings → Voice → Custom voice)")})
-        self._key_rows = {}
         for name, _w in key_choices(d):
             title, status, detail = who.get(name, (name, None, ""))
             set_ = name in have
-            nd = name_dot(title, "ok" if set_ else "bad", "Set" if set_ else "Not set")
+            said = "Set" if set_ else "Not needed" if status in ("available", "ready") else "Not set"  # (it answers without one: Kilo's free models)
+            nd = name_dot(title, {"Set": "ok", "Not needed": "off"}.get(said, "bad"), said)
             box = field("Replace" if set_ else "Paste it", f"{title}: {name}", secret=True)
             save = Button("Save", "save", name=f"Save {name}", height=26)  # (the recording's 26)
             save.clicked.connect(lambda _=False, n=name, b=box: self._save_key(n, b))
             box.returnPressed.connect(save.click)
-            state = label("Set" if set_ else "Not set", 12, 600 if set_ else 400, GREEN_TEXT if set_ else TEXT_3)  # (its dot says it in red already)
-            self.keys.add(nd, label(name, 12, 400, TEXT_3, mono=True), box, save, state)
+            state = label(said, 12, 600 if set_ else 400, GREEN_TEXT if set_ else TEXT_3)  # (its dot says it in red already)
+            env = label(name, 12, 400, TEXT_3, mono=True)
+            self.keys.add(nd, env, box, save, state)
+            self.key_names.append(env)
+            env.setVisible(not self.narrow)
             if set_ and status and status not in ("available", "ready"):  # (not set already says why it isn't ready)
                 self.keys.add(None, None, label(f"Set, but {words(status)}" + (f": {detail}" if detail else ""), 12, 400, K.AMBER, wrap=True),
                               span_last=True)
@@ -3142,14 +3153,14 @@ class AgentsScreen(Screen):
     key, icon, name, section = "agents", "terminal", "Agents", "Notch"
     group, also = "Agents", "Claude Code Codex tools engines approvals permission"
     HOOK_WORDS = (("approvals", "Approvals from the notch", "Claude Code asks in Monday's notch too, from its app, a terminal or VS Code"),
-                  ("stop", "The fix loop", "a session that broke its tests goes back to them"),
-                  ("pre", "The commit gate and the two-agents guard", "no commit while tests fail; one file, one agent"),
-                  ("mcp", "check_my_work", "Claude Code can run a project's tests through Monday"),
-                  ("wake", "Write to, its turn over", "your words from the notch wake a session whose turn has ended"),
+                  ("stop", "The fix loop", "A session that broke its tests goes back to them"),
+                  ("pre", "No commit while tests fail, one agent per file", "A commit or push waits until they pass; a second agent asks before it changes the same file"),
+                  ("mcp", "Run a project's tests", "Claude Code can have Monday run them before it says it is done"),
+                  ("wake", "Wake a finished session", "Your words from the notch wake a session whose turn has ended"),
                   # 2026-12-05 (Phase 1, Dotpals')
-                  ("post", "Told when tests fail", "a failing or unreadable test run is explained to it at once"),
-                  ("context", "Share with your agents", "a session starting is told what your other agents did there (with the switch below)"),
-                  ("statusline", "Limits from its status line", "its 5-hour and weekly use, and how much its context holds, for the notch"))
+                  ("post", "Told when tests fail", "A failing or unreadable test run is explained to it at once"),
+                  ("context", "Share with your agents", "A session starting is told what your other agents did there (with the switch below)"),
+                  ("statusline", "Limits from its status line", "Its 5-hour and weekly use, and how much its context holds, for the notch"))
     CONNECTABLE = ("approvals", "stop", "pre", "wake", "post", "context", "statusline")  # (check_my_work is Claude Code's own `claude mcp add`)
     GUARD_MINUTES = (5, 10, 15, 30, 60)
     narrow_at = 860  # (above it, each hook's words have room beside its name)
@@ -3158,7 +3169,7 @@ class AgentsScreen(Screen):
         self.hero = Hero("Agents", "Claude Code, Codex and the other agents Monday can hand work to.", "steel", ("blue", "red", "green"))
         self.page.add(self.hero)
         self.cc = Card("Claude Code", "Monday's hooks in your Claude Code. Connect or Disconnect each one: Monday keeps a dated copy of "
-                                      "~/.claude/settings.json first, and takes out only its own entries.", dot="off", out=True)
+                                      "its settings first, and takes out only its own entries.", dot="off", out=True)
         self.hook_rows, self.hooks_said = Form(stretch=1), None
         self.cc.lay.addWidget(self.hook_rows)
         self.hooks_note = Notice("", "red")
@@ -6299,8 +6310,8 @@ class PhoneScreen(Screen):
 
     def build(self):
         self.page.add(Hero("Phone", "Your phone as a remote for this PC: pair it once, revoke it any time.", "teal", ("cyan", "white", "green")))
-        c = Card(None, "The companion app reaches this PC over HTTPS on its own port, with a credential it gets once from a "
-                                 "pairing code. Off until you turn it on; Monday's own port stays closed to everything but this computer.")
+        c = Card(None, "Your phone reaches this PC over a locked connection. It gets its own key once, from a pairing code. "
+                                 "Off until you turn it on; only a paired phone gets in.")
         self.switch = K.Toggle("Phone access: on or off")
         self.switch.toggled.connect(self._switch)
         c.row("Phone access", self.switch, "Listen for your phone")
@@ -6341,7 +6352,7 @@ class PhoneScreen(Screen):
         self.pair_note = Notice("", "red")
         p.lay.addWidget(self.pair_note)
         self.page.add(p)
-        d = Card("Paired phones", "Each keeps its credential until you revoke it here, or forget this PC on the phone.", out=True)
+        d = Card("Paired phones", "Each stays paired until you revoke it here, or forget this PC on the phone.", out=True)
         self.devices = Form(stretch=1)
         d.lay.addWidget(self.devices)
         self.dev_note = Notice("", "red")
@@ -6620,7 +6631,7 @@ class GoList(AtList):
 def md_document(doc, text, color=TEXT):
     """chat.py's markdown (md_blocks / md_spans: what Monday's models write) into a Qt text document, block by block: headings, lists,
     code, quotes, bold, italic, inline code, links (a web address only opens, never a program or a file: chat.web_link)."""
-    from PySide6.QtGui import QTextBlockFormat, QTextCharFormat, QTextCursor, QTextFrameFormat, QTextTableFormat
+    from PySide6.QtGui import QFontMetricsF, QTextBlockFormat, QTextCharFormat, QTextCursor, QTextFrameFormat, QTextTableFormat
     from .chat import _SPAN, code_spans, md_blocks, web_link
     doc.clear()
     cur = QTextCursor(doc)
@@ -6640,10 +6651,12 @@ def md_document(doc, text, color=TEXT):
         return f
 
     def spans(t, f0):
-        for part in _SPAN.split(t or ""):
+        for i, part in enumerate(_SPAN.split(t or "")):
             if not part:
                 continue
-            if part.startswith("`"):
+            if i % 2 == 0:  # (between the marks: "*not closed" is none)
+                cur.insertText(part, f0)
+            elif part.startswith("`"):
                 cur.insertText(part[1:-1], fmt(12.5, mono=True, fg="#f0b27a", back="#1d2125"))
             elif part.startswith(("**", "__")):
                 f = QTextCharFormat(f0)
@@ -6653,10 +6666,10 @@ def md_document(doc, text, color=TEXT):
                 f = QTextCharFormat(f0)
                 f.setFontItalic(True)
                 cur.insertText(part[1:-1], f)
-            elif part.startswith("["):
+            elif part.startswith(("[", "http")):  # (a link by its name, or an address as it stands)
                 m = re.match(r"\[([^\]]+)\]\(([^)\s]+)\)", part)
                 f = QTextCharFormat(f0)
-                url = web_link(m.group(2)) if m else None
+                url = web_link(m.group(2) if m else part)
                 if url:
                     f.setAnchor(True)
                     f.setAnchorHref(url)
@@ -6670,8 +6683,10 @@ def md_document(doc, text, color=TEXT):
         bf = QTextBlockFormat()
         bf.setBottomMargin(0 if (b[0] == "li" and i + 1 < len(blocks) and blocks[i + 1][0] == "li") else 8)
         if b[0] == "li":
-            bf.setLeftMargin(18 + 18 * b[3])
-            bf.setTextIndent(-12)
+            mark = (b[1] if b[1][0].isdigit() else "•") + "  "
+            wide = QFontMetricsF(base.font()).horizontalAdvance(mark)  # (its folded lines go on under its words: "10." is wider than a dot)
+            bf.setLeftMargin(6 + 18 * b[3] + wide)
+            bf.setTextIndent(-wide)
         elif b[0] == "quote":
             bf.setLeftMargin(14)
         elif b[0] == "code":
@@ -6685,11 +6700,11 @@ def md_document(doc, text, color=TEXT):
         if k == "h":
             spans(b[2], fmt({1: 18, 2: 16}.get(b[1], 14.5), 700))
         elif k == "li":
-            cur.insertText(("•" if not b[1][0].isdigit() else b[1]) + "  ", fmt(fg=TEXT_3))
+            cur.insertText(mark, fmt(fg=TEXT_3))
             spans(b[2], base)
         elif k == "code":
             for piece, kind in code_spans(b[2], b[1]):
-                cur.insertText(piece, fmt(12.5, mono=True, fg=CODE_TONES.get(kind, "#d7dadf")))
+                cur.insertText(piece.replace("\n", "\u2028"), fmt(12.5, mono=True, fg=CODE_TONES.get(kind, "#d7dadf")))  # (one block: a new line made a paragraph)
         elif k == "table":  # (2026-12-20: it was a paragraph of pipes)
             tf = QTextTableFormat()
             tf.setBorder(1)
@@ -6766,6 +6781,7 @@ class Prose(QFrame):
         h = int(doc.size().height()) + 4
         if self.height() != h:
             self.setFixedHeight(h)
+            self.view.setGeometry(0, 0, self.width(), h)  # (made 640 wide and first shown narrower, Qt left it at its old height: the first line was cut off)
 
 
 class Paper(Prose):
@@ -7504,9 +7520,10 @@ class ChatScreen(Screen):
         self.heard_lbl = label("", 12, 400, TEXT_3)
         self.heard_lbl.hide()
         v.addWidget(self.heard_lbl, 0, Qt.AlignmentFlag.AlignLeft)
-        self.attach_row = QHBoxLayout()
-        self.attach_row.setSpacing(6)
-        v.addLayout(self.attach_row)
+        from .qtnotch import ChipFlow
+        self.attach_row = ChipFlow()  # (rows, as in the notch: files side by side pushed the page past the window's edge)
+        self.attach_row.hide()
+        v.addWidget(self.attach_row)
         row = QHBoxLayout()
         row.setSpacing(8)
         plus = K.IconButton("plus", "Attach a file", size=34)
@@ -7545,9 +7562,9 @@ class ChatScreen(Screen):
         under.addWidget(self.who)
         under.addWidget(self.model)
         under.addWidget(self.voice)
-        under.addStretch(1)
-        self.note = label("", 12, 400, K.RED_TEXT)
-        under.addWidget(self.note)
+        self.note = label("", 12, 400, K.RED_TEXT, wrap=True)
+        self.note.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        under.addWidget(self.note, 1)
         v.addLayout(under)
         return box
 
@@ -7767,7 +7784,7 @@ class ChatScreen(Screen):
         b.setStyleSheet(f"color: {TEXT}; background: #1d2024; border: 1px solid #2a2e33; border-radius: 14px; padding: 8px 13px;")
         b.setMaximumWidth(560)
         widest = max((b.fontMetrics().horizontalAdvance(ln) for ln in b.text().split("\n")), default=0)
-        b.setMinimumWidth(min(560, widest + 30))  # (a wrapped label otherwise shrinks to its narrowest: the owner's words in a sliver)
+        b.setMinimumWidth(min(560, widest + 38))  # (its padding and border, 28, and the indent Qt adds to a bordered label; narrower, its last word folds)
         b.setAccessibleName(f"You: {text[:200]}")
         h.addWidget(b)
         if long_:
@@ -8000,6 +8017,10 @@ class ChatScreen(Screen):
         bot = meta.get("bot")
         if bot:
             v.addWidget(self._who(bot, err))
+            b = self.win.bots_now.get(str(bot).lower())
+            if b and self.isVisible() and not self.win.isMinimized() and (m.get("created_at") or 0) > (b.get("seen_at") or 0):
+                b["seen_at"] = time.time()  # (read here: the page's other replies don't ask again)
+                self.bridge.post(f"/api/bots/{urllib.parse.quote(b['name'], safe='')}/seen", None)
         prose = Prose(meta["brief"] if doc else text, K.RED_TEXT if err else TEXT, f"{bot or self.win.rail.name.text()} said")
         v.addWidget(prose)
         foot = QHBoxLayout()
@@ -8478,26 +8499,32 @@ class ChatScreen(Screen):
         self._attach_chips()
 
     def _attach_chips(self):
-        while self.attach_row.count():
-            w = self.attach_row.takeAt(0).widget()
-            if w:
-                w.deleteLater()
+        both = []
+
+        def add(chip, x):
+            w = QWidget()
+            h = QHBoxLayout(w)
+            h.setContentsMargins(0, 0, 0, 0)
+            h.setSpacing(6)
+            h.addWidget(chip)
+            h.addWidget(x)
+            both.append(w)
         for fid, name in self.attachments:
-            c = K.Chip(f"📎 {name}", "dark")
-            self.attach_row.addWidget(c)
+            c = K.Chip(f"📎 {self.fontMetrics().elidedText(name, Qt.TextElideMode.ElideMiddle, 240)}", "dark")
+            c.setToolTip(name)
             x = K.IconButton("x", f"Take {name} off", size=22)
             x.clicked.connect(lambda _=False, fid=fid: (setattr(self, "attachments", [a for a in self.attachments if a[0] != fid]),
                                                         self._attach_chips()))
-            self.attach_row.addWidget(x)
+            add(c, x)
         for i, text in enumerate(self.pasted):
             n = text.count("\n") + 1
             c = K.Chip(f"📋 Pasted text · {n} line{'s' if n != 1 else ''}, {len(text):,} characters", "dark")
             c.setToolTip(text[:400])
-            self.attach_row.addWidget(c)
             x = K.IconButton("x", "Take the pasted text off", size=22)
             x.clicked.connect(lambda _=False, i=i: (self.pasted.pop(i), self._attach_chips()))
-            self.attach_row.addWidget(x)
-        self.attach_row.addStretch(1)
+            add(c, x)
+        self.attach_row.set(both, self.attach_row.parentWidget().width())
+        self.attach_row.setVisible(bool(both))
 
     # who works, which model, which chat
     def _who_words(self):
@@ -8530,17 +8557,19 @@ class ChatScreen(Screen):
         self.models = d or {}
         sel = next((m for m in (d or {}).get("models") or [] if m.get("selected")), None)
         eff = (d or {}).get("effective")
-        self.model.setText("Model: N/A ▾" if err or not sel else (f"Automatic ({eff}) ▾" if sel.get("id") == "auto" and eff
-                                                                   else f"{sel.get('name') or sel.get('id')} ▾"))
+        from .chat import writer
+        self.model.setText("Model: N/A ▾" if err or not sel else (f"Automatic ({writer(eff)}) ▾" if sel.get("id") == "auto" and eff
+                                                                   else f"{writer(sel.get('name') or sel.get('id'))} ▾"))
 
     def _model_menu(self):
         from PySide6.QtWidgets import QMenu
+        from .chat import writer
         m = QMenu(self)
         for mod in (getattr(self, "models", {}) or {}).get("models") or []:
             if mod.get("for_chat") is False:
                 continue
             why = "" if mod.get("available") else model_why(mod.get("detail"))  # (2026-12-18, Phase 6: why it can't be picked)
-            a = m.addAction((mod.get("name") or mod.get("id")) + (f"  ·  {why}" if why else ""))
+            a = m.addAction(writer(mod.get("name") or mod.get("id")) + (f"  ·  {why}" if why else ""))
             a.setToolTip(str(mod.get("detail") or ""))
             a.setCheckable(True)
             a.setChecked(bool(mod.get("selected")))
@@ -8761,6 +8790,7 @@ class TasksScreen(Screen):
             b.clicked.connect(lambda _=False, w=what: self._group(w))
             groups.addWidget(b)
             self.group_buttons[what] = b
+        groups.addStretch(1)
         self.bar = QHBoxLayout()
         self.bar.setSpacing(8)
         self.bar.addLayout(bar, 1)
@@ -8768,8 +8798,8 @@ class TasksScreen(Screen):
         self.page.lay.addLayout(self.bar)
         self.task_card, self.todo_card = Card("Monday's tasks", out=True), Card("Your to-dos", out=True)
         self.task_rows, self.todo_rows = QVBoxLayout(), QVBoxLayout()
-        for card, rows, empty in ((self.task_card, self.task_rows, "No tasks here. What you ask Monday to do shows up here."),
-                                  (self.todo_card, self.todo_rows, "No to-dos here. Add one above.")):
+        for card, rows, empty in ((self.todo_card, self.todo_rows, "No to-dos here. Add one above."),  # (first: Monday's tasks run to eight screens)
+                                  (self.task_card, self.task_rows, "No tasks here. What you ask Monday to do shows up here.")):
             rows.setSpacing(0)
             card.lay.addLayout(rows)
             card.empty = label(empty, 12.5, 400, TEXT_3)
@@ -9014,7 +9044,7 @@ NOT_OPEN = "Monday's Chrome isn't open (it starts on the first browser step)."
 def browser_line(view):
     """GET /api/browser (or BROWSER_STATE) -> the state line under the address bar."""
     if not view or view.get("running") is False:
-        return NOT_OPEN
+        return "Not open"  # (the whole sentence stands in the picture's place, NOT_OPEN)
     who = "you have control" if view.get("control") == "owner" else "Monday has control"
     return f"{view.get('title') or view.get('url') or 'Open'} · {who}" + (" · loading…" if view.get("loading") else "")
 
@@ -9194,7 +9224,7 @@ class BrowserScreen(Screen):
         ctl.setSpacing(8)
         self.dot = Dot("off", 8)
         ctl.addWidget(self.dot)
-        self.state = K.Elided(NOT_OPEN, 12.5, 400, TEXT_2)
+        self.state = K.Elided(browser_line(None), 12.5, 400, TEXT_2)
         self.state.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         ctl.addWidget(self.state, 1)
         self.take = Button("Take control", "light", icon_name="hand", name="Take control of Monday's Chrome")
@@ -9262,7 +9292,7 @@ class BrowserScreen(Screen):
             self.pic.show_image(None)
         elif self.pic.img is None:
             self.pic.words = why
-        self.state.set(why or NOT_OPEN)
+        self.state.set(why or browser_line(None))
         self.pic.update()
 
     def _show_view(self, d):
@@ -12196,7 +12226,8 @@ class BotsScreen(Screen):
 
     def on_event(self, ev):
         t, d = ev.get("type"), ev.get("data") or {}
-        m = d.get("message") or {}
+        m = d.get("message")
+        m = m if isinstance(m, dict) else {}  # (an agent's progress is a line of text there)
         if t in ("BOTS_CHANGED", "ROOMS_CHANGED"):
             self.load()
         elif t == "REVIEW_CHANGED":
@@ -12252,7 +12283,7 @@ class BotsScreen(Screen):
             row.add(faces)
             row.add(self._two_lines(r["name"], f"{at_it} is answering…" if at_it else r.get("line") or "No messages yet", K.BLUE if at_it else TEXT_3), 1)
             if new:
-                row.add(K.Chip(str(new) if new < 100 else "99+", "lit"))
+                row.add(K.Chip(f"{new if new < 100 else '99+'} new", "lit"))
             rows.append((f"room:{r['id']}", row))
         bots_ = [b for b in roster_rows(self.data, True) if roster_match(b, q)]
         hidden = [b for b in bots_ if b.get("hidden")]
@@ -12267,7 +12298,7 @@ class BotsScreen(Screen):
             row.add(self._two_lines(name, line, K.AMBER if st == "waiting" else K.BLUE if st == "working" else TEXT_3,
                                     dim=bool(b.get("hidden"))), 1)
             if b.get("unread"):
-                row.add(K.Chip(str(b["unread"]) if b["unread"] < 100 else "99+", "lit"))
+                row.add(K.Chip(f"{b['unread'] if b['unread'] < 100 else '99+'} new", "lit"))
             if b.get("pinned"):
                 pin = K.IconButton("pin", f"{name} is pinned", 22)
                 row.add(pin)
@@ -14417,6 +14448,13 @@ class BoardArrow(QGraphicsPathItem):
 
     def paint(self, p, _opt=None, _w=None):
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        free, words = QPainterPath(), QPainterPath()  # no line runs through a word, this arrow's or another's; a flat one under it stays whole
+        words.setFillRule(Qt.FillRule.WindingFill)
+        free.addRect(self.boundingRect())
+        for a in self.scene().items():  # (not by place: that list is behind while a note is dragged)
+            if isinstance(a, _BoardText) and isinstance(a.parentItem(), BoardArrow) and a.toPlainText():
+                words.addRect(a.sceneBoundingRect().adjusted(2, 2, -2, -4))
+        p.setClipPath(free.subtracted(words))
         p.setPen(QPen(QColor(ORANGE if self.isSelected() else BOARD_INK), 2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
         p.drawPath(self.path())
 
@@ -15164,6 +15202,9 @@ def _check():
     check("home: a task stands once, by the newest thing said of it; an approval and what has no task stay; the preflight's tests don't",
           [x["id"] for x in told_once([ev(9, "TASK_COMPLETED", "T9", test=True), ev(8, "TASK_COMPLETED", "T1"), ev(7, "PERMISSION_GRANTED", "T1"), ev(6, "TASK_STEP", "T1"),
                                        ev(5, "MEMORY_SAVED", None), ev(4, "BROWSER_SESSION", None), ev(1, "BROWSER_CONTROL", None), ev(3, "TASK_CREATED", "T1"), ev(2, "TASK_STARTED", "T2")])] == [8, 7, 5, 1, 2])
+    long_ = [ev(999 - i, "TASK_STEP", "T1") for i in range(150)] + [ev(99 - i, "TASK_COMPLETED", f"T{i + 2}") for i in range(20)]
+    long_ = told_once(long_[:HISTORY_ASK])[:HISTORY_ROWS]
+    check("home: one long task's steps leave room for the rest of the history (2026-12-24: they took all that Home asked for)", len(long_) == HISTORY_ROWS, len(long_))
     row, clip = home.findChild(ActivityRow), []
     row._clip = clip.append
     row.copy.click()
@@ -15295,6 +15336,32 @@ def _check():
     ch = win.screens["chat"]
     check("chat: the owner's bubble and Monday's formatted reply", any(isinstance(w, Prose) and "4" in w.text for w in ch.column.findChildren(Prose))
           and len(ch.shown) == 2)
+    folded = []
+    for words_ in ("which tools?", "open notepad and write my list", "what does my lease say about pets?"):
+        row_ = ch._bubble(words_, {})
+        b_ = next(x for x in row_.findChildren(K.QLabel) if x.text() == words_)
+        b_.ensurePolished()
+        if b_.heightForWidth(b_.minimumWidth()) > b_.heightForWidth(560):
+            folded.append(words_)
+        ch.rows.removeWidget(row_)
+        row_.deleteLater()
+    check("chat: a short message of the owner's stands in one line (2026-12-24: its last word was folded, 94 of 100)", not folded, folded)
+    def wide_():
+        ch.note.parentWidget().layout().activate()
+        return ch.note.parentWidget().minimumSizeHint().width()
+    wides = [wide_()]
+    ch.note.setText("Not sent: Monday Core didn't answer in time. Your words are still in the box, so press Enter to send them again, or Esc to leave it. " * 2)
+    wides.append(wide_())
+    ch.note.setText("")
+    ch.attachments = [(1, "Lease agreement for the flat on the third floor, signed by both sides on 24 December 2025 and scanned.pdf")]
+    ch._attach_chips()
+    wides.append(wide_())
+    ch.attachments = [(i, f"costs of the renovation, all three offers side by side, number {i}.xlsx") for i in range(4)]
+    ch._attach_chips()
+    wides.append(wide_())
+    ch.attachments = []
+    ch._attach_chips()
+    check("chat: a long note or file name doesn't make the page wider than it was (2026-12-25: New chat and the microphone were cut off)", max(wides) < 400, wides)
     ch.on_event({"type": "WEB_READING", "data": {"text": "Searching the web for “ollama pricing”", "reply_to": 1}})
     first_line = ch.reading
     ch.on_event({"type": "WEB_READING", "data": {"text": "Reading ollama.com/pricing in my Chrome (page 1)", "reply_to": 1}})
@@ -15407,6 +15474,22 @@ def _check():
           "again, never two answers run together (2026-10-27)", ch.streams["s1"].text == "Instead: " and ch._live_model["s1"] == "qwen3",
           ch.streams["s1"].text)
     check("chat: the Voice picker under the box says whose voice speaks (the owner's own here)", ch.voice.text() == "Voice: Your voice ▾", ch.voice.text())
+    import PySide6.QtWidgets as QW_
+    was_models, menus_, real_menu = getattr(ch, "models", {}), [], QW_.QMenu
+
+    class Menu_(real_menu):
+        def exec(self, *_a):
+            menus_.extend(a.text() for a in self.actions())
+    ch._got_models({"effective": "default", "models": [{"id": "auto", "name": "Automatic", "selected": True, "available": True}]}, None)
+    menus_.append(ch.model.text())
+    ch._got_models({"models": [{"id": "auto", "name": "Automatic"}, {"id": "freellmapi/auto", "name": "auto", "selected": True, "available": True}]}, None)
+    menus_.append(ch.model.text())
+    QW_.QMenu = Menu_
+    ch._model_menu()
+    QW_.QMenu = real_menu
+    ch._got_models(was_models, None)
+    check("chat: a model its maker only calls “default” or “auto” goes by its AI's name, in the menu too (2026-12-24)",
+          menus_ == ["Automatic (Codex) ▾", "FreeLLMAPI ▾", "Automatic  ·  not available", "FreeLLMAPI"], menus_)
     was = ch.loaded_at
     win._online("RECONNECTING")
     win._online("ONLINE")
@@ -15690,6 +15773,11 @@ def _check():
     check("stats: tiles from Core, N/A never invented", st.tiles["requests"][0].text() == "3" and st.tiles["success"][0].text() == "50 %"
           and st.tiles["worked"][0].text() == "2 min", ", ".join(t[0].text() for t in st.tiles.values()))
     check("stats: the chart's data is readable as text", "3 requests" in st.bars.accessibleDescription())
+    st._got({**stats, "opened": [{"target": t_, "n": 2} for t_ in ("chatgpt", "youtube", "notepad")],
+             "tasks": {**stats["tasks"], "by_agent": [{"agent": "deepseek_harness", "n": 2}]}}, None)
+    names_ = [st.where.itemAt(i).widget().what for i in range(st.where.count())]
+    st._got(stats, None)
+    check("stats: apps and agents by the names they go by (2026-12-24: “Chatgpt”, “Deepseek Harness”)", names_ == ["ChatGPT", "YouTube", "Notepad", "DeepSeek Harness"], names_)
     core.answers["/api/learning"] = {"feedback": {"days": 30, "counts": {"outcome": 4, "correction": 1, "false_completion": 1, "clarification": 2, "verdict": 0},
                                                   "agents": {"hermes": {"tasks": 3, "completed": 1, "checked": 1, "failed": 2, "cancelled": 0}},
                                                   "corrections": [{"words": "No you haven't closed all the apps yet", "task_id": "T1"}],
@@ -15740,6 +15828,26 @@ def _check():
     bridge.settle()
     check("integrations: a key goes to POST /api/keys, and the list read again shows an empty box", ("POST", "/api/keys", {
         "name": "ANTHROPIC_API_KEY", "value": "sk-test-123"}) in core.calls and ig.keys.grid.itemAtPosition(0, 2).widget().text() == "")
+    ig._got_tools({"keys": [], "providers": [{"name": "Kilo (free)", "key_env": "KILO_API_KEY", "status": "available"},
+                                             {"name": "Groq", "key_env": "GROQ_API_KEY", "status": "unavailable"}]}, None)
+    says_ = [ig.keys.grid.itemAtPosition(i, 4).widget().text() for i in (0, 1)]
+    size, room_ = ig.size(), []
+    ig.grab()
+    for w_ in (MIN_SIZE[0] - 250, 1300):  # (2026-12-24: in the small window the box was 53 px wide and said "Pa...")
+        ig.resize(w_, 600)
+        ig._narrow()
+        ig.grab()  # (nothing is on a screen here: drawing it is what lays it out)
+        room_.append((ig.keys.grid.itemAtPosition(1, 2).widget().width() >= 120, ig.keys.grid.itemAtPosition(1, 1).widget().isVisibleTo(ig)))
+    ig.resize(size)
+    ig._narrow()
+    check("integrations: in a small window the key's box keeps its room, and its technical name steps aside", room_ == [(True, False), (True, True)], room_)
+    check("browser: the line says shortly that Chrome isn't open; the picture's place says when it opens (2026-12-24: cut off mid-sentence)",
+          browser_line({}) == "Not open" and "first browser step" in NOT_OPEN, browser_line({}))
+    ig._got_tools(None, "Monday Core is away")
+    left_ = len(ig.key_names)
+    ig._got_tools(core.answers["/api/ai-tools"], None)
+    check("integrations: keys that couldn't be read again leave no label behind (2026-12-25: the next change of width touched deleted ones)", left_ == 0 and ig.key_names, left_)
+    check("integrations: an AI that answers without a key of the owner's says none is needed (2026-12-24)", says_ == ["Not needed", "Not set"], says_)
     # webhooks (2026-12-20, Phase 8): the address, who does what, the editor, Test, the history, a new secret
     hook = {"id": "h1", "name": "build", "prompt": "run the build", "bot": "Scout", "events": ["push"], "enabled": True, "waiting": False, "runs": 2, "last_at": time.time(),
             "script": os.path.join(os.environ.get("TEMP", "."), "h1.ps1")}
@@ -15790,6 +15898,8 @@ def _check():
     ag = win.screens["agents"]
     check("agents: the hooks as Claude Code's settings say (3 of 8; 2026-12-05: Told when tests fail, Share with your agents, the status line)",
           ag.cc.title_dot.state == "wait" and ag.hook_rows.n == 8)
+    said_ = [t_ for t_ in (w.text() for w in ag.cc.findChildren(K.QLabel)) if re.search(r"~/|\w_\w|\.json|guard", t_)]
+    check("agents: what Monday adds to Claude Code is said in plain words: no path, file or function name (2026-12-24)", not said_, said_)
     size, tall = ag.size(), {}
     ag.grab()  # (the first drawing gives it the window's own size: a width set before that is lost)
     for w in (MIN_SIZE[0] - 250, ag.narrow_at, ag.narrow_at + 1, 1300):  # (how many of their lines each hook's words take, small and usual)
@@ -16428,6 +16538,8 @@ def _check():
           ph.switch.isChecked() and ph.addr.text() == "https://192.168.29.5:8790\nhttps://monday.ngrok.app (ngrok)"
           and ph.fp.text() == " ".join(["abab"] * 16) and ph.why.text().startswith("Across networks") and ph.pair.isEnabled()
           and ph.off_line.isHidden() and ph.note.isHidden(), f"{ph.addr.text()!r} / {ph.fp.text()}")
+    said_ = [t_ for t_ in (w.text() for w in ph.findChildren(K.QLabel)) if re.search(r"HTTPS|credential|\bport\b", t_)]
+    check("phone: its cards are in everyday words (2026-12-24)", not said_, said_)
     core.answers["/api/remote/pairing"]["expires_at"] = time.time() + 108
     ph.pair.click()
     bridge.settle()
@@ -17049,6 +17161,34 @@ def _check():
     QTest.keyClick(_vp, Qt.Key.Key_Escape)
     check("whiteboard: double-clicking an arrow writes a word on it (2026-12-21: an arrow's word couldn't be edited)", _ar.data()["text"] == "then",
           repr(_ar.data()["text"]))
+    _at_b, _over = _ar.b.pos(), []
+    for _to in (QPointF(400, 0), QPointF(0, 400)):  # (beside it: the line runs flat under its word; below it: down through it)
+        _ar.b.setPos(_ar.b.pos() + _ar.a.sceneBoundingRect().center() - _ar.b.sceneBoundingRect().center() + _to)
+        _ar.track()
+        _word = _ar.label.sceneBoundingRect()
+        _pic = QImage(round(_word.width()), round(_word.height()), QImage.Format.Format_RGB32)
+        _pic.fill(QColor(BOARD_PAPER))
+        _p = QPainter(_pic)
+        wb.scene.render(_p, QRectF(_pic.rect()), _word)
+        _p.end()
+        _over.append([_pic.pixelColor(_pic.width() // 2, y).name().upper() == BOARD_PAPER for y in (3, 4, _pic.height() - 1)])
+    _x = BoardArrow(_ar.a, _ar.b, "with a word of its own")
+    wb.scene.addItem(_x)
+    _line = QPainterPath(QPointF(_word.left(), _word.top() + 4))
+    _line.lineTo(_word.right(), _word.top() + 4)
+    _x.setPath(_line)
+    _x.label.setPos(_word.topLeft() + QPointF(0, -200))
+    _pic.fill(QColor(BOARD_PAPER))
+    _p = QPainter(_pic)
+    wb.scene.render(_p, QRectF(_pic.rect()), _word)
+    _p.end()
+    _over.append([_pic.pixelColor(_pic.width() // 2, y).name().upper() == BOARD_PAPER for y in (3, 4)])
+    wb.scene.removeItem(_x)
+    _ar.a.arrows.remove(_x), _ar.b.arrows.remove(_x)
+    _ar.b.setPos(_at_b)
+    _ar.track()
+    check("whiteboard: an arrow's word stands on the paper, no line through it, another arrow's neither; a flat line under it stays whole (2026-12-24)",
+          _over[0] == [True, True, False] and _over[1][:2] == _over[2] == [True, True], _over)
     _acts = [a[0] for a in wb.view.actions_at(wb.view.mapFromScene(_nb.sceneBoundingRect().center())) if a]
     _paper = [a[0] for a in wb.view.actions_at(wb.view.mapFromScene(QPointF(1500, 900))) if a]
     check("whiteboard: right-click: on a note, write in it, its colours, Delete, Undo; on the paper, a note or a box there",
@@ -17823,6 +17963,13 @@ def _check():
     two_.hide()
     two_.bridge.settle()
     two_.bridge.stop()
+    was_ = two_.bridge.pending
+    try:
+        two_.bridge.get("/api/tasks", None)
+        after_ = two_.bridge.pending - was_
+    except RuntimeError as e:
+        after_ = str(e)
+    check("a closed window's timer asks Core nothing, and says nothing about it (2026-12-25: a traceback)", after_ == 0, after_)
     two_.deleteLater()
     app.sendPostedEvents(None, QEvent.Type.DeferredDelete)
     win.hide()
@@ -17853,6 +18000,17 @@ def _check():
     ts = win.screens["tasks"]
     check("tasks: Monday's task and the owner's to-do, the groups to show", ts.task_card.n == 1 and ts.todo_card.n == 1
           and ts.filter.count() == 3, ts.count.text())
+    check("tasks: the owner's to-dos stand above Monday's tasks, however many those are (2026-12-24: under eight screens of them)",
+          0 <= ts.page.lay.indexOf(ts.todo_card) < ts.page.lay.indexOf(ts.task_card))
+    size_ = ts.size()
+    ts.grab()
+    ts.resize(MIN_SIZE[0] - 250, 600)
+    ts._narrow()
+    ts.grab()
+    wide_ = {b.text(): (b.width(), b.sizeHint().width()) for b in ts.group_buttons.values()}
+    ts.resize(size_)
+    ts._narrow()
+    check("tasks: the group buttons are as wide as their words in a small window too (2026-12-24)", all(w <= h + 8 for w, h in wide_.values()), wide_)
     _set = [ts.remind_rows.itemAt(i).widget().accessibleName() for i in range(ts.remind_rows.count())]
     ts.remind_rows.itemAt(0).widget().findChildren(Button)[0].click()
     bridge.settle()
@@ -17875,6 +18033,11 @@ def _check():
     check("tasks: a tick posts done", ("POST", "/api/todos/3", {"done": True}) in core.calls)
     ts.on_event({"type": "TASK_COMPLETED", "data": {"task": {"id": "T1", "title": "Open Spotify", "status": "COMPLETED", "created_at": now}}})
     check("tasks: a task's end shows at once", ts.task_rows.itemAt(0).widget().r["status"] == "completed")
+    try:  # (2026-12-24, core.log: 'str' object has no attribute 'get', at each step of a coding agent)
+        win.screens["bots"].on_event({"type": "AGENT_PROGRESS", "data": {"message": "Reading the code", "agent": "codex"}})
+        check("bots: an agent's progress, a line of text, is no room's message", True)
+    except AttributeError as e:
+        check("bots: an agent's progress, a line of text, is no room's message", False, repr(e))
     ts.on_event({"type": "TASK_INTERRUPTED", "data": {"task": {"id": "T1", "title": "Open Spotify", "status": "INTERRUPTED", "created_at": now,
                                                                 "recovery": {"resumable": True, "why": "Step 2 of 2 can run now."}}}})
     _r = ts.task_rows.itemAt(0).widget().r
@@ -18138,6 +18301,8 @@ def _check():
           and sum(isinstance(w, BotRow) for w in rows) == 2 and any("hidden bots (1)" in w.text() for w in rows if isinstance(w, Button)))
     check("bots: a bot's row says its state, unread and pin, from Core", "Working · Find GPUs, 2 unread, pinned" in rows[1].accessibleName(),
           rows[1].accessibleName())
+    check("bots: the number on a row says what it counts (2026-12-24: “99+” of what?)", [c.text() for c in rows[1].findChildren(K.Chip)] == ["2 new"],
+          [c.text() for c in rows[1].findChildren(K.Chip)])
     rows[1].click()
     check("bots: choosing one fills its editor", bo.b_name.text() == "Scout" and bo.b_role.text() == "researcher"
           and bo.b_buttons["pin"].text() == "Unpin" and bo.editor.isVisibleTo(bo))
@@ -18270,11 +18435,42 @@ def _check():
     cell9 = tab9[0].cellAt(1, 1).firstCursorPosition() if tab9 else None
     check("chat: a table is drawn as a table, its columns as they were aligned, what follows after it", len(tab9) == 1 and (tab9[0].rows(), tab9[0].columns()) == (3, 2)
           and cell9.block().text() == "20" and bool(cell9.blockFormat().alignment() & Qt.AlignmentFlag.AlignRight) and doc9.toPlainText().rstrip().endswith("Done."), doc9.toPlainText())
+    bare9 = Prose("*not closed, `nor this\n- _x is one")
+    kept9 = bare9.view.toPlainText().split("\n")
+    check("chat: words that begin with a mark but are none keep every letter (2026-12-24)", kept9 == ["*not closed, `nor this", "•  _x is one"], kept9)
+    link9 = Prose("Look at https://a.example/b_(c)/d?e=1. Or [here](https://f.example), https is a word.")
+    at9 = link9.view.document()
+    check("chat: a web address as it stands in a reply opens with a click, as a named link does", [at9.find(w_).charFormat().anchorHref() for w_ in ("a.example", "e=1", "e=1.", "here", "is a word")] ==
+          ["https://a.example/b_(c)/d?e=1"] * 2 + ["", "https://f.example", ""])
     def tone9(word):
         c = doc9.find(word)
         return c.charFormat().foreground().color().name().upper()
     check("chat: code is coloured: its keywords, its names called, its comments", (tone9("def"), tone9("add"), tone9("# sum")) == ("#C792EA", "#82B1FF", "#7F858F"),
           (tone9("def"), tone9("add"), tone9("# sum")))
+    all9 = _TC(doc9)
+    all9.select(_TC.SelectionType.Document)
+    check("chat: code's lines stand together as one block, and are lines again when copied (2026-12-24: each was a paragraph, 8 px apart)",
+          doc9.find("def add").block() == doc9.find("return").block() and "def add(a):\n    return a" in all9.selection().toPlainText(), all9.selection().toPlainText())
+    tight9 = QWidget()
+    tight9.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+    lay9 = QVBoxLayout(tight9)
+    tight9.resize(420, 900)
+    tight9.show()
+    app.processEvents()
+    long9 = Prose("- a point " + "and more words " * 12 + "\n\n10. the tenth " + "and more words " * 12)
+    lay9.addWidget(long9, 0, Qt.AlignmentFlag.AlignTop)
+    for _ in range(3):
+        app.processEvents()
+    check("chat: a new reply in a column narrower than 640 is shown whole, from its first line (2026-12-24: its top was cut off)",
+          long9.width() < 640 and long9.view.height() == long9.height() and long9.view.verticalScrollBar().maximum() == 0, (long9.width(), long9.view.height(), long9.height()))
+    off9, block9 = [], long9.view.document().begin()
+    while block9.isValid():
+        lines9, mark9 = block9.layout(), block9.text().index("  ") + 2
+        first9, next9 = lines9.lineAt(0), lines9.lineAt(1)
+        off9.append(round(abs(first9.cursorToX(mark9)[0] - next9.cursorToX(next9.textStart())[0]), 1))
+        block9 = block9.next()
+    check("chat: a list's folded line goes on under its own words, whatever its number's width", len(off9) == 2 and max(off9) < 1, off9)
+    tight9.deleteLater()
     ch9 = win.screens["chat"]
     was9, win.bots_now = win.bots_now, {n.lower(): {"name": n} for n in ("Scout", "Pixel", "Pip")}
     win.show_page("chat")
@@ -18687,6 +18883,21 @@ def _check():
     bridge.settle()
     check("bots: saying something in a room posts it", ("POST", "/api/rooms/r1/say", {"text": "@Pixel make the icon"}) in core.calls)
     ch = win.screens["chat"]
+    # a bot's reply the owner reads in Chat is read (2026-12-24: only a double-click on the bot counted, so its number only ever grew)
+    was_, win.bots_now, posts_ = (win.bots_now, win.isVisible()), {"scout": {"name": "Scout", "seen_at": time.time() - 60}}, []
+    win.show()
+    win.show_page("chat")
+    bridge.settle()
+    calls0 = len(core.calls)
+    for i, (shown_, ago_) in enumerate(((False, 0), (True, 90), (True, 0), (True, 0))):  # (the window away; read before; new; another new one)
+        win.setVisible(shown_)
+        ch.on_event({"type": "MESSAGE_CREATED", "data": {"message": {"id": 97001 + i, "role": "monday", "kind": "text", "text": "Found it.",
+                                                                     "created_at": time.time() - ago_, "meta": {"bot": "Scout"}}}})
+        bridge.settle()
+        posts_.append(core.calls[calls0:].count(("POST", "/api/bots/Scout/seen", {})))
+    win.bots_now = was_[0]
+    win.setVisible(was_[1])
+    check("chat: a bot's new reply shown there counts as read, once each; not while the window is away, nor one read before", posts_ == [0, 0, 1, 2], posts_)
     win._got_voice({"settings": {"interaction_mode": "debug"}}, None)
     check("reflex: shown in debug mode", ch.reflex.isVisibleTo(ch))
     win.rx_want = (7, "open notepad", False, True)

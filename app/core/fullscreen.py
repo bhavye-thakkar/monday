@@ -13,7 +13,7 @@ import os
 import sys
 
 WS_CAPTION, WS_EX_TOPMOST = 0x00C00000, 0x8
-EX_TRANSPARENT, EX_TOOL, EX_NOACTIVATE = 0x20, 0x80, 0x08000000
+EX_TRANSPARENT, EX_TOOL, EX_NOACTIVATE, EX_LAYERED = 0x20, 0x80, 0x08000000, 0x80000
 # the desktop, the taskbars, Alt+Tab and Task View; a CoreWindow of its own is Start, Search or the volume (a Store app's is inside its frame)
 SHELL = {"Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd", "XamlExplorerHostIslandWindow", "MultitaskingViewFrame",
          "ForegroundStaging", "Windows.UI.Core.CoreWindow"}
@@ -45,6 +45,11 @@ def decide(windows, mon, quiet=0, front_here=False):
     return quiet in BUSY and front_here
 
 
+def solid(ex, style, alpha):
+    """Does what is under this window not show through it? alpha: of a layered one (Claude's own window is), None when Windows can't say."""
+    return not ex & EX_LAYERED or (style & WS_CAPTION == WS_CAPTION and alpha == 255)
+
+
 _api = None
 
 
@@ -61,6 +66,7 @@ def _win32():
                               (u.GetForegroundWindow, H, ()), (u.GetTopWindow, H, (H,)), (u.GetWindow, H, (H, w.UINT)),
                               (u.IsWindowVisible, w.BOOL, (H,)), (u.IsIconic, w.BOOL, (H,)), (u.GetWindowRect, w.BOOL, (H, ctypes.POINTER(w.RECT))),
                               (u.GetWindowThreadProcessId, w.DWORD, (H, ctypes.POINTER(w.DWORD))), (u.GetClassNameW, ctypes.c_int, (H, w.LPWSTR, ctypes.c_int)),
+                              (u.GetLayeredWindowAttributes, w.BOOL, (H, H, ctypes.POINTER(ctypes.c_ubyte), H)),
                               (u.GetWindowLongW, w.LONG, (H, ctypes.c_int)), (u.GetAsyncKeyState, ctypes.c_short, (ctypes.c_int,)),
                               (d.DwmGetWindowAttribute, ctypes.c_long, (H, w.DWORD, H, w.DWORD)),
                               (s.SHQueryUserNotificationState, ctypes.c_long, (ctypes.POINTER(ctypes.c_int),))):
@@ -124,6 +130,40 @@ def over(hwnd):
         return False
 
 
+def behind(hwnd):
+    """Is one ordinary window of another app over ALL of the window `hwnd`, so nobody sees what moves in it (core/qtkit.py `behind`)? Several that hide
+    it only together don't count, nor does anything see-through; in doubt it is in sight."""
+    if sys.platform != "win32":
+        return False
+    try:
+        u, dwm, _shell, _info, w = _win32()
+
+        def frame(h):  # (as drawn, without the shadow a window's rect has around it)
+            r = w.RECT()
+            if dwm.DwmGetWindowAttribute(h, 9, ctypes.byref(r), ctypes.sizeof(r)):
+                u.GetWindowRect(h, ctypes.byref(r))
+            return r.left, r.top, r.right, r.bottom
+        if not u.IsWindowVisible(hwnd):
+            return False
+        mine, h = frame(hwnd), u.GetWindow(hwnd, 3)
+        for _ in range(MOST):
+            if not h:
+                break
+            if u.IsWindowVisible(h) and not u.IsIconic(h) and covers(frame(h), mine):
+                ex, cloaked, pid, alpha, cls = u.GetWindowLongW(h, -20), ctypes.c_int(), w.DWORD(), ctypes.c_ubyte(), ctypes.create_unicode_buffer(256)
+                dwm.DwmGetWindowAttribute(h, 14, ctypes.byref(cloaked), 4)
+                u.GetWindowThreadProcessId(h, ctypes.byref(pid))
+                u.GetClassNameW(h, cls, 256)
+                told = u.GetLayeredWindowAttributes(h, None, ctypes.byref(alpha), None)
+                if counts(cls.value, ex, cloaked=bool(cloaked.value), own=pid.value == os.getpid()) and \
+                        solid(ex, u.GetWindowLongW(h, -16), alpha.value if told else None):
+                    return True
+            h = u.GetWindow(h, 3)
+    except Exception:  # noqa: BLE001 - (a window gone under the walk): in sight
+        pass
+    return False
+
+
 def button_down():
     """Is a mouse button held anywhere on the screen (a drag that passes over the notch)? False where Windows can't be asked."""
     if sys.platform != "win32":
@@ -151,6 +191,14 @@ if __name__ == "__main__":
     assert counts("Chrome_WidgetWin_1", 0) and not any((counts("Progman", 0), counts("Windows.UI.Core.CoreWindow", 0), counts("x", EX_TOOL), counts("x", EX_TRANSPARENT),
                                                         counts("x", EX_NOACTIVATE), counts("x", 0, visible=False), counts("x", 0, iconic=True),
                                                         counts("x", 0, cloaked=True), counts("x", 0, own=True))), "what can never be the full-screen app"
+    claude, flow, nvidia = (0x280100, 0x15C70000), (0x82800A8, 0x14000000), (0x8080080, 0x94000000)  # (this PC's own windows, 2026-12-24)
+    assert solid(*claude, 255) and solid(0x100, 0x15CF0000, None) and not solid(*claude, 200) and not solid(*claude, None) and not solid(*nvidia, 255), \
+        "what hides a window under it: an ordinary one, never a see-through one"
+    assert not counts("Chrome_WidgetWin_1", flow[0]) and not counts("CEF-OSC-WIDGET", nvidia[0]), "an overlay hides nothing"
+    assert behind(0) is False and behind(123456789) is False, "a window that isn't there is behind nothing"
+    monday, second = (300, 100, 1594, 922), (2100, 100, 3394, 922)
+    assert covers(work, monday) and covers(monday, monday) and not covers((0, 0, 1593, 1032), monday) and not covers((300, 101, 1920, 1032), monday) \
+        and not covers(work, second), "all of it must be covered: one pixel in sight, or on a second screen, and it goes on moving"
     assert over(0) in (True, False) and over(123456789) in (True, False) and button_down() in (True, False), "the real reading: a bool, whatever it is asked about"
     if sys.platform == "win32":
         hwnd = ctypes.windll.user32.GetDesktopWindow()

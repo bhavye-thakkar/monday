@@ -67,7 +67,7 @@ from pydantic import BaseModel, Field
 
 from . import asks as asks_mod
 from . import feedback, watch
-from .chat import plain_step, writer
+from .chat import plain_step, tests_line, writer
 
 ROOT = Path(__file__).resolve().parent.parent
 REMOTE_HOST = "0.0.0.0"          # every interface: the phone comes in over the LAN (or ngrok, which connects to 127.0.0.1)
@@ -113,6 +113,7 @@ STATUS_WORDS = {"QUEUED": "queued", "STARTING": "running", "RUNNING": "running",
                 "INTERRUPTED": "interrupted"}  # (2026-10-31: Core stopped under it, docs/adr/0021)
 STEP_WORDS = {"running": "running", "done": "done", "failed": "failed", "stopped": "stopped", "interrupted": "stopped"}  # anything else is pending
 TASK_TYPES = ("TASK_CREATED", "TASK_STARTED", "TASK_COMPLETED", "TASK_FAILED", "TASK_CANCELLED", "TASK_INTERRUPTED")
+TASK_SHOWN = (*TASK_TYPES, "TASK_STEP", "TASK_PLAN", "TASK_PROGRESS", "TASK_TESTS")  # what the phone is sent of a task
 PERMISSION_ENDS = ("PERMISSION_GRANTED", "PERMISSION_DENIED", "PERMISSION_EXPIRED")
 CLOSE = "_CLOSE"                 # a stream's own stop word (never sent)
 SCREEN_W, SCREEN_Q, SCREEN_EVERY_S = 720, 55, 0.7   # a phone's live view of the screen: the width, the JPEG quality, the interval
@@ -136,6 +137,7 @@ SECRET_FILE = re.compile(r"(?i)^(?:\.env(?:\..*)?|.*\.(?:key|pem|pfx|p12|kdbx|ke
                          r"login data|cookies|web data|known_hosts|authorized_keys|\.npmrc|\.pypirc|\.netrc|\.git-credentials)$")
 SECRET_DIR = {".ssh", ".gnupg", ".aws", ".azure", ".kube", ".docker", ".git", "appdata", "user data"}  # anywhere in the path
 SYSTEM_DIR = {"windows", "program files", "program files (x86)", "programdata", "recovery", "$recycle.bin", "system volume information"}
+CHAT_FILES = 6032                 # the first build of the phone app whose chat shows an answer's files (ChatFile, 2026-12-24)
 # the phone app's new versions, from the PC (no cable, no adb): Android installs one only when it's signed with the installed app's key
 PHONE_RELEASES = Path(os.environ.get("MONDAY_PHONE_RELEASES") or Path(__file__).resolve().parents[2] / "releases" / "phone")
 APK_NAME = re.compile(r"monday-companion-(\d+\.\d+\.\d+)\+(\d+)\.apk")
@@ -693,7 +695,7 @@ class Remote:
         if "start" in msg and str(j.get("url", "")).startswith("https://"):  # ("started tunnel", as ngrok 3 says it)
             self.public = j["url"]
         if self.public and (j.get("url") == self.public or msg in ("client session established", "tunnel session started")):
-            self.tunnel = ("online", f"From any network through ngrok: {self.public}. The phone tries it when the Wi-Fi fails; ngrok's free plan "
+            self.tunnel = ("online", "On, through ngrok: the phone uses it when the Wi-Fi fails. The free plan "
                                      "carries 1 GB a month, and ngrok's servers can read what passes through them.")
         elif self.public and ("session closed" in msg or "failed to reconnect" in msg):  # (it said online all through an outage until 2026-12-23)
             self._ngrok_err = str(j.get("err") or msg)[:300]
@@ -901,7 +903,10 @@ class Remote:
                 "intent": meta.get("intent") if role == "user" else None,  # set once the PC took the prompt up (ROUTED)
                 # (2026-12-18, Phase 6) its reactions; a new version of an earlier message (edit_of: the first one's id), or one replaced
                 "reactions": [e for e in meta.get("reactions") or [] if isinstance(e, str)], "edit_of": meta.get("edit_of"), "hides": [i for i in meta.get("after") or [] if isinstance(i, int)],  # (said after the old version)
-                "superseded": bool(meta.get("superseded"))}
+                "superseded": bool(meta.get("superseded")),
+                # an answer's own files (2026-12-24: a presentation it made, a screenshot, their last photo), fetched by /remote/files/get, which has the last word on each
+                "files": [{"name": f.get("name") or Path(f["path"]).name, "path": f["path"], "size": f.get("size"), "mime": f.get("mime") or ""}
+                          for f in meta.get("attachments") or [] if role == "assistant" and isinstance(f, dict) and f.get("path")][:6]}
 
     @staticmethod
     def _progress(steps):
@@ -928,6 +933,7 @@ class Remote:
                 "error": t.get("error"), "steps": [self._step(s) for s in steps], "source": t.get("source") or "",
                 "plan": [{"n": p.get("index"), "label": p.get("label"), "status": p.get("status")} for p in plan],
                 "progress": {"done": sum(1 for p in plan if p.get("status") == "done"), "total": len(plan)} if plan else self._progress(steps),
+                "tests_line": (tests_line(t) or (None,))[0],  # what Monday's own look at its tests found (never a hidden test itself)
                 "now": t.get("current_action") or None,  # what Monday is doing right now (docs/adr/0023)
                 "verdict": feedback.verdict_of(self.core.db, t["id"]),  # the owner's 👍 / 👎 on it, if any (2026-12-01)
                 "files": [str(f.get("path") if isinstance(f, dict) else f)[:300] for f in (t.get("files_changed") or [])[:FILES_SHOWN]]}  # what it made or changed
@@ -1119,11 +1125,11 @@ class Remote:
                 return []
             out = {"message_id": placeholder_id(d["stream_id"]), "delta": d.get("delta") or "", "model": d.get("model"), "done": False,
                    "reply_to": d.get("reply_to")}
-        elif typ in TASK_TYPES or typ in ("TASK_STEP", "TASK_PLAN", "TASK_PROGRESS"):
+        elif typ in TASK_SHOWN:
             view = d.get("task") if typ in TASK_TYPES and isinstance(d.get("task"), dict) else (core.task_view(ev.get("task_id")) if ev.get("task_id") else None)
             if not view or self._test(view):
                 return []
-            typ = "TASK_PROGRESS" if typ in ("TASK_STEP", "TASK_PLAN") else typ
+            typ = "TASK_PROGRESS" if typ in ("TASK_STEP", "TASK_PLAN", "TASK_TESTS") else typ
             out = self._task(view)
         elif typ == "PERMISSION_REQUIRED":
             if not isinstance(d.get("permission"), dict):
@@ -1178,11 +1184,17 @@ class Remote:
             yield "retry: 3000\n\n"
             seen = 0
             if last is not None:
-                # ponytail: events_after reads 500 rows of every type; a phone away through more than that catches up from its next reload
-                for ev in core.db.events_after(int(last)):
-                    seen = ev["id"]
-                    for frame in self._frames({"id": ev["id"], "type": ev["type"], "ts": ev["ts"], "task_id": ev["task_id"], "data": ev["data"]}):
-                        yield frame
+                seen = min(int(last), (core.db.one("SELECT MAX(id) AS m FROM events") or {}).get("m") or 0)  # (a phone may know a database that was replaced)
+                newest = {r["task_id"]: r["m"] for r in core.db.all(  # each task once, as its last event says it (2026-12-25: every old step was sent)
+                    f"SELECT task_id, MAX(id) AS m FROM events WHERE id>? AND type IN ({','.join('?' * len(TASK_SHOWN))}) GROUP BY task_id", seen, *TASK_SHOWN)}
+                while rows := core.db.events_after(seen):  # 500 at a time until it has caught up (2026-12-24: only the first 500 left a hole in its chat)
+                    for ev in rows:
+                        seen = ev["id"]
+                        if ev["type"] in TASK_SHOWN and seen < newest.get(ev["task_id"], 0):
+                            continue
+                        for frame in self._frames({"id": ev["id"], "type": ev["type"], "ts": ev["ts"], "task_id": ev["task_id"], "data": ev["data"]}):
+                            yield frame
+                    await asyncio.sleep(0)
             yield _sse(None, "HELLO", {"type": "HELLO", "id": None, "ts": time.time(), "task_id": None,
                                        "data": {"state": core.state, "name": core.name, "replayed_to": seen, "tasks_running": self._running()}})
             agents_at, agents_due = 0.0, False
@@ -2190,6 +2202,9 @@ def _selfcheck():
     names = [e["name"] for e in ls["entries"]]
     assert names[:2] == ["docs", "sub"] and "notes.txt" in names and not {".env", ".ssh", "AppData"} & set(names), names
     assert [e["name"] for e in c.get("/remote/files", params={"path": str(tree / "sub")}, headers=bearer1).json()["entries"]] == [], "keys, databases: never listed"
+    _pm = {"id": 1, "role": "monday", "text": "Here", "created_at": 1.0, "meta": {"attachments": [{"id": "a", "name": "s.png", "path": "C:\\s.png", "size": 5, "mime": "image/png"}, {"id": "b", "path": "C:\\n.txt", "mime": "text/plain"}, {"id": "c"}]}}
+    assert Remote._message(_pm)["files"] == [{"name": "s.png", "path": "C:\\s.png", "size": 5, "mime": "image/png"}, {"name": "n.txt", "path": "C:\\n.txt", "size": None, "mime": "text/plain"}], Remote._message(_pm)
+    assert Remote._message({**_pm, "role": "user"})["files"] == [] == Remote._message({**_pm, "meta": None})["files"]
     f = c.get("/remote/files/get", params={"path": str(tree / "docs" / "report.docx")}, headers=bearer1)
     assert f.status_code == 200 and f.content == b"WORD", f.status_code
     for secret in (".env", "sub/sign.key", ".ssh/id_rsa", "sub/monday.db", "AppData/Local/x.txt"):
@@ -2390,6 +2405,13 @@ def _selfcheck():
     # 2026-11-12: Monday checking the work is "verifying", what a task made is listed (paths only), a prompt taken up is said by the PC
     checking = r._task({"id": "TASK-V", "title": "t", "status": "VERIFYING", "files_changed": [{"path": "E:/p/a.py", "diff": "secret body"}, "E:/p/b.py"]})
     assert checking["status"] == "verifying" and checking["files"] == ["E:/p/a.py", "E:/p/b.py"] and "secret body" not in json.dumps(checking)
+    # 2026-12-24: what the tests said stands on the phone's task too, and is sent when they have run; nothing when no code changed
+    coded = {"id": "TASK-H", "title": "t", "status": "RUNNING", "tests": {"state": "passing", "changed": True, "line": "Hidden tests passed · 4 of 4"}}
+    assert r._task(coded)["tests_line"].endswith("Hidden tests passed · 4 of 4") and r._task({**coded, "tests": None})["tests_line"] is None
+    view, core.task_view = core.task_view, lambda tid: coded
+    sent = r._frames({"id": 9, "type": "TASK_TESTS", "ts": 1, "task_id": "TASK-H", "data": {"task": {}}})
+    core.task_view = view
+    assert len(sent) == 1 and "event: TASK_PROGRESS" in sent[0] and "4 of 4" in sent[0], sent
     routed = r._frames({"id": 9, "type": "ROUTED", "ts": 1, "data": {"route": {"message_id": 42, "intent": "RESEARCH", "request": "x" * 5000}}})
     assert len(routed) == 1 and '"PROMPT_ROUTED"' in routed[0] and '"message_id": 42' in routed[0] and "xxxxx" not in routed[0], routed
     assert r._frames({"id": 9, "type": "ROUTED", "ts": 1, "data": {"route": {"message_id": 42, "chatroom": "r1"}}}) == []
@@ -2398,11 +2420,21 @@ def _selfcheck():
         db.set_setting("remote_access", False)
         assert await r.start() is False and r.on is False and r.server is None, "off by default: nothing listens"
         core.emit("MESSAGE_CREATED", {"message": db.one("SELECT * FROM messages WHERE id=?", a["message_id"])})
+        for _ in range(3):  # (each task once, as it is now: 2026-12-25)
+            core.emit("TASK_STEP", {"step": {"index": 1}, "agent": "hermes"}, "TASK-1")
+            core.emit("TASK_PROGRESS", {"current_action": "Typing", "agent": "hermes"}, "TASK-2")
+        core.emit("TASK_GROUP_DONE", {}, "TASK-1")
         core.emit("TASK_COMPLETED", {"task": db.task("TASK-2")}, "TASK-2")
         core.emit("PERMISSION_REQUIRED", {"permission": db.one("SELECT * FROM permissions WHERE id=?", pid)}, "TASK-1")
         core.emit("TASK_STEP", {"step": {"index": 2}, "agent": "hermes"}, "TASK-1")
-        core.emit("NOT_FOR_PHONES", {"x": 1})
+        for _ in range(1100):  # more than two pages: what came last still reaches a phone that was away (2026-12-24: it stopped after 500)
+            core.emit("NOT_FOR_PHONES", {"x": 1})
+        core.emit("MESSAGE_CREATED", {"message": db.one("SELECT * FROM messages WHERE id=?", a["message_id"])})
         last_id = db.one("SELECT MAX(id) AS m FROM events")["m"]
+        ahead = r._stream({"id": 1}, last_id + 5000)  # a phone that knew another database: it counts from here, so what comes next reaches it
+        hello = [await anext(ahead), await anext(ahead)][1]
+        await ahead.aclose()
+        assert f'"replayed_to": {last_id}' in hello, hello
         chunks = []
 
         async def receive():
@@ -2417,7 +2449,10 @@ def _selfcheck():
                  "raw_path": b"/remote/events", "query_string": b"", "root_path": "", "client": ("10.0.0.2", 4242), "server": ("10.0.0.1", 8790),
                  "headers": [(b"authorization", bearer1b["authorization"].encode()), (b"last-event-id", b"0")]}
         task = asyncio.create_task(r.app(scope, receive, send))
-        await asyncio.sleep(0.3)
+        for _ in range(400):  # (what was missed comes first; a full PC needs longer than the 0.3 s this waited: 2026-12-25)
+            if b"HELLO" in b"".join(chunks):
+                break
+            await asyncio.sleep(0.05)
         core.emit("MESSAGE_DELTA", {"stream_id": "s1", "delta": "Hel", "model": "m"}, persist=False)
         core.emit("MESSAGE_DELTA", {"stream_id": "s1", "delta": "lo", "model": "m"}, persist=False)
         mid = db.insert("messages", role="monday", kind="text", text="Hello", meta={"stream_id": "s1", "model": "m"}, created_at=time.time())
@@ -2447,14 +2482,14 @@ def _selfcheck():
         lines = dict(l.split(": ", 1) for l in f.splitlines())
         evs.append((lines["event"], int(lines["id"]) if "id" in lines else None, json.loads(lines["data"])))
     types_ = [e[0] for e in evs]
-    replayed = ["MESSAGE_CREATED", "PERMISSION_GRANTED", "MESSAGE_CREATED", "TASK_COMPLETED", "PERMISSION_REQUIRED", "TASK_PROGRESS", "HELLO"]
-    assert types_[:7] == replayed, types_
+    replayed = ["MESSAGE_CREATED", "PERMISSION_GRANTED", "MESSAGE_CREATED", "TASK_COMPLETED", "PERMISSION_REQUIRED", "TASK_PROGRESS", "MESSAGE_CREATED", "HELLO"]
+    assert types_[:8] == replayed, types_
     assert all(e[1] for e in evs[:6]) and evs[5][2]["data"]["id"] == "TASK-1" and evs[5][2]["data"]["status"] == "running", "a replayed TASK_STEP is the task now"
     assert evs[1][2]["data"] == {"id": str(pid)} and evs[0][2]["data"]["client_id"] == "abc" and evs[0][2]["data"]["role"] == "user"
     assert evs[3][2]["data"]["status"] == "done" and evs[3][2]["data"]["progress"] is None and evs[3][2]["task_id"] == "TASK-2"
     assert evs[4][2]["data"]["what"] == "Run a command: command: rm x" and evs[4][2]["data"]["agent"] == "Scout"
-    assert evs[6][2]["data"]["replayed_to"] == last_id and evs[6][1] is None and evs[6][2]["data"]["tasks_running"] == 1
-    live = evs[7:]
+    assert evs[7][2]["data"]["replayed_to"] == last_id and evs[7][1] is None and evs[7][2]["data"]["tasks_running"] == 1
+    live = evs[8:]
     want = ["MESSAGE_DELTA", "MESSAGE_DELTA", "MESSAGE_CREATED", "CORE_STATE", "TASK_PROGRESS", "AGENTS", "PERMISSION_EXPIRED", "TASK_PROGRESS",
             "AGENTS", "MCP_CHANGED", "CAPABILITIES", "DEVICE_REVOKED"]
     assert [e[0] for e in live] == want, [e[0] for e in live]

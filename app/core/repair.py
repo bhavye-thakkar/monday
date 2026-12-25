@@ -514,6 +514,7 @@ if __name__ == "__main__":  # python -m core.repair: offline. (python <copy>/cor
         p = passer()
         await pass_on(p, {**STUCK, "agent": "hermes"})
         assert p.made[0][0] == "computer", "and the other way round"
+        assert p.said == ["Monday's agent couldn't finish that, so I'm trying it myself with what was tried: TASK-9."], ("not passed to a “Computer” (TASK-2026-0740)", p.said)
         p = passer()
         await pass_on(p, {**STUCK, "route": {"steps": [{"tool": "computer", "action": "open"}]}})
         assert not p.made and not p.said, "a plan's failed step is not handed to Hermes to redo"

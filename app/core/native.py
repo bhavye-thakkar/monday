@@ -52,7 +52,7 @@ EXACT_END_MS = 700           # a one-step exact command whose words held still t
 PREPASS_EVERY_S = 0.5        # debug mode's reflex strip: the words so far go to Jev (POST /api/prepass) at most this often, when they changed,
 PREPASS_MIN_WORDS = 2        # once there are this many ("open" alone says nothing yet); the finished sentence always goes. Each call costs tokens
 AGENT_NAMES = {"hermes": "Monday's agent", "computer": "Monday's own hands", "claude_code": "Claude Code", "codex": "Codex", "gemini_cli": "Gemini CLI",  # (no "Hermes" in the UI: the owner, 2026-10-20)
-               "kilo": "Kilo Code", "grok_build": "Grok Build", "fastest": "Whichever is ready and fastest"}
+               "kilo": "Kilo Code", "grok_build": "Grok Build", "deepseek_harness": "DeepSeek Harness", "fastest": "Whichever is ready and fastest"}
 def who_words(s):
     """The Who works button's words (under the box): computer work · code, in short names; N/A where Core didn't say."""
     short = lambda v: {"computer": "Monday", "fastest": "Fastest"}.get(v) or AGENT_NAMES.get(v) or str(v).replace("_", " ").title()  # noqa: E731
@@ -283,7 +283,7 @@ def memory_rows(data):
         at = it.get("at")
         when = time.strftime("%Y-%m-%d", time.localtime(at)) if isinstance(at, (int, float)) else str(at or "N/A")
         words = it.get("text") or ""
-        shown = MEMORY_MARKS.sub(lambda m: m[1] or "", words)  # (Correct… still gets the words as they are kept)
+        shown = MEMORY_MARKS.sub(lambda m: m[1] or "", words).replace(f" ({when})", "")  # (its day stands beside it) (Correct… still gets the words as they are kept)
         out.append((it.get("id"), when, it.get("kind") or "", shown + (" (may be out of date)" if it.get("stale") else ""), it.get("note") or "", words))
     return out
 
@@ -523,7 +523,8 @@ def colour_index(look):
 
 def bot_model_choices(models):
     """GET /api/models -> [(id, words)] a bot may answer with: Monday's own choice first, then the models that are there."""
-    return [("", "Monday's own choice")] + [(m["id"], f"{m.get('name') or m['id']} · {WHERE.get(m.get('where'), m.get('where') or '')}".rstrip(" ·"))
+    from .chat import writer
+    return [("", "Monday's own choice")] + [(m["id"], f"{writer(m.get('name') or m['id'])} · {WHERE.get(m.get('where'), m.get('where') or '')}".rstrip(" ·"))
                                             for m in (models or {}).get("models") or [] if m.get("available") and m.get("id") != "auto"]
 
 
@@ -1682,6 +1683,8 @@ if __name__ == "__main__":
                                                           "Decisions", "Uses Vite"), "an old memory says it may be out of date"
         kept = "[[The news (2026-12-21)]]: read in [[a/b|Chrome]] (see it) (task:TASK-2026-0703)"
         assert memory_rows({"items": [{"text": kept}]})[0][3::2] == ("The news (2026-12-21): read in Chrome (see it)", kept), "read as words, kept as written"
+        noted = {"at": time.mktime((2026, 12, 21, 9, 0, 0, 0, 0, -1)), "text": "[[The news (2026-12-21)]]: A bridge opens."}
+        assert memory_rows({"items": [noted]})[0][3] == "The news: A bridge opens.", "its day stands beside it: said once (2026-12-24)"
         assert learned_rows(SAMPLE["/api/learned"]) == [("“yputube” means YouTube", "you then opened YouTube; used 0 times since"),
                                                         ("“click photo” in camera", "2 steps, worked 2 times"),
                                                         ("A web address opens in", "Monday's Chrome (your same answer three times)")]
@@ -1768,6 +1771,8 @@ if __name__ == "__main__":
         assert bot_model_choices({"models": [{"id": "auto", "available": True}, {"id": "gemma4", "name": "Gemma 4", "where": "local", "available": True},
                                              {"id": "anthropic", "name": "Claude", "where": "cloud", "available": False}]}) == \
             [("", "Monday's own choice"), ("gemma4", "Gemma 4 · this PC")], "only the models that are there"
+        assert bot_model_choices({"models": [{"id": "codex/default", "name": "default", "where": "cloud", "available": True}]})[1][1].startswith("Codex"), "its AI's name, not “default”"
+        assert who_words({"default_computer_agent": "computer", "default_coding_agent": "deepseek_harness"}) == "Monday · DeepSeek Harness ▾"
         assert [t["name"] for t in missing_templates(SAMPLE["/api/bots"])] == ["Pixel", "Forge"], "one already there"
         assert agent_choices(SAMPLE["/api/bots"])[0] == ("auto", "Monday decides")
         SAMPLE["/api/ai-tools"] = {"keys": ["TYPESAFE_API_KEY"], "checked_at": t0, "engine_errors": {}, "tools": [

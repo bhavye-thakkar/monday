@@ -661,9 +661,15 @@ class Conn:
                 except asyncio.TimeoutError:
                     live = self.live_s()
                     self.seen["waited"] = live  # (what a timeout here is said as: not the handshake's 45 s)
-                    asked = time.monotonic()
-                    async with asyncio.timeout(live):
-                        await self._alive(c)  # (an answer that never comes raises out of here: disconnected)
+                    for last in (False, True):  # one answer lost on the way isn't a server that is gone, and dropping it ends its calls under
+                        asked = time.monotonic()  # way: asked once more first (Firecrawl, 12-19 to 12-24: 209 drops, back in 5 s; one cut a search off)
+                        try:
+                            async with asyncio.timeout(live):
+                                await self._alive(c)
+                            break
+                        except Exception:  # (the second one raises out of here: disconnected)
+                            if last:
+                                raise
                     self.slow_s = max(self.slow_s, time.monotonic() - asked)
                     self.last_ok = time.time()
                     continue
@@ -2594,6 +2600,46 @@ async def _check_healing():
         slow = Conn(types.SimpleNamespace(connect_timeout=45.0), "slow", {})
         assert slow.live_s() == PING_TIMEOUT_S and (setattr(slow, "slow_s", 31.0) or slow.live_s()) == 45.0
         assert (setattr(slow, "slow_s", 9.0) or slow.live_s()) == 18.0, "2 x its slowest answer, between 15 s and the handshake's limit"
+
+        async def gone(*lost):  # what ends the connection when the answers with these numbers never come, or None: it stands (1 is the list at connect)
+            import mcp
+            asked = []
+
+            class Quiet:
+                protocol_version, server_info, instructions = "x", None, ""
+                server_capabilities = types.SimpleNamespace(tools=True, resources=None, prompts=None, model_dump=lambda **k: {})
+                list_resources = list_resource_templates = list_prompts = None
+
+                def __init__(self, *a, **k):
+                    pass
+
+                async def __aenter__(self):
+                    return self
+
+                async def __aexit__(self, *a):
+                    return False
+
+                async def list_tools(self, **k):
+                    asked.append(1)
+                    if len(asked) in lost:
+                        await asyncio.sleep(3600)
+                    return types.SimpleNamespace(tools=[], next_cursor=None)
+            c = Conn(types.SimpleNamespace(connect_timeout=5.0, ping_every=0.01, version="0", log=lambda *a: None, changed=lambda *a: None), "quiet", {})
+            c.live_s, real, mcp.Client = lambda: 0.05, mcp.Client, Quiet
+            t = asyncio.get_running_loop().create_task(c._session(None))
+            try:
+                while not t.done() and len(asked) < 6:
+                    await asyncio.sleep(0.01)
+                return t.exception() if t.done() else None
+            finally:
+                mcp.Client = real
+                t.cancel()
+                with contextlib.suppress(BaseException):
+                    await t
+        why = await asyncio.wait_for(gone(3), 20)
+        assert why is None, f"one lost answer isn't a server that is gone: asked again, and it stays (2026-12-24): {why!r}"
+        why = await asyncio.wait_for(gone(3, 4), 20)
+        assert isinstance(why, TimeoutError), f"two in a row: dropped, and connected anew: {why!r}"
         hub = Hub.__new__(Hub)
         hub.connect_timeout, hub.log = 2.0, lambda *a: None
         fake.connect_timeout = 2.0

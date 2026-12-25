@@ -86,7 +86,28 @@ def near(q, names):
     return " ".join(out) if out != flat(q).split() else None
 
 
+# Windows' own settings pages by what people call them -> its ms-settings address (Microsoft's list "Launch Windows Settings"). The pages of Windows' security and
+# privacy aren't here: Monday doesn't operate those (router._SECURITY_APPS)
+WIN_PAGES = {"wifi": "network-wifi", "wi-fi": "network-wifi", "network": "network", "internet": "network", "vpn": "network-vpn", "hotspot": "network-mobilehotspot", "mobile hotspot": "network-mobilehotspot",
+             "airplane mode": "network-airplanemode", "bluetooth": "bluetooth", "display": "display", "screen": "display", "brightness": "display", "night light": "nightlight", "sound": "sound", "audio": "sound",
+             "volume mixer": "apps-volume", "notification": "notifications", "notifications": "notifications", "power": "powersleep", "battery": "powersleep", "sleep": "powersleep", "storage": "storagesense",
+             "printer": "printers", "printers": "printers", "mouse": "mousetouchpad", "touchpad": "devices-touchpad", "typing": "typing", "keyboard": "typing", "wallpaper": "personalization-background",
+             "background": "personalization-background", "theme": "themes", "themes": "themes", "colour": "personalization-colors", "color": "personalization-colors", "colours": "personalization-colors",
+             "colors": "personalization-colors", "lock screen": "lockscreen", "taskbar": "taskbar", "default apps": "defaultapps", "default app": "defaultapps", "startup": "startupapps", "startup apps": "startupapps",
+             "installed apps": "appsfeatures", "apps": "appsfeatures", "date and time": "dateandtime", "time": "dateandtime", "language": "regionlanguage", "windows update": "windowsupdate",
+             "update": "windowsupdate", "updates": "windowsupdate", "update check": "windowsupdate-action", "about this pc": "about", "system": "about", "multitasking": "multitasking", "clipboard": "clipboard"}
+_WIN_PAGE = re.compile(rf"^(?:the\s+|my\s+)?(?:windows'?s?\s+)?(?P<x>{'|'.join(sorted(map(re.escape, WIN_PAGES), key=len, reverse=True))})\s+settings?(?:\s+(?:page|menu|screen))?(?:\s+(?:in|of|on)\s+windows)?$", re.I)
+
+
+def win_page(name):
+    """"bluetooth settings" -> ("bluetooth", "bluetooth"): what the page is called and Windows' address of it, or None."""
+    m = _WIN_PAGE.match(" ".join(str(name or "").replace("’", "'").split()))
+    return m and (m["x"].lower(), WIN_PAGES[m["x"].lower()])
+
+
 def _check():
+    assert win_page("bluetooth settings") == ("bluetooth", "bluetooth") and win_page("Windows update settings")[1] == "windowsupdate" and win_page("the wi-fi settings page")[1] == "network-wifi"
+    assert not any(map(win_page, ("settings", "windows settings", "windows security settings", "privacy settings", "chrome settings", "bluetooth", "voice settings", "")))
     page = lambda t: (asked(t) or {}).get("page")  # noqa: E731
     for said, want in {"open settings": "settings", "settings": "settings", "show settings": "settings", "open your settings page": "settings", "open the settings page": "settings", "open Monday settings": "settings",
                        "go to settings": "settings", "show my bots": "bots", "Show me my bots.": "bots", "open the bots page": "bots", "open bots": "bots", "where are my routines?": "routines",

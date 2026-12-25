@@ -2241,26 +2241,44 @@ def opencode(now=None, db=OPENCODE_DB, recent=RECENT_S):
     return [x for x in out if x]
 
 
-def scan(cache=None, now=None, recent=RECENT_S):
+LOOK_S = 12.0  # a caller that looks every few seconds (scan's `quick`) has the folders searched this often: a new session shows up that much later
+
+
+def _stamp(p):
+    try:
+        st = os.stat(p)
+        return st.st_mtime_ns, st.st_size
+    except OSError:
+        return None
+
+
+def scan(cache=None, now=None, recent=RECENT_S, quick=None):
     """The sessions whose logs changed in the last RECENT_S, newest first: [{"key", "state", "summary", "mtime"}]. cache (a dict kept by
     the caller) holds each log's last (mtime, size, where its read ended, summary): a log that didn't change isn't read again, one that
-    grew is read from where it ended, its summary carried on."""
-    now, cache = now or time.time(), cache if cache is not None else {}
-    out = []
-    for agent, p in log_files():
+    grew is read from where it ended, its summary carried on. quick (a dict kept by the caller): between two searches of the folders
+    (LOOK_S) only the logs that were recent then, and an app's table only when its file changed (all of it took 0.4 s of processor, 2026-12-24)."""
+    now, cache, quick = now or time.time(), cache if cache is not None else {}, quick if quick is not None else {}
+    look, out, live = not 0 <= now - quick.get("at", 0) < LOOK_S, [], []
+    for agent, p in log_files() if look else [x for x in quick["files"] if x[0] not in OFF]:
         try:
             st = os.stat(p)
         except OSError:
             continue
         if now - st.st_mtime > recent or "subagents" in p:
             continue
+        live.append((agent, p))
         try:
             s = summary(p, cache, agent)
         except OSError:
             continue
         if not _mondays(s):
             out.append({"key": p, "state": state(s, st.st_mtime, now), "summary": s, "mtime": st.st_mtime})
-    out += [x for x in antigravity(now) + cursor(now) + opencode(now) if x["summary"].get("agent") not in OFF] + ingested(now - recent, now)
+    stamp = [_stamp(f"{db}{end}") for db in (*AGY_DBS, CURSOR_DB, OPENCODE_DB) for end in ("", "-wal")]
+    if look or stamp != quick["stamp"]:
+        quick.update(stamp=stamp, apps=antigravity(now) + cursor(now) + opencode(now))
+    if look:
+        quick.update(at=now, files=live)
+    out += [x for x in quick["apps"] if x["summary"].get("agent") not in OFF] + ingested(now - recent, now)
     return sorted(out, key=lambda x: -x["mtime"])
 
 
@@ -3851,6 +3869,32 @@ if __name__ == "__main__":
     finally:
         OFF.discard("Claude Code")
     assert "Claude Code" in AGENTS and "opencode" in AGENTS and "Copilot CLI" in AGENTS
+    import tempfile as _tf  # the look every 3 s (scan's quick, 2026-12-24): the folders searched every LOOK_S, what is known to be live seen at once
+    with _tf.TemporaryDirectory() as _d:
+        _line = lambda words, at: json.dumps({"type": "user", "timestamp": at, "cwd": "C:/Users/dev/shop", "message": {"role": "user", "content": words}}) + "\n"  # noqa: E731
+        _a, _b, _old, _t, _searched = Path(_d) / "a.jsonl", Path(_d) / "b.jsonl", Path(_d) / "old.jsonl", time.time(), []
+        _a.write_text(_line("Fix the rounding", "2026-12-24T10:00:00.000Z"), encoding="utf-8")
+        _old.write_text(_line("Long ago", "2026-12-20T10:00:00.000Z"), encoding="utf-8")
+        os.utime(_old, (_t - 2 * RECENT_S,) * 2)
+        _real, log_files = log_files, lambda: _searched.append(1) or [(_x, str(_p)) for _x, _p in (("Claude Code", _a), ("Claude Code", _b), ("Claude Code", _old)) if _p.exists() and _x not in OFF]
+        _apps = antigravity, cursor, opencode
+        antigravity = cursor = opencode = lambda now=None: []
+        try:
+            _c, _q = {}, {}
+            _seen = lambda at: sorted(Path(x["key"]).name for x in scan(_c, now=at, quick=_q))  # noqa: E731
+            assert _seen(_t) == ["a.jsonl"] and _q["files"] == [("Claude Code", str(_a))], _q
+            _b.write_text(_line("Another one", "2026-12-24T10:00:01.000Z"), encoding="utf-8")
+            with open(_a, "a", encoding="utf-8") as _f:
+                _f.write(_line("Now the tests", "2026-12-24T10:00:02.000Z"))
+            assert _seen(_t + 3) == ["a.jsonl"] and len(_searched) == 1 and _c[str(_a)][3]["asked"] == "Now the tests", "what is live is read at once, without a search"
+            OFF.add("Claude Code")
+            assert _seen(_t + 6) == [], "turned off: gone at the next look"
+            OFF.discard("Claude Code")
+            assert _seen(_t + LOOK_S) == ["a.jsonl", "b.jsonl"] and len(_searched) == 2, "a new session is found by the next search"
+            assert len(scan(_c, now=_t + 1)) == 2 and len(_searched) == 3 and _seen(_t - 60) and len(_searched) == 4, "without quick every look searches; a clock set back too"
+        finally:
+            log_files, (antigravity, cursor, opencode) = _real, _apps
+            OFF.discard("Claude Code")
     # 2026-12-08 (Phase 4): GitHub Copilot CLI's session events, made up in its shape
     ev = lambda t, at, **d: {"type": t, "timestamp": T(at), "data": d}  # noqa: E731
     cp = copilot([ev("session.start", "00:00", context={"cwd": r"C:\Users\dev\shop"}), ev("user.message", "00:01", content="Fix the rounding"),

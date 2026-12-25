@@ -28,6 +28,32 @@ void main() {
     expect(promptState(s, newest).word, 'ANSWERING', reason: 'a reply still streaming');
   });
 
+  // 2026-12-24: both have negative ids, so they stood before the oldest message: at the very top of the chat
+  test('a reply being written and words not sent yet stand after everything the PC keeps, in the order they came', () {
+    final s = Session();
+    s.messages.addAll([
+      Message(id: 900, role: 'assistant', text: 'earlier', ts: 900),
+      Message(id: -1, role: 'user', text: 'not sent', ts: 910, source: 'phone'),
+      Message(id: -2, role: 'user', text: 'not sent either', ts: 910, source: 'phone'),
+    ]);
+    s.apply(ev('MESSAGE_CREATED', {'id': 901, 'role': 'user', 'text': 'why is the sky blue', 'ts': 920}));
+    s.apply(RemoteEvent(type: 'MESSAGE_DELTA', ts: 921, data: {'message_id': -777, 'delta': 'Because', 'reply_to': 901}));
+    expect(s.shown.map((m) => m.id), [900, 901, -1, -2, -777]);
+    s.apply(ev('MESSAGE_CREATED', {'id': 902, 'role': 'assistant', 'text': 'Because of the air.', 'ts': 930, 'reply_to': 901, 'replaces': -777}));
+    expect(s.shown.map((m) => m.id), [900, 901, 902, -1, -2]);
+  });
+
+  test('another AI takes the reply over: its words alone, as in the PC\'s window', () {
+    final s = Session();
+    void piece(String words, String? by) => s.apply(ev('MESSAGE_DELTA', {'message_id': -5, 'delta': words, 'model': by, 'reply_to': 3}));
+    piece('The sky ', 'one');
+    piece('is', 'one');
+    expect(s.messages.single.text, 'The sky is');
+    piece('Light ', 'two');
+    piece('scatters.', 'two');
+    expect(s.messages.single.text, 'Light scatters.');
+  });
+
   test('MCP changes and this phone\'s permissions arrive live', () {
     final s = Session();
     s.hello = Hello.fromJson({'pc': {'name': 'MSI'}, 'state': 'IDLE', 'capabilities': {'approve': true, 'control': true}});

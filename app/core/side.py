@@ -69,7 +69,7 @@ def state(db):
     tasks = db.all(f"SELECT id, title, status, agent, created_at FROM tasks WHERE id IN ({','.join('?' * len(refs))})", *refs) if refs else []
     return {"groups": db.all("SELECT * FROM groups ORDER BY created_at"), "todos": db.all("SELECT * FROM todos ORDER BY created_at DESC"),
             "meta": meta, "tasks": tasks, "deleted": [r["ref"] for r in db.all("SELECT ref FROM side WHERE kind='task' AND deleted_at IS NOT NULL")],
-            "chat_title": db.setting(CHAT_TITLE_KEY) or CHAT_TITLE, "reminders": remind.shown(db)}
+            "chat_title": db.setting(CHAT_TITLE_KEY) or CHAT_TITLE, "reminders": remind.shown(db), "quiet_until": remind.quiet_until(db)}
 
 
 def update(db, kind, ref, changes):

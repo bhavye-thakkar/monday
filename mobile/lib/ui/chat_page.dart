@@ -632,6 +632,7 @@ class _Row extends StatelessWidget {
                 child: OwnWords(child: MarkdownBody(m.text)))
           else
             SelectionArea(child: Writing(m.text, going: m.streaming)),
+          for (final f in m.files) ChatFile(f, key: ValueKey(f.path)),
           const SizedBox(height: 4),
           Row(
             mainAxisSize: MainAxisSize.min,
@@ -837,6 +838,124 @@ class _WritingState extends State<Writing>
           : widget.text);
 }
 
+/// A file that came with an answer (2026-12-24: a presentation Monday made, a screenshot, the last photo). A picture is fetched from the PC once
+/// and shown small, a tap keeps it; anything else, and a big picture, waits for a tap (away from home every megabyte goes through the owner's
+/// ngrok, 1 GB a month). What is kept lies in Downloads/Monday.
+class ChatFile extends StatefulWidget {
+  const ChatFile(this.file, {super.key});
+  final PcFile file;
+  static const atOnce = 3 * 1024 * 1024;
+  @override
+  State<ChatFile> createState() => _ChatFileState();
+}
+
+class _ChatFileState extends State<ChatFile> {
+  File? _here;
+  String? _error;
+  String? _uri; // kept in Downloads/Monday: a tap opens it
+  bool _going = false;
+  bool get _picture => widget.file.mime.startsWith('image/');
+
+  @override
+  void initState() {
+    super.initState();
+    final size = widget.file.size;
+    if (_picture && size != null && size <= ChatFile.atOnce && (context.read<Session>().hello?.canControl ?? false)) _fetch();
+  }
+
+  Future<void> _fetch() async {
+    final api = context.read<Session>().api;
+    final f = widget.file;
+    if (api == null || _going) return;
+    _going = true;
+    _error = null;
+    try {
+      final to = File('${await Device.cacheDir()}/chat-${f.path.hashCode.toUnsigned(32)}-${f.size}-${f.name}');
+      if (!(f.size != null && to.existsSync() && to.lengthSync() == f.size)) await api.download(f.path, to); // (scrolled away and back: not fetched again)
+      _here = to;
+    } on ApiException catch (e) {
+      _error = e.reason;
+    } catch (e) {
+      _error = 'The file could not be fetched.';
+    } finally {
+      _going = false;
+      if (mounted) setState(() {});
+    }
+  }
+
+  Future<void> _keep() async {
+    final f = widget.file;
+    final say = ScaffoldMessenger.of(context);
+    final mime = f.mime.isEmpty ? mimeOf(f.name) : f.mime;
+    void open() => Device.open(_uri!, mime).catchError((_) {
+          say.showSnackBar(SnackBar(content: Text('No app on this phone opens ${f.name}.')));
+        });
+    if (_uri != null) return open();
+    try {
+      _uri = await Device.save(_here!.path, f.name, mime);
+      if (mounted) setState(() {});
+      say.showSnackBar(SnackBar(content: Text('Saved to Downloads/Monday: ${f.name}'), action: SnackBarAction(label: 'Open', onPressed: open)));
+    } catch (e) {
+      say.showSnackBar(const SnackBar(content: Text('The file could not be saved.')));
+    }
+  }
+
+  Future<void> _tap() async {
+    if (_here == null) {
+      final got = _fetch();
+      setState(() {}); // ("Getting …")
+      await got;
+    }
+    if (mounted && !_picture && _here != null) await _keep();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final f = widget.file;
+    final small = Theme.of(context).textTheme.labelSmall;
+    final size = f.size == null
+        ? ''
+        : f.size! < 1048576
+            ? ' (${(f.size! / 1024).ceil()} KB)'
+            : ' (${(f.size! / 1048576).toStringAsFixed(1)} MB)';
+    return Padding(
+      padding: const EdgeInsets.only(top: 8),
+      child: _going
+          ? Text('Getting ${f.name} from the PC…', style: small)
+          : _picture && _here != null
+              ? Semantics(
+                  label: 'Picture ${f.name}. Tap to save it.',
+                  button: true,
+                  child: GestureDetector(
+                    onTap: _keep,
+                    child: ClipRRect(
+                      borderRadius: BorderRadius.circular(Tokens.radiusField),
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(maxHeight: 320),
+                        child: Image.file(_here!,
+                            cacheWidth: 1080,
+                            fit: BoxFit.contain,
+                            errorBuilder: (_, __, ___) => Padding(
+                                padding: const EdgeInsets.all(12), child: Text('${f.name} can\'t be shown here. Tap to save it on this phone.'))),
+                      ),
+                    ),
+                  ),
+                )
+              : Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                  if (_error != null) Text(_error!, style: small),
+                  OutlinedButton.icon(
+                      onPressed: _tap,
+                      icon: Icon(_picture ? Icons.image_outlined : Icons.description_outlined, size: 18),
+                      label: Text(_uri != null
+                          ? 'Open ${f.name}'
+                          : _error != null
+                              ? 'Try ${f.name} again$size'
+                              : '${_picture ? 'Show' : 'Get'} ${f.name}$size')),
+                ]),
+    );
+  }
+}
+
 /// A reply's Markdown with its fenced code in real blocks; the prose between them is [markdownSpan]'s. A fence still open (the reply is being
 /// written) is a block already.
 class MarkdownBody extends StatelessWidget {
@@ -950,9 +1069,10 @@ TextSpan markdownSpan(String text, TextStyle? base) {
 }
 
 // a fence, **bold**, `code`, _words_, and [a link](https://…): its words may hold a [bracket], its address one (pair); an address still being
-// written is a link already, so it never shows
+// written is a link already, so it never shows. The last: an address as it stands, without the sentence's marks after it; one cut short with … is none
 final _marks = RegExp(r'```[\w-]*\n?([\s\S]*?)```|\*\*(.+?)\*\*|`([^`\n]+)`|(?<!\w)_([^_\n]+)_(?!\w)'
-    r'|\[((?:[^\[\]\n]|\[[^\[\]\n]*\])+)\]\((https?://(?:[^\s()]|\([^\s()]*\))*)(?:\)|$)');
+    r'|\[((?:[^\[\]\n]|\[[^\[\]\n]*\])+)\]\((https?://(?:[^\s()]|\([^\s()]*\))*)(?:\)|$)'
+    r'''|(?<!\w)(?=(https?://(?:[^\s()\[\]<>"'`|…]|\([^\s()]*\))+(?<![.,;:!?*_])))\7(?!…)''');
 
 List<TextSpan> _marked(String s, TextStyle mono) {
   // what is inside bold or leaning words may be marked too ("### [a headline](https://…)" is bold)
@@ -968,13 +1088,13 @@ List<TextSpan> _marked(String s, TextStyle mono) {
             ? inside(m[2]!, const TextStyle(fontWeight: FontWeight.w700))
             : m[4] != null
                 ? inside(m[4]!, const TextStyle(fontStyle: FontStyle.italic))
-                : m[5] != null
+                : m[5] != null || m[7] != null
                     // (the words in one piece: a tap counts on the span that holds them, never on a span inside it. The recognizer holds
                     // nothing between taps, so it goes with its span)
                     ? TextSpan(
-                        text: TextSpan(children: _marked(m[5]!, mono)).toPlainText(),
+                        text: m[7] ?? TextSpan(children: _marked(m[5]!, mono)).toPlainText(),
                         style: TextStyle(color: Tokens.blue, decoration: TextDecoration.underline, decorationColor: Tokens.blue),
-                        recognizer: TapGestureRecognizer()..onTap = () => Device.openLink(m[6]!))
+                        recognizer: TapGestureRecognizer()..onTap = () => Device.openLink(m[6] ?? m[7]!))
                     : TextSpan(text: m[3], style: mono));
     at = m.end;
   }

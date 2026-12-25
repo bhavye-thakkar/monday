@@ -108,16 +108,19 @@ def md_blocks(text):
     return out
 
 
-_SPAN = re.compile(r"(`[^`\n]+`|\*\*[^*\n]+\*\*|__[^_\n]+__|(?<![\w*])\*[^*\s][^*\n]*\*(?!\w)|(?<!\w)_[^_\s][^_\n]*_(?!\w)|\[[^\]\n]+\]\([^)\s]+\))")
+_SPAN = re.compile(r"""(`[^`\n]+`|\*\*[^*\n]+\*\*|__[^_\n]+__|(?<![\w*])\*[^*\s][^*\n]*\*(?!\w)|(?<!\w)_[^_\s][^_\n]*_(?!\w)|\[[^\]\n]+\]\([^)\s]+\)"""
+                   r"""|(?<!\w)(?>https?://(?:[^\s()\[\]<>"'`|…]|\([^\s()]*\))+(?<![.,;:!?*_]))(?!…))""")  # (the last: a web address as it stands)
 
 
 def md_spans(text):
     """A line's inline markdown as (text, style): "" plain, "b" bold, "i" italic, "code", "link" (its words; the address stays out)."""
     out = []
-    for part in _SPAN.split(text or ""):
+    for i, part in enumerate(_SPAN.split(text or "")):
         if not part:
             continue
-        if part.startswith("`"):
+        if i % 2 == 0:  # (between the marks: "[1] ..." is no link)
+            out.append((part, ""))
+        elif part.startswith("`"):
             out.append((part[1:-1], "code"))
         elif part.startswith(("**", "__")):
             out.append((part[2:-2], "b"))
@@ -238,7 +241,8 @@ def plain_step(s):
     m = _STEP_TOOL.match(s)
     if m and (m[2] in STEP_NAMES or m[1] or "_" in m[2]):
         name, said = STEP_NAMES.get(m[2]) or m[2].replace("_", " ").capitalize(), s[m.end():]
-        s = name if re.search(r"\bpid\b|\bhwnd\b|^:\s*\[?\{|element \[\d|\bUIA\b|sha256", said) else name + said  # (an answer for the model only)
+        s = name if re.search(r"\bpid\b|\bhwnd\b|^:\s*\[?\{|element \[\d|\bsnapshot_id=|\bUIA\b|sha256", said) else name + said  # (an answer for the model only)
+        s = re.sub(r"(?s)^((?:Search in|Find) files: Found \d+ \w+).*", r"\1", s)
     return s
 
 
@@ -304,6 +308,10 @@ if __name__ == "__main__":
         assert md_spans("see [the docs](https://x.y) and snake_case_name stays") == [("see ", ""), ("the docs", "link"),
                                                                                        (" and snake_case_name stays", "")], "an address stays out"
         assert md_spans("a *b* `c`") == [("a ", ""), ("b", "i"), (" ", ""), ("c", "code")]
+        # (2026-12-24) an address as it stands is a piece of its own, without the sentence's marks round it; one cut short with … is none
+        assert _SPAN.findall("At https://a.in/x_(y)?b=1. (See http://b.in/c), `https://c.in` [d](https://d.in) https:// xhttps://e.in https://f.in/g…") == [
+            "https://a.in/x_(y)?b=1", "http://b.in/c", "`https://c.in`", "[d](https://d.in)"]
+        assert plain("[1] Rain in Surat\n- [ ] Pay the rent\n- *not closed\n\n[]") == "[1] Rain in Surat\n• [ ] Pay the rent\n• *not closed\n[]", "words that begin with a mark stay (2026-12-24)"
         assert md_blocks("```\nnot closed") == [("code", "", "not closed")], "a reply cut short is still code"
         # (2026-12-20) a table: its header, how each column stands, its rows; a line with a pipe is not one
         _t = md_blocks("Prices:\n| Item | Price |\n|:--|--:|\n| Tea \\| milk | **20** |\n| Bun |\n\nDone.")
@@ -339,7 +347,10 @@ if __name__ == "__main__":
                            ("read: <path>E:\\x\\a.py</path>\n<type>file</type>", "Read: E:\\x\\a.py"), ("news", "news"), ("Open Notepad", "Open Notepad"),
                            ('mcp__computer__launch_app: Opened Notepad.\n"Notepad" (window_id 17, pid 3), read s2', 'Open the app: Opened Notepad.\n"Notepad"'),
                            ('firecrawl_search: {"success":true}', "Search the web"), ("list_windows: - a.exe (pid 10) x", "See which windows are open"),
-                           ("grep: Found 2 matches", "Search in files: Found 2 matches"), ("open the_file.txt", "open the_file.txt"), ("", ""), (None, "")):
+                           ("grep: Found 2 matches", "Search in files: Found 2 matches"),
+                          ("grep: Found 5 matches\n\ncore\\a.py\nLine 600:     def f(self):", "Search in files: Found 5 matches"),  # (2026-12-24: code in Activity)
+                          ('get_window_state: snapshot_id=s02: act on a control by its element_token "s02:<n>"', "Read the window"),
+                          ("open the_file.txt", "open the_file.txt"), ("", ""), (None, "")):
             assert plain_step(raw) == said_ == plain_step(said_), (raw, plain_step(raw))
         assert plan_lines([{"label": "Read", "status": "done"}, {"label": "Edit", "status": "running"}, {"label": "Test", "status": "pending"},
                            {"label": "", "status": "pending"}, "x"]) == [("✓", "Read"), ("●", "Edit"), ("○", "Test")]

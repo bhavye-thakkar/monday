@@ -33,8 +33,8 @@ ACP_MAX_S = 1800
 ASK_TIMEOUT_S = 285  # an agent's approval waits this long for the owner (Hermes' own was 300 s; 15 s less, as before)
 # How an ACP turn that didn't end on end_turn is said (the protocol's other stop reasons); any other, or none, is said as unknown
 ACP_STOPPED = {"cancelled": "{label} stopped (cancelled).", "refusal": "{label} refused the request.",
-               "max_tokens": "{label} ran out of room to answer (max_tokens) before it finished: what it did so far wasn't checked.",
-               "max_turn_requests": "{label} hit its own limit of steps (max_turn_requests) before it finished: what it did so far wasn't checked."}
+               "max_tokens": "{label} ran out of room before it finished, and what it did so far isn't checked. Ask for a smaller part of it.",
+               "max_turn_requests": "{label} used up its number of steps before it finished, and what it did so far isn't checked. Ask for a smaller part of it."}
 # What a resumed session is told (2026-11-02): an engine that keeps its sessions (DeepSeek Harness' session/resume) had its turn cut short by
 # a Core restart; the same session is opened again (Run.started kept its id on the task, executor.recovery), never its request sent again
 RESUME_NOTE = ("[Monday: Monday's Core restarted while you were working on this, and your turn was cut short. This is that same session, "
@@ -2567,13 +2567,13 @@ for line in sys.stdin:
                                        ("hang", True): (EYES_NOTE, ["kilo:kilo-auto/free"]), ("hang", False): (AGAIN_NOTE, [])}.get((how, eyes), (out, [])), (how, eyes, out, moved)
                 assert out.startswith("failed: ") == (how in ("full", "busy") or not eyes and how == "error"), ("once more, not for ever, and only what can go on", how, eyes, out)
                 assert [x[0]["content"] for x in lists] == (["Turn 1"] if how == "busy" or out.startswith("failed") and how == "error" else ["Turn 1", "Turn 2"]), ("its to-do, off its acts", lists)
-            for stop in ("max_tokens", "max_turn_requests", "something_new"):  # only end_turn finishes a turn (DeepSeek Harness' allow-list)
+            for stop, words in (("max_tokens", "ran out of room"), ("max_turn_requests", "number of steps"), ("something_new",) * 2):  # only end_turn finishes a turn (DeepSeek Harness' allow-list)
                 w = worker_for("cut", {"cut": {"key": "cut", "name": "Cut", "argv": [sys.executable, str(script), stop], "mcp": False}})
                 try:
                     await asyncio.wait_for(w.run(r), 30)
                     raise AssertionError(f"a turn that ended on {stop} is not a finished one")
                 except WorkerError as e:
-                    assert stop in str(e) and "Cut" in str(e), e
+                    assert words in str(e) and "Cut" in str(e) and "max_" not in str(e), e
             # an engine that keeps its sessions: a fresh task is told so (resumable); a resumed one opens the kept session again and is told
             # Core restarted, never its request again; a session the engine no longer has is an honest failure
             keeper = Path(d) / "keeper_acp.py"

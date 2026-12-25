@@ -59,6 +59,8 @@ WHAT = {"shutdown": "Windows closes every app and turns {pc} off.", "restart": "
         "hibernate": "Windows saves what's open to disk and powers {pc} off; it comes back as it was when you turn it on.",
         "sleep": "{pc} sleeps; it wakes as it was."}
 UNSAVED = "An app with unsaved work can stop it and ask you first."
+LATER_OFF = " That holds even if you unlock it before then."  # (Windows takes no other kind on a locked PC, 1271: 2026-12-25)
+LOCKED_OFF = "It's locked, so apps can't ask you about unsaved work: Windows closes them at once, and whatever isn't saved in them is lost."  # (`force`, 2026-12-24)
 # Windows' own words on screen while a later shutdown waits (fixed: no request text ever goes in them)
 MESSAGES = {"shutdown": "Monday is shutting down this PC because you asked it to. Say “cancel the shutdown” to stop it.",
             "restart": "Monday is restarting this PC because you asked it to. Say “cancel the shutdown” to stop it."}
@@ -152,9 +154,10 @@ class Win32:
         finally:
             self.k32.CloseHandle(h)
 
-    def shutdown(self, delay, restart, message):
-        # bForceAppsClosed FALSE: an app with unsaved work may stop it and ask the owner (shutdown.exe /t N would force them closed)
-        return self._call(self.adv.InitiateSystemShutdownExW, None, message if delay else None, delay, False, restart, REASON_PLANNED)
+    def shutdown(self, delay, restart, message, force=False):
+        # bForceAppsClosed FALSE: an app with unsaved work may stop it and ask the owner (shutdown.exe /t N would force them closed). TRUE only on a locked PC,
+        # where Windows refuses it otherwise (1271), and only after a yes to the card that says so (executor: LOCKED_OFF)
+        return self._call(self.adv.InitiateSystemShutdownExW, None, message if delay else None, delay, bool(force), restart, REASON_PLANNED)
 
     def abort(self):
         return self._call(self.adv.AbortSystemShutdownW, None)
@@ -278,11 +281,12 @@ def supported(api=None):
 
 
 def check(action, args=None):
-    """The action's arguments made valid: a shutdown or restart takes {"delay": whole seconds, 0 to MAX_DELAY_S}; the others take nothing."""
+    """The action's arguments made valid: a shutdown or restart takes {"delay": whole seconds, 0 to MAX_DELAY_S} and, on a locked PC, {"force": True}
+    (executor sets it, never the request); the others take nothing."""
     if action not in ACTIONS:
         raise ValueError(f"“{action}” isn't one of Monday's power actions.")
     a = dict(args or {})
-    extra = sorted(set(a) - ({"delay"} if ACTIONS[action]["delay"] else set()))
+    extra = sorted(set(a) - ({"delay"} if ACTIONS[action]["delay"] else set()) - ({"force"} if action in ("shutdown", "restart") and a.get("force") is True else set()))
     if extra:
         raise ValueError(f"{ACTIONS[action]['label']} takes no {', '.join(extra)}.")
     if ACTIONS[action]["delay"]:
@@ -316,7 +320,7 @@ def brief(action, args=None, pc=None, running=0, now=None, after=None):
     if after:
         lines.append(f"Done first, and seen on screen: {after}.")
     if action in WHAT:
-        lines.append(WHAT[action].format(pc=pc) + (f" {UNSAVED}" if action in ("shutdown", "restart", "sign_out") else ""))
+        lines.append(WHAT[action].format(pc=pc) + (f" {LOCKED_OFF + (LATER_OFF if a.get('delay') else '') if a.get('force') else UNSAVED}" if action in ("shutdown", "restart", "sign_out") else ""))
     if running and action in ENDS_SESSION:
         lines.append(f"Monday stops its {running} running task{'s' if running != 1 else ''} first.")
     if a.get("delay"):
@@ -403,7 +407,7 @@ async def run(action, args=None, api=None, now=None):
         return no
     pc = api.name()
     if action in ("shutdown", "restart"):
-        ok, code = api.shutdown(a["delay"], action == "restart", MESSAGES[action])
+        ok, code = api.shutdown(a["delay"], action == "restart", MESSAGES[action], **({"force": True} if a.get("force") else {}))
         if not ok:
             return _refused(action, code)
         at = now + a["delay"]
@@ -487,8 +491,8 @@ class Stand:
         self.calls.append(("privilege",))
         return self.priv
 
-    def shutdown(self, delay, restart, message):
-        self.calls.append(("shutdown", delay, restart, message))
+    def shutdown(self, delay, restart, message, **k):
+        self.calls.append(("shutdown", delay, restart, message, *k))
         return self._ans("restart" if restart else "shutdown")
 
     def abort(self):
@@ -581,6 +585,17 @@ def _check():
     assert r["text"] == "Windows is shutting down MSI now.", r["text"]
     r = go("shutdown", {}, w, t + 5)
     same((r["ok"], r["state"], len(w.calls)), (True, "already", 2), "a duplicate is said, never sent")
+    _PENDING.clear()
+    lw = Stand()  # a locked PC: the apps are closed at once, and the card says what that costs
+    go("restart", {"force": True}, lw, t)
+    same(lw.calls[-1], ("shutdown", 0, True, MESSAGES["restart"], "force"), "forced only when told so")
+    assert "even if you unlock it" in brief("shutdown", {"force": True, "delay": 3600}, "MSI") and "even if you" not in brief("shutdown", {"force": True}, "MSI") + brief("shutdown", {"delay": 3600}, "MSI")
+    assert LOCKED_OFF in brief("shutdown", {"force": True}, "MSI") and UNSAVED not in brief("shutdown", {"force": True}, "MSI") and UNSAVED in brief("shutdown", {}, "MSI")
+    for bad_action, bad_args in (("sign_out", {"force": True}), ("shutdown", {"force": "yes"}), ("lock", {"force": True})):
+        same(go(bad_action, bad_args, Stand(), t)["state"], "failed", f"{bad_action} {bad_args}: refused")
+    _PENDING.clear()
+    go("shutdown", {}, w, t)
+    w.calls = w.calls[:2]
     r = go("restart", {}, w, t + 6)
     same((r["ok"], r["state"], len(w.calls)), (False, "already", 2), "a restart while a shutdown stands: not sent, said")
     same(pending(t + UNDER_WAY_S + 1), None, "a started shutdown is forgotten once it's long past")

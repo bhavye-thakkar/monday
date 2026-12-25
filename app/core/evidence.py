@@ -23,6 +23,7 @@ Flutter/Dart's reporter, Monday's self-checks, `python3 -m pytest`.
 
     python -m core.evidence      self-check (no files, no processes)
 """
+import functools
 import math
 import os
 import re
@@ -768,6 +769,11 @@ def _script(cmd):
 
 def parts(cmd):
     """The commands a command line runs, each from its start, wrappers and prefixes looked through (sudo, FOO=1, npx, timeout 60…)."""
+    return list(_parts(str(cmd or "")))
+
+
+@functools.lru_cache(maxsize=512)  # (a session's commands are looked at again every 3 s, all day: 2026-12-24)
+def _parts(cmd):
     out = []
     for part in _split(_script(cmd)):
         s = part.strip()
@@ -1455,6 +1461,9 @@ def line(t):
 
 
 if __name__ == "__main__":  # python -m core.evidence
+    assert parts("cd app && CI=1 npm test | tail") == ["cd app", "npm test", "tail"]
+    parts("cd app && CI=1 npm test | tail").clear()  # (a caller's own copy: what is remembered stays whole)
+    assert parts("cd app && CI=1 npm test | tail") == ["cd app", "npm test", "tail"] and parts(None) == [] == parts("")
     T = lambda **k: {**step(k.pop("id", "x"), k.pop("kind", "run"), k.pop("at", 1.0), k.pop("cmd", "npm test")), "done": True, **k}  # noqa: E731
     # what a command runs
     for c in ("npm test", "cd app && CI=1 npm test | tail -5", "npx jest src", "python -m pytest -q", "python3 -m pytest", "uv run pytest tests",

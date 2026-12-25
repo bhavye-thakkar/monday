@@ -47,11 +47,14 @@ void main() {
       return null;
     });
     await tester.pumpWidget(const MaterialApp(
-        home: Scaffold(body: SelectionArea(child: MarkdownBody('- [Theft bid](https://a.in/1_x)\n\n**[Second](https://a.in/2)**')))));
+        home: Scaffold(body: SelectionArea(child: MarkdownBody('- [Theft bid](https://a.in/1_x)\n\n**[Second](https://a.in/2)**'
+            '\n\nIt is at https://a.in/3_(y)?b=1. Not all of it: https://a.in/four…')))));
     await tester.tapOnText(find.textRange.ofSubstring('Theft bid'));
     await tester.tapOnText(find.textRange.ofSubstring('Second'));
+    await tester.tapOnText(find.textRange.ofSubstring('a.in/3_(y)'));  // (2026-12-25: an address as it stands, without the sentence's full stop)
+    await tester.tapOnText(find.textRange.ofSubstring('a.in/four'));  // (one cut short is no link: nothing opens)
     await tester.pumpAndSettle();
-    expect(opened, [('openLink', 'https://a.in/1_x'), ('openLink', 'https://a.in/2')]);
+    expect(opened, [('openLink', 'https://a.in/1_x'), ('openLink', 'https://a.in/2'), ('openLink', 'https://a.in/3_(y)?b=1')]);
   });
 
   testWidgets('fenced code stands in a block of its own, a fence still being written too; no words are lost', (tester) async {

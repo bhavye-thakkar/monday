@@ -162,6 +162,8 @@ class Session extends ChangeNotifier {
       final said = await api.hello();
       if (!identical(api, _api)) return; // (another address, another PC or none by now)
       hello = said;
+      // the PC is idle, so nobody writes these any more: it restarted under them, or their end was missed (2026-12-24: "Answering" for good)
+      final cut = said.state == 'IDLE' ? messages.where((m) => m.streaming).toList() : const <Message>[];
       await _learnAddresses(hello!);
       final loaded = await Future.wait([
         api.messages(limit: 50),
@@ -171,6 +173,7 @@ class Session extends ChangeNotifier {
         api.asks(),
       ]);
       if (!identical(api, _api)) return;
+      messages.removeWhere(cut.contains);
       _mergeMessages(loaded[0] as List<Message>);
       for (final t in loaded[1] as List<Task>) {
         tasks[t.id] = t;
@@ -329,6 +332,15 @@ class Session extends ChangeNotifier {
     if (state == Connection.connected) _scheduleRetry(why);
   }
 
+  /// Rung once, out of sight only: the 15-minute check may have rung it while the stream was away, and the stream brings what was missed again.
+  Future<void> _notice(int? id, Map<String, dynamic> n) async {
+    if (id != null) {
+      if (id <= (await _store.seen() ?? 0)) return;
+      await _store.setSeen(id);
+    }
+    if (WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed) await ring(n);
+  }
+
   void _onEvent(String? type, int? id, String raw) {
     Map<String, dynamic> j;
     try {
@@ -378,6 +390,10 @@ class Session extends ChangeNotifier {
               replyTo: (d['reply_to'] as num?)?.toInt());
           _upsertMessage(m);
         }
+        if (m.writer != d['model']) {
+          m.writer = d['model'] as String?;
+          m.text = ''; // (the first one failed half-way: its words went with it, as in the PC's window)
+        }
         if (text != null) {
           m.text = text;
         } else if (delta != null) {
@@ -420,8 +436,7 @@ class Session extends ChangeNotifier {
             .map((a) => AgentRow.fromJson(Map<String, dynamic>.from(a)))
             .toList();
       case 'NOTICE': // what the PC tells the owner (core/notices.py): a notification out of sight; in sight the page says it, and it counts as seen
-        if (WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed) unawaited(ring(d));
-        if (ev.id != null) unawaited(_store.setSeen(ev.id!));
+        unawaited(_notice(ev.id, d));
         return;
       case 'CORE_STATE':
         if (hello != null && d['state'] != null) {
@@ -459,13 +474,22 @@ class Session extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// The thread's order: the PC's own rows by their number; after them what has none yet (a reply being written, words not sent: negative
+  /// ids), as it came (2026-12-24: by id alone they stood before the oldest row, at the very top of the chat).
+  static int _order(Message a, Message b) {
+    if (a.id > 0 != b.id > 0) return a.id > 0 ? -1 : 1;
+    if (a.id > 0) return a.id.compareTo(b.id);
+    final at = a.ts.compareTo(b.ts);
+    return at != 0 ? at : b.id.compareTo(a.id);
+  }
+
   void _upsertMessage(Message m) {
     final i = messages.indexWhere((x) => x.id == m.id);
     if (i >= 0) {
       messages[i] = m;
     } else {
       messages.add(m);
-      messages.sort((a, b) => a.id.compareTo(b.id));
+      messages.sort(_order);
     }
   }
 
@@ -478,7 +502,7 @@ class Session extends ChangeNotifier {
         messages.add(m);
       }
     }
-    messages.sort((a, b) => a.id.compareTo(b.id));
+    messages.sort(_order);
   }
 
   /// Older history, on demand (the thread never caps itself; it loads back in pages) -> whether there may be more: true too when the PC didn't
@@ -574,7 +598,7 @@ class Session extends ChangeNotifier {
             text: old.text,
             ts: old.ts,
             source: 'phone');
-        messages.sort((a, b) => a.id.compareTo(b.id));
+        messages.sort(_order);
       }
     }
     notifyListeners();

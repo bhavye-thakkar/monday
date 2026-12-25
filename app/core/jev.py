@@ -318,7 +318,7 @@ def read_env_file(path=ROOT / ".env"):
 
 
 ENV_KEYS = ("TYPESAFE_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "XAI_API_KEY", "DEEPSEEK_API_KEY",
-            "MISTRAL_API_KEY", "OPENROUTER_API_KEY", "GOOGLE_TTS_API_KEY", "GROQ_API_KEY", "CEREBRAS_API_KEY",  # (the fast free plans, 2026-11-20)
+            "MISTRAL_API_KEY", "OPENROUTER_API_KEY", "GOOGLE_TTS_API_KEY", "GROQ_API_KEY", "CEREBRAS_API_KEY", "FREELLMAPI_API_KEY", "KILO_API_KEY",  # (the fast free plans, 2026-11-20)
             "CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_API_TOKEN",  # Cloudflare's browsers (research.py)
             "FISH_AUDIO_API_KEY")  # Fish Audio, the owner's cloned voice (speech.py FishAudio); what Connections may write
 
@@ -1892,6 +1892,9 @@ if __name__ == "__main__":
     assert budgets == [JEV_FIRST_S, JEV_TIMEOUT_S], "only the first decision after a start may take longer"
     j.wants_images = lambda: False
     assert not j.images_on() and asyncio.run(j.look({}, {}))["status"] == "not_configured", "the owner's switch turns pictures off"
+    from .providers import PROVIDERS
+    asked_for = {c["key"] for c in PROVIDERS.values() if c.get("key")}
+    assert asked_for <= set(ENV_KEYS), ("every key Integrations has a box for can be saved there", asked_for - set(ENV_KEYS))
     print(f"jev self-check: OK ({QUESTION_SET}, {len(q)} questions + live ones; {PREPASS_SET}, {JUDGE_SET})")
     if "--live" in sys.argv:
         asyncio.run(_live())

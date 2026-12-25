@@ -37,10 +37,12 @@ import contextlib
 import email.utils
 import html
 import json
+import math
 import re
 import sys
 import time
 import urllib.parse
+from fractions import Fraction
 from html.parser import HTMLParser
 from xml.etree import ElementTree as ET
 
@@ -229,6 +231,118 @@ def _sum(x, code):
     """9285.0 -> "9,285", 928500 rupees -> "9,28,500", 0.0108 -> "0.0108"."""
     whole, _, cents = (f"{x:.2f}" if x >= 1 else f"{x:.4f}").partition(".")
     return re.sub(r"(?<=\d)(?=(?:\d\d)+\d$)", ",", whole) * (code == "INR") + f"{int(whole):,}" * (code != "INR") + (f".{cents}" if cents.strip("0") else "")
+
+
+# Sums (2026-12-24): "17% of 2340", "234 times 56", "add 18% gst to 2500". Words become signs, and one word that is left over makes it no sum at all: then the chat answers, as before.
+_ASKS_SUM = re.compile(r"^(?:(?P<sure>calculate|compute|work\s+out|solve)|(?:and\s+)?(?:what(?:'s|\s+is|\s+are)|how\s+much\s+(?:is|are)|tell\s+me))\s+(?:(?:what|how\s+much)\s+(?:is\s+)?)?", re.I)
+_SUM_SAID = [(re.compile(a, re.I), b) for a, b in (
+    (r"[₹$€£]|\brs\.?(?=\s|\d)|\b(?:rupees|dollars|euros|pounds)\b|\bthe\b", " "), (r"\b(?:per\s+cent|percent)\b", "%"),
+    (r"^what\s*%(?:age)?\s+of\s+(.+?)\s+is\s+(.+)$", r"(\2)/(\1)*100"), (r"^(.+?)\s+as\s+(?:a\s+)?(?:%|percentage)\s+of\s+(.+)$", r"(\1)/(\2)*100"),
+    (r"^add\s+(.+?)\s+(?:gst\s+|tax\s+|tip\s+)?to\s+(.+)$", r"(\2)+\1"), (r"^(?:subtract|take)\s+(.+?)\s+from\s+(.+)$", r"(\2)-\1"),
+    (r"^(.+?%)\s+(?:off|discount)\s+(?:on\s+|of\s+)?(.+)$", r"(\2)-\1"), (r"^(.+?)\s+(?:with|after)\s+(.+?%)\s+(?:off|discount)$", r"(\1)-\2"),
+    (r"^(?:divide|split)\s+(.+?)\s+(?:by|between|among)\s+(\S+)(?:\s+(?:people|persons|friends|ways))?$", r"(\1)/\2"), (r"^multiply\s+(.+?)\s+(?:by|with|and)\s+(.+)$", r"(\1)*\2"),
+    (r"%\s*of\b", "%*"), (r"\b(?:a\s+)?half\s+of\b", "(1/2)*"), (r"\b(?:a|one)\s+third\s+of\b", "(1/3)*"), (r"\b(?:a|one)\s+quarter\s+of\b", "(1/4)*"),
+    (r"\bsquare\s+root\s+of\b", "√"), (r"\bsquared\b", "^2"), (r"\bcubed\b", "^3"), (r"\b(?:raised\s+)?to\s+(?:the\s+)?power\s+(?:of\s+)?", "^"),
+    (r"\b(?:multiplied\s+by|times|into)\b|(?<=[\d\s)])[x×](?=[\d\s(])", "*"), (r"\bdivided\s+by\b|÷", "/"), (r"\bplus\b", "+"), (r"\bminus\b|−", "-"), (r"\*\*", "^"))]
+_SUM_TOKEN = re.compile(r"\s*(?:(?P<n>\d[\d,]*(?:\.\d+)?|\.\d+)(?:\s*(?P<k>k|thousand|lakhs?|lacs?|crores?|million|billion)\b)?|(?P<op>[-+*/^()√%]))", re.I)
+_SUM_BIG = {"k": 10 ** 3, "thousand": 10 ** 3, "lakh": 10 ** 5, "lac": 10 ** 5, "crore": 10 ** 7, "million": 10 ** 6, "billion": 10 ** 9}
+_SUM_WORDS = {w: str(i) for i, w in enumerate("zero one two three four five six seven eight nine ten eleven twelve".split())}
+
+
+def _worked_out(tokens):
+    """The value of a sum's tokens as a Fraction. "+ 18%" after a value means 18 % of that value, as on any calculator. ValueError: not a sum."""
+    def take(*ops):
+        return tokens.pop(0) if tokens and tokens[0] in ops else None
+
+    def one():
+        if take("-"):
+            return -one()[0], False
+        if take("√"):
+            v = one()[0]
+            if v < 0:
+                raise ValueError("root")
+            a, b = math.isqrt(v.numerator), math.isqrt(v.denominator)
+            return (Fraction(a, b) if a * a == v.numerator and b * b == v.denominator else Fraction(math.sqrt(v))), False
+        if take("("):
+            v = added()[0]
+            if not take(")"):
+                raise ValueError("bracket")
+        elif tokens and isinstance(tokens[0], Fraction):
+            v = tokens.pop(0)
+        else:
+            raise ValueError("not a sum")
+        if take("%"):
+            return v / 100, True
+        if take("^"):
+            e = one()[0]
+            if e.denominator != 1 or abs(e) > 256 or abs(v) > 10 ** 6:
+                raise ValueError("too large")
+            v **= int(e)
+        return v, False
+
+    def multiplied():
+        v, share = one()
+        while op := take("*", "/"):
+            w, _ = one()
+            v, share = (v * w if op == "*" else v / w), False
+        return v, share
+
+    def added():
+        v, share = multiplied()
+        while op := take("+", "-"):
+            w, part = multiplied()
+            w = v * w if part and not share else w
+            v, share = (v + w if op == "+" else v - w), share and part
+        return v, share
+
+    v, _ = added()
+    if tokens:
+        raise ValueError("more than a sum")
+    return v
+
+
+def reckon(text):
+    """"what's 17% of 2340" -> "17% of 2340 is 397.8."; None: this isn't a sum, or could be something else ("9/11", "24/7", "1920x1080", "2024-25")."""
+    if len(text) > 120 or not re.search(r"\d|\b(?:plus|minus|times|divided|percent|root)\b", text):
+        return None
+    ask = _ASKS_SUM.match(text)
+    said = re.sub(r"\s*(?:=|\bequals?(?:\s+to)?|\bmakes?)\s*\??$|\?$", "", text[ask.end():] if ask else text, flags=re.I).strip()
+    sure = bool(ask and ask["sure"]) or text.rstrip(" ?").endswith("=")
+    if not sure and (re.fullmatch(r"\d+(?:[-/]\d+)+|\d+[x×]\d+", said) or not ask and re.fullmatch(r"[\d\s.,-]+", said)):
+        return None
+    if len({{"₹": "r", "$": "d", "€": "e", "£": "p"}.get(w[0], w[0].lower()) for w in re.findall(r"rupee|\brs\b|dollar|euro|pound|[₹$€£]", said, re.I)}) > 1:
+        return None  # ("100 dollars plus 500 rupees" is no 600)
+    x = re.sub(r"[a-z]+", lambda m: _SUM_WORDS.get(m[0].lower(), m[0]), said, flags=re.I)
+    for rx, to in _SUM_SAID:
+        x = rx.sub(to, x)
+    tokens, at, x = [], 0, x.strip()
+    while at < len(x):
+        m = _SUM_TOKEN.match(x, at)
+        if not m:
+            return None
+        tokens.append(m["op"] or Fraction(m["n"].replace(",", "")) * _SUM_BIG.get((m["k"] or "").lower().rstrip("s"), 1))
+        at = m.end()
+    if not any(t in tuple("+-*/^√") for t in tokens if isinstance(t, str)):
+        return None
+    try:
+        v = _worked_out(tokens)
+        float(v)  # (a number no float holds is the chat's)
+    except ZeroDivisionError:
+        return "Nothing can be divided by zero."
+    except (ValueError, OverflowError, RecursionError):
+        return None
+    near = round(v, 6)
+    exact = near == v
+    near = near if exact else round(v, 2) if abs(v) >= 1 else round(v, 4)
+    if abs(v) >= 10 ** 18 or v and not near:
+        out, exact = f"{float(v):.4g}".replace("e+", " × 10^").replace("e-0", " × 10^-").replace("e-", " × 10^-"), False
+    else:
+        whole, _, part = f"{abs(float(near)):.6f}".partition(".") if near.denominator != 1 else (str(abs(near.numerator)), "", "")
+        indian = re.search(r"\b(?:lakhs?|lacs?|crores?|rs|rupees)\b|₹|\d,\d\d,\d{3}", text, re.I)
+        whole = re.sub(r"(?<=\d)(?=(?:\d\d)+\d$)", ",", whole) if indian else f"{int(whole):,}"
+        out = "-" * (near < 0) + whole + (f".{part.rstrip('0')}" if part.rstrip("0") else "")
+    share = "%" if re.search(r"\b(?:what\s+(?:%|percent(?:age)?|per\s+cent)\s+of|as\s+(?:a\s+)?percent(?:age)?\s+of)\b", text, re.I) else ""
+    return (f"{said} is " if said[0].isdigit() and not share else "That's ") + "about " * (not exact) + out + share + "."
 
 
 async def money(n, a, b, c=None):
@@ -958,6 +1072,17 @@ if __name__ == "__main__":
             return httpx.Response(200, json={"date": "2026-12-23", "rates": {params["symbols"]: 92.85}}, request=httpx.Request("GET", url))
     assert asyncio.run(money(100, "USD", "INR", _Bank())).startswith("100 US dollars = 9,285 Indian rupees, at the European Central Bank's rate of 23 December: 1 USD = 92.85 INR.")
     assert asyncio.run(money(1, "USD", "INR", _Bank())).startswith("1 US dollar = 92.85 Indian rupees,")
+    for _q, _a in {"what's 17% of 2340": "17% of 2340 is 397.8.", "234 times 56": "234 times 56 is 13,104.", "how much is 100 divided by 8": "100 divided by 8 is 12.5.", "what is 5 x 6": "5 x 6 is 30.",
+                   "add 18% gst to 2500": "That's 2,950.", "20% off 1500": "20% off 1500 is 1,200.", "what is 1500 minus 20 percent": "1500 minus 20 percent is 1,200.", "100 / 3": "100 / 3 is about 33.33.",
+                   "what percent of 200 is 25": "That's 12.5%.", "what is 25 as a percentage of 200": "That's 12.5%.", "square root of 144": "That's 12.", "what's the square root of 2": "That's about 1.41.",
+                   "2 to the power of 10": "2 to the power of 10 is 1,024.", "what is 12 squared": "12 squared is 144.", "split 2400 between 5 people": "That's 480.", "calculate 9/3": "9/3 is 3.", "12+30-5": "12+30-5 is 37.",
+                   "what's 18% of 1.5 lakh": "18% of 1.5 lakh is 27,000.", "what is 2 lakh plus 50 thousand": "2 lakh plus 50 thousand is 2,50,000.", "what's 5 minus 8": "5 minus 8 is -3.", "(2 + 3) * 4": "That's 20.",
+                   "what is seven times eight": "That's 56.", "what's 10 divided by 0": "Nothing can be divided by zero.", "what is 0.1 plus 0.2": "0.1 plus 0.2 is 0.3.", "what's half of 340": "That's 170.",
+                   "2 + 3 * 4 =": "2 + 3 * 4 is 14.", "2^100": "2^100 is about 1.268 × 10^30.", "subtract 12 from 50": "That's 38.", "what is 10% plus 5%": "10% plus 5% is 0.15."}.items():
+        assert reckon(_q) == _a, (_q, reckon(_q), _a)
+    for _q in ("what is 9/11", "24/7", "what is 24/7", "1920x1080", "2024-25", "98765 43210", "+91 98765 43210", "12 - 24", "what's 5 million in rupees", "17%", "what is 42", "open chapter 3 + 4", "x + 5 = 12",
+               "remind me at 5 plus 10 minutes", "what's the time", "iphone 15 plus", "disney plus", "what is c++", "10 times better than chatgpt", "play 2 times", "9 ** 9 ** 9 ** 9", "(" * 60, "what is 1/", "a" * 500, "256^256*256^256", "square root of 256^256*256^256"):
+        assert reckon(_q) is None, (_q, reckon(_q))
     assert [_sum(*x) for x in ((928500, "INR"), (12345678.5, "INR"), (1234567, "USD"), (0.0108, "USD"), (850, "INR"))] == ["9,28,500", "1,23,45,678.50", "1,234,567", "0.0108", "850"]
     assert result_url("//duckduckgo.com/l/?uddg=https%3A%2F%2Fen.wikipedia.org%2Fwiki%2FX&rut=1") == "https://en.wikipedia.org/wiki/X"
     assert result_url("https://www.bing.com/ck/a?u=a1bm90IGEgdXJs") == "https://www.bing.com/ck/a?u=a1bm90IGEgdXJs", "decodes to no address"
@@ -1107,4 +1232,5 @@ if __name__ == "__main__":
         and "I stopped because the pages answer it; 3 other links on the site I didn't open." in _foot, _foot
     assert "[1] Acme pricing\nhttps://acme.test/pricing\n(How it was read: read to the bottom (5 screens).)" in site_evidence(_fd) and \
         site_cited(_fd) == [{"n": 1, "title": "Acme pricing", "url": "https://acme.test/pricing", "kind": "page"}]
+    assert reckon("what is 100 dollars plus 500 rupees") is None and reckon("what is ₹100 plus 50 rupees") and reckon("what is $100 plus 50 dollars"), reckon("what is $100 plus 50 dollars")
     print("research self-check: OK")

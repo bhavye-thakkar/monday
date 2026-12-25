@@ -328,6 +328,12 @@ def last(db):
     return _row(r) if r else None
 
 
+def last_deleted(db):
+    """The note deleted last, or None."""
+    r = db.one("SELECT * FROM notes WHERE deleted_at IS NOT NULL ORDER BY deleted_at DESC LIMIT 1")
+    return _row(r) if r else None
+
+
 def resolve(db, query=None, note_id=None, last_id=None):
     """The note a request is about: the one named by id (the context engine's pick), else the best match for its words, else the one Monday
     last touched (last_id, the `notes_last` setting), else the one last edited. None when there is none."""

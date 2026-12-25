@@ -416,6 +416,19 @@ def emit(**ev):
                 os._exit(0)
 
 
+def once(encode):
+    """Whisper's encoder, its last answer kept: a phrase looked at twice is the same sound (2 to 2.8 of a reading's 2.3 to 4.4 CPU seconds, 2026-12-25)."""
+    import numpy as np
+    last = [None]
+
+    def kept(sound):
+        was = last[0]  # (in one piece: another thread may read a clip meanwhile)
+        if was is None or not np.array_equal(was[0], sound):
+            last[0] = was = (sound, encode(sound))
+        return was[1]
+    return kept
+
+
 def load_model(names=None, threads=THREADS):
     """The first of `names` (MODELS: the ear's) that loads -> (model, name, seconds); raises with every reason when none does."""
     from faster_whisper import WhisperModel
@@ -423,8 +436,9 @@ def load_model(names=None, threads=THREADS):
     for name in names or MODELS:
         t = time.monotonic()
         try:
-            return WhisperModel(str(MODEL_DIR / f"whisper-{name}"), device="cpu", compute_type="int8", cpu_threads=threads), name, \
-                round(time.monotonic() - t, 2)
+            m = WhisperModel(str(MODEL_DIR / f"whisper-{name}"), device="cpu", compute_type="int8", cpu_threads=threads)
+            m.encode = once(m.encode)
+            return m, name, round(time.monotonic() - t, 2)
         except Exception as e:  # missing, or no memory for it (MKL's "failed to allocate"): the next one
             why.append(f"{name}: {str(e)[:160]}")
     raise RuntimeError("; ".join(why) or "no model named")
@@ -764,6 +778,7 @@ class Sentence:
         #                                                    wake phrase it may have; its last reading opens something
         self.last = self.told = ""  # (the open phrase, _ahead) its last reading; what Core was told of it
         self.named = False  # opened by the bare name alone, not "okay Monday" (`led`): what it lets in is asked about (Core, Jev)
+        self.left = float("inf")  # let in before a word of it: the chunks it still has to begin in (counted in sound: a full PC runs late)
         self.end_s, self.bare = end_s, False  # its own patience; waiting for the rest ("okay Monday" alone, or words that stop on "and")
         self.n = {"speech": 0, "partial": 0, "commit": 0, "room": 0}
 
@@ -808,6 +823,7 @@ class Engine:
             return
         emit(type="start", sid=sid)
         if s.wake and time.monotonic() < self.awake_until:  # "okay Monday" alone, a moment ago: this sentence is let in
+            s.left = float("inf") if s.ep.heard else len(self.gap) + round(WAKE_S * RATE / CHUNK)  # (from here on, not from what was heard while the name was read; the owner's own began 1.1 to 5.4 s after it)
             s.awake, s.named, self.awake_until, s.voice_due = True, self.awake_named, 0.0, self.voice_due
             emit(type="wake", sid=sid, carried=True, **({"named": True} if s.named else {}))
         self.voice_due = None
@@ -822,8 +838,9 @@ class Engine:
         a clap opened Core's while the sentence never left this process: the owner, "the clapping doesn't work"."""
         with self.cv:
             s = self.cur
-            if s is not None and s.wake and not s.awake:
+            if s is not None and s.wake and (not s.awake or s.left < float("inf")):  # (let in and nothing said yet: a second clap starts its time again)
                 s.awake, self.awake_until = True, 0.0
+                s.left = float("inf") if s.ep.speaking else round(float(seconds or WAKE_S) * RATE / CHUNK)
                 self._lock_gate(s)
                 emit(type="wake", sid=s.sid, carried=True)
             else:
@@ -904,9 +921,13 @@ class Engine:
                 self.awake_until, self.awake_named, self.voice_due = time.monotonic() + WAKE_S, True, None
 
     def _feed(self, s, x, p):
+        s.left -= 1
         for act in s.ep.feed(x, p):
             k = act[0]
             if k == "speech":
+                if s.left < 0:  # too late for the name said before it (2026-12-25: 15 s after a room's "Buddy", its talk was answered)
+                    s.awake, s.named, s.voice_due = False, False, None
+                s.left = float("inf")
                 s.n["speech"] += 1
                 s.look = 2
                 if s.bare:  # the owner goes on after "okay Monday": their usual patience again
@@ -1006,6 +1027,10 @@ class Engine:
         if k == "commit":
             heard = None
             if not s.awake:  # the wake phrase first: this phrase is read here, and kept, shown or sent nowhere unless it holds it
+                like = None if s.locked else self._likeness(s, audio)
+                if like is not None and like < VOICE_SAME:  # another voice (a video's): same_voice would turn it away whatever it says, so it isn't read.
+                    s.n["room"] += 1  # (2026-12-24: read twice first, a playing video held four cores. Locked, it is read: its name gets "unlock first".)
+                    return
                 heard = self.glance(audio, s.vocab, s.wake)  # a quick look (beam 1): most phrases are the room's (2026-10-27)
                 rest, second = after_wake(heard, s.wake), False
                 if rest is None:  # not read as the phrase: once more, carefully, told to expect it (a reading missed "okay Monday",
@@ -1114,12 +1139,17 @@ class Engine:
 
     def _theirs(self, s, audio):
         """Is this sound clearly the owner's voice (VOICE_LOCKED: 1.5 s of theirs scored .47-.82, the room and videos .18-.42)?"""
+        like = self._likeness(s, audio)
+        return like is not None and like >= VOICE_LOCKED
+
+    def _likeness(self, s, audio):
+        """How like the owner's voice this sound is, or None when that can't be told (no voice known, no speaker model, under VOICE_GATE_MIN_S)."""
         if not s.voiceprint or len(audio) < VOICE_GATE_MIN_S * RATE:
-            return False
+            return None
         if self.voices is None:
             self.voices = Voices(self.np)
         v = self.voices.of(audio)
-        return v is not None and similar(v, s.voiceprint) >= VOICE_LOCKED
+        return None if v is None else similar(v, s.voiceprint)
 
     def _steady(self, s, said):
         """Did two readings in a row, FAST_EVERY_S apart, come to the same words? Then the last of them is over (only the card reads often enough to ask)."""
@@ -1155,7 +1185,7 @@ class Engine:
         """One reading. `name`: a clip NAME_CLIP_S or shorter whose reading is the name is kept even when Whisper doubts it is speech
         (NO_SPEECH): a half-second "Monday" was dropped as noise (2026-10-27). `fast`: on the graphics card, when Whisper is there."""
         how = {"language": "en", "beam_size": beam, "vad_filter": False, "condition_on_previous_text": False, "without_timestamps": True, "hotwords": vocab,
-               **({} if beam > 1 else {"temperature": 0.0})}
+               **({} if beam > 1 and not name else {"temperature": 0.0})}  # (looking for the name: once. On a video it began again up to six times, 2026-12-24)
         segs = None
         card = self.fast if fast else None  # (mind_card may take it away meanwhile)
         if card:
@@ -1272,11 +1302,16 @@ class Engine:
                               + f", partial words {s.n['partial']}")
 
 
+def retry_in(lost_s):
+    """How long until the next look at a lost microphone: after the PC wakes up it gives sound again within a minute (2026-12-25: 25-55 s)."""
+    return min(3.0, MIC_RETRY_S) if lost_s < 60 else MIC_RETRY_S
+
+
 def mic_back():
     """Does the default microphone open and give sound now (core/wake.py mic_level: a moment, in memory)? -> its peak in dBFS, or None."""
     from .wake import mic_level
     got = mic_level(0.5)
-    return None if "error" in got or got["peak_dbfs"] <= -120 else got["peak_dbfs"]
+    return None if "error" in got or got["peak_dbfs"] <= -85 else got["peak_dbfs"]  # (-90.3 is one bit: a device not awake yet)
 
 
 class Mic:
@@ -1295,8 +1330,9 @@ class Mic:
             self.retry.start()
 
     def _retry(self):
+        since = time.monotonic()
         while True:
-            time.sleep(MIC_RETRY_S)
+            time.sleep(retry_in(time.monotonic() - since))
             if self.thread and self.thread.is_alive():  # a sentence wanted it meanwhile, and it opened
                 return
             peak = mic_back()
@@ -1829,6 +1865,11 @@ if __name__ == "__main__":
                                                                     SimpleNamespace(text=" now", no_speech_prob=0.1, avg_logprob=-0.9, compression_ratio=1.0)], None))
         eng.fast = None
         assert eng.read(chunk, 5) == "open Chrome now" and 0.3 < eng.sure < 0.5, ("as sure as its least sure part", eng.sure)
+        hows, model = [], eng.model
+        eng.model = SimpleNamespace(transcribe=lambda audio, **k: hows.append(k.get("temperature")) or ([], None))
+        eng.read(chunk, 5, None, "Monday"), eng.read(chunk, 5)
+        assert hows == [0.0, None], ("looking for the name reads once; the owner's words may be read again", hows)
+        eng.model = model
         sent = []
         google_read = lambda audio, lang="en-US": sent.append(lang) or ("and send it", None)  # noqa: E731
         eng = Engine(None, lambda x: 0.9, lambda e: type("M", (), {"want": lambda self: None})())
@@ -1974,6 +2015,12 @@ if __name__ == "__main__":
             eng._do(("commit", s, [between]))
             eng._do(("final", s))
             assert lk(who) == ([("locked_out", "other")] if locked else [("final", None)]), (who, "the locked bar is the owner's own: the room's .35 isn't", lk(who))
+        heard, eng.awake_until = iter(["Monday, what time is it?"]), 0.0  # another voice, long enough to tell: not even read (2026-12-24)
+        eng.start("lv", "normal", None, "google", "en-IN", "Monday", voiceprint=[1.0, 0.0])
+        s = eng.cur
+        eng._do(("commit", s, [long_(-1.0)]))
+        assert next(heard, None) and not s.awake and s.n["room"] == 1, "a video's sentence is told by its voice, and nothing of it is read"
+        eng.cancel(None)
         heard, eng.awake_until = iter(["Monday, stop"]), 0.0  # the owner's name and a word, too short to tell whose voice, and nothing after: not let in
         got.clear()
         sent.clear()
@@ -2031,6 +2078,38 @@ if __name__ == "__main__":
         assert eng.cur.awake and eng.cur.named and not eng.awake_until and any(
             e.get("sid") == "n1b" and e["type"] == "wake" and e.get("carried") and e.get("named") for e in got), ("the next one, marked", got)
         eng.cancel("n1b")
+        x, much = np.zeros(CHUNK, np.float32), lambda secs, p: [p] * round(secs * RATE / CHUNK)
+        for clap, before, quiet, again, begins in ((0, 0, 0.5, None, True), (0, 0, 6, None, True), (0, 0, WAKE_S + 1, None, False),  # the name alone lets in what begins
+                                                   (1, 0, 6, None, True), (1, 0, WAKE_S + 1, None, False),  # within WAKE_S, a clap too, not what is said a minute later;
+                                                   (0, 6, 5, None, True),  # what was heard while the name was read (a slow PC) is not taken off it;
+                                                   (0, 0, WAKE_S + 1, 2, True), (1, 0, WAKE_S + 1, 2, True)):  # and a second clap starts it again
+            eng.gap.extend((x, p) for p in much(before, 0.0))
+            eng.awake_until, eng.awake_named = 0.0 if clap else time.monotonic() + WAKE_S, not clap
+            eng.start("n1c", "normal", None, "whisper", "en-IN", "Monday")
+            if clap:
+                eng.awake(WAKE_S)
+            s = eng.cur
+            assert s.awake, "let in"
+            while eng.gap:
+                eng._feed(s, *eng.gap.popleft())
+            for p in much(quiet, 0.0):
+                eng._feed(s, x, p)
+            if again:
+                eng.awake(WAKE_S)
+            for p in much(again or 0, 0.0) + much(1.5, 1.0):
+                eng._feed(s, x, p)
+            assert s.n["speech"] == 1 and s.awake is begins, (clap, before, quiet, again, s.awake, s.left, s.n)
+            eng.cancel("n1c")
+        mic, eng.mic = eng.mic, SimpleNamespace(want=lambda: [eng._feed(eng.cur, x, p) for p in much(1, 1.0)] and None)  # it speaks before `start` is through:
+        eng.awake_until, eng.awake_named = time.monotonic() + WAKE_S, True  # begun is begun, however long it goes on
+        eng.start("n1c", "normal", None, "whisper", "en-IN", "Monday")
+        s, eng.mic = eng.cur, mic
+        for p in much(WAKE_S + 1, 1.0) + much(1, 0.0) + much(1.5, 1.0):
+            eng._feed(s, x, p)
+        assert s.n["speech"] == 2 and s.awake, (s.n, s.awake, s.left)
+        eng.cancel("n1c")
+        eng.jobs.clear()
+        got[:] = [e for e in got if e.get("sid") != "n1c"]
         # 2026-11-26: a wake says whether Monday's own name woke it (`own`), and only that starts Wispr Flow (core/native.py Ear); a carried
         # wake (the next sentence, a clap) and another name ("Hey Buddy" in room talk) don't say it
         assert [e.get("own") for e in got if e["type"] == "wake"] == [True, None], ("“Monday.” is `own`; the carried one isn't", got)
@@ -2190,6 +2269,13 @@ if __name__ == "__main__":
         assert not eng.gap, "push-to-talk begins at the key, not with what the room said before it"
         eng.cancel("p3")
         # 2026-10-27, reconnection: a lasting refusal is tried again by the ear itself; when the microphone is back, Core hears of it
+        from . import wake as wake_
+        level_ = wake_.mic_level
+        for told_, back_ in (({"peak_dbfs": -90.3}, None), ({"peak_dbfs": -60.5}, -60.5), ({"error": "none"}, None)):
+            wake_.mic_level = lambda _s, told_=told_: told_
+            assert mic_back() == back_, (told_, "one bit of a sample is no sound (2026-12-18: \"back\", and lost again 4 s later)")
+        wake_.mic_level = level_
+        assert [retry_in(s) for s in (0, 59, 61, 900)] == [3.0, 3.0, MIC_RETRY_S, MIC_RETRY_S], "often in the first minute: the PC woke up, and the owner speaks"
         MIC_RETRY_S, mic_back = 0.02, lambda: -31.5  # noqa: F811
         m = Mic(eng)
         got.clear()
@@ -2231,6 +2317,10 @@ if __name__ == "__main__":
         mind_card(_eng, _said.append, _next)
         globals().update(room=_g["room"], load_fast=_g["load_fast"])
         assert _had == [False, True, True, False, False, True] and _closed == [1] and len(_said) == 5 and _waits == [30, 5, 5, 120, 30, 5], (_had, _closed, _said, _waits)
+        import numpy as _np  # the second look at a phrase starts from the first's encoder answer; another sound never does
+        _made, _a, _b = [], _np.zeros((2, 3), _np.float32), _np.ones((2, 3), _np.float32)
+        _enc = once(lambda x: _made.append(1) or len(_made))
+        assert [_enc(_a), _enc(_a.copy()), _enc(_b), _enc(_a)] == [1, 1, 2, 3] and "once(m.encode)" in inspect.getsource(load_model), _made
         assert room() is None or room() > 0
         Card.close(SimpleNamespace(p=SimpleNamespace(kill=lambda: _closed.append(2))))  # (kills, and waits for nothing)
         assert _closed == [1, 2], _closed

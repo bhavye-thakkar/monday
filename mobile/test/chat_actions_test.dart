@@ -1,5 +1,7 @@
 // Chat's own buttons (2026-12-02): Copy and Share under a finished reply only, New chat only for a phone that may send, and words shared from
 // another app or an icon's shortcut: they land in the box or show a page, and nothing is sent.
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -44,6 +46,25 @@ class _Pc extends RemoteApi {
     sent.add('new chat');
     throw const ApiException(404, 'Not Found');
   }
+}
+
+/// The PC back after a break: all a connection asks for, and a stream that stays open and says nothing.
+class _Back extends _Pc {
+  String state = 'IDLE';
+  @override
+  Future<Hello> hello() async => Hello.fromJson({'state': state, 'capabilities': {'approve': true, 'control': true}});
+  @override
+  Future<List<Message>> messages({int? after, int? before, int limit = 50}) async => [Message(id: 7, role: 'user', text: 'why is the sky blue', ts: 7)];
+  @override
+  Future<List<Task>> tasks({int limit = 30}) async => [];
+  @override
+  Future<List<Approval>> approvals() async => [];
+  @override
+  Future<List<Approval>> asks() async => [];
+  @override
+  Future<List<AgentRow>> agents() async => [];
+  @override
+  Future<({Stream<String> lines, void Function() cancel})> events({int? lastEventId}) async => (lines: StreamController<String>().stream, cancel: () {});
 }
 
 Future<(Session, _Pc)> _pump(WidgetTester tester, Widget page, {bool control = true}) async {
@@ -144,6 +165,40 @@ void main() {
     expect(find.textContaining('The PC refused it: this phone may not send commands'), findsOneWidget);
     expect(promptState(s, s.messages.single).word, 'NOT SENT');
     expect(s.pending.where((p) => !p.refused), isEmpty, reason: 'nothing of it waits for the PC');
+  });
+
+  // 2026-12-24: the reply was drawn at the far end of the thread, and so was "Not sent" once anything else came
+  testWidgets('a reply being written stands under its question, and words not sent stay in sight', (tester) async {
+    final (s, pc) = await _pump(tester, const Scaffold(body: ChatPage()));
+    double top(String words) => tester.getTopLeft(find.textContaining(words, findRichText: true).first).dy;
+    s.messages.add(Message(id: 7, role: 'user', text: 'why is the sky blue', ts: 7));
+    s.apply(RemoteEvent(type: 'MESSAGE_DELTA', ts: 8, data: {'message_id': -777, 'delta': 'Because of the air', 'reply_to': 7}));
+    await tester.pump(const Duration(seconds: 3));
+    expect(top('Because of the air'), greaterThan(top('why is the sky blue')));
+    pc.refuse = const ApiException(403, 'this phone may not send commands');
+    await s.send('fix the login test');
+    pc.refuse = null;
+    await s.send('and the other one'); // (taken: the PC gives it number 900)
+    await tester.pump(const Duration(seconds: 1));
+    expect(top('The PC refused it'), greaterThan(top('and the other one')));
+  });
+
+  // 2026-12-24: the pieces of a reply aren't kept, so one the PC never finished stayed "Answering" until the app was started anew
+  test('the PC restarted under a reply: it is not being written any more; one still being written stays', () async {
+    final pc = _Back()..state = 'THINKING';
+    final s = Session()
+      ..api = pc
+      ..creds = pc.creds
+      ..state = Connection.connected;
+    addTearDown(s.dispose);
+    s.messages.add(Message(id: 7, role: 'user', text: 'why is the sky blue', ts: 7));
+    s.apply(RemoteEvent(type: 'MESSAGE_DELTA', ts: 8, data: {'message_id': -777, 'delta': 'Because of', 'reply_to': 7}));
+    await s.connect(quiet: true);
+    expect(s.messages.map((m) => m.text), ['why is the sky blue', 'Because of'], reason: 'the PC says it is thinking');
+    pc.state = 'IDLE';
+    await s.connect(quiet: true);
+    expect(s.messages.map((m) => m.text), ['why is the sky blue']);
+    expect(promptState(s, s.messages.single).word, isNot('ANSWERING'));
   });
 
   testWidgets('a PC that is busy, or stumbled, takes the words a little later (2026-12-23)', (tester) async {

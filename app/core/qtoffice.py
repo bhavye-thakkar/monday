@@ -189,7 +189,7 @@ class Canvas(QWidget):
         self.cam, self.people, self.seats, self.arts, self.hits = Camera(), {}, {}, {}, []
         self.chosen, self.over, self._drag, self._back, self._screens, self._parts, self._up, self.cost, self.away = None, None, None, None, {}, {}, {}, 5.0, ""
         self.timer = QTimer(self)
-        self.timer.timeout.connect(self.update)
+        self.timer.timeout.connect(self._beat)
 
     def show_people(self, people):
         now, was = time.monotonic(), self.people
@@ -228,6 +228,13 @@ class Canvas(QWidget):
         ms = int(max(FRAME_MS if self.isActiveWindow() else SLOW_MS, 3 * self.cost))
         if not self.timer.isActive() or abs(self.timer.interval() - ms) > 8:
             self.timer.start(ms)
+
+    def _beat(self):
+        if K.behind(self):
+            return self.timer.setInterval(K.BEHIND_MS)
+        if self.timer.interval() == K.BEHIND_MS:  # (in sight again)
+            self.pace()
+        self.update()
 
     # -- painting
     def _boxes(self, p, *boxes):
@@ -803,6 +810,17 @@ def _selfcheck():
     list(of.rows.values())[0].click()
     check("the list does what a click does", opened[-1][0] == "a", opened)
     check("drawn while someone works, in at most a third of the time", c.timer.isActive() and c.timer.interval() >= FRAME_MS)
+    from . import fullscreen
+    real, drew, seen = getattr(fullscreen, "behind", None), [], []
+    c.update = lambda: drew.append(1)
+    for hid in (True, False):
+        fullscreen.behind, c.window()._behind = (lambda _h, hid=hid: hid), None
+        drew.clear()
+        c.timer.timeout.emit()
+        seen.append((len(drew), c.timer.isActive(), c.timer.interval() == 250))
+    fullscreen.behind = real
+    del c.update
+    check("behind another app's window the office isn't drawn; in sight again it goes on", seen == [(0, True, True), (1, True, False)], seen)
     K.PAL_MOTION = False
     c.pace()
     still = not c.timer.isActive()

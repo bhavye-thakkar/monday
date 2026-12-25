@@ -64,7 +64,7 @@ def of_step(s, r):
     if tool == "agent":
         return of_tool(a.get("target") or s.get("label"), (r.get("details") or {}).get("input"), act)
     kind = READ_STEPS.get(tuple(a["native"]) if a.get("native") else (tool, act))  # ("native": Monday's own browser asked for as a connector's tool)
-    if not kind or (act == "clipboard" and a.get("op", "get") != "get"):
+    if not kind or (act == "clipboard" and a.get("op", "get") not in ("get", "history", "restore")):
         return None
     if kind == "page":
         return read(kind, site(r.get("url")) or "", site(r.get("url")))
@@ -176,7 +176,7 @@ def gated(s, ctx):
         return None if theirs(words, a.get("command"), True) else "runs a command"
     if tool == "coding_agents":
         return None if theirs(words, a.get("prompt"), True) else "gives work to a coding agent"
-    if tool == "filesystem" and act in ("create", "write", "move", "rename", "delete"):
+    if tool == "filesystem" and act in ("create", "write", "move", "rename", "delete", "copy", "zip", "unzip"):
         return "changes files"
     url = a.get("url") if tool == "browser" and a.get("url") else a.get("target") if (tool, act) in (("computer", "open"), ("browser", "open_url")) else None
     if url and ADDRESS.match(str(url)):

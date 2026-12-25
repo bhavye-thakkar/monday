@@ -21,11 +21,11 @@ TOOLS = {
     "computer": {"label": "Computer", "description": "Open, close and switch apps and windows; click, type, press keys, drag and "
                  "scroll; save documents; read the screen and a window's controls; show where something is (circled on the screen, nothing clicked); "
                  "the clipboard; what's running; screenshots; a photo with the Camera app; "
-                 "volume; this laptop's screen brightness; Windows' light or dark mode; Bluetooth and Wi-Fi on or off; what's playing, pause, resume and skip (checked against Windows' media sessions); play something in the app named or "
+                 "volume; this laptop's screen brightness; Windows' light or dark mode; which apps start with Windows; Bluetooth and Wi-Fi on or off; what's playing, pause, resume and skip (checked against Windows' media sessions); play something in the app named or "
                  "opened (Spotify through its own adapter and the owner's library; any other player through the general screen loop), "
                  "else the owner's default music or video app.",
                  "capabilities": {"open": SAFE, "close": SAFE, "focus": SAFE, "window": SAFE, "windows": SAFE, "read_screen": SAFE,
-                                  "screenshot": SAFE, "point": SAFE, "photo": SAFE, "scroll": SAFE, "volume": SAFE, "brightness": SAFE, "theme": SAFE, "network": SAFE, "find_word": SAFE, "radio": "Bluetooth on or off and Wi-Fi on at once; asks before Wi-Fi goes off", "media": SAFE, "play": SAFE, "now_playing": SAFE, "wait": SAFE,
+                                  "screenshot": SAFE, "point": SAFE, "photo": SAFE, "scroll": SAFE, "volume": SAFE, "brightness": SAFE, "theme": SAFE, "startup": SAFE, "network": SAFE, "find_word": SAFE, "radio": "Bluetooth on or off and Wi-Fi on at once; asks before Wi-Fi goes off", "media": SAFE, "play": SAFE, "now_playing": SAFE, "wait": SAFE,
                                   "click": "asks when the label sends, pays, deletes, installs or changes an account",
                                   "type": "never types passwords, card numbers or keys; Enter in a messaging app asks",
                                   "key": "Enter in a messaging app asks", "move_mouse": SAFE,
@@ -40,7 +40,7 @@ TOOLS = {
                 "profile, driven through the page itself: DevTools, the DOM and its accessible names) only when you say “in your Chrome”.",
                 "capabilities": {"open_url": SAFE, "search": SAFE, "read_page": SAFE,
                                  "click_element": "asks before send, pay, delete, post and the like", "fill_form": "never types passwords",
-                                 "download": ASK, "new_tab": SAFE, "switch_tab": SAFE, "close_tab": SAFE, "back": SAFE,
+                                 "download": ASK, "new_tab": SAFE, "switch_tab": SAFE, "close_tab": SAFE, "back": SAFE, "open_result": SAFE,
                                  "page_screenshot": SAFE, "console": SAFE,
                                  "play_video": "a YouTube video: its ads skipped and pop-ups dismissed, never anything accepted"}},
     "power": {"label": "Power", "description": "This PC's own power through Windows' own calls (core/power.py, 2026-10-26): shut down, "
@@ -56,8 +56,8 @@ TOOLS = {
     "filesystem": {"label": "Files", "description": "List, read, create, rename, move and delete files and folders in your user "
                    "folder and projects. Deleting goes to the Recycle Bin; credential files are never read. Opening one goes "
                    "through Computer › open.",
-                   "capabilities": {"list": SAFE, "size": SAFE, "find": SAFE, "recent": "opens documents, pictures, music, videos and zips; never a program", "bin": SAFE, "empty_bin": "asks you every time, with how much is in it; it can't be brought back", "newest": "opens documents, pictures, music, videos and zips; never a program", "read": "never credential or key files", "create": "never overwrites",
-                                    "rename": ASK, "move": ASK, "delete": "asks you; to the Recycle Bin, never permanently",
+                   "capabilities": {"list": SAFE, "size": SAFE, "find": SAFE, "recent": "opens documents, pictures, music, videos and zips; never a program", "send": "to your own paired phone; never credential or key files", "bin": SAFE, "empty_bin": "asks you every time, with how much is in it; it can't be brought back", "newest": "opens documents, pictures, music, videos and zips; never a program", "read": "never credential or key files", "create": "never overwrites",
+                                    "copy": SAFE, "zip": SAFE, "unzip": SAFE, "rename": ASK, "move": ASK, "delete": "asks you; to the Recycle Bin, never permanently",
                                     "write": ASK}},
     "terminal": {"label": "Terminal", "description": "Run commands, tests and dev servers in a project; git status; check ports.",
                  "capabilities": {"run": RULED, "tests": RULED, "dev_server": RULED, "git": SAFE, "port": SAFE}},
@@ -92,7 +92,7 @@ TOOLS = {
               "this PC: make one from what you say or from what we discussed, add to one, turn its lines into a checklist and back, write "
               "on where it stops (a language model), find one by its words and open it in the notch. Google Keep only when you name Keep.",
               "capabilities": {"create": "adds a note", "append": "adds to the end of a note", "find": SAFE,
-                               "checklist": "turns a note's lines into checkboxes, or back", "continue": "writes more of a note (a model)", "list": "adds to your shopping, to-do or other list, or ticks off",
+                               "checklist": "turns a note's lines into checkboxes, or back", "delete": "deletes your last note (it can be brought back)", "restore": "brings back the note deleted last", "continue": "writes more of a note (a model)", "list": "adds to your shopping, to-do or other list, or ticks off",
                                "open": SAFE}},
     "office": {"label": "Documents (Office)", "description": "Word, PowerPoint and Excel files made on this PC (core/office.py): a model writes "
                "them, from the web's sources when online, and Office builds them in front of you with Monday's cursor on each slide; "

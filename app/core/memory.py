@@ -121,8 +121,8 @@ def project_lines(project, limit=PROJECT_LINES):
 
 def gist(text, limit=160):
     """The first sentence of an answer, without its bullets and markdown, cut at a word."""
-    t = re.sub(r"^[\s•\-*#>]+", "", (text or "").strip())
-    t = re.split(r"(?<=[.!?])\s|\n", t, maxsplit=1)[0].replace("*", "")
+    parts = [re.sub(r"^[\s•\-*#>]+", "", p) for p in re.split(r"(?<=[.!?])\s|\n", (text or "").strip())]
+    t = next((p for p in parts if p and not p.rstrip("* ").endswith(":")), parts[0]).replace("*", "")  # ("Here's the news:" only announces it)
     while re.search(r"\[[^\[\]]*\]", t):  # "[measured: 0 words]" references are for the report's reader, not for a one-line pointer
         t = re.sub(r"\s*\[[^\[\]]*\]", "", t)
     t = t.strip()
@@ -208,7 +208,9 @@ def context(question, session=(), limit=4, chars=CONTEXT_CHARS):
 COMMON = frozenset("""a an the and or but if of to in on at for with about from by is are was were be been being do does
 did done i you we he she they it me my our your us what which who when where why how that this those these there then
 tell told say said says remember recall recalled decide decided decision earlier before last time again please can could
-would should will monday any anything something ever have has had not get got give show just now want wanna need let make know also only here than too into one""".split())
+would should will monday any anything something ever have has had not get got give show just now want wanna need let make know also only here than too into one
+all some every each both many much more most other others another such same even still yet already back over out off away around them their his her him see
+very really because while well thing things stuff what's that's it's i'm i've don't doesn't didn't can't won't isn't let's there's""".split())
 
 
 def search(query, limit=8):
@@ -456,6 +458,7 @@ if __name__ == "__main__":  # python -m core.memory
     assert keep("session", "x", "y") is None and keep("ignore", "x", "y") is None
     assert gist("• **garbacircle.in** has a serious crawl problem: Google sees no text.\nmore") == "garbacircle.in has a serious crawl problem: Google sees no text."
     assert len(gist("word " * 100)) <= 161 and gist("") == ""
+    assert gist("**Here's the news:**\n\n- A bridge opens. More.") == "A bridge opens." and gist("Just this:") == "Just this:", "words that only announce an answer aren't its gist"
     assert gist("Bots see almost no content [words [0,190], headings [0,14]] on this page. More.") == "Bots see almost no content on this page."
     pointer = [l for l in (VAULT / "Memories.md").read_text(encoding="utf-8").splitlines() if l.startswith("- ")]
     assert any(f"[[{note.stem}]]: garbacircle.in has a serious crawl problem" in l and l.endswith("(task:TASK-1) #research") for l in pointer), pointer
@@ -538,6 +541,7 @@ if __name__ == "__main__":  # python -m core.memory
             pass
         remember("decision", "The other invoices go out on Friday")
         assert not search("what is the time and can you tell me about that"), "words any question has pick no private note for a cloud AI (2026-12-23)"
+        assert not search("what's all this and can you see the other things out there"), "nor do the ordinary words beside them (2026-12-24)"
         assert not search("start the oven") and [h["text"] for h in search("which day do invoices go out")][0].count("Friday") == 1, search("start the oven")
         remember("preference", "Start the smart meter reading at noon")
         assert not search("art") and search("meters") == [] and search("read meter"), "a word counts whole or from its start, never inside another one"

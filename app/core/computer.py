@@ -25,7 +25,7 @@ from pathlib import Path
 
 import psutil
 
-from . import cua_proxy, probes
+from . import cua_proxy, places, probes
 from .clips import looks_secret  # noqa: E402  (one rule: what a clipboard history may keep, what is read out, pasted or recorded)
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -176,6 +176,10 @@ PLACE_WORDS = {"left": "on the left half", "right": "on the right half", "center
 _LOAD_ASKED = re.compile(r"\b(?:usage|load|us(?:e|es|ing|ed)|busy|percent|doing|free|left)\b|%", re.I)
 _THE_PC = r"(?=.*\b(?:pc|laptop|computer|machine|system|windows)\b)"  # (named: "what's the temperature" is the weather, "when does it start" a meeting)
 _PC_FACTS = [(k, re.compile(rx, re.I)) for k, rx in (
+    ("startup", r"^(?!.*\b(?:stop|disable|enable|remove|turn|add|don'?t|open|make)\b.*\b(?:start-?\s?up|start(?:ing|s)?)\b)(?:.*\bstart-?\s?up\s+(?:apps?|programs?)\b|"
+                r"(?:what|which|show|list)\b.*\b(?:start|run|open|launch|load)s?\b.*\b(?:with\s+windows|at\s+(?:start-?\s?up|boot|log\s?in|sign-?\s?in)|on\s+(?:start-?\s?up|boot)|"
+                r"(?:when|once)\s+(?:i\s+(?:sign|log|turn|start|switch)|windows\s+starts|(?:my|the|this)\s+(?:pc|laptop|computer)\s+(?:starts|boots|turns))))"),
+    ("age", r"^how\s+old\s+is\s+(?:my|this|the)\s+(?:pc|laptop|computer|machine)$|^when\s+(?:was\s+(?:my|this|the)\s+(?:pc|laptop|computer)\s+(?:made|built|bought)|did\s+i\s+(?:buy|get)\s+(?:my|this)\s+(?:pc|laptop|computer))$"),
     ("heat", r"^(?=.*\b(?:pc|laptop|computer|machine|cpu|gpu|processor|graphics)\b).*\b(?:temperature|temp|hot|overheat(?:ing|ed)?)\b"),
     ("all", rf"^{_THE_PC}.*\bspec(?:s|ifications?)\b"),
     ("up", r"\buptime\b|\bhow\s+long\s+(?:has|have|is)\b.*\b(?:pc|laptop|computer|windows|system|machine)\b.*\b(?:on|up|running)\b|"
@@ -185,6 +189,114 @@ _PC_FACTS = [(k, re.compile(rx, re.I)) for k, rx in (
     ("cpu", r"\b(?:what|which|name|model)\b.*\b(?:processor|cpu)\b"), ("gpu", r"\b(?:what|which|name|model)\b.*\b(?:gpu|(?:graphics?|video)(?:\s+card)?)\b"),
     ("screen", r"\bresolution\b|\brefresh\s+rate\b"),
     ("model", r"\b(?:which|what)\s+(?:laptop|pc|computer)\s+(?:do\s+i\s+have|is\s+this|am\s+i\s+using)\b|\bmodel\b.*\b(?:laptop|pc|computer)\b|\b(?:laptop|pc|computer)(?:'s)?\s+model\b"))]
+
+
+def startup_list():
+    """What starts when the owner signs in, as Windows' own list has it (Run keys, the Startup folders, Store apps) -> [(its name, switched on, where Windows keeps
+    that switch: ("user" | "all" | "store", the key, the value))]. "all": for everyone on this PC, an administrator's to switch."""
+    import winreg
+    import win32api
+    base, rows = r"Software\Microsoft\Windows\CurrentVersion", []
+
+    def values(root, key, view=0):
+        try:
+            with winreg.OpenKey(root, key, 0, winreg.KEY_READ | view) as h:
+                return [winreg.EnumValue(h, i)[:2] for i in range(winreg.QueryInfoKey(h)[1])]
+        except OSError:
+            return []
+
+    def name(entry, command):  # the program's own name ("Realtek HD Audio Universal Service"), else the entry's
+        exe = re.search(r'"([^"]+\.exe)"|(\S.*?\.exe)\b', os.path.expandvars(str(command)), re.I)
+        try:
+            exe = exe[1] or exe[2]
+            lang = "%04x%04x" % win32api.GetFileVersionInfo(exe, r"\VarFileInfo\Translation")[0]
+            told = (win32api.GetFileVersionInfo(exe, rf"\StringFileInfo\{lang}\FileDescription") or "").strip()
+        except Exception:  # (no such file, or it says nothing of itself)
+            told = ""
+        return told or re.sub(r"AutoLaunch_\w+$|^electron\.app\.|\.(?:exe|lnk)$", "", entry)
+
+    def shown(family):  # a Store app's name as the Start menu has it ("WhatsApp"), else its package's
+        name, _, publisher = family.partition("_")
+        packages = r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages"
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, packages) as h:
+                full = next(k for k in (winreg.EnumKey(h, i) for i in range(winreg.QueryInfoKey(h)[0])) if k.startswith(name + "_") and k.endswith("_" + publisher))
+            said = dict(values(winreg.HKEY_CURRENT_USER, rf"{packages}\{full}")).get("DisplayName") or ""
+            if said.startswith("ms-resource:"):  # ("ms-resource:AppName": Windows looks it up in the package itself)
+                key, out = said[12:].lstrip("/"), ctypes.create_unicode_buffer(256)
+                said = next((out.value for at in (f"//{key}", f"//{name}/Resources/{key}", f"//{name}/{key}")
+                             if ctypes.windll.shlwapi.SHLoadIndirectString(f"@{{{full}?ms-resource:{at}}}", out, 256, None) == 0 and out.value), "")
+        except (OSError, StopIteration):
+            said = ""
+        return said or re.sub(r"(?<=[a-z])(?=[A-Z])", " ", name.split(".")[-1])
+    for root, folder, whose in ((winreg.HKEY_CURRENT_USER, "APPDATA", "user"), (winreg.HKEY_LOCAL_MACHINE, "PROGRAMDATA", "all")):
+        for key, flags, view in ((rf"{base}\Run", "Run", 0), (r"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Run", "Run32", 0)):
+            switches = rf"{base}\Explorer\StartupApproved\{flags}"
+            said = dict(values(root, switches))
+            rows += [(name(entry, command), not (said.get(entry) or b"\0")[0] & 1, (whose, switches, entry)) for entry, command in values(root, key)]
+        switches = rf"{base}\Explorer\StartupApproved\StartupFolder"
+        said = dict(values(root, switches))
+        for f in sorted(Path(os.environ.get(folder, "")).glob(r"Microsoft\Windows\Start Menu\Programs\Startup\*.*")):
+            if f.name.lower() != "desktop.ini":
+                rows.append((f.stem, not (said.get(f.name) or b"\0")[0] & 1, (whose, switches, f.name)))
+    store = r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\SystemAppData"
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, store) as h:
+            for package in (winreg.EnumKey(h, i) for i in range(winreg.QueryInfoKey(h)[0])):
+                with winreg.OpenKey(h, package) as p:
+                    for task in (winreg.EnumKey(p, i) for i in range(winreg.QueryInfoKey(p)[0])):
+                        state = dict(values(winreg.HKEY_CURRENT_USER, rf"{store}\{package}\{task}")).get("State")
+                        if state is not None:  # (2 and 4: switched on, by the owner or by a policy)
+                            rows.append((shown(package), state in (2, 4), ("store", rf"{store}\{package}\{task}", "State")))
+    except OSError:
+        pass
+    return rows
+
+
+def startup_apps():
+    """-> (the names of what starts with Windows, the names of what is switched off there)"""
+    rows = startup_list()
+    on = {n for n, yes, _ in rows if yes}
+    return sorted(on, key=str.lower), sorted({n for n, *_ in rows} - on, key=str.lower)
+
+
+def _startup_write(where, on):
+    """The value Windows' own Settings writes for that switch, in the owner's part of the registry."""
+    import winreg
+    kind, key, value = where
+    with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, key, 0, winreg.KEY_SET_VALUE) as h:
+        if kind == "store":
+            winreg.SetValueEx(h, value, 0, winreg.REG_DWORD, 2 if on else 1)
+        else:  # (off: since when, as a Windows file time)
+            winreg.SetValueEx(h, value, 0, winreg.REG_BINARY, b"\2" + bytes(11) if on else b"\3\0\0\0" + int((time.time() + 11644473600) * 10**7).to_bytes(8, "little"))
+
+
+def startup_switch(name, on, rows=startup_list, write=_startup_write):
+    """One app's switch in Windows' own start-up list, turned and read back (2026-12-24: "stop WhatsApp from starting with Windows" stopped Monday's own work).
+    Only what is in that list: nothing new is made to start. rows, write: stand-ins in the check."""
+    want = re.sub(r"^(?:the|my)\s+|\s+(?:app|application|program)$", "", name.strip(" .\"“”'"), flags=re.I).lower()
+    flat = lambda x: re.sub(r"[^\w]+", "", x.lower())  # noqa: E731  ("whats app")
+    found = [r for r in rows() if flat(want) and re.search(rf"(?<!\w){re.escape(want)}(?!\w)", r[0], re.I) or flat(r[0]) == flat(name)]  # ("whats app")
+    found = [r for r in found if r[0].lower() == want] or [r for r in found if r[0].lower().endswith(want)] or found
+    names = sorted({r[0] for r in found}, key=str.lower)
+    if not names:
+        return failed(f"“{name}” isn't in Windows' start-up list, so there's nothing for me to switch." + (" Its own settings may have a switch for that." if on else ""))
+    if len(names) > 1:
+        return failed(f"Which one: {', '.join(names)}?")
+    it = names[0]
+    if all(r[1] == on for r in found):
+        return done(f"{it} {'already starts' if on else 'was already switched off: it doesn’t start'} with Windows.", verified=True)
+    todo = [r for r in found if r[1] != on]
+    if any(r[2][0] == "all" for r in todo):
+        return failed(f"{it} is set to start for everyone on this PC, and Windows lets only an administrator switch that. You can do it in Windows' Settings, under Apps, Startup.")
+    try:
+        for r in todo:
+            write(r[2], on)
+    except OSError as e:
+        return failed(f"Windows didn't let me switch that for {it}: {e}")
+    if any(r[1] != on for r in rows() if r[0] == it):
+        return failed(f"Windows still has {it} switched {'off' if on else 'on'} in its start-up list.")
+    return done(f"{it} starts with Windows from now on." if on else f"{it} no longer starts with Windows. It still opens when you open it.", verified=True)
 
 
 def pc_fact(asked, gpu=None):
@@ -235,13 +347,28 @@ def pc_fact(asked, gpu=None):
         bios = r"HARDWARE\DESCRIPTION\System\BIOS"
         return re.sub(r",? (?:Co|Inc|Ltd|Corp)\b.*", "", reg(bios, 'SystemManufacturer')) + f" {reg(bios, 'SystemProductName')}."
 
+    def startup():
+        on, off = startup_apps()
+        return (f"{len(on)} start with Windows: {', '.join(on)}." if on else "Nothing starts with Windows.") + (f" Switched off: {', '.join(off)}." if off else "") \
+            + " You switch them in Windows' Settings, under Apps, Startup."
+
+    def age():
+        made = reg(r"HARDWARE\DESCRIPTION\System\BIOS", "BIOSReleaseDate")
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion") as h:
+            since = time.strftime("%d %B %Y", time.localtime(winreg.QueryValueEx(h, "InstallDate")[0])).lstrip("0")
+        try:
+            made = f" Its firmware is from {time.strftime('%B %Y', time.strptime(made, '%m/%d/%Y'))}."
+        except ValueError:
+            made = ""
+        return f"Windows doesn't know when this PC was made or bought.{made} This Windows was installed, or last upgraded, on {since}."
+
     def heat():
         return (f"The graphics card is at {round(gpu['temp'])} °C. " if (gpu or {}).get("temp") else "") + "Windows doesn't tell apps the processor's temperature."
     if want == "all":
         import psutil
         return "\n".join([f"• {n}: {f()}" for n, f in (("Model", model), ("Windows", windows), ("Processor", cpu), ("Graphics", cards), ("Screen", screen))]
                          + [f"• Memory: {psutil.virtual_memory().total / 2**30:.0f} GB."])
-    return {"up": up, "windows": windows, "cpu": cpu, "gpu": cards, "screen": screen, "model": model, "heat": heat}[want]()
+    return {"up": up, "windows": windows, "cpu": cpu, "gpu": cards, "screen": screen, "model": model, "heat": heat, "startup": startup, "age": age}[want]()
 
 
 def placed(op, rect, work):
@@ -606,10 +733,48 @@ def process_matches(query, procs, titles, loose=False):
     return out
 
 
-def process_table(cpu=False, memory=True):
-    """Every process: pid, name, memory (MB), CPU % (sampled over 0.4 s when asked), its window title if it has one.
-    Memory is the slow part (~0.6 s, 2 s inside the Core): Windows refuses ~160 processes direct access and psutil takes
-    a whole-system snapshot for each. Names alone take ~10 ms, so memory=False skips it (mb None; see rss_mb)."""
+def _snapshot():
+    """Every process in one question to Windows: {pid: (name, bytes in memory, CPU seconds so far, all its own bytes, its parent, when it started)}, pid 0 being the idle time. None: not Windows, or it doesn't say.
+    17 ms for 617 processes (2026-12-25); psutil asks one by one, 3 s, and 41 s on a full PC."""
+    if sys.platform != "win32":
+        return None
+    import ctypes
+    from ctypes import wintypes as w
+
+    class Row(ctypes.Structure):  # SYSTEM_PROCESS_INFORMATION (winternl.h), as far as it is read
+        _fields_ = [("next", w.ULONG), ("threads", w.ULONG), ("_a", ctypes.c_longlong * 3), ("created", ctypes.c_longlong), ("user", ctypes.c_longlong), ("kernel", ctypes.c_longlong),
+                    ("name_len", w.USHORT), ("name_max", w.USHORT), ("name", ctypes.c_void_p), ("prio", w.LONG), ("pid", ctypes.c_void_p), ("parent", ctypes.c_void_p), ("handles", w.ULONG),
+                    ("session", w.ULONG), ("_b", ctypes.c_void_p), ("_c", ctypes.c_size_t * 2), ("faults", w.ULONG), ("peak", ctypes.c_size_t), ("rss", ctypes.c_size_t),
+                    ("_d", ctypes.c_size_t * 6), ("own", ctypes.c_size_t)]
+    n, got = 1 << 20, w.ULONG()
+    for _ in range(6):
+        buf = ctypes.create_string_buffer(n)
+        r = ctypes.WinDLL("ntdll").NtQuerySystemInformation(5, buf, n, ctypes.byref(got)) & 0xFFFFFFFF
+        if r != 0xC0000004:  # (too small: it grew meanwhile)
+            break
+        n = got.value + (1 << 16)
+    if r:
+        return None
+    out, at = {}, 0
+    while True:
+        p = Row.from_buffer(buf, at)
+        out[p.pid or 0] = (ctypes.wstring_at(p.name, p.name_len // 2) if p.name else "", p.rss, (p.user + p.kernel) / 1e7, p.own, p.parent or 0, p.created)
+        if not p.next:
+            return out
+        at += p.next
+
+
+def process_table(cpu=False, memory=True, over=0.4):
+    """Every process: pid, name, memory (MB), CPU % (sampled over `over` s when asked), its window title if it has one. The idle time is no process.
+    Names alone, memory=False, go through psutil (~10 ms; mb None; see rss_mb), as everything does where there is no _snapshot."""
+    was, t0 = (_snapshot(), time.monotonic()) if memory else (None, 0)
+    if was:
+        now, share = was, 0
+        if cpu:
+            time.sleep(over)
+            now, share = _snapshot() or was, 100 / ((time.monotonic() - t0) * (psutil.cpu_count() or 1))
+        return [{"pid": pid, "name": name or "?", "mb": round(rss / 2**20, 1), "own": round(own / 2**20, 1), "parent": parent if parent in now and now[parent][5] <= born else 0, **({"cpu": round(max(0.0, (s - was[pid][2] if pid in was else s) * share), 1)} if cpu else {})}
+                for pid, (name, rss, s, own, parent, born) in now.items() if pid]
     procs = []
     for pr in psutil.process_iter(["pid", "name"] + (["memory_info"] if memory else [])):
         try:
@@ -634,6 +799,51 @@ def process_table(cpu=False, memory=True):
     for x in procs:
         x.pop("_p", None)
     return procs
+
+
+_ITS_NAME = {"msmpeng": "Windows' virus scanner", "svchost": "Windows' own services", "dwm": "Windows' desktop", "explorer": "Windows Explorer", "node": "Node helpers", "searchindexer": "Windows' search index", "system": "Windows itself",
+             "memory compression": "Windows making room in memory", "memcompression": "Windows making room in memory"}
+
+
+_HELPERS = {"node.exe", "python.exe", "pythonw.exe", "cmd.exe", "conhost.exe", "powershell.exe", "bash.exe", "sh.exe", "msedgewebview2.exe"}
+
+
+def by_app(procs):
+    """The processes as the apps they belong to: a helper that runs scripts (Node, Python, a shell) counts for the app that started it, however far up; without one, for itself."""
+    of, out = {x["pid"]: x for x in procs}, {}
+    for x in procs:
+        top = x
+        for _ in range(20):
+            up = of.get(top.get("parent"))
+            if top["name"].lower() not in _HELPERS or not up or up["name"].lower() in ("explorer.exe", "services.exe", "svchost.exe"):
+                break
+            top = up
+        g = out.setdefault(top["name"].lower(), {"name": top["name"], "own": 0.0, "cpu": 0.0, "helpers": False})
+        g["own"] += x.get("own", x["mb"])
+        g["cpu"] += x.get("cpu", 0.0)
+        g["helpers"] |= top is not x and top["name"].lower() not in _HELPERS
+    return out
+
+
+def slow_words(busy, free, total, groups, disk, days, on_battery):
+    """“Why is my laptop so slow?” from what is measured now: the reason first (the first sentence is the one said aloud), and what to do about it. free, total and disk (drive C) in GB.
+    An app's memory is all it holds (`own`), also what Windows squeezed or wrote away: 65 Node helpers held 7 GB with 0.2 of it in memory (2026-12-25)."""
+    apps = [g for g in groups if g["name"].lower() not in ("system", "registry", "memcompression", "memory compression", "secure system")]
+    name = lambda g: _ITS_NAME.get(re.sub(r"\.exe$", "", g["name"].lower()), re.sub(r"\.exe$", "", g["name"], flags=re.I).capitalize()) + (" with its helpers" if g.get("helpers") else "")  # noqa: E731
+    held, load = sorted(apps, key=lambda g: -g["own"])[:3], [g for g in sorted(groups, key=lambda g: -g["cpu"])[:3] if g["cpu"] >= 3]
+    why = []
+    if free < max(1.5, total / 10):
+        why.append(f"Memory is nearly full: {free:.1f} of {total:.0f} GB is free. The most is held by " + ", ".join(f"{name(g)} ({g['own'] / 1024:.1f} GB)" for g in held) + ". Closing what you don't need of that helps most.")
+    if busy >= 70:
+        why.append(f"The processor is {busy:.0f}% busy" + (": mostly " + ", ".join(f"{name(g)} ({g['cpu']:.0f}%)" for g in load) if sum(g["cpu"] for g in load) >= busy / 2 else "") + ".")
+    if disk < 8:
+        why.append(f"Drive C has only {disk:.1f} GB free, and Windows needs room there to work.")
+    if days >= 7:
+        why.append(f"Windows hasn't been restarted for {days:.0f} days: Restart, not Shut down, often helps.")
+    if on_battery and why:
+        why.append("It also runs on battery, where Windows saves power.")
+    return " ".join(why) or (f"Nothing stands out right now: the processor is {busy:.0f}% busy and {free:.1f} of {total:.0f} GB of memory is free." + (" It runs on battery, where Windows saves power." if on_battery else "")
+                             + " If one app or page is slow, tell me which.")
 
 
 def rss_mb(pid):
@@ -1648,15 +1858,19 @@ def _tab_keys(which):
 # -- folders ----------------------------------------------------------------------------------------------------------
 def special_folder(target):
     t = _norm(target)
-    t = re.sub(r"\s+(?:folder|directory|dir)$", "", t)
+    t = "pictures" if t == "photos folder" else re.sub(r"\s+(?:folder|directory|dir)$", "", t)  # ("photos" alone is Windows' Photos app)
     home = Path.home()
     known = {"downloads": home / "Downloads", "download": home / "Downloads", "documents": home / "Documents",
-             "desktop": home / "Desktop", "pictures": home / "Pictures", "photos folder": home / "Pictures", "music": home / "Music",
+             "desktop": home / "Desktop", "pictures": home / "Pictures", "music": home / "Music",
              "videos": home / "Videos", "home": home, "user folder": home}
     if t in known:
         p = known[t]
         onedrive = home / "OneDrive" / p.name  # Desktop/Documents/Pictures often live under OneDrive
         return str(onedrive if not p.exists() and onedrive.exists() else p)
+    if t in ("screenshots", "camera roll"):  # (Windows knows where they are, whatever the folder is called)
+        from . import files
+        p = files.known_folder(t)
+        return str(p) if p and p.is_dir() else None
     raw = os.path.expandvars(os.path.expanduser(target.strip().strip("\"'")))
     if re.match(r"^[a-z]:[\\/]|^\\\\", raw, re.I) and Path(raw).exists():
         return raw
@@ -1865,6 +2079,30 @@ class Computer:
                             window=(seen or w).view(), tab=t["name"])
             await asyncio.sleep(POLL_S)
 
+    async def close_tab(self, w, which):
+        """Close the tab the owner named, never another (2026-12-25: "close tab 2" closed the one in front): it comes to the front first, and only once Windows
+        shows it there is it closed. By words of its title, one tab alone must have them all."""
+        if isinstance(which, str) and which not in ("next", "previous"):
+            tabs, want = await self.tabs(w), set(_norm(which).split()) - FILLER_WORDS - {"tab"}
+            fit = [i for i, t in enumerate(tabs, 1) if want and want <= set(_norm(t["name"]).split())]
+            if len(fit) != 1:
+                return failed((f"{len(fit)} tabs match “{which}”, so I closed none: " + "; ".join(tabs[i - 1]["name"][:60] for i in fit[:6]) + ". Say more of its title, or its number.") if fit else
+                              f"No tab matches “{which}”, so I closed none." + (" The tabs: " + "; ".join(t["name"][:40] for t in tabs[:8]) + "." if tabs else ""), window=w.view())
+            which = fit[0]
+        got = await self.select_tab(w, which)
+        if not got["ok"] or got["verified"] is not True:
+            return failed(got["text"] + " So I closed nothing.", window=w.view())
+        now = lambda: next((x for x in windows() if x.hwnd == w.hwnd), None)  # noqa: E731  (its title as it is now: by an old one its tabs aren't found, and a closed tab was "still there")
+        n = len(await self.tabs(now() or w))
+        await self.keys(["ctrl", "shift", "w"] if "windowsterminal" in (w.process or "").lower() else ["ctrl", "w"], w=w)  # (Terminal hands Ctrl+W to the program inside it)
+        end, gone = time.monotonic() + TAB_WAIT_S, False
+        while not gone and time.monotonic() < end:
+            await asyncio.sleep(POLL_S)
+            gone = not (cur := now()) or 0 < len(await self.tabs(cur)) < n
+        if not gone:
+            return done(f"I asked to close the tab “{got['tab']}”, but it is still there: it may be asking you something.", verified=False, window=w.view())
+        return done(f"Closed the tab “{got['tab']}”." + (" Ctrl+Shift+T brings it back." if browser_of_process(w.process) else ""), verified=True, window=w.view())
+
     def window_of(self, seen, max_age=WORKED_IN_S):
         """The window a step of Monday's worked in a moment ago (its result's `window`, stamped `at`), if it is still open, else None:
         what "save it" means once the owner's own app has come to the front (2026-10-16: it pressed Ctrl+Shift+S in the Claude app)."""
@@ -1897,6 +2135,15 @@ class Computer:
         folder = special_folder(t)
         if folder:
             return await self.open_path(folder)
+        page = places.win_page(t)
+        if page:  # one of Windows' own settings pages: no app is called "bluetooth settings" (2026-12-24)
+            os.startfile(f"ms-settings:{page[1]}")
+            w = await self.wait_window(lambda w: (w.process or "").lower() == PROCESS_HINTS["settings"])
+            if not w:
+                return failed(f"I asked Windows for its {page[0]} settings, but no Settings window appeared within {WINDOW_WAIT_S}s.")
+            activate(w.hwnd)
+            return done("Opened Windows' update page and asked Windows to check for updates." if page[1].endswith("-action") else f"Opened Windows' {page[0]} settings.",
+                        verified=True, window=w.view())
         if _norm(t) in ALIASES and ALIASES[_norm(t)] == "windows terminal" and cwd:
             return await self.open_app(t, args=["-d", cwd])
         if not (set(_norm(t).split()) - FILLER_WORDS):  # "open for": a half-heard sentence names nothing to open
@@ -2474,6 +2721,31 @@ class Computer:
             return None, failed(f"{name}'s open document already holds text and no new one appeared, so I didn't type into it.")
         return w, None
 
+    async def new_browser_window(self, name):
+        """A new window of the owner's browser with the cursor in its address bar -> (window, None) or (None, a failed result): where "open Chrome and write …" writes. Never
+        the page they have open; in the profile they used last, so Chrome's "Who's using Chrome?" page doesn't come (cua_proxy.new_window, 2026-12-22)."""
+        from .cua_proxy import last_profile
+        b = browser_named(name) or browser_named(self.browser_in_use() or default_browser_name() or "")
+        app = await self.apps.find(b["name"]) if b else None
+        if not app:
+            return None, failed(f"{name} isn't installed or couldn't be located.")
+        exe, before = Path(b["exe"]).name, {w.hwnd for w in windows()}
+        last = last_profile(exe)
+        launch(app, ([f"--profile-directory={last}"] if last else []) + ["--new-window"])
+        w = await self.wait_window(lambda w: w.hwnd not in before and (w.process or "").lower() == exe.lower() and not self.is_own(w) and not (self.mine and self.mine(w)), timeout=URL_WAIT_S)
+        title, since = w and w.title, time.monotonic()
+        while w and time.monotonic() - since < READY_STABLE_S:  # (its title settled: the page is there, and keys arrive)
+            await asyncio.sleep(0.05)
+            now = next((x for x in windows() if x.hwnd == w.hwnd), None)
+            if not now or now.title != title:
+                w, title, since = now, now and now.title, time.monotonic()
+        if not w:
+            return None, failed(f"No new {b['name']} window came, so I didn't type anything.")
+        if not activate(w.hwnd):
+            return None, failed(f"Windows didn't let me focus the new {b['name']} window, so I didn't type anything.")
+        press(["ctrl", "l"])
+        return w, None
+
     @staticmethod
     def fills(e):
         """May what this control holds be replaced (set_value replaces all of it)? When it is empty, a list's box, or one for searching or an address; never a
@@ -2753,6 +3025,34 @@ class Computer:
         except Exception as e:  # (no Windows, or its monitor service doesn't answer)
             return failed(f"The brightness can't be changed here: {type(e).__name__}.")
 
+    async def app_volume(self, op, level, app):
+        """One program's own volume in Windows' mixer (2026-12-24), read back; the PC's own stays as it is."""
+        from . import media, mixer
+        name = next((v for v in media.APP_NAMES.values() if v.lower() == app.lower()), app[:1].upper() + app[1:])
+
+        def work():
+            word = re.sub(r"\W", "", app.lower())
+            exes = media.exes_of(app) | {x for x in mixer.programs() if word in re.sub(r"\W", "", x) and ("webview" not in x or "webview" in word)}  # ("teams" is ms-teams.exe, "edge" msedge.exe, never msedgewebview2.exe inside other apps)
+            was = mixer.app_volume(exes)
+            if was is None:
+                return None
+            was = round(was * 100)
+            if op in ("mute", "unmute"):
+                return was, was, mixer.app_muted(exes, op == "mute")
+            want = max(0, min(100, level if op == "set" else was + (level or VOLUME_STEP) * (1 if op == "up" else -1)))
+            return was, round(mixer.app_volume(exes, want / 100) * 100), want
+        try:
+            got = await asyncio.to_thread(work)
+        except (mixer.AudioError, OSError):
+            return failed("Windows' volume mixer didn't answer.")
+        if got is None:
+            return failed(f"{name} isn't in Windows' volume mixer: it hasn't played any sound since it was opened, or it isn't open.")
+        was, now, end = got
+        if op in ("mute", "unmute"):
+            ok = end == (op == "mute")
+            return done(f"{name} is {'muted' if op == 'mute' else f'heard again, at {now}%'}." if ok else f"Windows didn't {op} {name}.", verified=ok)
+        return done(f"{name}'{'' if name.endswith('s') else 's'} volume {was}% → {now}%. The PC's own volume stays as it is.", verified=now == end)
+
     async def volume(self, op, level=None):
         """Windows' own volume, exactly (2026-12-12, Phase 5; Blu's hands.js): set to a level, up or down VOLUME_STEP, mute and unmute as
         said (not a toggle), each read back and said with where it was ("Volume 40% → 30%"). Windows' volume keys when its speakers can't
@@ -2934,7 +3234,10 @@ class Computer:
             # window titles in a sentence of their own: the spoken line (its first sentence) never reads out "Inbox - me@…"
             return done(f"Yes, {query} is running: {len(hits)} process{'es' if len(hits) != 1 else ''} using {mb:.0f} MB."
                         + (f" Windows: {', '.join(wins)}." if wins else ""), verified=True, running=True, processes=hits[:20])
-        procs = await asyncio.to_thread(process_table, sort == "cpu")  # every process's memory: off the event loop
+        if sort == "slow":  # (the processor and who keeps it busy over the same second)
+            busy, procs = await asyncio.gather(asyncio.to_thread(psutil.cpu_percent, 1.0), asyncio.to_thread(process_table, True, True, 1.0))
+        else:
+            procs = await asyncio.to_thread(process_table, sort == "cpu")  # every process's memory: off the event loop
         key = "cpu" if sort == "cpu" else "mb"
         # group by name: Chrome's 30 helper processes are one app to the owner
         groups = {}
@@ -2943,6 +3246,10 @@ class Computer:
             g["count"] += 1
             g["mb"] += x["mb"]
             g["cpu"] += x.get("cpu", 0.0)
+        if sort == "slow":
+            groups = by_app(procs)
+            m, d, b = psutil.virtual_memory(), shutil.disk_usage(os.environ.get("SystemDrive", "C:") + os.sep if sys.platform == "win32" else "/"), psutil.sensors_battery()
+            return done(slow_words(busy, m.available / 2**30, m.total / 2**30, groups.values(), d.free / 2**30, (time.time() - psutil.boot_time()) / 86400, bool(b and not b.power_plugged)), verified=True)
         top = sorted(groups.values(), key=lambda g: g[key], reverse=True)[:limit]
         rows = [f"{g['name']}" + (f" ×{g['count']}" if g["count"] > 1 else "") + f" · {g['mb']:.0f} MB" + (f" · {g['cpu']:.0f}% CPU" if key == "cpu" else "")
                 for g in top]
@@ -3144,12 +3451,23 @@ class Computer:
 
 if __name__ == "__main__":  # python -m core.computer [--live]
     assert window_gone(ComputerError("No window with window_id 199546 exists. Call list_windows({\"pid\": 29132}) for candidates."))
+    _apps = [["WhatsApp", True, ("store", "k", "State")], ["Notion", False, ("user", "k", "n")], ["Microsoft OneDrive", True, ("user", "k", "o")], ["Microsoft OneDrive Sync Service", True, ("user", "k", "s")],
+             ["Norton Security", True, ("all", "k", "x")], ["Mail Pro", True, ("user", "k", "m")], ["Mail Lite", True, ("user", "k", "l")]]  # (stand-ins: never the owner's own list)
+    _sw = lambda n, on, write=lambda w, on: next(r for r in _apps if r[2] == w).__setitem__(1, on): startup_switch(n, on, lambda: _apps, write)  # noqa: E731
+    for _n, _on, _ok, _want in (("whats app", False, True, "WhatsApp no longer starts with Windows"), ("whatsapp", False, True, "was already switched off"), ("Notion", True, True, "Notion starts with Windows from now on."),
+                                ("onedrive", False, True, "Microsoft OneDrive no longer starts"), ("norton", False, False, "only an administrator"), ("mail", False, False, "Which one: Mail Lite, Mail Pro?"),
+                                ("zoom", False, False, "isn't in Windows' start-up list"), ("", False, False, "isn't in")):
+        _got = _sw(_n, _on)
+        assert _got["ok"] is _ok and _want in _got["text"], (_n, _got)
+    assert _apps[3][1] and _apps[4][1] and "still has Mail Pro switched on" in _sw("mail pro", False, lambda w, on: None)["text"], "only the one named; what Windows didn't take is not said as done"
     for _said, _rx in (("what windows version do i have?", r"^Windows \d+ .*build \d+"), ("what processor do I have", r"\d+ cores\.$"), ("what's my graphics card", r"\w+\.$"),
                        ("what's my screen resolution", r"^\d{3,} × \d{3,} at"), ("how long has my laptop been on", r"^Windows last started on "), ("which laptop do I have", r"\w+\.$"),
-                       ("when did I last restart my pc", r"^Windows last started on "), ("when did I last restart?", r"^Windows last started on "), ("what are my laptop's specs", r"(?s)^• Model: .*Memory: \d+ GB\.$")):
+                       ("when did I last restart my pc", r"^Windows last started on "), ("when did I last restart?", r"^Windows last started on "), ("what are my laptop's specs", r"(?s)^• Model: .*Memory: \d+ GB\.$"),
+                       ("which apps start with windows", r"^(?:\d+ start|Nothing starts) with Windows"), ("what are my startup apps?", r"^(?:\d+ start|Nothing starts) with Windows"),
+                       ("show me the programs that run when I turn my laptop on", r"^(?:\d+ start|Nothing starts) with Windows"), ("how old is this laptop", r"^Windows doesn't know when .* on \d+ \w+ \d{4}\.$")):
         assert sys.platform != "win32" or re.search(_rx, pc_fact(_said) or ""), (_said, pc_fact(_said))
     assert sys.platform != "win32" or all(pc_fact(x, {"temp": 47.0}).startswith("The graphics card is at 47 °C.") for x in ("how hot is my laptop", "what is my cpu temperature"))
-    for _said in ("how much ram do I have", "system status", "cpu usage", "what's my cpu usage", "what is using my cpu", "which windows are open", "how much battery is left", "what gpu load do I have", "",
+    for _said in ("stop whatsapp from starting with windows", "add chrome to my startup apps", "turn off startup apps", "how old is the universe", "how much ram do I have", "system status", "cpu usage", "what's my cpu usage", "what is using my cpu", "which windows are open", "how much battery is left", "what gpu load do I have", "",
                   "what's the temperature", "how hot is it outside", "when does the meeting start", "amount specification"):
         assert pc_fact(_said) is None, (_said, pc_fact(_said))
     if sys.platform == "win32":  # the phone's screen view (2026-11-13): absolute over the virtual desktop; captured, never sent here
@@ -3339,6 +3657,37 @@ if __name__ == "__main__":  # python -m core.computer [--live]
             assert r["ok"] and r["verified"] is True and r["text"].startswith("Brave, 3 tabs:\n• ") and r["text"].count("(in front)") == 1 and \
                 "Inbox - Gmail" in r["text"] and "Russian" not in r["text"] and (_sel["i"], _pressed) == (was, before), ("the tabs said, nothing pressed", r)
 
+            _open = [dict(t) for t in _strip]
+
+            async def _kclose(keys, w=None):
+                assert keys == ["ctrl", "w"], keys
+                _strip.pop(_sel["i"])
+                _sel["i"] = min(_sel["i"], len(_strip) - 1)
+                _lag["title"] = _strip[_sel["i"]]["name"] + " - Brave"
+                return done("pressed", window=None)
+            _tc.keys, _sel["i"], _lag["title"] = _kclose, 0, "Inbox - Gmail - Brave"
+            r = await _tc.close_tab(_bw, 2)
+            assert r["verified"] is True and [t["token"] for t in _strip] == ["t1", "t3"] and "Closed the tab “Sam Altman" in r["text"], ("the tab named, not the one in front", r)
+            _strip[:] = [dict(t) for t in _open] + [{"name": "Lofi - YouTube", "token": "t4"}]
+            _sel["i"], _lag["title"] = 0, "Inbox - Gmail - Brave"
+            for _n, _why in (("youtube", "2 tabs match"), ("spotify", "No tab matches"), ("altman budget", "No tab matches"), (9, "So I closed nothing")):
+                r = await _tc.close_tab(_bw, _n)
+                assert not r["ok"] and _why in r["text"] and len(_strip) == 4, (_n, r)
+            r = await _tc.close_tab(_bw, "the lofi tab")
+            assert r["verified"] is True and [t["token"] for t in _strip] == ["t1", "t2", "t3"], r
+
+            _sel["i"], _lag["title"] = 0, "Inbox - Gmail - Brave"
+            r = await _tc.close_tab(_bw, 1)
+            assert r["verified"] is True and [t["token"] for t in _strip] == ["t2", "t3"] and "Closed the tab “Inbox - Gmail" in r["text"], ("the tab in front: closed, and told so", r)
+            _strip[:], _sel["i"], _lag["title"] = [dict(t) for t in _open], 0, "Inbox - Gmail - Brave"
+
+            async def _kstays(keys, w=None):
+                return done("pressed", window=None)
+            _tc.keys = _kstays
+            r = await _tc.close_tab(_bw, 1)
+            assert r["verified"] is False and "still there" in r["text"] and len(_strip) == 3, ("a page that asks first is not told as closed", r)
+            del _tc.keys
+
             async def _no_strip(w):
                 return []
             _tc.tabs = _no_strip
@@ -3491,6 +3840,22 @@ if __name__ == "__main__":  # python -m core.computer [--live]
             notepad_put = _real_put
     finally:
         activate, press, notepad_text = _real_ready
+    # "open Chrome and write …" (2026-12-25, stand-ins): a new window in the owner's profile, the cursor in its address bar; none came, or Windows kept it back: nothing pressed
+    from . import cua_proxy as _cp
+    _real_new, _real_last = (windows, activate, press, launch, browser_named), _cp.last_profile
+    _cp.last_profile = lambda exe: "Profile 1"
+    try:
+        for _comes, _front, _want in ((True, True, (7, ["ctrl+l"])), (False, True, (None, [])), (True, False, (None, []))):
+            _desk, _ran, _keys = [Win(5, 6, "Claude - Google Chrome", "chrome.exe")], [], []
+            launch = lambda app, args=None: (_ran.append(args), _comes and _desk.append(Win(7, 6, "New Tab - Google Chrome", "chrome.exe")))  # noqa: E731
+            windows, activate, press, browser_named = (lambda: list(_desk)), (lambda h: _front), (lambda k: _keys.append("+".join(k))), (lambda n: {"name": "Google Chrome", "exe": "C:\\x\\chrome.exe"})
+            _c = Computer()
+            _c.apps.find = lambda q: asyncio.sleep(0, {"name": q})
+            _c.wait_window = (lambda f: lambda pred, timeout=0: f(pred, 0.1))(_c.wait_window)
+            _w, _bad = asyncio.run(_c.new_browser_window("chrome"))
+            assert (_w and _w.hwnd, _keys) == _want and bool(_bad) == (not _w) and _ran == [["--profile-directory=Profile 1", "--new-window"]], (_w, _bad, _keys, _ran)
+    finally:
+        (windows, activate, press, launch, browser_named), _cp.last_profile = _real_new, _real_last
     assert sound_key("chatgpt") == sound_key("chatgbd") == sound_key("jetgbt") == "23213", sound_key("chatgpt")
     # copy from one app into another (2026-10-24, stand-ins for the screen and the clipboard): the selection, else the app's own Copy
     # button under its newest answer (the bottom-most), pasted where asked; nothing guessed, the owner's clipboard back when nothing came
@@ -3520,6 +3885,18 @@ if __name__ == "__main__":  # python -m core.computer [--live]
             assert r["ok"] and "(64×48)" in r["text"] and Path(r["path"]).parent == Path(_td), r
             r = asyncio.run(_xc.screenshot(window="paint"))
             assert not r["ok"] and r["text"] == "No paint window is open." and not r.get("path") and len(list(Path(_td).iterdir())) == 1, r
+        from . import mixer as _mx
+        _real, _lv, _mu = (_mx.programs, _mx.app_volume, _mx.app_muted), {"ms-teams.exe": 0.5}, {}
+        _mx.programs, _mx.app_muted = (lambda: set(_lv)), (lambda exes, to: _mu.setdefault("x", to) if exes & set(_lv) else None)
+        _mx.app_volume = lambda exes, level=None: next((_lv.__setitem__(k, level) or level if level is not None else v for k, v in list(_lv.items()) if k in exes), None)
+        try:  # one program's volume (2026-12-24): by its name in Windows' mixer, read back, and nothing said to be done when it isn't there
+            say_ = lambda *a: (lambda r: (r["ok"], r["text"]))(asyncio.run(_xc.app_volume(*a)))  # noqa: E731
+            assert say_("set", 30, "teams") == (True, "Teams' volume 50% → 30%. The PC's own volume stays as it is.") and _lv == {"ms-teams.exe": 0.3}, _lv
+            assert "30% → 100%" in say_("up", 90, "teams")[1] and say_("mute", None, "teams") == (True, "Teams is muted.") and not say_("down", None, "spotify")[0]
+            _lv.update({"msedge.exe": 0.5, "msedgewebview2.exe": 0.9})
+            assert say_("set", 20, "edge")[0] and _lv["msedge.exe"] == 0.2 and _lv["msedgewebview2.exe"] == 0.9, _lv  # (the web view plays inside other apps)
+        finally:
+            _mx.programs, _mx.app_volume, _mx.app_muted = _real
         _xc.open = lambda t: asyncio.sleep(0, done("Opened Notepad.", verified=True))
         _xc.typing_target = lambda t: asyncio.sleep(0, (_ty.SimpleNamespace(hwnd=3, pid=4, title="Untitled - Notepad"), None))
         _xc.type = lambda text, w=None: (_typed.append(text), asyncio.sleep(0, done(f"Pasted {len(text)} characters into Untitled - Notepad.",
@@ -3758,6 +4135,17 @@ if __name__ == "__main__":  # python -m core.computer [--live]
     finally:
         user32, windows = _real_u, _real_windows
     # a force close says what it couldn't end, and what it will end
+    _P = [{"pid": 1, "name": "explorer.exe", "mb": 5.0, "parent": 0}, {"pid": 2, "name": "Claude.exe", "mb": 100.0, "parent": 1}, {"pid": 3, "name": "cmd.exe", "mb": 1.0, "parent": 2}, {"pid": 4, "name": "node.exe", "mb": 200.0, "parent": 3},
+          {"pid": 5, "name": "node.exe", "mb": 30.0, "parent": 0}, {"pid": 7, "name": "node.exe", "mb": 20.0, "parent": 5}, {"pid": 6, "name": "powershell.exe", "mb": 9.0, "parent": 1}]
+    assert {k: (g["own"], g["helpers"]) for k, g in by_app(_P).items()} == {"explorer.exe": (5.0, False), "claude.exe": (301.0, True), "node.exe": (50.0, False), "powershell.exe": (9.0, False)}, by_app(_P)
+    _G = [{"name": "chrome.exe", "count": 30, "mb": 1000.0, "own": 3072.0, "cpu": 31.0}, {"name": "MsMpEng.exe", "count": 1, "mb": 1300.0, "own": 300.0, "cpu": 40.0}, {"name": "MemCompression", "count": 1, "mb": 9000.0, "own": 9000.0, "cpu": 0.0}]
+    assert slow_words(85, 0.8, 15.7, _G, 100, 1, False) == ("Memory is nearly full: 0.8 of 16 GB is free. The most is held by Chrome (3.0 GB), Windows' virus scanner (0.3 GB). Closing what you don't need of that helps most. "
+                                                             "The processor is 85% busy: mostly Windows' virus scanner (40%), Chrome (31%).")
+    assert slow_words(90, 8, 15.7, _G[:1] + [{"name": "System", "own": 1.0, "cpu": 5.0}], 100, 1, False) == "The processor is 90% busy.", "mostly only when it is most of it"
+    assert slow_words(12, 8, 15.7, _G, 100, 1, False).startswith("Nothing stands out right now") and "Drive C has only 3.0 GB" in slow_words(12, 8, 15.7, _G, 3, 9, True) and "9 days" in slow_words(12, 8, 15.7, _G, 3, 9, True)
+    if sys.platform == "win32":  # the idle time is no process, and Windows' one answer says what psutil says of this one
+        _t = {x["pid"]: x for x in process_table(cpu=True)}
+        assert 0 not in _t and len(_t) > 20 and abs(_t[os.getpid()]["mb"] - rss_mb(os.getpid())) < 40 and sum(x["cpu"] for x in _t.values()) < 130, (len(_t), _t.get(os.getpid()))
     _real_table, _real_proc = process_table, psutil.Process
 
     class _Stuck:

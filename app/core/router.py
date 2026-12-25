@@ -12,6 +12,7 @@ import os
 import posixpath
 import re
 import time
+from urllib.parse import quote_plus
 
 from . import caution, chats, files, hinglish, places, power, remind, research, reviews, voice as voices
 from .jev import ACTION_SURE, ASK_P, PLAN_FITS_P, REDO_P  # v9's gates (v14: PLAN_FITS_P), named where the questions are (core/jev.py); the policy applies them
@@ -36,7 +37,20 @@ _ADD_PROJECT = [
 _STOP = re.compile(r"^(?:please\s+)?(?:stop|cancel|abort|kill|halt)\b|^(?:never\s*mind|forget\s+(?:it|that)|scratch\s+that)\b", re.I)
 # What only begins like a stop (2026-12-23): "cancel my 4 pm meeting", "stop the download", "forget that I like tea" ended the running
 # task, and Jev was never asked. Left out is only what is clearly no task of Monday's: "stop fixing the navbar" still stops.
+_WITH_WINDOWS = (r"(?:with\s+windows|(?:at|on)\s+(?:start-?\s?up|boot|log\s?in|sign-?\s?in)|(?:when|as\s+soon\s+as)\s+(?:windows\s+starts|i\s+(?:sign|log)\s+in|i\s+(?:turn|switch)\s+on\s+(?:my|the)\s+(?:pc|laptop|computer)|"
+                 r"(?:my|the)\s+(?:pc|laptop|computer)\s+(?:starts|boots|turns\s+on)))")
+_BY_ITSELF = r"(?:\s+(?:up|automatically|by\s+itself|on\s+its\s+own))*"
+_START_UP_LIST = r"(?:the\s+|my\s+|windows\s+)*start-?\s?up(?:\s+(?:apps?|programs?|list))*"
+# One app's switch in Windows' own start-up list (2026-12-24: the first of these stopped Monday's own work)
+_APP_STARTUP = [(on, re.compile(rf"^(?:(?:please|can\s+you|could\s+you)\s+)?(?:{rx})(?:\s+please)?$", re.I)) for on, rx in (
+    (False, rf"(?:stop|prevent|keep)\s+(?P<x>.+?)\s+from\s+(?:starting|opening|running|launching|loading){_BY_ITSELF}\s+{_WITH_WINDOWS}"),
+    (False, rf"(?:don'?t|do\s+not|never)\s+(?:let\s+(?P<x>.+?)\s+(?:start|open|run|launch|load)|(?:start|open|run|launch|load)\s+(?P<y>.+?)){_BY_ITSELF}\s+{_WITH_WINDOWS}"),
+    (False, rf"(?:turn\s+off|switch\s+off|disable|remove|take)\s+(?P<x>.+?)\s+(?:at|from|in|on|off)\s+{_START_UP_LIST}"),
+    (True, rf"(?:make|let|have)\s+(?P<x>.+?)\s+(?:start|open|run|launch|load){_BY_ITSELF}\s+{_WITH_WINDOWS}"),
+    (True, rf"(?:start|open|run|launch|load)\s+(?P<x>.+?){_BY_ITSELF}\s+(?:with\s+windows|(?:at|on)\s+(?:start-?\s?up|boot))"),
+    (True, rf"(?:turn\s+on|switch\s+on|enable|add|put)\s+(?P<x>.+?)\s+(?:at|to|in|on)\s+{_START_UP_LIST}"))]
 _NO_STOP = re.compile(
+    rf"^(?:please\s+)?(?:stop\s+\S.*?\s+from\s+\w+ing{_BY_ITSELF}\s+{_WITH_WINDOWS}\b)|"
     r"^(?:please\s+)?(?:forget\s+(?:it|that)\s+(?!please\b|now\b|for\s+now\b|then\b|and\b|monday\b|task\b|request\b)[\w']+\s+\w"
     r"|(?:stop|cancel|abort|kill|halt)\s+(?:all\s+)?(?:of\s+)?(?:(?:my|our|his|her|their)\s+(?!(?:\w+\s+){0,2}(?:tasks?|jobs?|agents?|requests?|commands?|prompts?|"
     r"questions?|messages?|goals?|bots?|search(?:es)?|research|reports?)\b)\w"
@@ -277,18 +291,32 @@ _WAKE = re.compile(r"^(?:wake\s+up|good\s+morning|rise\s+and\s+shine|are\s+you\s
 _UNTIL = re.compile(rf"^how\s+(?:long|much\s+(?:time|longer)|many\s+(?:hours|minutes))\s+(?:is\s+(?:it|there)\s+|do\s+i\s+have\s+|(?:is\s+|are\s+)?left\s+)?(?:until|till|to|before)\s+(?P<x>{remind._CLOCK})$", re.I)
 _WHICH_DAY = re.compile(rf"^(?:how\s+(?:many\s+days|long|much\s+time)\s+(?:is\s+(?:it|there)\s+|(?:is\s+|are\s+(?:there\s+)?)?(?:left\s+|to\s+go\s+)?)?(?:until|till|to|before)\s+|"
                         rf"(?:what|which)\s+(?:week)?day(?:\s+of\s+the\s+week)?\s+(?:is|was|will|does|did)\s+(?:it\s+(?:be\s+)?on\s+)?)(?P<x>{remind.SOME_DAY})(?:\s+(?:be|fall)(?:\s+on)?|\s+on)?$", re.I)
+_NEAR_DATE = re.compile(rf"^(?:what(?:'?s|\s+is|\s+was|\s+will\s+be)\s+the\s+date|(?:what|which)\s+date\s+(?:is|was|will)(?:\s+it)?(?:\s+be)?|(?:what|which)\s+day\s+(?:is|was|will)(?:\s+it)?(?:\s+be)?(?=\s+(?:tom|yes|the\s+day|day|in\s|\w+\s+(?:day|week)s?\s+(?:from|ago))))"
+                        rf"\s+(?:on\s+|of\s+)?(?P<x>{remind.NEAR_DAY})$", re.I)
 _DAY_ASK = re.compile(r"^what\s+(?:(?:did|have)\s+(?:i|we)\s+(?:do|done|work(?:ed)?\s+on|get\s+done|got\s+done)|(?:was|were)\s+(?:i|we)\s+(?:doing|working\s+on))\s+(?P<day>today|yesterday)$", re.I)
 _TIME_IN = re.compile(r"^(?:(?:what(?:'s|\s+is)\s+|tell\s+me\s+)?(?:the\s+)?(?:current\s+)?time|what\s+time\s+is\s+it)(?:\s+(?:right\s+)?now)?\s+in\s+(?P<x>[a-z][a-z .'-]{1,30}?)(?:\s+(?:right\s+)?now)?$", re.I)
 _TIME = re.compile(r"^(?:what(?:'s|\s+is)\s+the\s+(?:time|date|day)(?:\s+(?:now|today|right\s+now))?|what\s+time\s+is\s+it(?:\s+(?:now|right\s+now))?|"
-                   r"what\s+(?:day|date)\s+is\s+(?:it|today)|(?:tell\s+me\s+)?the\s+time)$", re.I)
+                   r"what\s+(?:day|date)\s+is\s+(?:it|today)|(?:tell\s+me\s+)?the\s+time|"
+                   r"(?:(?:tell\s+me|do\s+you\s+know)\s+)?what(?:'s)?\s+(?:the\s+)?(?:time|day|date)(?:\s+(?:and|or)\s+(?:the\s+)?(?:time|day|date))?\s+(?:it\s+is|is\s+it|is\s+today|today\s+is)(?:\s+(?:now|today|right\s+now))?|"
+                   r"(?:tell\s+me|what(?:'s|\s+is))\s+(?:the\s+)?(?:time|day|date)\s+and\s+(?:the\s+)?(?:time|day|date)(?:\s+(?:now|today|right\s+now))?)$", re.I)
 # (2026-12-22: the battery needs no internet, so a dropped connection, when Jev can't read the question, must not turn it into chat; only a question
 # about this PC's own charge: "what battery should I buy" stays chat)
 _BATTERY = (r"(?:(?:how\s+much|what(?:'s|\s+is))\s+(?:is\s+)?(?:the\s+|my\s+)?(?:(?:laptop|computer|pc)(?:'s)?\s+)?(?:battery|charge)(?:\s+(?:level|percentage|percent|status))?"
             r"(?:\s+(?:does\s+(?:my|the)\s+(?:laptop|computer|pc)\s+have|do\s+i\s+have|(?:is\s+)?(?:left|remaining)))?(?:\s+(?:left|on\s+(?:my|the)\s+(?:laptop|computer|pc)))?|"
+            r"how\s+long\s+(?:(?:will|does|can|would)\s+my\s+(?:(?:laptop|computer|pc)(?:'s)?\s+)?battery|will\s+the\s+(?:(?:laptop|computer|pc)(?:'s)?\s+)?battery)\s+(?:last|hold|run)(?:\s+(?:for|now))?|"
+            r"how\s+long\s+(?:will|does|can|would)\s+(?:the|my|this)\s+(?:laptop|computer|pc)\s+(?:last|hold|stay\s+on|run)\s+on\s+battery|"
+            r"(?:when\s+will|how\s+long\s+(?:until|till|before))\s+(?:the|my)\s+(?:(?:laptop|computer|pc)(?:'s)?\s+)?battery\s+(?:runs?\s+out|dies?|(?:is|be)\s+(?:empty|full|(?:fully\s+)?charged))|"
+            r"(?:when\s+will|how\s+long\s+(?:until|till|before))\s+(?:it(?:'s)?|(?:the|my|this)\s+(?:laptop|computer|pc))\s+(?:(?:is|be)\s+)?(?:fully\s+)?charged|"
+            r"how\s+much\s+battery\s+(?:time|life)\s+(?:is\s+|do\s+i\s+have\s+)?(?:left|remaining)|"
             r"(?:laptop\s+|my\s+)?battery(?:\s+(?:level|percentage|status))?|is\s+(?:my|the)\s+(?:laptop|computer|pc)\s+(?:charging|plugged\s+in))")
 _SOUND_ASK = re.compile(r"^(?:is\s+(?:my|the)\s+mic(?:rophone)?\s+(?:working|on|ok(?:ay)?|connected|muted|fine)|(?:check|test)\s+(?:my|the)\s+mic(?:rophone)?|"
                         r"(?:which|what)\s+(?:mic(?:rophone)?|(?P<out>speakers?|headphones?|(?:audio|sound|output)\s+(?:device|output)))\s+(?:am\s+i\s+using|(?:is|are)\s+(?:in\s+use|being\s+used|connected|on)))(?:\s+now)?$", re.I)
-_SYSTEM = re.compile(r"^(?:" + _BATTERY + r"|system\s+status|computer\s+status|status\s+report|how(?:'s|\s+is)\s+(?:the|my)\s+(?:computer|pc|system|laptop)(?:\s+doing)?|"
+# (which programs start with Windows is Windows' own list, never a chat AI's guess: 2026-12-24)
+_AT_STARTUP = (r"(?:(?:what|which)\s+(?:apps?\s+|programs?\s+|things\s+)?(?:start|run|open|launch|load)s?\s+(?:up\s+)?(?:automatically\s+)?|(?:show|list)\s+(?:me\s+)?(?:the\s+|my\s+|all\s+)*(?:apps?|programs?)\s+that\s+"
+               r"(?:start|run|open|launch|load)s?\s+(?:up\s+)?(?:automatically\s+)?)(?:with\s+windows|(?:at|on)\s+(?:start-?\s?up|boot|log\s?in|sign-?\s?in)|(?:when|once)\s+(?:i\s+(?:sign\s+in|log\s+in|"
+               r"(?:turn|switch)\s+(?:it\s+|(?:my|the)\s+(?:pc|laptop|computer)\s+)?on|start\s+(?:my|the)\s+(?:pc|laptop|computer))|windows\s+starts|(?:my|the)\s+(?:pc|laptop|computer)\s+(?:starts|boots|turns\s+on)))|"
+               r"(?:(?:what|which)\s+are\s+|show\s+(?:me\s+)?|list\s+)?(?:my\s+|the\s+|all\s+)*start-?\s?up\s+(?:apps?|programs?)")
+_SYSTEM = re.compile(r"^(?:" + _BATTERY + r"|" + _AT_STARTUP + r"|system\s+status|computer\s+status|status\s+report|how(?:'s|\s+is)\s+(?:the|my)\s+(?:computer|pc|system|laptop)(?:\s+doing)?|"
                      r"(?:what(?:'s|\s+is)\s+(?:the\s+|my\s+)?)?(?:cpu|ram|memory|gpu)\s+(?:usage|load)|how\s+much\s+(?:ram|memory)\s+(?:is\s+)?(?:free|used|left)|"
                      r"how\s+much\s+(?:free\s+|disk\s+)?(?:space|storage)\s+(?:is\s+(?:free|left|there)|do\s+i\s+have(?:\s+(?:left|free))?)(?:\s+(?:on|in)\s+(?:the\s+|my\s+)?(?:[a-z](?::|\s+drive)?|disk|drives?|pc|laptop|computer))?|"
                      r"(?:free\s+)?disk\s+space|"
@@ -359,6 +387,8 @@ _UI = [
 ]
 # Monday told to close itself, with a slip in "yourself" (2026-12-08: "close ypurself fully" was looked for as an app), or for good (`quit`: how is said)
 _SELF_AWAY = re.compile(r"^(?:close|quit|exit|hide|minimi[sz]e)\s+(?:down\s+)?(?P<x>\w{6,10})(?P<all>\s+(?:fully|completely|entirely))?$", re.I)
+_SELF_OFF = re.compile(r"^(?:(?:turn|switch|shut)\s+(?:yourself|monday)\s+(?:off|down)|(?:turn|switch)\s+off\s+(?:yourself|monday)|shut\s+down\s+yourself|(?:quit|exit)\s+monday|close\s+monday(?=\s+\w))"
+                       r"(?:\s+(?:fully|completely|entirely))?$", re.I)
 _ROUTING = re.compile(r"^(?:use|switch\s+to)\s+(?P<mode>jev|(?:the\s+)?rules?(?:\s+only)?)\s+(?:for\s+)?routing$|^(?P<onoff>enable|disable|turn\s+on|turn\s+off)\s+jev$", re.I)
 def _browser_words():
     """The browsers Windows registers on this PC (computer.browsers, docs/adr/0035) as words for reading a sentence, longest first, read
@@ -388,7 +418,7 @@ _SELF_REPAIR = re.compile(
     r"(?P<off2>turn\s+off|disable)\s+self[\s-]?repair|(?P<on>turn\s+on|enable)\s+self[\s-]?repair|"
     r"(?P<on2>fix|repair|heal)\s+yourself\s+(?:automatically|by\s+yourself|on\s+your\s+own|(?:when(?:ever)?|if)\s+.+)|"
     r"(?P<now>fix|repair|heal)\s+(?:yourself|your\s+own\s+(?:error|bug|problem|fault|mistake|code)|(?:that|it|this)\s+yourself)(?:\s+now)?|"
-    r"(?P<restart>restart|reload)\s+yourself)$", re.I)
+    r"(?P<restart>restart|reload|relaunch)\s+(?:yourself|monday)(?:\s+now)?)$", re.I)
 _ASK_BROWSER = re.compile(r"^(?:ask\s+(?:me\s+)?(?:which|what|whose)\s+browser(?:\s+(?:to\s+use|each\s+time|every\s+time|again))?|"
                           r"forget\s+(?:my\s+)?browser\s+(?:choice|answer|default))$", re.I)  # undo the learned browser answer (core/learn.py)
 _DEFAULT_COMPUTER = re.compile(r"^(?:use|switch\s+to|let)\s+(?P<a>hermes|monday|computer|your\s+own\s+(?:hands|computer\s+control))\s+(?:for|do|handle)\s+"
@@ -437,6 +467,10 @@ _SWITCH_TAB = re.compile(r"^(?:switch|go|change|move|jump|flip)\s+(?:back\s+)?to
                          r"(?P<o>" + "|".join(_ORDINAL_TAB) + r")\s+tab|(?P<rel>next|previous)\s+tab|"
                          r"tab\s+(?:with|called|named|titled|that\s+has)\s+(?:the\s+)?(?P<t1>.+?)|(?P<t2>[^\s].{0,60}?)\s+tab)"
                          r"(?:\s+(?:in|on|of)\s+(?:my\s+|the\s+)?(?P<app>[\w .'+-]{2,40}?)(?:\s+(?:browser|window|app))?)?$", re.I)
+# ...and closed by the same names; "the other tabs", "the last two tabs" name no one tab
+_CLOSE_NAMED_TAB = re.compile(r"^close\s+(?:the\s+|my\s+)?(?:tab\s+(?:number\s+)?(?P<n>\d{1,2})|(?P<o>" + "|".join(_ORDINAL_TAB) + r")\s+tab|"
+                              r"tab\s+(?:with|called|named|titled)\s+(?:the\s+)?(?P<t1>.+?)|(?P<t2>(?!(?:this|that|current|new|other|all|every|any|an?|next|previous)\b)[^\s].{0,60}?)\s+tab)"
+                              r"(?:\s+(?:in|on|of)\s+(?:my\s+|the\s+)?(?P<app>[\w .'+-]{2,40}?)(?:\s+(?:browser|window|app))?)?$", re.I)
 _BACK = re.compile(r"^(?:go\s+)?back(?:\s+(?:a|one)\s+page)?$|^(?:go\s+(?:back\s+)?to\s+)?the\s+previous\s+page$", re.I)
 _CONSOLE = re.compile(r"^(?:check|inspect|read|show(?:\s+me)?|open)\s+(?:the\s+)?(?:browser\s+|page(?:'s)?\s+|chrome\s+)?(?:console|dev\s*tools)(?:\s+errors)?$|"
                       r"^(?:what|any)\s+errors?\s+(?:are\s+)?(?:there\s+)?(?:on|in)\s+(?:this|the)\s+(?:web\s*)?page$|"
@@ -446,7 +480,10 @@ _DOWNLOAD = re.compile(r"^download\s+(?:the\s+|this\s+|that\s+)?(?P<x>.+?)(?:\s+
 _PAGE_SHOT = re.compile(r"^(?:take|grab|capture|get)\s+(?:a\s+)?screenshot\s+of\s+(?:this|the)\s+(?:web\s*)?(?:page|site|website|tab)$|"
                         r"^screenshot\s+(?:this|the)\s+(?:page|tab)$", re.I)
 _READ_PAGE = re.compile(r"^(?:read|summari[sz]e|describe)\s+(?:me\s+)?(?:this|the)\s+(?:web\s*)?(?:page|website|site|article)(?:\s+(?:to|for)\s+me)?$|"
-                        r"^what(?:'s|\s+is)\s+on\s+(?:this|the)\s+(?:web\s*)?page$", re.I)
+                        r"^what(?:'s|\s+is)\s+on\s+(?:this|the)\s+(?:web\s*)?page$|"
+                        # (a question about it: plain chat can't see the page, 2026-12-25)
+                        r"^(?:(?:what(?:'s|\s+is)|tell\s+me\s+what)\s+this\s+(?:web\s*)?(?:page|site|article)(?:\s+is)?\s+(?:all\s+)?about|(?:explain|tell\s+me\s+about)\s+this\s+(?:web\s*)?(?:page|site|article)|"
+                        r"what\s+does\s+this\s+(?:web\s*)?(?:page|site|article)\s+say)(?:\s+(?:to\s+me|please))?$", re.I)
 _PAGE_IN = re.compile(r"^(?P<op>translate|read|summari[sz]e|describe|explain)\s+(?:me\s+)?(?:this|the)\s+(?:web\s*)?(?:page|website|site|article)(?:\s+(?:to|for)\s+me)?\s+(?:in|to|into)\s+"
                       r"(?P<lang>hindi|gujarati|english|marathi|punjabi|bengali|tamil|telugu|kannada|malayalam|urdu|sanskrit|spanish|french|german|italian|portuguese|arabic|chinese|japanese|korean|russian)$", re.I)
 # (money: currencies the European Central Bank has a rate for; "pounds" only with another currency beside it, so never the weight)
@@ -510,6 +547,14 @@ _OPEN_TABS = re.compile(r"^(?:(?:what|which|how\s+many)\s+(?:\w+\s+)?tabs\s+(?:a
                         r"(?:open\s+)?tabs(?:\s+open)?)(?:\s+(?:in|on)\s+(?:my\s+|the\s+)?(?P<app>[\w .'+-]{2,40}?))?(?:\s+(?:right\s+now|now))?$", re.I)
 _OPEN_APPS = re.compile(rf"\b{_APPS}\b.*\b(?:open|running)\b|\b(?:open|running)\s+{_APPS}\b", re.I)
 _EXPLAIN_APP = re.compile(r"^(?:tell\s+me\s+)?what(?:'s|\s+is)\s+(?:happening|going\s+on)\s+(?:in|on)\s+(?:the\s+|my\s+)?(?P<app>.+)$", re.I)
+# One program's own volume (2026-12-24). Only programs known to play sound: "turn down the heating" is no volume
+_APP_SOUND = r"(?P<app>spotify|apple\s+music|itunes|vlc|(?:google\s+)?chrome|brave|(?:microsoft\s+)?edge|firefox|opera|discord|(?:microsoft\s+)?teams|zoom|whatsapp|telegram|steam|netflix|media\s+player)"
+_APP_TO = r"(?:\s+(?P<how>to|by|at)?\s*(?P<n>\d{1,3})\s*(?:%|percent)?)"
+_APP_VOLUME = [re.compile(x, re.I) for x in (
+    rf"^(?P<v>set|change|put|turn|bring|increase|raise|reduce|lower|decrease)\s+(?:the\s+)?(?:volume|sound)\s+(?:of|on|in|for)\s+{_APP_SOUND}(?:\s+(?P<d>up|down))?{_APP_TO}?$",
+    rf"^(?P<v>set|change|put|turn|bring|increase|raise|reduce|lower|decrease)\s+{_APP_SOUND}(?:'?s)?\s+(?:volume|sound)(?:\s+(?P<d>up|down))?{_APP_TO}?$", rf"^turn\s+{_APP_SOUND}\s+(?P<d>up|down){_APP_TO}?(?:\s+a\s+(?:bit|little))?$",
+    rf"^turn\s+(?P<d>up|down)\s+(?:the\s+(?:volume|sound)\s+(?:of|on|in|for)\s+)?{_APP_SOUND}{_APP_TO}?$", rf"^{_APP_SOUND}\s+volume(?:\s+(?P<d>up|down))?{_APP_TO}?$", rf"^(?P<m>mute|unmute)\s+(?:the\s+(?:sound|volume)\s+of\s+)?{_APP_SOUND}$",
+    rf"^make\s+{_APP_SOUND}\s+(?:a\s+(?:bit|little)\s+)?(?P<l>louder|quieter|softer)$")]
 _BIT = r"(?:\s+(?:a\s+(?:bit|little|tad)|a\s+little\s+bit|slightly|some))?"  # ("turn the volume down a bit", "make it a bit louder": 2026-10-29)
 _LOUD = r"(?:(?:the|this|that|my)\s+)?(?:volume|sound|audio|music|song|track|video|movie|podcast)"  # ("make the music quieter" went to a screen agent: 2026-12-23)
 _SOUND = r"(?:(?:the|my)\s+)?(?:sound|audio|volume)"
@@ -621,7 +666,7 @@ _REC_RUN = re.compile(r"^(?:run|execute)\s+(?:the\s+|my\s+)?(?P<name>.+?)\s+(?:w
 _MOM = r"(?:mom|m\.o\.m\.?|minutes(?:\s+of\s+(?:the\s+|this\s+)?meeting)?|meeting\s+(?:minutes|notes|mom)|the\s+meeting\s+minutes)"
 _MINUTES_START = re.compile(rf"^{_POLITE}(?:(?:start|begin|take|make|record|write|note)\s+(?:the\s+|a\s+|my\s+|this\s+|down\s+the\s+)?{_MOM}"
                             rf"(?:\s+(?:now|please|of\s+this\s+meeting|for\s+this\s+meeting|for\s+me))?|"
-                            rf"(?:start|begin)\s+(?:recording|listening\s+to|taking)\s+(?:the\s+|this\s+|a\s+)?(?:meeting|{_MOM})|"
+                            rf"(?:start|begin)\s+(?:recording|listening\s+to|taking|making|writing)\s+(?:the\s+|this\s+|a\s+)?(?:meeting|{_MOM})|"
                             r"(?:(?:start|begin)\s+recording|record)\s+(?:the\s+|this\s+|my\s+|our\s+)?(?:meeting|call))\W*$", re.I)
 _MINUTES_STOP = re.compile(rf"^{_POLITE}(?:(?:stop|finish|end|save|close|wrap\s+up)\s+(?:recording\s+|taking\s+)?(?:the\s+|my\s+|this\s+)?(?:{_MOM}|meeting)"
                            r"(?:\s+(?:now|please))?|(?:the\s+)?meeting(?:'s|\s+is)?\s+(?:over|done|finished|ended))\W*$", re.I)
@@ -681,6 +726,116 @@ def board_cmd(c):
     if not what:
         return {"rule": "board:open", "op": "open"} if m.groupdict().get("board") else None  # ("make a flowchart": of what? not ours to guess)
     return {"rule": "board:draw", "op": "draw", "what": f"a {kind.lower()} of {what}" if kind else what}
+
+
+# What may wait for its time: the owner's own screen and sound. Nothing written, sent, searched or deleted; a shutdown has its own delay (core/power.py), and a recording never starts by itself
+_MAY_WAIT = {"computer": {"open", "close", "play", "media", "volume", "brightness", "theme", "radio", "screenshot", "window"}, "browser": {"open_url"}, "power": {"lock"}}
+_THIS_ONE = r"(?:it|this|that|them|these|those|(?:this|that|the)\s+(?:window|tab|app|page|screen))"
+_UNDO = r"(?P<un>resume|unpause|unmute|play|turn\s+on|switch\s+on|open)"
+_ENDS = r"(?P<off>stop|close|end|pause|quit|exit|finish|turn\s+off|switch\s+off|shut)"
+_POINTS = re.compile(rf"^(?:{_ENDS}|{_UNDO})(?:\s+(?P<it>{_THIS_ONE})(?:\s+(?P<way>on|off|down|again))?)?$|^(?:turn|switch|shut)\s+(?P<it2>{_THIS_ONE})\s+(?P<way2>on|off|down)$|^(?:minimi[sz]e|maximi[sz]e|mute)\s+(?P<it3>{_THIS_ONE})$", re.I)
+_LOUDER = re.compile(r"^(?:turn|make)\s+(?:it|this|that)\s+(?:(?:a\s+)?(?:bit|little)\s+)?(down|up)$", re.I)  # ("turn it down": the sound, whatever is in front)
+_THEN_END = re.compile(r"^(?P<first>\S.*)(?:\s*,\s*(?:and\s+)?(?:then\s+)?|\s+and\s+(?:then\s+)?|\s+then\s+)(?P<end>(?:stop|close|end|pause|quit|exit|finish|turn|switch|shut|resume|unpause|unmute|play|open)\b\s*\S.*)$", re.I)
+_THEN_AT = re.compile(r"^(?P<first>\S.*)\s+(?:and\s+then|and|then)\s+(?P<when>(?:in|after)\s+(?:half\s+an?\s+|an?\s+|\w+\s+){1,2}(?:sec(?:ond)?|min(?:ute)?|hour|hr)s?|"
+                      r"at\s+(?:\d{1,2}(?:[:.]\d\d)?(?:\s*[ap]\.?m\.?)?|noon|midnight))\s*,?\s+(?P<end>\S.*)$", re.I)
+
+
+def _changes(steps):
+    """What steps change: a later one on the same thing undoes it (open / close Notepad, play / pause, Wi-Fi on / off)."""
+    out = set()
+    for s in steps or []:
+        a, act = s["args"], s["action"]
+        if act in ("open", "close"):
+            out.add(("app", str(a.get("target")).lower()))
+        elif act in ("play", "media"):
+            out |= {("music",)} | ({("app", str(a["app"]).lower())} if a.get("app") else set())
+        elif act in ("radio", "theme") or act == "volume" and a.get("op") in ("mute", "unmute"):
+            out.add((act, a.get("app") or a.get("kind")))
+    return out
+
+
+def _then_what(points, first, taking):
+    """What “… and stop it” means after `first`, said with its name ("close Notepad"): by then something else may be in front. None: it can't be told."""
+    steps, undo = first.get("steps") or [], bool(points["un"] or (points["way2"] or "").lower() == "on")
+    pause = (points["off"] or "").lower() == "pause"
+    if taking:
+        return None if undo else "pause the minutes" if pause else "stop the minutes"
+    for s in reversed(steps):
+        a, act = s["args"], s["action"]
+        if act == "open" and a.get("target") and not undo:  # ("turn on bluetooth and open Spotify and close it": Spotify)
+            break
+        if act in ("play", "media"):
+            on = act == "play" or a.get("op") == "play"
+            return "resume the music" if undo and a.get("op") == "pause" else "pause the music" if on and not undo else None
+        if act == "volume" and a.get("op") == "mute" and undo:
+            return "unmute" + (f" {a['app']}" if a.get("app") else "")
+        if act == "radio" and bool(a.get("on")) != undo:
+            return f"turn {'on' if undo else 'off'} {a.get('kind')}"
+        if act == "theme" and (a.get("mode") == "dark") != undo:
+            return f"turn {'on' if undo else 'off'} dark mode"
+    names = [str(s["args"]["target"]) for s in steps if s["action"] == "open" and s["args"].get("target")]
+    if undo or not names:
+        return None
+    return "pause the music" if pause else "close " + " and ".join(names if re.search(r"\b(?:them|these|those)\b", points[0], re.I) else names[-1:])
+
+
+def waits_cmd(c, projects):
+    """“play lofi at 6 pm” -> a job for core/remind.py; “start taking mom and close it after 5 mins” -> the same with `first`, done now; "cant" with what is missing.
+    None: no time in it, or not a command that may wait. One time at the end is for the whole ("close Chrome and lock my laptop at 11 pm"), unless the end undoes the start
+    ("open Notepad and close it / close Notepad in 5 minutes") or has the time to itself ("… and after 5 minutes close it")."""
+    c = re.sub(r"\bfrom$", "from now", re.sub(r"\s+", " ", c))  # (_TAIL takes a last "now" for a filler)
+    one = {"op": "cant", "why": "One time in one request, please: say the second one by itself."}
+    at, first = _THEN_AT.match(c), None
+    m = at or _THEN_END.match(c)
+    lt = remind.later(f"{at['end']} {at['when']}" if at else m["end"]) if m else None
+    if lt:
+        first = route(m["first"], projects)
+        if (first.get("remind") or {}).get("kind") == "job":
+            return one
+        taking = first["intent"] == "MINUTES" and first.get("op") in ("start", "continue")
+        if not taking and not (first["intent"] == "TOOL" and _can_wait(first.get("steps"))):
+            return None  # ("make a note: finish the report and close the deal at 5 pm")
+        loud, points = _LOUDER.match(lt["what"]), _POINTS.match(lt["what"])
+        end = route(lt["what"], projects).get("steps") or []
+        undoes = _changes(first.get("steps")) & _changes(end) or first.get("steps") and first["steps"][-1]["action"] == "open" and any(s["action"] == "media" for s in end)
+        if loud:
+            lt["what"] = f"volume {loud[1].lower()}"
+        elif points:
+            what = _then_what(points, first, taking)
+            if not what:
+                return {"op": "cant", "why": f"Tell me what to do then, like “close Chrome in 10 minutes”, not “{lt['what']}”."}
+            lt["what"] = what
+        elif not (taking or at or undoes):
+            lt = first = None  # (one time for both)
+    lt = lt or remind.later(c)
+    if not lt:
+        m = re.match(r"^(\S.*)\s+(?:and|then)\s+(\S.*)$", c, re.I)  # "close Chrome at 11 pm and lock my laptop" would lock it now
+        if m and remind.later(m[1]) and (route(m[1], projects).get("remind") or {}).get("kind") == "job" and _can_wait(route(m[2], projects).get("steps")):
+            return {"op": "cant", "why": "Is that time for both? Then say it at the end; if not, say them one by one, please."}
+        return None
+    if re.match(r"(?:the\s+|my\s+|our\s+)?meeting\b", lt["what"], re.I):  # ("the meeting ended at 5 pm" is told, not asked)
+        return None
+    loud, points = _LOUDER.match(lt["what"]), _POINTS.match(lt["what"])
+    if loud:
+        lt["what"] = f"volume {loud[1].lower()}"
+    elif points and re.fullmatch(rf"pause(?:\s+{_THIS_ONE})?", lt["what"], re.I):
+        lt["what"] = "pause the music"
+    elif points and re.search(_THIS_ONE, lt["what"], re.I):  # (whatever is in front by then: never)
+        return {"op": "cant", "why": f"Say what by its name, like “close Chrome in 10 minutes”: by then something else may be in front, so not “{lt['what']}”."}
+    d = route(lt["what"], projects)
+    if d["intent"] == "STOP":  # ("stop in 5 minutes" stopped at once)
+        return {"op": "cant", "why": "I stop my own work only right away: say “stop”. For something else say what, like “stop the music in 10 minutes”."}
+    if not (d["intent"] == "MINUTES" and d.get("op") in ("stop", "pause") or d["intent"] == "TOOL" and _can_wait(d.get("steps"))):
+        return None
+    if lt.pop("bare") and any(s["action"] in ("volume", "brightness") for s in d.get("steps") or []):  # ("set the volume at 5" is a level)
+        return None
+    return {**lt, **({"first": m["first"].rstrip(" ,")} if first else {})}
+
+
+def _can_wait(steps):
+    """Only what may wait, and never at "this" or at nothing: what is in front changes."""
+    return bool(steps) and all(s["action"] in _MAY_WAIT.get(s["tool"], ()) and not re.fullmatch(_THIS_ONE + "|window|tab", str(s["args"].get("target") or ""), re.I)
+                               and (s["action"] not in ("close", "window") or s["args"].get("target") or s["args"].get("all")) for s in steps)
 
 
 def minutes_cmd(c):
@@ -795,12 +950,15 @@ _ALL_WINDOWS = re.compile(r"^(?:(?P<op>close|quit|exit|minimi[sz]e|restore)\s+(?
                           r"(?:all(?:\s+of)?(?:\s+(?:the|my|these|those))?|every|sab(?:hi)?|saa?r[ei])(?P<other3>\s+other)?(?:\s+open(?:ed)?)?\s+(?:apps?|applications?|windows?|programs?))(?:\s+(?:in|on)\s+(?:(?:the|my|this)\s+)?(?:desktop|screen|pc|computer|laptop))?"
                           r"(?:\s+(?:except(?:\s+for)?|but|apart\s+from|other\s+than)\s+(?:the\s+|my\s+)?(?P<keep>.+?))?|(?:show|go\s+to)\s+(?:the\s+|my\s+)?desktop)$", re.I)
 _SHORTCUTS = (  # said by what they do; pressed in the window in front
-    (re.compile(r"^zoom\s+in(?:\s+(?:on\s+)?(?:it|this|here|(?:the|this)\s+(?:page|screen|window)))?$|^make\s+(?:the\s+|this\s+)?(?:text|words|page|letters)\s+(?:a\s+(?:bit|little)\s+)?(?:bigger|larger)$", re.I), "Zoom in", ["ctrl", "="]),
-    (re.compile(r"^zoom\s+out(?:\s+(?:of\s+)?(?:it|this|here|(?:the|this)\s+(?:page|screen|window)))?$|^make\s+(?:the\s+|this\s+)?(?:text|words|page|letters)\s+(?:a\s+(?:bit|little)\s+)?smaller$", re.I), "Zoom out", ["ctrl", "-"]),
+    (re.compile(r"^zoom\s+in(?:\s+(?:on\s+)?(?:it|this|here|(?:the|this)\s+(?:page|screen|window)))?(?:\s+(?:a\s+(?:(?:little\s+)?bit|little)(?:\s+more)?|more))?$|^make\s+(?:the\s+|this\s+)?(?:text|words|page|letters)\s+(?:a\s+(?:bit|little)\s+)?(?:bigger|larger)$", re.I), "Zoom in", ["ctrl", "="]),
+    (re.compile(r"^zoom\s+out(?:\s+(?:of\s+)?(?:it|this|here|(?:the|this)\s+(?:page|screen|window)))?(?:\s+(?:a\s+(?:(?:little\s+)?bit|little)(?:\s+more)?|more))?$|^make\s+(?:the\s+|this\s+)?(?:text|words|page|letters)\s+(?:a\s+(?:bit|little)\s+)?smaller$", re.I), "Zoom out", ["ctrl", "-"]),
     (re.compile(r"^(?:(?:go|enter|switch\s+to|exit|leave|get\s+out\s+of)\s+(?:the\s+)?full\s*-?\s*screen(?:\s+mode)?|make\s+(?:it|this|(?:the|this)\s+(?:page|window|video))\s+full\s*-?\s*screen)$", re.I), "Full screen on or off (F11)", ["f11"]),
     (re.compile(r"^(?:reset\s+(?:the\s+)?zoom|zoom\s+(?:back\s+)?to\s+(?:normal|100\s*%?))$", re.I), "Reset the zoom", ["ctrl", "0"]),
     (re.compile(r"^(?:re-?open|restore|bring\s+back)\s+(?:the\s+|that\s+|my\s+)?(?:last\s+)?(?:closed\s+tab|tab\s+i\s+(?:just\s+)?closed)$", re.I),
      "Reopen the tab closed last", ["ctrl", "shift", "t"]),
+    (re.compile(r"^(?:(?:go\s+to\s+(?:the\s+)?|show\s+(?:me\s+)?(?:the\s+)?)?next\s+)?slide$", re.I), "Go to the next slide", ["pagedown"]),  # (a bare "slide": _clause took the "next" off as a filler)
+    (re.compile(r"^(?:go\s+(?:back\s+)?to\s+(?:the\s+)?|show\s+(?:me\s+)?(?:the\s+)?)?previous\s+slide$|^go\s+back\s+to\s+(?:the\s+)?last\s+slide$|^(?:go\s+)?(?:back\s+)?(?:a|one)\s+slide(?:\s+back)?$", re.I), "Go to the slide before", ["pageup"]),
+    (re.compile(r"^(?:(?:go|jump|skip)\s+to\s+(?:the\s+)?|show\s+(?:me\s+)?(?:the\s+)?)?(?:last|final)\s+slide$", re.I), "Go to the last slide", ["end"]),
     (re.compile(r"^go\s+forward(?:\s+(?:a|one)\s+page)?$", re.I), "Go forward a page", ["alt", "right"]),
     (re.compile(r"^(?:refresh|reload)(?:\s+(?:it|this|(?:(?:the|this)\s+)?(?:page|tab|site|web\s*site)))?$", re.I), "Load the page again", ["f5"]),
     (re.compile(r"^print\s+(?:it|this|(?:the|this)\s+(?:page|document|file))$", re.I), "Print this page or document (its print window opens, the owner presses Print)", ["ctrl", "p"]),
@@ -809,6 +967,7 @@ _ANSWER_WORDS = r"(?:(?:(?:your|that|the|this)\s+(?:last\s+|previous\s+)?(?:answ
 # "type my phone number here" typed those words: what is the owner's own has to be known first (the memory, or asked)
 _MY_OWN = re.compile(r"my\s+(?:own\s+|full\s+|first\s+|last\s+|home\s+|work\s+)?(?:name|surname|e-?mail(?:\s+(?:id|address))?|phone(?:\s+number)?|mobile(?:\s+number)?|number|address|birthday|date\s+of\s+birth)(?:\s+here)?", re.I)
 # "put Chrome on the left and Notepad on the right" was one window called "chrome on the left and notepad"
+_SLIDESHOW = re.compile(r"^(?:start|begin|play|run)\s+(?:the\s+|my\s+)?(?:slide\s*show|presentation)$", re.I)
 _TWO_PLACES = re.compile(r"^(?P<v>put|snap|move|dock)\s+(?P<a>.+?\s+(?:to|on|onto)\s+(?:the\s+)?(?:left|right)(?:\s+(?:half|side))?)\s*,?\s+and\s+(?!(?:then|put|snap|move|dock)\b)"
                          r"(?P<b>.+?\s+(?:to|on|onto)\s+(?:the\s+)?(?:left|right)(?:\s+(?:half|side))?)$", re.I)
 _HOW_MANY_IN = re.compile(r"^how\s+many\s+(?:files|things|items|folders)\s+(?:are\s+(?:there\s+)?|do\s+i\s+have\s+)(?:in|on|inside)\s+(?:my\s+|the\s+)?"
@@ -928,7 +1087,7 @@ _CLEAR_NOTEPAD = re.compile(rf"^(?:clear|empty|wipe|erase)(?:\s+out)?\s+(?:(?:th
 # "…inside it", "…in there", "…in the document": the place the plan is already working in, not a field to look for
 _HERE = re.compile(r"^(?:it|there|that|this|here|(?:the\s+)?(?:document|file|note|page|window|editor|app)|(?:a\s+|the\s+)?new\s+(?:tab|document|file|note))$", re.I)
 _CODE_THING = re.compile(r"(?:\w+\s+)?(?:project|repo|repository|codebase|code)", re.I)
-_SCROLL = re.compile(r"^scroll\s+(?P<dir>up|down|left|right)(?:\s+(?:a\s+(?:bit|little)|(?P<lot>a\s+lot|more)|(?P<n>\d{1,2})\s+times?))?$|^scroll\s+to\s+the\s+(?P<end>top|bottom)$|^page\s+(?P<pg>up|down)$", re.I)
+_SCROLL = re.compile(r"^scroll\s+(?P<dir>up|down|left|right)(?:\s+(?:a\s+(?:(?:little\s+)?bit|little)(?:\s+more)?|(?P<lot>a\s+lot(?:\s+more)?|more)|(?P<n>\d{1,2})\s+times?))?$|^scroll\s+to\s+the\s+(?P<end>top|bottom)$|^page\s+(?P<pg>up|down)$", re.I)
 _CLICK = re.compile(r"^(?P<how>click|double[\s-]?click|right[\s-]?click|tap|select|press|hit)\s+(?:on\s+)?(?:the\s+)?(?P<x>.+?)(?:\s+(?:button|link|tab|icon|menu|option|item|field|box|checkbox))?$", re.I)
 # where a click goes when it says so: "… in Notepad's window", "… in your own window" (Monday's: refused, it's the owner's)
 _IN_APP = re.compile(r"^(?P<x>.+?)(?:\s+(?:button|link|tab|icon|menu|option|item))?\s+(?:in|on)\s+(?:the\s+)?(?P<app>[\w .'’-]+?)(?:'s|’s)?"
@@ -945,6 +1104,26 @@ _PHOTO = re.compile(r"^(?:take|click|capture|snap|shoot|get)\s+(?:a\s+|my\s+|the
 _NOT_AN_APP = re.compile(r"\b(?:timer|alarm|reminder|countdown|stopwatch|meeting|call|recording|conversation|game|song|music|playlist)\b", re.I)
 _SITES = ("youtube", "google", "bing", "duckduckgo", "github", "stackoverflow", "stack overflow", "wikipedia", "amazon", "reddit",
           "npm", "pypi", "google maps", "maps", "images", "google images", "news", "twitter", "x", "linkedin", "spotify", "gmail")
+# "Write a poem about rain", "write an email to my landlord about the tap": a text asked for by its kind, which somebody has to write first; never those very words
+# typed (2026-12-24). "Write a message hello there" and "type a poem" stay the words to type
+_A_TEXT = (r"(?:me\s+|us\s+)?(?:an?|another|some)\s+(?:(?!(?:about|on|for|to|of|from|saying|that)\b)[\w'’-]+\s+){0,3}?"
+           r"(?:poems?|shayari|haiku|song|rap|story|essay|article|blog(?:\s+post)?|paragraph|e-?mail|mail|letter|application|message|caption|speech|script|review|reply|joke|quote|bio|"
+           r"invitation|apology|complaint|resignation|slogan|recipe|list|checklist|outline)"
+           r"(?:\s+(?:about|on|for|to|of|from|asking|saying|telling|thanking|that|with|in)\s+\S.*)?")
+_WRITE_ME = re.compile(rf"^(?:(?:now|so|okay|ok)\s+)?(?:write|draft|compose)\s+(?P<what>{_A_TEXT})$", re.I)
+_IN_PLACE = re.compile(r"^(?P<what>.+?)\s+(?:in|into|inside)\s+(?P<place>(?:the\s+|my\s+)?notepad|it|there|here)$", re.I)
+# ...that belongs in an app, or goes somewhere once it is written: the agent's, whole
+_NOT_A_DRAFT = re.compile(rf"\S@\S|\b(?:in|into|inside|on|via|through|using)\s+(?:the\s+|my\s+)?(?:it|there|here|notepad|wordpad|word|excel|power\s*point|outlook|whats\s*app|telegram|instagram|"
+                          rf"facebook|messenger|teams|slack|discord|chrome|brave|{'|'.join(map(re.escape, _SITES))})\b|"
+                          r"\band\s+(?:then\s+)?(?:send|save|post|e?-?mail|share|type|paste|put|open|print|copy)\b", re.I)
+
+
+def a_draft(text):
+    """Is this a request for a text to read, and nothing else? Its answer is that text, in the chat."""
+    c = _clause(text)
+    return bool(_WRITE_ME.match(c)) and not _NOT_A_DRAFT.search(c) or hinglish.a_text(text)
+
+
 _SITE = r"(?P<site>youtube|google(?:\s+(?:maps|images|news))?|bing|duckduckgo|github|stack\s*overflow|wikipedia|amazon|reddit|npm|pypi|maps|twitter|linkedin|spotify)"
 _SEARCH = [
     # a browser named at the end is where, not part of the words (2026-12-01: "search for sketchup in brave" searched "sketchup in brave")
@@ -1014,16 +1193,23 @@ _INSTEAD = re.compile(rf"^(?:please\s+)?never\s*mind\b[^,.;]{{0,60}}[,.;]\s*(?:(
 _KARO = re.compile(r"^(play|search|type|write|open|close|click|google|minimi[sz]e|maximi[sz]e|pause|stop|scroll)\s+(?:karo|kro|kar\s*d(?:o|ena|e)|kar(?:na|iye)|kijiye)(?:\s+|$)", re.I)
 _DONT = re.compile(r"^(?=.*\b(?:play|search|type|write|open|close|click|google|start|stop|pause)\b).*\b(?:nahi|nahin|nai|mat|na)\s+(?:kar(?:o|na|iye)?|kro)\W*$", re.I)
 _SPLIT = re.compile(rf"\s*(?:,\s*(?:and\s+)?(?:then\s+)?|\s+and\s+then\s+|\s+then\s+|\s+and\s+|;\s*|\.\s+)(?={_CLAUSE_START}\b"
+                    r"|(?:send|share|put)\s+(?:it|that|this)\s+(?:to|on|onto|with)\s+(?:me|(?:my|the)\s+(?:phone|mobile))\b"
                     r"|in\s+(?:it|that|there)\s+(?:open|create|make|add)\s+(?:a\s+|another\s+)?new\s+tab\b)"  # ("open Notepad and in that open a new tab")
                     r"(?!(?:youtube|google)\s*(?:[,.!?]|\s+and\b|$))", re.I)  # (a site's name alone is a name in a list, not "youtube <query>": _expand)
+# "open Chrome and can you also search cats" (2026-12-25): the asking words between two commands; not after something is written or sent, whose words these may be
+_AND_YOU = re.compile(rf"(\s+and|,(?:\s*and)?)\s+(?:(?:along\s+)?with\s+that,?\s+)?(?:(?:can|could|would|will)\s+you\s+(?:(?:also|please|kindly|just)\s+)*|(?:(?:also|please|kindly|just)\s+)+)(?={_CLAUSE_START}\b)", re.I)
+_SAYS = re.compile(r"\b(?:writ|typ|sen[dt]|sa(?:y|id)|tell|messag|text|not(?:e(?!pad)|ing)|remind|dictat|ask|draft|reply|mail|email|post)\w*", re.I)
+_ITS_END = re.compile(r"(?:save|copy|close|undo)\b(?:\s+(?:it|this|that|everything|the\s+file|notepad))?\s*(?:$|[,.;]|and\b)", re.I)  # ("write hello and also save it")
 _LEAD = re.compile(rf"^(?:(?:and|then|also|please|pls|plz|kindly|now|next(?!\s+(?:song|track|one|video|episode|{_MEDIA_APPS})\b)|after\s+that|finally|ok(?:ay)?|so|"
-                   rf"uh+|um+|uhm+|hmm+|er+|well|alright)[\s,]+)+", re.I)
+                   rf"uh+|um+|uhm+|hmm+|er+|well|alright|hello|hey|hi|"
+                   # ("Yes write this" answers something said before: a yes goes only before a whole command of its own)
+                   rf"(?:yes|yeah|yep|yup)(?=[\s,]+(?:open|close|play|search)\b(?!.*\b(?:it|this|that|them|these|those|there|one)\b)))[\s,]+)+", re.I)
 # What follows the command and isn't its target ("notepad pls", "open Notepad for me real quick", 2026-10-27)
 _TAIL = re.compile(r"(?:\s+(?:please|pls|plz|for\s+me|right\s+now|now|thanks|thank\s+you|thx|real\s+quick|quickly|too|also|as\s+well))+$", re.I)
 # What precedes it ("would you mind opening Notepad", "I want you to open Spotify"): "mind" only before a gerund (_GERUNDS), so "mind the gap" stays.
 # 2026-11-12, from the owner's phone: "Now we have to close edge and file manager" was read as chat, so Jev's one app (Edge) was all that
 # closed, and the task said done; "Close file manager too" looked for an app called "file manager too".
-_POLITE_LEAD = re.compile(r"^(?:(?:(?:would|do)\s+you\s+)?mind\s+(?=\w+ing\b)|(?:can|could|would|will)\s+you\s+(?:please\s+|kindly\s+)?|i\s+(?:want|need)\s+you\s+to\s+|"
+_POLITE_LEAD = re.compile(r"^(?:(?:(?:would|do)\s+you\s+)?mind\s+(?=\w+ing\b)|(?:can|could|would|will)\s+you\s+(?:(?:please|kindly|also)\s+)*|i\s+(?:want|need)\s+you\s+to\s+(?:also\s+)?|"
                           r"go\s+ahead\s+and\s+|i'?d\s+like\s+you\s+to\s+|let'?s\s+|(?:we|you)\s+(?:have|need|got)\s+to\s+|(?:we|you)\s+gotta\s+|"
                           r"we\s+(?:should|must)\s+)", re.I)
 _NUM_WORDS = {"a": 1, "one": 1, "two": 2, "three": 3, "five": 5}
@@ -1032,6 +1218,21 @@ _FILE = r"[\w .()'-]+?\.[a-z0-9]{1,6}"  # a file named with its extension: "note
 _SAVE = re.compile(rf"^save(?:\s+(?:it|this|that|the\s+(?:file|document|note|text)|my\s+work))?(?:\s+as\s+(?P<name>[^\\/:*?\"<>|]+?))?"
                    rf"(?:\s+(?:on|in|to|into)\s+{_FOLDER})?$", re.I)
 _CLIP_GET = re.compile(r"^(?:what\s+did\s+i\s+(?:just\s+|last\s+)?copy(?:\s+last)?|what(?:'?s|\s+is)\s+(?:on|in)\s+(?:my|the)\s+clipboard|(?:read|show)\s+(?:me\s+)?(?:my|the)\s+clipboard)$", re.I)
+_WIN_UPDATE = re.compile(r"^(?:(?:check|look)\s+for\s+(?:new\s+|any\s+)?windows\s+updates?|(?:are\s+there\s+)?(?:any\s+)?(?:new\s+)?windows\s+updates?(?:\s+available)?|update\s+(?:windows|my\s+(?:pc|laptop|computer)))$", re.I)
+_WIN_WALLPAPER = re.compile(r"^(?:change|set|pick|choose)\s+(?:my\s+|the\s+|a\s+(?:new\s+)?)?(?:(?:desktop|laptop|pc)\s+)?(?:wallpaper|background)$", re.I)
+# ...and the copies before that one, which the notch keeps (2026-12-24, pocket.past_copies)
+_CLIP_KIND = {"link": "link", "url": "link", "web address": "link", "picture": "image", "image": "image", "screenshot": "image", "photo": "image", "file": "files"}
+_CLIP_KINDS = rf"(?:{'|'.join(_CLIP_KIND)})"
+_CLIP_N = {w: i for i, w in enumerate(("two", "three", "four", "five", "six", "seven", "eight", "nine", "ten"), 2)}
+_CLIP_BEFORE = re.compile(r"^(?:what\s+(?:did\s+i\s+copy|had\s+i\s+copied|i\s+(?:had\s+)?copied)\s+(?:just\s+|right\s+)?before(?:\s+(?:this|that|it|the\s+last\s+one))?|"
+                          r"(?:what\s+was|what'?s|show\s+me)\s+the\s+(?:previous|second[\s-]last|second[\s-]to[\s-]last)\s+(?:(?:thing|text|one)\s+(?:that\s+)?i\s+copied|copy))$", re.I)
+_CLIP_LAST_N = re.compile(rf"^(?:(?:what\s+(?:are|were)|show|tell|read|give|list)\s+(?:me\s+)?)?(?:the\s+|my\s+)?last\s+(?P<n>\d{{1,2}}|few|{'|'.join(_CLIP_N)})\s+(?:copies|(?:things?|texts?|(?P<k>{_CLIP_KINDS})s?)\s+"
+                          r"(?:that\s+)?i(?:'?ve|\s+have)?\s+copied)$|^what\s+else\s+(?:did\s+i\s+copy|have\s+i\s+copied)$|"
+                          r"^what\s+(?:all\s+)?(?:have\s+i|did\s+i)\s+cop(?:y|ied)\s+(?:(?P<today>today)|earlier|recently|so\s+far)$", re.I)
+_CLIP_ONE = re.compile(rf"^(?:(?:what\s+was|what'?s|find|show(?:\s+me)?|get(?:\s+me)?|give\s+me)\s+the\s+(?:last\s+)?(?P<k>{_CLIP_KINDS})\s+(?:that\s+)?i\s+(?:just\s+|last\s+)?copied|which\s+(?P<k2>{_CLIP_KINDS})\s+did\s+i\s+(?:just\s+|last\s+)?copy)"
+                       r"(?:\s+(?:last|earlier|today|before))?$", re.I)
+_CLIP_BACK = re.compile(rf"^(?:put|copy|get|bring)\s+(?:back\s+)?(?:(?:what|the\s+(?:thing|text|one))\s+(?:that\s+)?i\s+(?:had\s+)?copied\s+before(?:\s+(?:this|that|it))?|the\s+(?:last\s+)?(?P<k>{_CLIP_KINDS})\s+(?:that\s+)?i\s+copied(?:\s+(?:earlier|before))?)"
+                        r"(?:\s+back)?(?:\s+again)?(?:\s+(?:on|to|onto|in)\s+(?:the|my)\s+clipboard)?$", re.I)
 _CLIP_CLEAR = re.compile(r"^(?:clear|empty|wipe)(?:\s+out)?\s+(?:my|the)\s+clipboard$", re.I)
 _CLIP_SET = re.compile(r"^(?:copy|put)\s+(?:[\"“](?P<q>.+?)[\"”]|(?P<text>.+?))\s+(?:to|on|onto|into)\s+(?:the|my)\s+clipboard$", re.I)
 _CLIP_ANSWER = re.compile(r"^(?:copy|put)\s+(?:(?:your|that|the|this)\s+(?:last\s+|previous\s+)?(?:answer|reply|response)|what\s+you\s+(?:just\s+)?said)(?:\s+(?:to|on|onto|into)\s+(?:the|my)\s+clipboard)?$", re.I)
@@ -1039,7 +1240,7 @@ _CLIP_THING = re.compile(r"^(?:the|this|that|my|these|those|all(?:\s+the)?)\s+(?
                          r"photo|page|email|message|list|file|path|post|comment|answer|reply)s?(?:\s+(?:from|in|on|of|at)\s+.+)?$", re.I)
 _CLIP_PICKED = re.compile(r"it|this|that|(?:(?:the|this|that|my)\s+)?(?:selected\s+)?(?:text|selection)|what(?:'s|\s+is|\s+i(?:'ve|\s+have)?)\s+selected", re.I)
 _EDIT_KEYS = re.compile(r"^(?P<op>copy|cut|paste|select\s+all|undo|redo)(?:\s+(?:it|this|that|the\s+text|the\s+selection|everything|all(?:\s+the\s+text)?|that\s+text|(?:the\s+last\s+thing|what)\s+i\s+(?:just\s+)?copied|(?:my|the)\s+last\s+copied\s+(?:text|thing)))?$", re.I)
-_MY_FOLDER = re.compile(r"^show\s+(?:me\s+)?my\s+(?P<x>downloads|documents|pictures|videos)$", re.I)
+_MY_FOLDER = re.compile(r"^show\s+(?:me\s+)?my\s+(?P<x>downloads|documents|pictures|videos|screenshots|photos)$", re.I)
 _EDIT_COMBO = {"copy": ["ctrl", "c"], "cut": ["ctrl", "x"], "paste": ["ctrl", "v"], "select all": ["ctrl", "a"], "undo": ["ctrl", "z"],
                "redo": ["ctrl", "y"]}
 _EDIT_SAYS = {"copy": "copy what is selected", "cut": "cut what is selected", "paste": "paste what is on the clipboard", "select all": "select everything",
@@ -1054,9 +1255,14 @@ _PLACE = re.compile(rf"^(?:(?:snap|move|put|send|dock)\s+{_NOT_A_WINDOW}(?P<x1>.
                     rf"make\s+{_NOT_A_WINDOW}(?P<x4>.+?)\s+(?P<size>smaller|bigger|larger)|"
                     rf"(?:move|nudge|shift)\s+{_NOT_A_WINDOW}(?P<x5>.+?)\s+(?P<dir>up|down|left|right)(?:\s+a\s+(?:bit|little(?:\s+bit)?)|\s+slightly)?)$", re.I)
 _MOUSE = re.compile(r"^move\s+(?:the\s+)?(?:mouse|cursor|pointer)\s+(?:to\s+|over\s+)?(?:(?P<x>\d{1,5})\s*[, ]\s*(?P<y>\d{1,5})|(?:the\s+)?(?P<target>.+))$", re.I)
-_PROCS = re.compile(r"^(?:what(?:'s|\s+is)\s+using\s+(?:the\s+most\s+|all\s+(?:my\s+|the\s+)?|my\s+)?(?P<res>memory|ram|cpu)|"
+_PROCS = re.compile(r"^(?:what(?:'s|\s+is)\s+(?:using|eating|hogging|taking|filling)\s+(?:up\s+)?(?:the\s+most\s+|all\s+(?:my\s+|the\s+)?|my\s+)?(?P<res>memory|ram|cpu)|"
                     r"(?:list|show)\s+(?:me\s+)?(?:the\s+|all\s+(?:the\s+)?)?(?:running\s+)?processes|what\s+processes\s+are\s+running|"
                     r"which\s+(?:apps?|programs?|process(?:es)?)\s+(?:uses?|are\s+using|is\s+using)\s+(?:the\s+most\s+)?(?P<res2>memory|ram|cpu))$", re.I)
+# (2026-12-25: a chat AI answered this with general tips; what fills the memory and keeps the processor busy is measured here)
+_PC = r"(?:my\s+|this\s+|the\s+)?(?:laptop|computer|pc|system|machine)"
+_SO_SLOW = r"(?:(?:so|very|really|this|too|running|working|getting|being|that)\s+)*(?:slow(?:ly|er)?|lagg(?:y|ing)|hanging|sluggish|stuttering)"
+_SLOW = re.compile(rf"^(?:why\s+(?:is|does)\s+{_PC}\s+(?:{_SO_SLOW}|hang(?:s|ing)?|lag(?:s|ging)?|run\s+{_SO_SLOW})|(?:what(?:'s|\s+is)\s+)(?:making|slowing)\s+(?:down\s+)?{_PC}(?:\s+(?:down|{_SO_SLOW}))?|"
+                   rf"{_PC}\s+(?:is|has\s+become|has\s+got(?:ten)?|became)\s+{_SO_SLOW})(?:\s+(?:today|now|right\s+now|again|lately|these\s+days))?$", re.I)
 _IS_RUNNING = re.compile(r"^is\s+(?P<name>.+?)\s+(?:still\s+)?(?:running|open)(?:\s+right\s+now)?$", re.I)
 _INSPECT = re.compile(r"^(?:inspect|examine)\s+(?:this|the|my)?\s*(?P<x>.+?)(?:\s+window)?$|"
                       r"^what\s+(?:buttons|controls|options|menus)\s+(?:are|does\s+it\s+have|can\s+i\s+(?:use|click))\s+(?:there\s+)?(?:on|in)\s+(?:this|the)\s+(?P<y>.+?)$", re.I)
@@ -1069,10 +1275,29 @@ _I_DOWNLOADED = r"(?:\s+(?:that\s+|which\s+)?i(?:'ve|\s+have)?\s+(?:just\s+)?dow
 _FS_NEWEST = re.compile(rf"^(?:open|show|play|view)\s+(?:me\s+)?(?:the\s+|my\s+)?(?:{_LAST}\s+{_NEW_KIND}{_I_DOWNLOADED}|{_LAST}\s+download|"
                         rf"{_LAST}\s+(?!files?\b|things?\b|downloads?\b|doc|photos?\b|pic|images?\b|vid|movies?\b|songs?\b|mp3|audio){_NEW_KIND.replace('?P<', '?P<c_')}|"
                         rf"{_NEW_KIND.replace('?P<', '?P<b_')}\s+(?:that\s+)?i(?:'ve|\s+have)?\s+(?:just\s+downloaded|downloaded\s+(?P<day>today|yesterday)))$", re.I)
+_SEND_IT = re.compile(r"^(?:(?:send|share|forward|transfer|put)\s+(?:it|that|this|them)\s+(?:to|on|onto)\s+(?:my|the)\s+(?:phone|mobile)|(?:send|share)\s+(?:it|that|this)\s+(?:to|with)\s+me|send\s+me\s+(?:it|that))$", re.I)
+_OPEN_IT = re.compile(r"^(?:open|show)\s+(?:me\s+)?(?:it|that|this|(?:the|that)\s+file)$", re.I)
+_TAKES = {("computer", "screenshot"), ("computer", "photo"), ("filesystem", "zip")}
+_SEND_ME = re.compile(r"^(?:send|share|forward|transfer|(?P<soft>get|give|put))\s+(?:(?P<me>me)\s+)?(?P<x>(?!(?:an?|some|another|it|them|me)\b)\S.*?)(?P<phone>\s+(?:to|on|onto)\s+(?:my|the)\s+(?:phone|mobile|android))?$", re.I)
+_FS_NAMED = re.compile(rf"^(?:(?P<rename>rename)\s+(?P<x>(?!(?:it|this|that)\b)\S.*?)\s+(?:to|as)\s+(?P<dst>[^\\/:*?<>|]+)|(?P<move>move)\s+(?P<y>(?!(?:it|this|that)\b)\S.*?)\s+(?:to|into)\s+{_FOLDER}|(?:delete|remove|trash|bin)\s+(?P<z>(?!(?:it|this|that)\b)\S.*))$", re.I)
+_FS_COPY = re.compile(rf"^(?:copy|duplicate|(?:make|put)\s+a\s+copy\s+of)\s+(?P<x>(?!(?:it|this|that|these|them|everything|all)\b)\S.*?)\s+(?:to|into|in|on|onto)\s+{_FOLDER}$", re.I)
+_FS_ZIP = re.compile(r"^(?:zip(?:\s+up)?|compress|make\s+a\s+zip(?:\s+file)?\s+(?:of|from))\s+(?:(?:the|my)\s+)?(?P<n>(?!(?:it|this|that)\b)[\w&' -]{1,60}?)\s+folder(?:\s+(?:in)?to\s+a\s+zip(?:\s+file)?)?$", re.I)
+_FS_UNZIP = re.compile(rf"^(?:unzip|unpack|extract|decompress)\s+(?:(?:the|my)\s+)?(?:(?P<last>{_LAST}\s+(?:zip(?:\s+file)?|download(?:ed\s+(?:zip|file))?){_I_DOWNLOADED}?)|(?P<f>[\w .()'-]+?\.zip)|(?P<n>(?!(?:it|this|that)\b)[\w&' -]{{1,60}}?)\s+zip(?:\s+file)?)$", re.I)
+# a question about what is IN a file on this PC (about_file): how it starts, the file it names, and what makes it another request
+_ASKS_IN = re.compile(r"^(?:please\s+|(?:can|could)\s+you\s+(?:please\s+)?)?(?:summari[sz]e|sum\s+up|explain|translate|describe|analy[sz]e|review|proofread|what(?:'s)?|which|who|when|how\s+(?:many|much|long)|does|do|is|are|"
+                      r"(?:give|tell|show)\s+me\s+(?:an?\s+|the\s+)?(?:short\s+|quick\s+|brief\s+)?(?:summary|gist|(?:key|main)\s+points|what)|list\s+the|read\s+(?=.*\band\s+(?:tell|summari|explain|give|list|say)))\b", re.I)
+_IN_KIND = r"(?:pdf|word\s+(?:document|doc|file)|document|doc|excel(?:\s+(?:sheet|file))?|spreadsheet|csv|power\s?point|ppt|presentation)"
+_NAMED_FILE = re.compile(rf"\b(?:my|the|that)\s+(?P<x>{_LAST}\s+(?:{_IN_KIND}|file|download|photo|picture|screen\s*shot){_I_DOWNLOADED}?|(?P<n>(?:(?!(?:an?|the|my|and|or|between|of|for|to|in|on|from|best|difference|size|name|number|purpose|use|"
+                         rf"format|word|excel|google|pdf|power|new|this|that|{_LAST})\s)[\w&'-]+\s+){{1,4}}){_IN_KIND})(?=\s+(?:say|mention|about|ha[sv]e?|contain|cover|mean|is|are|to|into|in|for|according|and\s+(?:tell|summari|explain|give|list|say))|\s*[?.!,]|$)|"
+                         r"[“\"'](?P<q>[^“”\"'\n]{1,90}\.(?:pdf|docx?|xlsx?|csv|pptx?|txt|md|rtf))[”\"']|(?<![\w/\\.])(?P<f>[\w-][\w()-]{0,80}\.(?:pdf|docx?|xlsx?|csv|pptx?|txt|md|rtf))\b", re.I)
+_NOT_IN_IT = re.compile(r"\b(?:sav(?:e|ed)|open(?:ed)?|delete[d]?|mov(?:e|ed)|renamed?|print(?:ed)?|sen[dt]|email(?:ed)?|convert(?:ed)?|cop(?:y|ied)|big|size|folder|where|when\s+did\s+i|the\s+name\s+of|made|create[d]?|write|wrote)\b", re.I)
 _FS_RENAME_LAST = re.compile(rf"^rename\s+(?:the\s+|my\s+)?(?:{_LAST}\s+{_NEW_KIND}{_I_DOWNLOADED}|{_LAST}\s+download(?:ed\s+file)?)\s+(?:to|as)\s+(?P<dst>[^\\/:*?<>|]+)$", re.I)
 _LAST_ONE = rf"(?:the\s+|my\s+)?(?:{_LAST}\s+{_NEW_KIND}{_I_DOWNLOADED}|{_LAST}\s+download(?:ed\s+file)?)"
 _FS_DELETE_LAST = re.compile(rf"^(?:delete|remove|trash|bin)\s+{_LAST_ONE}$", re.I)
 _FS_MOVE_LAST = re.compile(rf"^move\s+{_LAST_ONE}\s+(?:to|into)\s+{_FOLDER}$", re.I)
+# ...and what the owner made last: a photo with the camera, a picture of the screen (Windows' or Monday's own)
+_TOOK = r"\s+(?:that\s+)?i(?:'ve|\s+have)?\s+(?:just\s+)?(?:took|taken|clicked|captured|made)"
+_FS_TAKEN = re.compile(rf"^(?:open|show|view)\s+(?:me\s+)?(?:the\s+|my\s+|that\s+)?(?:(?P<shot>{_LAST}\s+screen\s*shot(?:{_TOOK})?|screen\s*shot{_TOOK})|(?:{_LAST}\s+)?(?:photo|picture|pic|selfie|image){_TOOK})$", re.I)
 _LAST_DOWNLOAD = rf"(?:the\s+|my\s+)?{_LAST}\s+download(?:ed\s+file)?"
 _LAST_FOLDER = re.compile(rf"^(?:(?:open|show(?:\s+me)?)\s+the\s+(?:folder|location)\s+(?:of|with|for)\s+{_LAST_DOWNLOAD}|show(?:\s+me)?\s+{_LAST_DOWNLOAD}\s+in\s+(?:the|its)\s+folder|where(?:'s|\s+is|\s+did)\s+{_LAST_DOWNLOAD}(?:\s+go)?)$", re.I)
 _FS_NEW_LIST = re.compile(rf"^(?:what(?:'s|\s+is)\s+new\s+in\s+(?:my\s+|the\s+)?downloads(?:\s+folder)?|(?:show|list)\s+(?:me\s+)?(?:my\s+|the\s+)?(?:last|latest|newest|recent|new)\s+"
@@ -1091,6 +1316,7 @@ _FS_FIND = re.compile(rf"^(?:(?:find|locate|look\s+for|search\s+for)\s+(?:me\s+)
                       rf"^(?P<open>open|show(?:\s+me)?)\s+my\s+(?:(?:latest|newest|last|current)\s+)?(?P<mine>{_PAPER})(?:\s+(?:file|pdf|document))?$", re.I)
 _I_OPENED = r"(?:that\s+)?i\s+(?:(?:was\s+)?work(?:ed|ing)\s+on|(?:had\s+)?open(?:ed)?|used|edited)"
 _FS_RECENT = re.compile(rf"^(?:(?P<open>(?:re)?open|show(?:\s+me)?)\s+(?:the\s+|my\s+)?{_LAST}\s+{_FILE_KIND.format('r_')}\s+{_I_OPENED}(?:\s+on)?|"
+                        rf"(?:(?:re)?open|show(?:\s+me)?)\s+(?:the\s+|my\s+)?{_FILE_KIND.format('y_')}\s+{_I_OPENED}\s+(?P<oday>today|yesterday)|(?:what|which)\s+(?:files?|documents?)\s+(?:did|have)\s+i\s+(?P<changed>chang(?:ed?)|edit(?:ed)?|modif(?:y|ied)|saved?)(?:\s+(?P<cday>today|yesterday))?|"
                         rf"(?:what|which)\s+(?:files?|documents?)\s+(?:did|have)\s+i\s+(?:open(?:ed)?|work(?:ed)?\s+on|used?)(?:\s+(?:(?P<day>today|yesterday)|last|recently))?|"
                         rf"what(?:'s|\s+is|\s+was)\s+the\s+{_LAST}\s+(?:file|document)\s+{_I_OPENED}|(?:show|list|open|what\s+are)\s+(?:me\s+)?(?:my\s+|the\s+)?(?:recent|last|latest)\s+(?:files|documents)(?:\s+{_I_OPENED})?)$", re.I)
 _FS_SIZE = re.compile(rf"^(?:how\s+(?:big|large)\s+is\s+{_FOLDER}|(?:what(?:'s|\s+is|\s+are)|show(?:\s+me)?|find|list)\s+(?:the\s+|my\s+)?(?:(?:\w+\s+)?(?:biggest|largest)\s+(?:files?|things?)|size)\s+(?:in|of|on)\s+"
@@ -1143,6 +1369,18 @@ def _target_ok(x):
     return x and len(x.split()) <= APP_WORDS and not re.search(r"\b(?:and|then|that|so|saying|telling)\b", x, re.I)
 
 
+# "open youtube in a new tab (in Chrome)", nine of the owner's own messages (2026-12-25): the same step as "open a new tab with youtube";
+# an app's own tabs (Notepad's) are _APP_TAB's. And a new window of a browser
+# "open the first link" (the owner, 2026-10-26 and 11-04: an app named "first link", then the agent): a result of the search page in front, never "the first video" or "the second one"
+_RESULT = re.compile(r"^(?:open|click(?:\s+on)?|tap(?:\s+on)?|press(?:\s+on)?|go\s+(?:in)?to|visit|select|show\s+me)\s+(?:up\s+)?(?:the\s+)?"
+                     r"(?P<n>top|first|1st|second|2nd|third|3rd|fourth|4th|fifth|5th)\s+(?:search\s+|google\s+|web\s+)?(?:link|result|website|site|web\s?page)"
+                     r"(?:\s+(?:and\s+let\s+it\s+(?:open|load)|(?:that\s+)?(?:comes|shows)(?:\s+up)?|there|(?:from|in|on|of)\s+(?:the\s+|this\s+)?(?:page|results?|search(?:\s+results?)?|google|list)))*$", re.I)
+_IN_NEW_TAB = re.compile(r"^(?P<what>(?:open|go\s+to|visit|search)\s+.+?)\s+(?:in|on)\s+(?:a\s+|the\s+)?(?:new|another|separate)\s+tab"
+                         rf"(?:\s+(?:in|on|of)\s+(?:(?:the|my)\s+)?(?P<b>{_BROWSER_WORDS}))?$", re.I)
+_NEW_WINDOW = re.compile(rf"^(?:open|create|start|launch)\s+(?:(?:a\s+)?new|another)\s+(?:(?P<a>{_BROWSER_WORDS})\s+window|window\s+(?:in|of|on|for)\s+(?:(?:the|my)\s+)?(?P<b>{_BROWSER_WORDS}))$|"
+                         rf"^(?:open|start|launch)\s+(?P<c>{_BROWSER_WORDS})\s+in\s+(?:a\s+new|another)\s+window$", re.I)
+
+
 def parse_step(c, projects=(), first=True):
     """One exact clause -> a step for Monday's own tools, or None."""
     c = _base_verb(_clause(c))
@@ -1184,6 +1422,23 @@ def parse_step(c, projects=(), first=True):
     m = _APP_TAB.match(c)
     if m:
         return step("computer", "click", f"Open a new tab in {m['app']}", target="New Tab", app=m["app"]) if m["app"] else step("browser", "new_tab", "Open a new tab")
+    m = _IN_NEW_TAB.match(c)
+    if m:
+        s = parse_step(m["what"] + (f" in {m['b']}" if m["b"] else ""), projects, first)
+        a = s["args"] if s else {}
+        url = a.get("target") or a.get("url") if s and (s["tool"], s["action"]) in {("computer", "open"), ("browser", "open_url")} else \
+            a["query"] if s and s["action"] == "search" and SITE.fullmatch(a.get("query") or "") and not a.get("site") else None
+        if url and not re.match(r"(?:the\s+)?(?:notepad|terminal|windows\s+terminal|(?:file\s+)?explorer)\b", url, re.I):
+            return step("browser", "new_tab", f"Open a new tab with {url}", url=url, browser=a.get("app") or a.get("browser") or "owner")
+        if s and s["action"] == "search" and not a.get("site"):
+            return step("browser", "new_tab", f"Open a new tab with a web search for “{a['query']}”", url="https://www.google.com/search?q=" + quote_plus(a["query"]), browser=a.get("browser") or "owner")
+    m = _NEW_WINDOW.match(c)
+    if m:
+        b = m["a"] or m["b"] or m["c"]
+        return step("computer", "open", f"Open a new {b} window", target=b, new_window=True)
+    m = _RESULT.match(c)
+    if m:
+        return step("browser", "open_result", f"Open the {m['n'].lower()} result", n=ORDINALS.get(m["n"].lower(), 1))
     m = _NEW_TAB.match(c)
     if m:
         b = re.match(rf"(?:(?:the|my)\s+)?(?P<b>{_BROWSER_WORDS})\b", (m["url"] or "").strip(" .!?"), re.I)
@@ -1197,13 +1452,14 @@ def parse_step(c, projects=(), first=True):
     m = _CLOSE_TAB.match(c)
     if m:
         return step("browser", "close_tab", f"Close tab {m['n']}" if m["n"] else "Close this tab", tab=int(m["n"]) if m["n"] else None)
-    m = _SWITCH_TAB.match(c)
+    closing = _CLOSE_NAMED_TAB.match(c)
+    m = closing or _SWITCH_TAB.match(c)
     if m:
-        which = int(m["n"]) if m["n"] else _ORDINAL_TAB[m["o"].lower()] if m["o"] else (m["rel"] or "").lower() or (m["t1"] or m["t2"]).strip()
+        which = int(m["n"]) if m["n"] else _ORDINAL_TAB[m["o"].lower()] if m["o"] else (m.groupdict().get("rel") or "").lower() or (m["t1"] or m["t2"]).strip()
         where = (m["app"] or "").strip()
         b = re.fullmatch(_BROWSER_WORDS, where, re.I) if where else None  # a browser: theirs in use; else an app's own tabs (Notepad's)
         said = f"tab {which}" if isinstance(which, int) and which > 0 else "the last tab" if which == -1 else f"the {which} tab"
-        return step("browser", "switch_tab", f"Switch to {said}" + (f" in {where}" if where else ""), tab=which,
+        return step("browser", "close_tab" if closing else "switch_tab", f"{'Close' if closing else 'Switch to'} {said}" + (f" in {where}" if where else ""), tab=which,
                     **({"browser": where} if b else {"app": where} if where else {}))
     if _BACK.match(c):
         return step("browser", "back", "Go back a page")
@@ -1263,6 +1519,14 @@ def parse_step(c, projects=(), first=True):
         n = min(int(m["lvl"] or m["by"]), 100) if m["lvl"] or m["by"] else None
         return step("computer", "brightness", f"Set the brightness to {n}%" if op == "set" else {"max": "Brightness to the top", "min": "Brightness to the bottom", "up": "Make the screen brighter",
                                                                                              "down": "Make the screen darker"}[op], op=op, level=n)
+    m = next(filter(None, (rx.match(c) for rx in _APP_VOLUME)), None)
+    if m:
+        g = m.groupdict()
+        app, n = re.sub(r"\s+", " ", g["app"]), min(int(g["n"]), 100) if g.get("n") else None
+        d = (g.get("d") or "").lower() or {"increase": "up", "raise": "up", "reduce": "down", "lower": "down", "decrease": "down", "louder": "up", "quieter": "down", "softer": "down"}.get((g.get("v") or g.get("l") or "").lower())
+        op = (g.get("m") or "").lower() or ("set" if n is not None and (g.get("how") or "").lower() != "by" else d)
+        if op and (op != "set" or n is not None):
+            return step("computer", "volume", _cap(f"{op} {app}") if op in ("mute", "unmute") else f"Set {app}'s volume to {n}%" if op == "set" else f"Turn {app}'s volume {op}" + (f" by {n}" if n else ""), op=op, level=n, app=app)
     m = _VOLUME.match(c)
     if m and (m["s1"] or m["s2"] or m["s3"]):  # ("sound off")
         op = "mute" if (m["s1"] or m["s2"] or m["s3"]).lower() == "off" else "unmute"
@@ -1335,6 +1599,26 @@ def parse_step(c, projects=(), first=True):
         return step("computer", "open", f"Open your {m['x'].lower()} folder", target=f"{m['x'].lower()} folder")
     if _CLIP_GET.match(c):
         return step("computer", "clipboard", "Read the clipboard", op="get")
+    if _WIN_UPDATE.match(c):
+        return step("computer", "open", "Check for Windows updates", target="update check settings")
+    if _WIN_WALLPAPER.match(c):  # (which picture isn't said: the page where one is chosen)
+        return step("computer", "open", "Open Windows' wallpaper page", target="wallpaper settings")
+    if _CLIP_BEFORE.match(c):
+        return step("computer", "clipboard", "Read the copy before the last one in the clipboard history, and tell the owner what it was", op="history", skip=1)
+    m = _CLIP_BACK.match(c)
+    if m:
+        kind = _CLIP_KIND.get(re.sub(r"\s+", " ", (m["k"] or "").lower()))
+        return step("computer", "clipboard", f"Take the last {m['k'].lower()} copied from the clipboard history and put it on the clipboard again, ready to paste" if kind else "Take the copy before the last one from the clipboard history and put it on the clipboard again, ready to paste", op="restore", **({"kind": kind} if kind else {"skip": 1}))
+    m = _CLIP_ONE.match(c)
+    if m:
+        word = re.sub(r"\s+", " ", (m["k"] or m["k2"]).lower())
+        return step("computer", "clipboard", f"Find the last {word} copied, in the clipboard history, and tell it", op="history", kind=_CLIP_KIND[word])
+    m = _CLIP_LAST_N.match(c)
+    if m:
+        kind, said = _CLIP_KIND.get(re.sub(r"\s+", " ", (m["k"] or "").lower())), (m["n"] or "").lower()
+        n = min(max(int(said) if said.isdigit() else _CLIP_N.get(said, 5), 1), 10)
+        return step("computer", "clipboard", f"List {'everything copied today' if m['today'] else f'the last {n} ' + (m['k'].lower() + 's' if kind else 'things') + ' copied'}, from the clipboard history",
+                    op="history", n=n, **({"kind": kind} if kind else {}), **({"today": True} if m["today"] else {}))
     if _CLIP_CLEAR.match(c):
         return step("computer", "clipboard", "Clear the clipboard", op="clear")
     if _CLIP_ANSWER.match(c):
@@ -1374,6 +1658,8 @@ def parse_step(c, projects=(), first=True):
         res = (m["res"] or m["res2"] or "memory").lower()
         return step("computer", "processes", "List what's using the most " + ("CPU" if res == "cpu" else "memory"),
                     sort="cpu" if res == "cpu" else "memory")
+    if _SLOW.match(c):
+        return step("computer", "processes", "Answer why this computer is slow from its memory, processor and disk right now", sort="slow")
     m = _IS_RUNNING.match(c)
     if m and not re.search(rf"\b{_AGENT_WORD}\b|\bTASK-", m["name"], re.I):  # "is Claude Code running" asks about Monday's task
         return step("computer", "processes", f"Check whether {m['name']} is running", query=m["name"])
@@ -1389,19 +1675,35 @@ def parse_step(c, projects=(), first=True):
     if m:
         drive = (m["a"] or m["b"] or m["c"] or os.environ.get("SystemDrive", "C:")[0]).upper()
         return step("filesystem", "size", f"Look what fills drive {drive}:", folder=f"{drive}:\\", drive=True)
+    if _SEND_IT.match(c):  # (parse_plan: only after a step that has a file)
+        return step("filesystem", "send", "Send it to your phone", it=True)
+    m = _SEND_ME.match(c)
+    if m and (m["phone"] or m["me"] and not m["soft"]):  # what "open …" and "find …" already know, put into the answer for the phone
+        x = re.sub(r"^(?:my|the|that|this)\s+", "", m["x"], flags=re.I)
+        if re.fullmatch(_FILE, x) and ntpath.splitext(x)[1].lower() in files._OPENS:  # ("the report for garbacircle.in" is a site)
+            return step("filesystem", "send", f"Send {x} to your phone", name=x)
+        a = file_args(x, projects, first)
+        if a:
+            what = {"camera roll": "last photo", "screenshots": "last screenshot"}.get(a.get("folder")) or (f"“{a['name']}”" if a.get("name") else "last download" if not a.get("kind") else f"last downloaded {a['kind']}")
+            return step("filesystem", "send", f"Send {what if a.get('name') else 'your ' + what} to your phone", folder=a.get("folder"), name=a.get("name"), kind=a.get("kind"))
+        return None
     m = _FS_NEWEST.match(c)
     if m:
         kind = next((v for k, v in _NEW_KINDS.items() if m[k] or m["b_" + k] or m["c_" + k]), None)
         return step("filesystem", "newest", f"Open the newest {kind or 'file'} in your downloads", folder="downloads", kind=kind, open=True, **({(m["day"] or "").lower(): True} if m["day"] else {}))
+    m = _FS_TAKEN.match(c)
+    if m:
+        return step("filesystem", "newest", f"Open the {'screenshot' if m['shot'] else 'photo'} you took last", folder="screenshots" if m["shot"] else "camera roll", kind="picture", open=True)
     m = _FS_NEW_LIST.match(c)
     if m:
         day = (m["today"] or m["today2"] or "").strip().lower()
         return step("filesystem", "newest", "List your newest downloads", folder="downloads", **({day: True} if day else {}))
     m = _FS_RECENT.match(c)
     if m:
-        kind = next((v for k, v in _NEW_KINDS.items() if m.groupdict().get("r_" + k)), None)
-        one = m["open"] and not re.search(r"\b(?:files|documents|pdfs)\b", c, re.I)
-        return step("filesystem", "recent", f"Open the {kind or 'file'} you had open last" if one else "See which files you opened last", kind=kind, day=(m["day"] or "").lower() or None, open=True if one else None)
+        kind = next((v for k, v in _NEW_KINDS.items() if m.groupdict().get("r_" + k) or m.groupdict().get("y_" + k)), None)
+        one, day = (m["open"] or m["oday"]) and not re.search(r"\b(?:files|documents|pdfs)\b", c, re.I), (m["day"] or m["oday"] or m["cday"] or "").lower() or None
+        return step("filesystem", "recent", f"Open the {kind or 'file'} you had open {m['oday'] and day or 'last'}" if one else f"See which files you {'changed ' + (day or 'today') if m['changed'] else 'opened last'}", kind=kind, day=day,
+                    open=True if one else None, changed=True if m["changed"] else None)
     m = _FS_BIN.match(c)
     if m:
         return step("filesystem", "empty_bin", "Empty the Recycle Bin") if m["empty"] else step("filesystem", "bin", "See what is in the Recycle Bin")
@@ -1435,6 +1737,20 @@ def parse_step(c, projects=(), first=True):
     if m:
         return step("filesystem", "rename", f"Rename {m['src']} to {m['dst'].strip()}", src=m["src"].strip("\"“”"), dst=m["dst"].strip(),
                     folder=m["folder"])
+    m = _FS_COPY.match(c)
+    if m:
+        x = re.sub(r"^(?:my|the|that)\s+", "", m["x"], flags=re.I)
+        a = {"name": x} if re.fullmatch(_FILE, x) and ntpath.splitext(x)[1].lower() in files._OPENS else file_args(x, projects, first)
+        if a and (a.get("name") or a.get("folder")):
+            to = m["folder"].lower()
+            return step("filesystem", "copy", f"Copy {'“' + a['name'] + '”' if a.get('name') else 'your last ' + (a.get('kind') or 'download')} to {to}", folder=a.get("folder"), name=a.get("name"), kind=a.get("kind"), dst=to)
+    m = _FS_ZIP.match(c)
+    if m:
+        known = re.fullmatch(_FOLDER, m["n"], re.I)
+        return step("filesystem", "zip", f"Zip the {m['n']} folder", folder=m["n"].lower() if known else None, name=None if known else m["n"], kind="folder")
+    m = _FS_UNZIP.match(c)
+    if m:
+        return step("filesystem", "unzip", f"Unpack {m['f'] or ('the ' + m['n'] + ' zip' if m['n'] else 'the last zip you downloaded')}", folder="downloads" if m["last"] else None, name=m["f"] or m["n"], kind="zip file")
     m = _FS_DELETE_LAST.match(c) or _FS_MOVE_LAST.match(c)
     if m:
         kind, to = next((v for k, v in _NEW_KINDS.items() if m[k]), None), m.groupdict().get("folder")
@@ -1450,6 +1766,13 @@ def parse_step(c, projects=(), first=True):
     if m:
         return step("filesystem", "delete", f"Move {m['name'].strip(chr(34) + '“”')} to the Recycle Bin", name=m["name"].strip("\"“”"),
                     folder=m["folder"])
+    m = _FS_NAMED.match(c)  # "rename my last screenshot to login page", "delete the lease pdf": found first, then named on the card (executor._resolve_paths)
+    a = file_args(re.sub(r"^(?:my|the)\s+", "", m["x"] or m["y"] or m["z"], flags=re.I), projects, first) if m else {}
+    if a:
+        it = f"“{a['name']}”" if a.get("name") else {"screenshots": "your last screenshot", "camera roll": "your last photo"}.get(a["folder"], f"the {a.get('kind') or 'file'} you downloaded last")
+        got = {"find": a.get("name"), "newest": None if a.get("name") else a["folder"], "kind": a.get("kind")}
+        return step("filesystem", "rename", f"Rename {it} to {m['dst'].strip()}", **got, dst=m["dst"].strip(" \"“”")) if m["rename"] else \
+            step("filesystem", "move", f"Move {it} to {m['folder'].lower()}", **got, dst=m["folder"].lower()) if m["move"] else step("filesystem", "delete", f"Move {it} to the Recycle Bin", **got)
     m = _FS_WRITE.match(c)
     if m:
         text = m["q"] or m["text"]
@@ -1466,7 +1789,14 @@ def parse_step(c, projects=(), first=True):
     if m:
         text = (m["q"] or "").strip("\"“”‘’'")
         return step("computer", "type", f"Replace all the text in Notepad with “{text[:60]}”" if text else "Clear all the text in Notepad", text=text, field="notepad", replace=True)
-    m = _TYPE.match(c)
+    m = _WRITE_ME.match(c)
+    if m:  # (where it goes: said here, or the Notepad this sentence opened; parse_plan lets no other plan with it through)
+        p = _IN_PLACE.match(m["what"])
+        what, field = (p["what"], "notepad" if "notepad" in p["place"].lower() else None) if p else (m["what"], None)
+        what = re.sub(r"^(?:me|us)\s+", "", what, flags=re.I)
+        return step("computer", "type", f"Write {what[:60]}" + (f" into {field}" if field else ""), text=what, field=field, content="compose")
+    m = _TYPE.match(re.sub(rf"^((?:now\s+)?write)\s+(?:({_JUST_SAID})\s+down|down\s+({_JUST_SAID}))(?:\s+(?:here|there|again|below))*(?=\s*[.!?]*$|\s+(?:in|into|to|on)\b)", lambda x: f"{x[1]} what you said" if re.fullmatch(_THIS, x[2] or x[3], re.I) else f"{x[1]} {x[2] or x[3]}",
+                            c, flags=re.I) if " down" in c.lower() else c)  # ("write that down in Notepad": my last answer, there)
     if m and m["text"] and _MY_OWN.fullmatch(m["text"]):
         return None
     if m and m["text"] and re.fullmatch(_ANSWER_WORDS + r"(?:\s+here)?", m["text"], re.I) and len((m["field"] or "").split()) < 4 and not re.search(r"\band\b", m["field"] or ""):
@@ -1538,6 +1868,11 @@ def parse_step(c, projects=(), first=True):
         kind = "bluetooth" if next(x for x in (m["x1"], m["x2"], m["x3"], m["x4"], m["x5"]) if x).lower() == "bluetooth" else "wifi"
         name, on = {"bluetooth": "Bluetooth", "wifi": "Wi-Fi"}[kind], next((x for x in (m["s1"], m["s2"], m["s3"], m["s4"]) if x), "").lower() in ("on", "enable")
         return step("computer", "radio", f"See whether {name} is on", kind=kind) if m["ask"] else step("computer", "radio", f"Turn {name} {'on' if on else 'off'}", kind=kind, on=on)
+    for on, rx in _APP_STARTUP:
+        m = rx.match(c)
+        name = m and (m["x"] or m.groupdict().get("y") or "").strip()
+        if name and len(name.split()) <= 5 and not re.search(r"\band\b|,", name):  # (one app at a time)
+            return step("computer", "startup", f"{'Let' if on else 'Stop'} {name} start{'' if on else 'ing'} with Windows", name=name, on=on)
     m = _THEME.match(c)  # (before "go to X" and "switch to X": light mode is neither a page nor a window)
     if m:
         mode = (m["m"] or m["n"]).lower()
@@ -1646,7 +1981,7 @@ def _expand(c):
     """'open Spotify and Chrome' -> 'open Spotify', 'open Chrome': one verb over a short list of names. A part that is a clause of
     its own (it starts with a verb in any form, or points at something: "…and hello there") is never taken for a name."""
     m = _MULTI.match(_clause(c))
-    parts = re.split(r"\s*,\s*(?:and\s+)?|\s+and\s+", m["rest"]) if m else []
+    parts = re.split(r"\s*,\s*(?:and\s+)?(?:also\s+)?|\s+and\s+(?:also\s+)?|\s+as\s+well\s+as\s+", m["rest"]) if m else []
     if len(parts) > 1 and heard_write(c) == c and all(p and len(p.split()) <= 3 and (not re.match(rf"{_CLAUSE_START}\b", p, re.I) or p.lower() in _SITES)
                               and not _DEICTIC.search(p) for p in parts):  # (a site's name alone is a name: "youtube" and "google" are
         #                                                   verbs too, so "Close yt and edge" from the owner's phone, 2026-11-17, went to an agent)
@@ -1700,6 +2035,8 @@ def _into(steps):
             opened_any = (i, target) if target and not (_WEB_ADDRESS.match(target) or special_place(target)) else None
         elif key == ("computer", "close"):
             opened_any = None
+        if key == ("browser", "open_result") and i and steps[i - 1]["action"] == "search":  # (the results of that search, not of the page before it)
+            a["query"], s["needs"] = steps[i - 1]["args"]["query"], i
         if key == ("computer", "media") and a.get("op") == "play" and not a.get("target") and opened_any:
             a["target"], s["needs"] = opened_any[1], opened_any[0] + 1
             s["label"] = f"{s['label']} in {opened_any[1]}"
@@ -1709,7 +2046,7 @@ def _into(steps):
         elif key == ("computer", "type") and opened and not a.get("into") and (not a.get("field") or a["field"].lower() == opened[1].lower()):
             a.pop("field", None)
             a["into"], s["needs"] = opened[1], opened[0] + 1
-            s["label"] = f"Type “{a['text'][:60]}” into {opened[1]}"
+            s["label"] = f"Write {a['text'][:60]} into {opened[1]}" if a.get("content") == "compose" else f"Type “{a['text'][:60]}” into {opened[1]}"
         elif key == ("computer", "play") and opened and not a.get("app"):
             a["app"], s["needs"] = opened[1], opened[0] + 1
             s["label"] = f"{s['label']} in {opened[1]}"
@@ -1858,9 +2195,80 @@ def opened_site(prev):
     return None
 
 
+def file_args(x, projects=(), first=True):
+    """The file these words name ("lease pdf", "last pdf I downloaded"), as "open …" and "find …" read them: {folder, name, kind}, or {}."""
+    for q in (f"open {x}", f"open {x} I took", f"open my {x}" if re.match(r"(?:last|latest|newest|current)\s", x, re.I) else f"find {x}"):
+        s = parse_step(q, projects, first)
+        a = s["args"] if s and s["tool"] == "filesystem" and s["action"] in ("newest", "find") else {}
+        if a.get("name") or a.get("open") and not a.get("today") and not a.get("yesterday"):
+            return {k: a.get(k) for k in ("folder", "name", "kind")}
+    return {}
+
+
+def about_file(text, projects=()):
+    """The file on this PC whose words are asked about ("what does the lease pdf say about the deposit", "summarize the last pdf I downloaded"), as
+    the arguments that find it; {}: none is named, or it is not its words that are asked for. Core attaches it to the request (2026-12-24)."""
+    c = _clause(hinglish.english(text.rstrip("? ")) or text)
+    m = _NAMED_FILE.search(c) if _ASKS_IN.match(c) else None
+    if not m or _NOT_IN_IT.search(c[:m.start()] + " " + c[m.end():]):
+        return {}
+    return {"name": m["f"] or m["q"], "folder": None, "kind": None} if m["f"] or m["q"] else file_args(m["x"], projects)
+
+
+_READ_YES = re.compile(r"^(?:(?:yes|yeah|yep|yup|sure|ok|okay|please|go ahead|of course|(?:read|do) (?:it|that|this)(?: one)?|haan?(?: ji)?|ji(?: haan)?|theek hai|padho|हाँ|हां|હા)[\s,.!]*)+$", re.I)
+# Only a plain no: "stop the music", "cancel my 5 pm reminder" and "no, open Notepad" are requests of their own (2026-12-25: they were answered "I read nothing")
+_READ_NO = re.compile(r"(?:no|nope|nah|nahi+|na|don'?t|do not|never\s*mind|cancel|stop|leave it|नहीं|ना|ના)(?:[\s,.!]+(?:no|need|(?:it|that)(?:'s|\s+is)\s+(?:fine|ok(?:ay)?|alright)|fine|ok(?:ay)?|open|chahiye|worries|problem|thanks?|thank\s+you|please|don'?t|do\s+not|read|it|that|this|them|any(?:\s+of\s+them)?|the\s+file|"
+                      r"leave|cancel|stop|never\s*mind|not\s+now|mat\s+padho|rehne\s+do))*", re.I)
+_READ_NTH = re.compile(r"^(?:(?:the|number|no\.?|option)\s+)?(?P<n>first|second|third|fourth|fifth|sixth|last|[1-6](?:st|nd|rd|th)?)(?:\s+(?:one|file|pdf|document))?$", re.I)
+
+
+def file_answer(text, names):
+    """The owner's reply to "shall I read it?" / "which one?" (Monday.ask_to_read): the place in `names`, False for a no, None for anything else. By rule and on this PC:
+    a file's words leave it after this, so only a plain yes (to one file), a place in the list, or the file's own name counts."""
+    t = text.strip().strip(".!?“”\"' ")
+    if _READ_NO.fullmatch(t):
+        return False
+    if _READ_YES.match(t):
+        return 0 if len(names) == 1 else None
+    t = re.sub(r"^(?:(?:yes|ok|okay|please)[\s,]+)*(?:(?:read|use|take|open)\s+)?|\s+please$", "", t, flags=re.I)
+    m = _READ_NTH.match(t)
+    if m:
+        w = m["n"].lower()
+        i = len(names) - 1 if w == "last" else int(w[0]) - 1 if w[0].isdigit() else ("first", "second", "third", "fourth", "fifth", "sixth").index(w)
+        return i if i < len(names) else None
+    hits = [i for i, n in enumerate(names) if re.sub(r"^the\s+", "", t.lower()) in (n.lower(), ntpath.splitext(n.lower())[0])]
+    return hits[0] if len(hits) == 1 else None
+
+
+def its_file(prev):
+    """The file the request before found, opened, made or sent, as the arguments that find it again; {}: it had none, or not surely one."""
+    for s in reversed((prev or {}).get("steps") or []):
+        a, key = s["args"], (s["tool"], s["action"])
+        got = {k: a[k] for k in ("folder", "name", "kind") if a.get(k)}
+        if key in _TAKES and not got:
+            return {"folder": "screenshots" if key[1] == "screenshot" else "camera roll", "kind": "picture"}
+        if got and (key in (("filesystem", "find"), ("filesystem", "send")) or key == ("filesystem", "newest") and (a.get("open") or a.get("show"))):
+            return got
+    return {}
+
+
+_ITS_BATTERY = re.compile(r"\b(?:battery|it)\b.*\b(?:last|hold|runs?\s+out|dies?|full|empty|charged)\b", re.I)
+_OTHER_DEVICE = re.compile(r"\b(?:i?phones?|tablets?|ipads?|watch|cars?|evs?|scooters?|bikes?|earbuds|airpods|headphones?|cameras?|macbooks?|subscription|payment|card)\b", re.I)
+
+
 def page_ask(d, prev, text):
     """"Give me the top 10 news from this", said after "go to X": of the page just opened (live 2026-12-20: "What link, article, or page should I read?", 25 s
     after Monday had opened it). The route stands for anything else."""
+    if d.get("rule") == "system-status" and prev and prev.get("intent") == "CHAT" and _ITS_BATTERY.search(text) and _OTHER_DEVICE.search(prev.get("request") or "") \
+            and not re.search(r"\b(?:my|this|laptop|computer|pc)\b", text, re.I):  # (talked about a phone or a car just now: that battery, 2026-12-25)
+        return {**d, "intent": "CHAT", "agent": "chat", "rule": "fallback"}
+    c = _clause(text)
+    got = its_file(prev) if _SEND_IT.match(c) or _OPEN_IT.match(c) else {}
+    if got:  # "find my resume", then "send it to my phone" / "open it": that file, not the page
+        send, what = bool(_SEND_IT.match(c)), f"“{got['name']}”" if got.get("name") else f"your last {'screenshot' if got['folder'] == 'screenshots' else 'photo' if got['folder'] == 'camera roll' else 'download'}"
+        act = "send" if send else "find" if got.get("name") else "newest"
+        return {**d, "intent": "TOOL", "agent": "computer", "rule": "fast-path", "tool": "filesystem", "page_of": prev.get("message_id"),
+                "steps": [step("filesystem", act, f"{'Send' if send else 'Open'} {what}{' to your phone' if send else ''}", **got, open=None if send else True)]}
     url = opened_site(prev)
     if not url or d["intent"] not in ("CHAT", "TASK") or exact(d) or SITE.search(text) or not _THIS_PAGE.search(text) or not tells_page(text):
         return d
@@ -1875,6 +2283,29 @@ _ELSEWHERE_TOO = re.compile(
     r"|(?:write|type|put|paste|enter|add)\s+(?:it|that|this)\s+(?:also\s+|too\s+)?(?:to|in|into|on|inside)\s+\w)", re.I)
 
 
+# ...unless that place is Notepad or a browser: there Monday's own steps write them, each time in a new, empty place
+_SAME_THERE = re.compile(r"^(?P<first>.+?)[\s,]+(?:and|then|also)\s+(?:(?:then|also)\s+)?(?:(?:(?:write|type|put|paste|enter|do|add)\s+)?(?:the\s+)?same(?:\s+(?:thing|text|words?|message|one))?|"
+                         r"(?:write|type|put|paste|enter|add)\s+(?:it|that|this))\s+(?:also\s+|too\s+)?(?:to|in|into|on|inside)\s+(?:the\s+|my\s+)?(?P<app>[\w ]+?)(?:\s+(?:too|also|as\s+well))?$", re.I | re.S)
+
+
+def _written_in(steps, text):
+    """"open Chrome and write hello": one step, into the address bar of a new window of the owner's browser. Said without a place, the words went into whatever
+    page they had open, a chat's box for one (2026-12-25). Monday's own Chrome, when named, is typed into through its page as before. None: "a post on LinkedIn
+    about our launch" says what to write, not the words themselves; the agent's."""
+    out = []
+    for s in steps:
+        a, last = s["args"], out[-1] if out else {"args": {}}
+        where = str(last["args"].get("target") or "")
+        if (s["tool"], s["action"]) == ("computer", "type") and not (a.get("field") or a.get("into") or a.get("content") or a.get("replace")) and last.get("action") == "open" \
+                and last["tool"] == "computer" and _BROWSER_NAME.match(where) and not (last["args"].get("app") or last["args"].get("browser")) and named_browser(text) != "monday":
+            if re.match(r"(?:an?|the|my|our|some|this|that|these|those|it|something|anything|about|down)\b", a["text"], re.I) and '"' not in text and "“" not in text:
+                return None
+            out[-1] = {**s, "args": {**a, "into": where, "new_window": True}, "label": f"Write “{a['text'][:60]}” in a new {where} window"}
+        else:
+            out.append(s)
+    return out
+
+
 # "shut down my pc but before that close all the apps" (the owner, 2026-11-04): said last, done first
 _BEFORE_THAT = re.compile(r"^(?P<then>.+?)\s*,?\s+(?:but\s+|and\s+)?(?:just\s+)?before\s+(?:that|it|doing\s+(?:that|so|it))\s*,?\s+(?P<first>.+)$", re.I | re.S)
 
@@ -1887,6 +2318,8 @@ def parse_plan(text, projects=()):
         return [x]
     m = _TWO_PLACES.match(text.strip().rstrip(" .!"))
     text = m.expand(r"\g<v> \g<a> and move \g<b>") if m else text
+    if _SLIDESHOW.match(_clause(text)):  # (F5 only in PowerPoint: in a browser it loads the page again)
+        text = "switch to powerpoint and press f5"
     text = re.sub(r"^(next|previous)\s+tab$", r"go to the \1 tab", text, flags=re.I)  # ("next" alone is a lead: "next, open …")
     m = _BEFORE_THAT.match(text.strip()) if '"' not in text and "“" not in text else None  # (quoted words are data, never turned round)
     if m:
@@ -1904,8 +2337,9 @@ def parse_plan(text, projects=()):
         return f"\x00{len(quoted) - 1}\x00"
     unmask = lambda s: re.sub(r"\x00(\d+)\x00", lambda m: quoted[int(m[1])], s)  # noqa: E731
     masked = _QUOTED.sub(keep, text.strip())
+    masked = _AND_YOU.sub(lambda m: m[0] if _SAYS.search(masked[:m.start()]) and not _ITS_END.match(masked[m.end():]) else m[1] + " ", masked)
     raw = [c for c in _SPLIT.split(masked) if c and c.strip(" ,.")]
-    if len(raw) > 1 and _LEAD.fullmatch(raw[0].strip(" ,.!?") + " "):  # "Okay | then open brave and …": the filler "then" split off (2026-11-13)
+    if len(raw) > 1 and (lead := _LEAD.match(raw[0].strip(" ,.!?") + " " + " ".join(raw[1:]).strip())) and lead.end() > len(raw[0].strip(" ,.!?")):  # "Okay | then open brave and …": the filler "then" split off (2026-11-13)
         raw = raw[1:]
     clauses = [unmask(x) for c in raw for x in _expand(c)]
     steps = []
@@ -1918,7 +2352,8 @@ def parse_plan(text, projects=()):
                 break
             if i and _ANSWER.match(_clause(c)):  # "...and give me the full SEO report for that": an AI writes it, Jev chose which
                 ask = _clause(" ".join(clauses[i:]))
-                steps.append(step("analysis", "answer", f"Ask an AI: {ask[:70]}", request=ask))
+                steps.append(step("browser", "read_page", "Read the page") if steps[-1]["action"] == "open_result" and tells_page(ask) else  # (the page just opened, not what was said before)
+                             step("analysis", "answer", f"Ask an AI: {ask[:70]}", request=ask))
                 break
             return None
         steps.append(s)
@@ -1935,11 +2370,33 @@ def parse_plan(text, projects=()):
             elif s["action"] == "open" and any(x["action"] == "close" for x in steps):
                 return None  # ("close it and open it again", and nothing says what: the agent looks at the screen)
     steps = [s for s in steps if not s["args"].get("found")]
+    for i, s in enumerate(steps):
+        if s["action"] == "send" and s["args"].get("it") and i and steps[i - 1]["action"] == "find" and steps[i - 1]["tool"] == "filesystem":  # "find my resume and send it to me": one step
+            a = steps[i - 1]["args"]
+            steps[i - 1:i + 1] = [step("filesystem", "send", f"Send “{a['name']}” to your phone", name=a["name"], kind=a.get("kind"))]
+            break
+    if any(s["args"].get("it") and s["action"] == "send" and not any((x["tool"], x["action"]) in _TAKES for x in steps[:i]) for i, s in enumerate(steps)):
+        return None  # ("send it to my phone", and nothing says what)
     if len(steps) > 1:  # "Open me and play any random song" (2026-10-09): the half-heard "open me" failed, and with it the song
         steps = [s for s in steps if not ((s["tool"], s["action"]) == ("computer", "open") and nothing_named(s["args"].get("target")))] or steps
     steps = _into(_merge(steps))
+    if any(s["args"].get("content") == "compose" and str(s["args"].get("into") or s["args"].get("field")).lower() != "notepad" for s in steps):
+        return None  # (Notepad only: elsewhere a line break can send what was typed so far; without a place it is an answer, see a_draft)
     if any((s["tool"], s["action"]) == ("computer", "type") for s in steps) and _ELSEWHERE_TOO.search(masked):
-        return None  # (the computer agent's, whole)
+        m = _SAME_THERE.match(masked.strip().rstrip(" .!"))
+        first = parse_plan(unmask(m["first"]), projects) if m and payload is None and (difflib.SequenceMatcher(None, m["app"].lower(), "notepad").ratio() > 0.9 or _BROWSER_NAME.match(m["app"])) else None
+        last = first[-1] if first else {"args": {}}
+        if (last.get("tool"), last.get("action")) != ("computer", "type") or last["args"].get("content") or last["args"].get("enter") or \
+                not (last["args"].get("new_window") or str(last["args"].get("into")).lower() == "notepad"):  # (a chat's box isn't a place to leave words in: the agent looks)
+            return None  # (the computer agent's, whole)
+        there = parse_plan(f"open {m['app'] if _BROWSER_NAME.match(m['app']) else 'notepad'} and write x", projects)
+        there[-1]["args"]["text"], there[-1]["label"] = last["args"]["text"], there[-1]["label"].replace("“x”", f"“{last['args']['text'][:60]}”")
+        for s in there:
+            s.pop("needs", None)
+        return first + there
+    steps = _written_in(steps, text)
+    if steps is None:
+        return None
     if payload is not None:
         for s in steps:
             if s["args"].get("text") == _LITERAL_MASK:  # the owner's exact words, typed as they are and read back as they are (computer.type)
@@ -2026,7 +2483,7 @@ def after_early(text, clause, name="Monday"):
 _THIS = r"(?:this|that|it|these(?:\s+(?:points|ideas|notes))?|this\s+research|the\s+research|your\s+answer|what\s+you\s+(?:said|found))"
 _DISCUSSED = re.compile(r"\b(we\s+(?:discussed|talked\s+about|just\s+said)|our\s+(?:conversation|chat|discussion)|this\s+conversation|these\s+ideas)\b", re.I)
 _CURRENT_PROJECT = re.compile(r"^(?:my\s+|the\s+)?(?:current|this)\s+project$", re.I)
-_G_NOTE_SAVE = re.compile(rf"^(?:save|keep|put|add|store)\s+(?P<what>{_THIS})\s+(?:as\s+a\s+note|(?:to|in|into)\s+(?:my\s+)?(?:google\s+keep\s+)?notes|"
+_G_NOTE_SAVE = re.compile(rf"^(?:save|keep|put|add|store|write)\s+(?P<what>{_THIS})\s+(?:as\s+a\s+note|(?:to|in|into)\s+(?:my\s+)?(?:google\s+keep\s+)?notes|"
                           rf"(?:to|in|into)\s+(?:google\s+)?keep)$", re.I)
 _G_NOTE_NEW = re.compile(r"^(?:(?:create|make|write|take|start|add|jot\s+down)\s+(?:a\s+)?(?:new\s+|quick\s+)?(?:google\s+keep\s+|keep\s+)?note|new\s+note|note(?=\s*:))"
                          r"(?:\s+(?:about|on|for|of|called|titled|named)\s+(?P<topic>.+?))?(?:\s*(?::|saying|that\s+says)\s*(?P<text>.+))?$", re.I)
@@ -2034,6 +2491,8 @@ _G_NOTE_NEW = re.compile(r"^(?:(?:create|make|write|take|start|add|jot\s+down)\s
 _NOTE_BARE = re.compile(r"^(?:make|take|add|create)\s+a\s+(?:new\s+|quick\s+)?note\s+(?:that\s+|to\s+(?!(?:the|my|an?|this|that|our|it|\w+'s)\b))?"
                         r"(?!(?:about|on|in|to|at|with|from|for|of|by|as|into|using|and|then|called|titled|named|saying|like|so|which|where|when|taking|app|page|card|pad|book|editor|widget|component)\b)(?P<text>\w.+)$", re.I)
 _NOTE_LAST = re.compile(r"^(?:read(?:\s+out)?|show|open|what(?:'s|\s+is)(?:\s+in)?|what\s+does)\s+(?:me\s+)?(?:my|the)\s+(?:last|latest|newest|most\s+recent)\s+note(?:\s+say)?$", re.I)
+_NOTE_BIN = re.compile(r"^(?:(?P<del>delete|remove|trash|throw\s+away|bin)\s+(?:my|the)\s+(?:last|latest|newest|most\s+recent)\s+note|"  # (one note, the last one: "delete my notes" is never this)
+                       r"(?:bring|get|put)\s+(?:(?:my|the|that|this)\s+)?(?:last\s+|deleted\s+)*note\s+back|bring\s+back\s+(?:my|the|that|this)\s+(?:last\s+|deleted\s+)*note|(?:restore|undelete|recover)\s+(?:my|the|that|this)\s+(?:last\s+|deleted\s+)*note)$", re.I)
 _G_NOTE_FIND = re.compile(r"^(?:find|show|read(?:\s+out)?|open|search|get|list|pull\s+up)\s+(?:me\s+)?(?:all\s+)?(?:my\s+|the\s+)?(?:recent\s+|latest\s+|last\s+)?"
                           r"(?:google\s+keep\s+|keep\s+)?notes?(?:\s+(?:about|on|for|related\s+to|from|called|titled|"
                           r"(?:in\s+)?which\s+i\s+(?:mentioned|wrote\s+about|talked\s+about|said)|where\s+i\s+(?:mentioned|wrote\s+about|talked\s+about|said))\s+(?P<q>.+))?$", re.I)
@@ -2041,6 +2500,11 @@ _G_NOTE_FIND = re.compile(r"^(?:find|show|read(?:\s+out)?|open|search|get|list|p
 # more: a note's lines into a checklist (and back), and writing on where it stops
 _KEEP_NAMED = re.compile(r"\b(?:google\s+keep|(?:in|to|into|from|on)\s+keep|keep\s+notes?)\b", re.I)  # (the verb "keep this as a note" is Monday's)
 _THIS_NOTE = rf"(?:{_THIS}|(?:this|that)\s+(?:point|idea|bit|part|line|paragraph|list|summary|answer)|(?:these|those)\s+(?:points|ideas|lines|items|bits))"
+# "write that down", "note down the plumber's number is 98": a note on this PC. It typed "that down" into the window in front, or remembered "down" (2026-12-24)
+_JUST_SAID = rf"(?:{_THIS_NOTE}|(?:what|everything|all)\s+(?:you|i|we)\s+(?:just\s+)?said|(?:your|the)\s+(?:last\s+)?(?:answer|reply))"
+_WRITE_DOWN = re.compile(rf"^{_POLITE}(?:(?:note|write|jot)\s+(?:{_JUST_SAID}\s+down|(?:down\s*:?|{_THIS}\s+down(?:\s+in(?:to)?\s+(?:my|the|a)\s+notes?)?\s*(?::|(?:,|\s[-–—])(?!\s*(?:then|and|please)\b))|{_THIS}\s+down(?=\s+(?!(?:in|into|to|on|onto|as|at|for|here|there|please|now|with|using|and|then|again|below|above|under|also|or|but|before|after|when|once|so|somewhere|exactly)\b)\S)|{_THIS}\s*:)\s+(?P<what>.+?))|(?:note|jot)\s+{_THIS})"
+                         r"(?:\s+(?:in|into|to|on|as)\s+(?:my\s+|the\s+|a\s+)?notes?)?(?:\s+for\s+(?:me|later))?(?:\s+so\s+(?:that\s+)?i\s+(?:don'?t|won'?t)\s+forget(?:\s+it)?)?(?:\s+please)?$", re.I)
+_REMEMBER_THAT = re.compile(rf"^{_POLITE}(?:remember|memori[sz]e|keep|don'?t\s+forget)\s+(?:{_JUST_SAID}(?:\s+in\s+mind)?|in\s+mind\s+{_THIS})(?:\s+for\s+(?:me|later))?(?:\s+please)?$", re.I)
 _NOTE_ADD = re.compile(rf"^(?:add|append|put|write)\s+(?P<what>{_THIS_NOTE}|.+?)\s+(?:to|into|in|onto)\s+(?:my\s+|the\s+)?(?:existing\s+|last\s+)?"
                        r"(?:(?P<qn>.+?)\s+)?notes?(?:\s+(?:about|on|called|titled)\s+(?P<q>.+))?$", re.I)
 _NOTE_CHECKLIST = re.compile(r"^(?:turn|make|convert|change)\s+(?:these|those|the|this|my|it|them)\s*(?:points|lines|items|notes?|list|note)?\s+(?:into|to)\s+"
@@ -2071,8 +2535,8 @@ def list_step(c):
         name = re.sub(r"[\s-]", "", (m["list"] or "to-do").lower())  # ("mark buy milk as done": the to-do list, when none is named)
         name = {"groceries": "shopping", "grocery": "shopping", "todo": "to-do", "movies": "movie", "books": "book", "errands": "errand"}.get(name, name)
         what = (m.groupdict().get("what") or "").strip(" .,")
-        if re.fullmatch(rf"{_THIS_NOTE}|it|them", what, re.I):
-            return None  # ("add this to my shopping list": what "this" is, is another's question)
+        if re.fullmatch(rf"{_THIS_NOTE}|{_JUST_SAID}|it|them|those|these", what, re.I):  # what Monday's last answer lists (2026-12-24: a chat AI answered, and nothing was added)
+            return step("notes", "list", f"Add what my last answer lists to your {name} list", name=f"{name[:1].upper()}{name[1:]} list", op=op, content="last_reply") if op == "add" else None
         items = [what] if name == "to-do" else re.split(r"\s*,\s*(?:and\s+)?|\s+(?:and|&|plus)\s+", what)
         items = [i for i in (re.sub(r"^(?:some|the)\s+", "", x.strip(), flags=re.I) for x in items) if i]
         say = {"add": f"Add {', '.join(items)} to", "off": f"Cross {', '.join(items)} off", "clear": "Empty", "show": "Read"}[op]
@@ -2090,6 +2554,12 @@ def note_steps(c):
     m = _G_NOTE_SAVE.match(c)
     if m:
         return [step("notes", "create", "Save it as a note", content="last_reply")]
+    m = _WRITE_DOWN.match(c)
+    if m and not _NOT_A_DRAFT.search(c) and not _WRITE_ME.match(re.sub(r"\s+down\b", "", c, count=1, flags=re.I)):  # ("write that down in Notepad", "write down a poem": not a note)
+        what = (m["what"] or "").strip(" .")
+        if not what or re.fullmatch(_JUST_SAID, what, re.I):
+            return [step("notes", "create", "Write down what was just said", content="that")]
+        return [step("notes", "create", f"Make a note: {what[:60]}", title=None, text=what, content=None, write=None)]
     m = _NOTE_ADD.match(c)
     if m and not re.search(r"\bdoc(?:ument)?\b", c, re.I):
         what, q = m["what"], (m["q"] or m["qn"] or "").strip(" .") or None
@@ -2105,6 +2575,9 @@ def note_steps(c):
     m = _NOTE_BARE.match(c)
     if m:
         return [step("notes", "create", f"Make a note: {m['text'][:60]}", title=None, text=m["text"].strip(), content=None, write=None)]
+    m = _NOTE_BIN.match(c)
+    if m:
+        return [step("notes", "delete" if m["del"] else "restore", "Delete your last note" if m["del"] else "Bring back the note you deleted last")]
     if _NOTE_LAST.match(c):
         return [step("notes", "find", "Read your last note", last=True)]
     m = _G_NOTE_FIND.match(c)
@@ -2430,8 +2903,13 @@ def _fast(t, projects):
                     "provider": _TTS_PROVIDER.get(re.sub(r"\s+", " ", (g.get("prov") or "").lower())) or None}
     if _TIME.match(c):
         return {"intent": "TIME", "rule": "time"}
+    if research.reckon(c):
+        return {"intent": "TIME", "rule": "sum", "sum": c}  # (worked out by core/research.py, never by a language model)
     if remind.CHANCE.match(c):
         return {"intent": "TIME", "rule": "chance", "chance": c}  # (answered at once by core/remind.py, as the time is)
+    m = _NEAR_DATE.match(c)
+    if m:
+        return {"intent": "TIME", "rule": "time", "until": m["x"]}
     m = _UNTIL.match(c) or _WHICH_DAY.match(c)
     if m and (m.re is _UNTIL or remind.day_of(m["x"])):
         return {"intent": "TIME", "rule": "time", "until": m["x"]}
@@ -2457,6 +2935,8 @@ def _fast(t, projects):
     got = places.asked("open your updates settings" if _UPDATES.match(c) else "open your wake word settings" if _WAKE_SWITCH.match(c) else c)
     if got:  # one of Monday's own pages, or one of its settings by name (its window comes forward on it)
         return {"intent": "UI", "rule": "ui:page" if "page" in got else "ui:find", "page": got.get("page", "find"), "focus": got.get("find")}
+    if _SELF_OFF.match(c):  # (2026-12-24: only talked about, or looked for as an app; quitting is the owner's own click, and how is said)
+        return {"intent": "UI", "rule": "ui:pet", "page": "pet", "focus": None, "quit": True}
     m = _SELF_AWAY.match(c)
     if m and difflib.SequenceMatcher(None, m["x"].lower(), "yourself").ratio() >= 0.8:
         return {"intent": "UI", "rule": "ui:pet", "page": "pet", "focus": None, "quit": bool(m["all"]) or c.lower().startswith(("quit", "exit"))}
@@ -2486,7 +2966,9 @@ def _fast(t, projects):
                 "value": "hermes" if m["a"].lower() == "hermes" else "computer"}
     if _ASK_BROWSER.match(c):
         return {"intent": "DEFAULT", "rule": "ask-browser", "setting": "ask_browser", "value": True}
-    kept = memory_rules(t)  # "Use FastAPI for the Monday backend": a decision to keep, not work to start
+    if _REMEMBER_THAT.match(c):  # what was just said, never the word "that" (2026-12-24)
+        return {"intent": "REMEMBER", "rule": "memory:that", "kind": "fact", "text": "that", "that": True}
+    kept = None if _WRITE_DOWN.match(c) else memory_rules(t)  # "Use FastAPI for the Monday backend": a decision to keep, not work to start
     if kept:
         return {"intent": "REMEMBER", "rule": f"memory:{kept[0]}", "kind": kept[0], "text": kept[1]}
     return None
@@ -2584,7 +3066,11 @@ SHORT_FORMS = {"rn": "right now", "pls": "please", "plz": "please", "pls.": "ple
                "w/": "with", "w/o": "without", "dont": "don't", "cant": "can't", "wont": "won't", "im": "I'm", "ive": "I've", "isnt": "isn't",
                "doesnt": "doesn't", "didnt": "didn't", "whats": "what's", "thats": "that's", "theres": "there's", "wheres": "where's",
                "hows": "how's", "lemme": "let me", "gimme": "give me", "wanna": "want to", "gonna": "going to", "nvm": "never mind",
-               "ppl": "people", "pwr": "power"}
+               "ppl": "people", "pwr": "power",
+               # slips in the small words between commands (the owner's "ajd", "abd", "wote"): mend() leaves short words alone, and "open notepad ajd write hello" was an app's name (2026-12-25)
+               "ajd": "and", "adn": "and", "abd": "and", "anf": "and", "teh": "the", "hte": "the", "waht": "what", "whta": "what", "whyat": "what", "tiem": "time", "tunr": "turn", "trun": "turn",
+               "dwon": "down", "donw": "down", "sreach": "search", "serach": "search", "seach": "search", "saerch": "search", "wrte": "write", "wrtie": "write", "wote": "write", "opn": "open", "opem": "open", "opne": "open",
+               "webiste": "website", "webistes": "websites", "notpad": "notepad", "ntoepad": "notepad", "notepda": "notepad", "mnotepad": "notepad"}
 _SHORT = re.compile(r"(?<![\w'/])(" + "|".join(sorted(map(re.escape, SHORT_FORMS), key=len, reverse=True)) + r")(?![\w'/])", re.I)
 _UNITS = re.compile(r"\b(\d+(?:\.\d+)?)\s*(secs?|mins?|hrs?)\b", re.I)
 _UNIT_WORDS = {"sec": "seconds", "secs": "seconds", "min": "minutes", "mins": "minutes", "hr": "hours", "hrs": "hours"}
@@ -2616,6 +3102,13 @@ def _whole(keys):
     return re.compile(r"(?<![\w'/])(" + "|".join(sorted(map(re.escape, keys), key=len, reverse=True)) + r")(?![\w'/])", re.I)
 
 
+# An address said aloud (2026-12-25): "open garba circle dot in in Chrome" -> garbacircle.in. Only after a word that leads to one, one or two words (three were a misheard sentence), and before an end or a word that goes on
+# ("search red dot in amazon" and "a dot in the middle" are no address)
+_SPOKEN_SITE = re.compile(r"\b(?P<lead>(?:open|visit|search(?:\s+(?:for|up))?|go\s+to|browse|check|named|called|website|site|on|of|for|at)\s+)"
+                          r"(?P<n>(?!(?:an?|the|this|that|my|your|it|one|new|every|for|up|to|website|site)\b)[\w-]+(?:\.[\w-]+)*(?:\s+(?!(?:and|or|in|on|the|an?|to|for|dot|is|are)\b)[\w-]+)?(?:\s+dot\s+[\w-]+){0,2}?)"
+                          r"\s+dot\s+(?P<tld>com|in|ai|app|org|net|io|dev|co|edu|gov)\b(?=\s*(?:$|[,.?!;]|(?:in|on|and|with|which|where|website|site|page|for|give|then|using)\b))", re.I)
+
+
 def normal(text, words=None):
     """The owner's short forms read as words: "rn" → "right now", "u" → "you", "yt" → "YouTube", "5 min" → "5 minutes", "whats" →
     "what's"; and the words Monday learned from them (`words`: {said: meant}, core/learn.py, ADR-0013); never in quotes, nor in text to
@@ -2630,6 +3123,7 @@ def normal(text, words=None):
         rx = _whole(forms)
 
     def said(s):
+        s = _SPOKEN_SITE.sub(lambda m: m["lead"] + re.sub(r"\s+", "", re.sub(r"\s+dot\s+", ".", m["n"], flags=re.I)).lower() + "." + m["tld"].lower(), s)
         s = rx.sub(lambda m: (lambda w: w[:1].upper() + w[1:] if m.group(1)[:1].isupper() else w)(forms[m.group(1).lower()]), s)
         return _UNITS.sub(lambda m: f"{m.group(1)} {_UNIT_WORDS[m.group(2).lower()]}", s)
     return _outside_quotes(t, said)
@@ -2807,6 +3301,9 @@ def route_words(text, projects, default_coder="deepseek_harness", name="Monday",
     rm = remind.parse(_clause(t))  # a reminder, timer or alarm (core/remind.py, 2026-12-23): before _STOP ("stop the timer" stops no task)
     if rm:
         return {**d, "intent": "REMIND", "agent": None, "rule": f"remind:{rm['op']}", "op": rm["op"], "remind": rm}  # (in its own key: a decision has an `at` too)
+    job = waits_cmd(_clause(t), projects)  # a command that waits for its time (2026-12-25: "play lofi at 6 pm" played at once, "open Chrome in 10 minutes" looked for a program of that name)
+    if job:
+        return {**d, "intent": "REMIND", "agent": None, "rule": "remind:job", "op": job["op"], "remind": job}
     ch = chats.parse(_clause(t))  # what was discussed with the AIs (core/chats.py): before _STATUS and the agents' names, which took these for work
     if ch:
         return {**d, "intent": "CHATS", "agent": None, "rule": f"chats:{ch['op']}", "op": ch["op"], "chats": ch}
@@ -2823,7 +3320,8 @@ def route_words(text, projects, default_coder="deepseek_harness", name="Monday",
     if g:
         return {**d, "intent": "GOAL", "agent": None, "rule": f"goal:{g['op']}", **g}
     if asks_unlock(t):  # before the power rules: "lock the pc and open it again using this password …" (2026-11-12) runs nothing
-        return {**d, "intent": "UNLOCK", "agent": None, "rule": "unlock"}
+        kept = without_password(t)  # (the route is kept and told on too: no word of theirs in it that may be the password)
+        return {**d, "intent": "UNLOCK", "agent": None, "rule": "unlock", **{k: kept if kept != t else without_password(d[k]) for k in ("request", "prompt")}}
     if _APPLY_FIX.match(_clause(t)):  # the owner's yes to Monday's own verified fix (Monday.apply_fix; never kept without it, 2026-11-12)
         return {**d, "intent": "APPLY_FIX", "agent": None, "rule": "apply-fix"}
     pw = power_step(_base_verb(_clause(t)))  # before _STOP: "cancel the shutdown" is Windows' shutdown, not Monday's tasks
@@ -3219,7 +3717,7 @@ def policy(d, jev, projects, default_coder="deepseek_harness", computer_agent="c
                 "steps": [step("computer", "read_screen", "Look at the screen", what="screen")]}
     pf = plan_fit(jev)
     if exact(d) and d["intent"] == "TOOL" and pf is not None and pf < (
-            PLAN_LIGHT_P if all((s["tool"], s["action"]) in LIGHT for s in d.get("steps") or [{"tool": "", "action": ""}]) else PLAN_FITS_P) and not explicit(d) and d.get("tool") not in OWN_DATA_TOOLS \
+            PLAN_LIGHT_P if all((s["tool"], s["action"]) in LIGHT or _my_last(s) or _new_place(s, d) for s in d.get("steps") or [{"tool": "", "action": ""}]) else PLAN_FITS_P) and not explicit(d) and d.get("tool") not in OWN_DATA_TOOLS \
             and not reads_page(d) and not tab_in_app(d):
         # v14 (docs/adr/0024): Jev read the rules' plan as not doing what was asked, where it was meant (2026-11-01, TASK-2026-0454/0456:
         # "open chatgpt and search Monday's chat" became a web search in Monday's Chrome, and was reported done): set aside, the request
@@ -3320,6 +3818,13 @@ def watch_where(text):
     return ("browser", p) if re.fullmatch(_BROWSER_WORDS, p, re.I) else ("player", p)
 
 
+def _new_place(s, d):
+    """A step of "open Chrome and write hello, and the same in Notepad": every word goes into a new window or a new note, so nothing is sent, lost or replaced."""
+    a = s.get("args") or {}
+    return bool(a.get("new_window")) or any(x["args"].get("new_window") for x in d["steps"]) and s["tool"] == "computer" and not a.get("replace") and \
+        str({"open": a.get("target"), "type": a.get("into") or a.get("field")}.get(s["action"]) or "").lower() == "notepad"
+
+
 def plan_fit(jev):
     """Jev's v14 reading of the rules' own plan (docs/adr/0024): how sure it is that the plan does what was asked, or None when it wasn't
     asked (no plan, or no Jev)."""
@@ -3332,10 +3837,17 @@ def plan_fit(jev):
 # costs minutes. Measured live on 32 requests that fit and 9 that don't ("mute the family group on whatsapp", "pause the download"): the nine at most 0.18.
 _VOLUME_WORDS = {"mute": "mute this PC's sound", "unmute": "turn this PC's sound back on", "up": "turn this PC's volume up, for whatever is playing",
                  "down": "turn this PC's volume down, for whatever is playing"}
+_THAT_SAID = r"(?:this|that|it|them|these|those)"  # as a search: what the owner just talked about (the executor puts their words in)
 _MEDIA_WORDS = {"play": "play music or video {}: go on with what was paused, or start the music app", "resume": "resume the song or video that is paused {}", "pause": "stop (pause) the song or video that is playing {}",
                 "next": "skip to the next song or video {}", "previous": "go back to the previous song or video {}"}
+# So does writing in a new browser window's address bar: nothing is sent or replaced ("open chrome and write hello": 0.35-0.45 in five wordings, what doesn't fit at most 0.17; 2026-12-25)
 LIGHT = {("computer", a) for a in ("volume", "brightness", "media", "now_playing", "theme", "radio", "play")} | {("power", "awake"), ("power", "awake_off")}
 PLAN_LIGHT_P = 0.2
+
+
+def _my_last(s):
+    """"Send me my last photo" can only be a file of this PC, into the owner's own chat; a named one ("the iphone manual pdf") may be the web's: Jev's 0.21-0.25 against 0.53-0.66 for the owner's own (2026-12-24)."""
+    return (s["tool"], s["action"]) == ("filesystem", "send") and not s["args"].get("name")
 
 
 def _doc_asks(request):
@@ -3358,16 +3870,32 @@ def plan_words(steps):
             out.append(f"search {site} for “{q}” with {site}'s own search, on its website" if site and site != "images" else
                        f"open {a['browser'].title()} and search the web there for “{q}”" if a.get("browser") and not site else  # (unnamed: 0.14-0.33 for "… in brave")
                        f"a web {'image ' if site == 'images' else ''}search for “{q}” in a browser, not inside any app")
+        elif t == "computer" and act == "open" and a.get("target") in ("photos folder", "screenshots folder"):
+            out.append(f"show the owner's {a['target'].split()[0]}, by opening their {a['target']}")
+        elif t == "computer" and act == "open" and not a.get("app") and places.win_page(a.get("target")):
+            page = places.win_page(a["target"])[0]
+            out.append("open Windows' own update page and have Windows check for updates and install them" if page == "update check" else  # (each measured with Jev, 2026-12-24)
+                       "open the Windows page to change the desktop's wallpaper, so the owner can pick a new one" if page in ("wallpaper", "background") else
+                       f"open the page of Windows' own Settings app for {page}")
+        elif t == "computer" and act == "open" and a.get("new_window"):
+            out.append(f"open a new, empty {a['target']} window")
+        elif t == "computer" and act == "open" and SITE.fullmatch(a.get("target") or ""):  # ("file or address by that name": an address said aloud fitted at 0.45, 2026-12-25)
+            out.append(f"go to the website {a['target']}" + (f" in {a['app']}" if a.get("app") else ""))
         elif t == "computer" and act == "open":
             out.append(f"open “{a.get('target', '')}”" + (f" in {a['app']}" if a.get("app") else "") + " (the app, window, file or address by that name)")
         elif t == "computer" and act == "type" and a.get("replace"):
             out.append("clear Notepad: delete all the text in its document in front" + (f", and write “{str(a['text'])[:80]}” there instead" if a.get("text") else ", so it is empty"))
+        elif t == "computer" and act == "type" and a.get("new_window"):
+            out.append(f"open {a['into']} in a new window and write “{str(a.get('text', ''))[:80]}” there")
         elif t == "computer" and act == "type":
             to = a.get("field") or a.get("into")  # (2026-12-22: the app the plan opened was left out, "into the window in front": Jev read "write hello there"
-            out.append("type Monday's last answer into " + (a.get("field") or "the window in front") if a.get("content") else f"type “{str(a.get('text', ''))[:80]}” into {to or 'the window in front'}")  # as not done, 0.27-0.35, and the screen agent got it, 80 s)
+            out.append(f"write {str(a.get('text', ''))[:80]} and put it into {to}" if a.get("content") == "compose" else
+                       "type Monday's last answer into " + (a.get("field") or "the window in front") if a.get("content") else f"type “{str(a.get('text', ''))[:80]}” into {to or 'the window in front'}")  # as not done, 0.27-0.35, and the screen agent got it, 80 s)
         elif (t, act) == ("computer", "play") and a.get("query"):
             out.append(f"find “{a['query']}” in the owner's own music or video app and play it" if not a.get("app") else
                        f"play “{a['query']}” in {a['app']}" if out else f"open {a['app']} and play “{a['query']}” in it")  # (an app opened by the step before: not twice)
+        elif (t, act) == ("computer", "volume") and a.get("app"):
+            out.append({"mute": f"mute only {a['app']}'s sound", "unmute": f"turn only {a['app']}'s sound back on", "set": f"set only {a['app']}'s volume to {a.get('level')}%"}.get(a["op"], f"turn only {a['app']}'s volume {a['op']}" + (f" by {a['level']} points" if a.get("level") else "")))
         elif (t, act) == ("computer", "volume"):
             out.append("read how loud this PC's volume is now, and tell the owner" if a.get("op") == "get" else (_VOLUME_WORDS.get(a.get("op")) or "") + (f", by {a['level']} points" if a.get("level") and a.get("op") in ("up", "down") else "") or f"set this PC's volume to {a.get('level')}%")
         elif (t, act) == ("computer", "brightness"):
@@ -3376,6 +3904,8 @@ def plan_words(steps):
             out.append(_MEDIA_WORDS["resume" if str(s.get("label")).startswith("Resume") else a["op"]].format(f"in {a['target']}" if a.get("target") else "on this PC"))
         elif (t, act) == ("computer", "now_playing"):
             out.append("read from Windows which song or video is on now, and say its name, who it is by and whether it is playing or paused")
+        elif t == "computer" and act == "key" and a.get("keys") == ["f5"] and any(x["action"] == "focus" and str(x["args"].get("target")).lower() == "powerpoint" for x in steps):
+            out.append("start the slideshow of the presentation that is open there (F5)")
         elif t == "computer" and act == "key":
             say = next((f"{lb.lower()}: " for _, lb, k in _SHORTCUTS if k == a.get("keys")), "") or next((f"{_EDIT_SAYS[op]}: " for op, k in _EDIT_COMBO.items() if k == a.get("keys")), "")
             out.append("minimize every open window, so the desktop shows" if a.get("keys") == ["win", "m"] else f"{say}press {'+'.join(a.get('keys') or [])} in the window in front")
@@ -3397,10 +3927,13 @@ def plan_words(steps):
             out.append(f"open the code of the project “{a.get('project') or a.get('ref')}”, its folder, in the code editor{' ' + a['editor'].title() if a.get('editor') else ''}")
         elif (t, act) == ("power", "awake"):
             out.append("keep this PC and its screen on, so that it doesn't go to sleep" + (f", for {power.span(a['delay'])}" if a.get("delay") else ""))
+        elif (t, act) == ("computer", "startup"):
+            out.append(f"switch {a.get('name')} {'on' if a.get('on') else 'off'} in Windows' own list of start-up apps, so {a.get('name')} {'starts' if a.get('on') else 'no longer starts'} by itself when Windows starts")
         elif (t, act) == ("computer", "theme"):
             out.append("turn on dark mode in Windows, so its windows and apps are dark" if a.get("mode") == "dark" else "turn off this PC's dark mode, back to light mode")
         elif (t, act) == ("filesystem", "recent"):
-            out.append(f"find the last {a.get('kind') or 'file'} the owner opened or worked on, and open it" if a.get("open") else
+            out.append(f"find the {'' if a.get('day') else 'last '}{a.get('kind') or 'file'} the owner opened or worked on{' ' + a['day'] if a.get('day') else ''}, and open it" if a.get("open") else
+                       f"tell the owner which files on this PC they changed {a.get('day') or 'today'}" if a.get("changed") else
                        f"tell the owner which files they opened {a.get('day') or 'last'}, from Windows' list of recent files")
         elif (t, act) == ("filesystem", "empty_bin"):
             out.append("empty this PC's Recycle Bin, so what is in it is deleted for good")
@@ -3408,18 +3941,35 @@ def plan_words(steps):
             out.append("read what is in the Recycle Bin of this PC, its files and how much they are, and tell the owner")
         elif (t, act) == ("filesystem", "find"):
             out.append(f"look on this PC for the owner's {a.get('kind') or 'file'} “{a['name']}” by its name, and " + ("open it" if a.get("open") else "tell them where it is"))
+        elif (t, act) == ("filesystem", "send"):
+            what = {"camera roll": "the photo they took last", "screenshots": "the last screenshot they took"}.get(a.get("folder")) or \
+                (f"their {a.get('kind') or 'file'} “{a['name']}”" if a.get("name") else f"the {a.get('kind') or 'file'} they downloaded last")
+            out.append(f"send the owner that {'photo' if 'camera' in out[-1] else 'zip file' if 'zip file' in out[-1] else 'screenshot'}, on their phone" if a.get("it") and out else f"send the owner {what}, by finding that file on this PC and putting it into the chat on their phone")
+        elif (t, act) == ("filesystem", "copy"):
+            out.append(f"put a copy of the owner's {a.get('kind') or 'file'} “{a['name']}” into their {a['dst']} folder" if a.get("name") else f"put a copy of the {a.get('kind') or 'file'} the owner {'downloaded' if a.get('folder') == 'downloads' else 'made'} last into their {a['dst']} folder")
+        elif (t, act) == ("filesystem", "zip"):
+            out.append(f"make a zip file of the owner's folder “{a.get('name') or a.get('folder')}”")
+        elif (t, act) == ("filesystem", "unzip"):
+            out.append("unzip " + (f"the zip file “{a['name']}”" if a.get("name") else "the zip file the owner downloaded last") + " into a folder next to it")
         elif (t, act) == ("filesystem", "size") and a.get("drive"):
             out.append(f"look which folders take up the most space on this PC's drive {a['folder'][0]}:, and tell the owner")
         elif (t, act) == ("filesystem", "size"):
             out.append(f"measure how big the owner's {str(a.get('folder')).lower()} folder is and which files in it are the biggest, and tell them")
+        elif t == "filesystem" and act in ("rename", "move", "delete") and (a.get("find") or a.get("newest") in ("screenshots", "camera roll")):
+            what = f"the owner's {a.get('kind') or 'file'} “{a['find']}”" if a.get("find") else "the last screenshot the owner took" if a["newest"] == "screenshots" else "the photo the owner took last"
+            out.append(f"give {what} the name “{a['dst']}”" if act == "rename" else f"move {what} to " + (f"their {a['dst']} folder" if act == "move" else "the Recycle Bin (delete it)"))
         elif (t, act) == ("filesystem", "rename") and a.get("newest"):
             out.append(f"give the {a.get('kind') or 'file'} the owner downloaded last the name “{a['dst']}”")
         elif (t, act) in (("filesystem", "delete"), ("filesystem", "move")) and a.get("newest"):
             out.append(f"move the {a.get('kind') or 'file'} the owner downloaded last to " + (f"their {a['dst']} folder" if act == "move" else "the Recycle Bin (delete it)"))
         elif (t, act) == ("filesystem", "newest") and a.get("show"):
             out.append("open the folder that holds the file the owner downloaded last, with that file selected")
+        elif t == "notes" and act in ("delete", "restore"):
+            out.append("delete the owner's last note (it can be brought back)" if act == "delete" else "bring back the note the owner deleted last")
         elif (t, act) == ("notes", "find"):
             out.append("read the owner's last note to them" if a.get("last") else f"look in the owner's notes for “{a['query']}” and tell them which ones it's in" if a.get("query") else "list the owner's notes, newest first")
+        elif (t, act) == ("filesystem", "newest") and a.get("folder") in ("screenshots", "camera roll"):
+            out.append("show the last screenshot the owner took" if a["folder"] == "screenshots" else "open the photo the owner took last")
         elif (t, act) == ("filesystem", "newest"):
             out.append(f"open the {a.get('kind') or 'file'} the owner downloaded last, from their Downloads folder" if a.get("open") else
                        "read which files the owner downloaded last, newest first, from their Downloads folder, and tell them")
@@ -3432,6 +3982,8 @@ def plan_words(steps):
                        + (f" on the {a['folder'].lower()}" if a.get("folder") else ""))
         elif (t, act) == ("analysis", "rate"):
             out.append(f"look up today's exchange rate and tell the owner how much {a['n']:,} {research.MONEY[a['of']]} are in {research.MONEY[a['to']]}")
+        elif (t, act) == ("browser", "open_result"):
+            out.append(f"click the {('first', 'second', 'third', 'fourth', 'fifth')[a['n'] - 1]} link of the page in front, which opens it")  # (measured: 0.52-0.85, another number 0.01; "result number 2 of the search": 0.38)
         elif (t, act) == ("browser", "read_page") and a.get("lang"):
             out.append(f"translate the text of the page open in the browser into {a['lang']} and show it" if a.get("translate") else
                        f"read the page open in the browser and tell the owner in {a['lang']} what it says")
@@ -3441,6 +3993,14 @@ def plan_words(steps):
             kind = OFFICE_LABEL.get(a.get("kind"), "document")
             out.append(f"turn Monday's last answer into a finished {kind} file on this PC" if a.get("content") == "last_reply" else
                        f"write {'an' if kind[0] == 'E' else 'a'} {kind}{_doc_asks(a.get('request') or '')}" + (f" about “{a['topic']}”" if a.get("topic") else "") + " and make it as a finished file on this PC")
+        elif (t, act) == ("notes", "create") and a.get("content") == "that":
+            out.append("write that down for the owner: what was just said here becomes a new note in their own notes")
+        elif (t, act) == ("notes", "create") and a.get("content") == "last_reply":
+            out.append("write Monday's last answer in the owner's notes, as a new note")
+        elif (t, act) == ("notes", "create") and a.get("text") and not a.get("write"):
+            out.append(f"write down “{a['text'][:120]}” for the owner, as a new note in their own notes")
+        elif (t, act) == ("notes", "list") and a.get("content"):
+            out.append(f"write each thing Monday's last answer lists on the owner's own {str(a.get('name')).lower()}, a note Monday keeps for them on this PC")
         elif (t, act) == ("notes", "list"):
             what, own = " and ".join(f"“{x}”" for x in a.get("items") or []), f"the owner's own {str(a.get('name')).lower()}, a note Monday keeps for them on this PC"
             out.append({"add": f"write {what} on {own}", "off": f"take {what} off {own}", "clear": f"empty {own}"}.get(a.get("op"), f"read {own}, and tell them everything that is still on it"))
@@ -3726,6 +4286,8 @@ def _jev_action(d, jev, default_coder, computer_agent="computer"):
             # Jev's own answer: no agent, or none it is sure of while it names a chat model for the work: words (2026-11-29: "translate good morning
             # into Gujarati", agent "none" 0.54, went to Monday's agent)
             return {**j, "intent": "CHAT", "agent": "chat", "prompt": d["request"], "tier": _tier(jev), "rule": "jev:no-agent"}
+        if a_draft(d["request"]):  # ("write an email to my landlord about the tap": read as work on the screen; it asks for words)
+            return {**j, "intent": "CHAT", "agent": "chat", "prompt": d["request"], "tier": _tier(jev), "rule": "jev:written"}
         return {**j, "intent": "TASK", "agent": agent, "prompt": d["request"],
                 **({"needs_approval": True} if conf < AUTO_LAUNCH_CONFIDENCE else {})}
     if intent in ("calendar", "memory", "security", "analytics"):
@@ -3941,7 +4503,7 @@ SENSITIVE = "SENSITIVE"
 TIERS = (SAFE, LOW_RISK, SENSITIVE, HIGH_RISK, DESTRUCTIVE, BLOCKED)  # the owner's six words (their brief, 2026-10-05)
 # What a step changes when it runs unasked: something new or replaceable inside the owner's own folders and projects.
 _LOW_RISK_STEPS = {("google", "note_create"), ("google", "note_append"), ("google", "doc_create"), ("google", "doc_append"),
-                   ("notes", "create"), ("notes", "append"), ("notes", "checklist"), ("notes", "continue"), ("notes", "list"),
+                   ("notes", "create"), ("notes", "append"), ("notes", "checklist"), ("notes", "continue"), ("notes", "list"), ("notes", "delete"), ("notes", "restore"),
                    ("google", "calendar_create"), ("google", "task_create"), ("google", "sheet_create"),
                    ("filesystem", "create"), ("applications", "open_project"), ("coding_agents", "delegate"), ("computer", "save"), ("office", "create"),
                    ("terminal", "tests"), ("terminal", "dev_server")}
@@ -4026,8 +4588,8 @@ def _permit(s, context=None, jev_risk=None):
                     if (tool, action) in _LOW_RISK_STEPS else "reads your Google account")
     if tool == "office":
         return rule("SAFE", reason="makes a new file in your Documents (nothing is replaced, sent or shared)")
-    if tool == "notes":  # the owner's own notes in Monday's database on this PC (core/notes.py): nothing leaves the PC, nothing is deleted
-        return rule("SAFE", reason="your own notes in Monday, on this PC (nothing is sent or deleted)" if (tool, action) in _LOW_RISK_STEPS
+    if tool == "notes":  # the owner's own notes in Monday's database on this PC (core/notes.py): nothing leaves the PC, and a deleted one can be brought back
+        return rule("SAFE", reason="your own notes in Monday, on this PC (nothing is sent, and a deleted note can be brought back)" if (tool, action) in _LOW_RISK_STEPS
                     else "reads your notes")
     if tool == "browser" and action in ("click_element", "fill_form"):  # a page's buttons and fields: the screen's rules
         tool, action = "computer", {"click_element": "click", "fill_form": "type"}[action]
@@ -4037,8 +4599,8 @@ def _permit(s, context=None, jev_risk=None):
             return rule("BLOCK", "DELETE", "HIGH", "Monday never deletes a whole project, or the folder it runs from. Nothing was touched.")
         if action == "read" and path and files.secret(path):
             return rule("BLOCK", "ACCOUNT", "HIGH", "Monday never reads credential or key files.")
-        if action in ("create", "rename", "move", "delete", "write") and any(
-                x and not files.allowed(x, roots) for x in (path, a.get("dest") if action == "move" else None)):
+        if action in ("create", "rename", "move", "delete", "write", "copy", "zip", "unzip") and any(
+                x and not files.allowed(x, roots) for x in (path, a.get("dest") if action in ("move", "copy") else None)):
             return rule("BLOCK", "WRITE", "HIGH", "Monday only changes files inside your user folder and your projects.")
         if action == "write" and path and files.secret(path):
             return rule("BLOCK", "ACCOUNT", "HIGH", "Monday never writes credential or key files.")
@@ -4271,7 +4833,9 @@ if __name__ == "__main__":  # python -m core.router  -> self-check of the routin
     assert acts("Open jetgbt application in Laptop and search high")[0] == ("open", "jetgbt"), "where it is isn't its name"
     assert route("right click", [])["steps"][0]["args"].get("button") == "right", "'right' is never a filler"
     # the owner's misheard and mistyped requests (2026-10-20): never taken literally as an app's name or a command line
-    assert not route("open notpad ajd make a new tab and write hello there", []).get("steps"), "a sentence is no app's name: the computer agent reads it"
+    assert not route("open notpqd ajq make a new tab and write hello there", []).get("steps"), "a sentence is no app's name: the computer agent reads it"
+    assert [(s["action"], s["args"].get("app") or s["args"].get("into") or s["args"].get("target")) for s in route("now open notpad ajd make a new tab and write hello there", []).get("steps") or []] == \
+        [("open", "notepad"), ("click", "notepad"), ("type", "notepad")], "the owner's own slips (2026-10-20): a new tab in Notepad, never in the browser"
     assert not any(s["tool"] == "terminal" for s in route("and Node Foreign, right high.", []).get("steps") or []), "speech is no command line"
     assert route("npm run build", [])["steps"][0]["args"]["command"] == "npm run build", "a typed command still runs"
     assert nothing_named("for") and nothing_named("a new") and not nothing_named("spotify")
@@ -4350,7 +4914,16 @@ if __name__ == "__main__":  # python -m core.router  -> self-check of the routin
         g = google_steps(_name_lead("Monday").sub("", text, count=1))
         got = (g[0]["tool"], g[0]["action"], {k: v for k, v in g[0]["args"].items() if v is not None}) if g else None
         assert got == ("notes",) + want, (text, got)
-    assert not any(list_step(x) for x in ("add this to my shopping list", "add this song to my playlist", "show my list of files", "what's on my mind", "add Rahul to the mailing list",
+    for x in ("add that to my shopping list", "put those on my grocery list", "add these to my shopping list"):
+        assert list_step(x)["args"] == {"name": "Shopping list", "op": "add", "content": "last_reply"}, x
+    assert list_step("take that off my shopping list") is None, "which one is not said"
+    for x, want in (("write that down", {"content": "that"}), ("note that down", {"content": "that"}), ("note this", {"content": "that"}), ("jot this down please", {"content": "that"}), ("can you write that down for me", {"content": "that"}),
+                    ("write down what you said", {"content": "that"}), ("write that in my notes", {"content": "last_reply"}), ("note down milk is out", {"text": "milk is out"}), ("write down: gate code changed", {"text": "gate code changed"})):
+        r = route(x, [])
+        assert [(s["tool"], s["action"], s["args"]) for s in r["steps"]] == [("notes", "create", want)], (x, r["intent"], r.get("steps"))
+    assert [(s["tool"], s["args"].get("content"), s["args"].get("field")) for s in route("write that down in notepad", [])["steps"]] == [("computer", "last_reply", "notepad")]
+    assert all(route(x, []).get("that") for x in ("remember that", "remember this", "please remember that", "don't forget that", "keep that in mind")) and route("remember that the wifi is in the hall", [])["text"] == "the wifi is in the hall"
+    assert not any(list_step(x) for x in ("add this song to my playlist", "show my list of files", "what's on my mind", "add Rahul to the mailing list",
                                           "make a shopping list for a party of ten", "add milk to my note")), "only the owner's own lists, by name"
     assert [s["tool"] for s in route("add milk and eggs to my shopping list and open notepad", [])["steps"]] == ["notes", "computer"], "a list as one step of several"
     assert gs("make a Keep note: buy milk") == ("note_create", {"text": "buy milk"}), "Keep named: Keep"
@@ -4426,7 +4999,7 @@ if __name__ == "__main__":  # python -m core.router  -> self-check of the routin
     assert route("click", P)["steps"][0]["args"] == {"at": "cursor", "button": "left", "count": 1} and route("tap it", P)["steps"][0]["args"]["at"] == "cursor"
     assert route("right click", P)["steps"][0]["args"]["button"] == "right" and route("double click here", P)["steps"][0]["args"]["count"] == 2
     assert route("click my photo", P)["steps"][0]["action"] == "photo" and route("take a picture of me", P)["steps"][0]["action"] == "photo"
-    assert route("take a screenshot", P)["steps"][0]["action"] == "screenshot" and route("click the second result", P).get("steps") is None
+    assert route("take a screenshot", P)["steps"][0]["action"] == "screenshot" and route("click the second one", P).get("steps") is None
     assert route("click the Save button", P)["steps"][0]["args"]["target"] == "Save", "a labelled click is unchanged"
     assert all(instant(route(t, P)) for t in ("open Camera", "take a photo", "click", "close Spotify", "pause it", "scroll down", "take a screenshot"))
     assert not any(instant(route(t, P)) for t in ("run the tests", "delete notes.txt", "open github.com", "what time is it", "fix the navbar bug in portfolio")), \
@@ -4626,6 +5199,9 @@ if __name__ == "__main__":  # python -m core.router  -> self-check of the routin
     assert kept["intent"] == "TOOL" and kept["steps"][0]["action"] == "open" and kept["rule"] != "jev:plan", "a plan that fits runs as before"
     assert policy(route(said, P), J(intent="computer"), P)["intent"] == "TOOL", "no plan_fits answer (not asked): the policy as before"
     assert plan_fit(None) is None and plan_fit(unfit(0.4)) == 0.4
+    _wr = "open chrome and write hello"
+    assert policy(route(_wr, P), unfit(0.41), P, computer_agent="hermes")["rule"] == "fast-path" and policy(route(_wr, P), unfit(0.15), P, computer_agent="hermes")["rule"] == "jev:plan"
+    assert policy(route(_wr + " and same thing to notepad", P), unfit(0.47), P, computer_agent="hermes")["rule"] == "fast-path" and policy(route("open notepad and write hello", P), unfit(0.47), P, computer_agent="hermes")["rule"] == "jev:plan"
     for held in ("what am I holding right now", "what I'm holding right now", "whats in my hand", "can you see what I'm holding", "what is this thing in my hand",
                  "tell me what I am holding", "what object am I holding"):
         r = policy(route(held, P), unfit(0.2, intent="vision"), P, computer_agent="hermes")
@@ -4636,8 +5212,43 @@ if __name__ == "__main__":  # python -m core.router  -> self-check of the routin
     assert policy(route("open notepad and type hello", P), unfit(0.2), P, computer_agent="hermes")["rule"] == "jev:plan", "only a transport control's plan is kept"
     # "Open Monday's chat in chatgpt" was cut to "Open ChatGPT" (Monday._installed): something inside an app goes whole to the computer agent
     # 2026-12-22, TASK-2026-0729: the same words in a second app are the agent's, whole; words that only sound like it stay text to type
-    for x in ("open chrome and write hello I'm monday and same thing to the notepad too", "open notepad and type I like tea and also write it in word"):
+    for x in ("open notepad and type I like tea and also write it in word", "open whatsapp and write hi and same thing to the notepad too", "open chrome and write hello and press enter and same thing to notepad"):
         assert parse_plan(x) is None and route(x, [])["rule"] == "computer-verb", (x, route(x, []))
+    # (2026-12-25) Notepad and a browser are places Monday's own steps write in, each a new, empty one: never the page or the note the owner has open
+    _in_chrome = ("type", {"text": "hello I'm monday", "into": "chrome", "new_window": True})
+    for x, want in (("open chrome and write hello I'm monday and same thing to the notepad too", [_in_chrome, ("open", {"target": "notepad"}), ("type", {"text": "hello I'm monday", "into": "notepad"})]),
+                    ("open notepad and write hello I'm monday and also write it in chrome", [("open", {"target": "notepad"}), ("type", {"text": "hello I'm monday", "into": "notepad"}), _in_chrome]),
+                    ("open chrome and write hello I'm monday", [_in_chrome])):
+        assert [(s["action"], s["args"]) for s in parse_plan(x)] == want and not any((s.get("needs") or 0) > i for i, s in enumerate(parse_plan(x))), (x, parse_plan(x))
+    for x in ("open chrome and write a post on linkedin about our launch", "open chrome and write a comment on the first video", "open chrome and write the summary of this page and same thing to the notepad too", "open chrome and enter the meeting"):
+        assert parse_plan(x) is None, (x, parse_plan(x))
+    assert parse_plan('open chrome and write "the end"')[-1]["args"].get("new_window")
+    for x in ("Can you tell me what day it is", "Uh so can you tell me what time and date it is right now", "what time and date is it", "tell me the date and time", "what's the date and time", "do you know what time it is"):
+        assert route(x, [])["intent"] == "TIME", (x, route(x, []))
+    for x in ("what day it is that we meet sam", "what time is the meeting", "tell me what time it was in the story"):
+        assert route(x, [])["intent"] != "TIME", x
+    for x, y in (("Hello so open Notepad", "open Notepad"), ("Yes open Chrome and search garbacircle.in", "open Chrome and search garbacircle.in"), ("Yeah, close Notepad", "close Notepad"), ("hey open youtube in a new tab", "open youtube in a new tab"), ("can you also open Notepad", "open Notepad"), ("open Notepad and also Paint", "open Notepad and Paint"), ("close Notepad as well as Paint", "close Notepad and Paint"), ("close Notepad and also close Paint", "close Notepad and close Paint"), ("open Notepad and also search cats", "open Notepad and search cats"), ("open Notepad and can you also write hello", "open Notepad and write hello"), ("open Notepad and write hello and also save it", "open Notepad and write hello and save it"), ("open Chrome and can you search cats", "open Chrome and search cats"), ("open brave and sreach aana di aamras", "open brave and search aana di aamras"),
+                 ("Open Chrome And along with that can you also search garbacircle.in", "Open Chrome and search garbacircle.in")):
+        assert route(x, [])["steps"] == route(y, [])["steps"], (x, route(x, []))
+    assert "can you open it" in str(route("write call me and can you open it in notepad", []).get("steps") or "can you open it")
+    for x in ("yes", "hello", "hey there", "yes please", "hi how are you", "yes and no", "Yes write this", "yes then search it its on desktop", "yes close it", "Yes write it in claude code's app"):
+        assert not route(x, []).get("steps"), x
+    for x, y in (("open youtube in a new tab", {"url": "youtube", "browser": "owner"}), ("open youtube in new tab", {"url": "youtube", "browser": "owner"}), ("open github.com in a new tab in chrome", {"url": "github.com", "browser": "chrome"}),
+                 ("open youtube in chrome in a new tab", {"url": "youtube", "browser": "chrome"}), ("search garbacircle.in in a new tab", {"url": "garbacircle.in", "browser": "owner"}), ("open garbacircle.in in chrome in new tab", {"url": "garbacircle.in", "browser": "chrome"}),
+                 ("search for cats and dogs in a new tab", {"url": "https://www.google.com/search?q=cats+and+dogs", "browser": "owner"})):
+        assert [(s["tool"], s["action"], s["args"]) for s in route(x, [])["steps"]] == [("browser", "new_tab", y)], (x, route(x, []))
+    for x in ("open a new window in chrome", "open a new chrome window", "open chrome in a new window"):
+        assert [(s["action"], s["args"]) for s in route(x, [])["steps"]] == [("open", {"target": "chrome", "new_window": True})], (x, route(x, []))
+    assert [s["args"].get("text") for s in route("open notepad and write here there in new tab", [])["steps"]][-1] == "here there" and not route("open notepad in a new tab", []).get("steps")
+    for x, want in (("open notepad ajd write hello", ["open", "type"]), ("open chrome and wote hello I'm monday and same thing to the mnotepad too", ["type", "open", "type"]), ("tunr off teh pc", ["shutdown"]), ("turn teh volume dwon", ["volume"])):
+        assert [s["action"] for s in route(x, []).get("steps") or []] == want, (x, route(x, []))
+    assert route('open notepad and type "teh adn"', [])["steps"][-1]["args"]["text"] == "teh adn", "quoted words stay as written"
+    for x, y in (("Open Garba Circle dot in in Chrome", "Open garbacircle.in in Chrome"), ("open preview.versal dot in", "open preview.versal.in"), ("go to unispace dot co dot in and tell me the news", "go to unispace.co.in and tell me the news"),
+                 ("give me the SEO report on Garba Circle dot in website", "give me the SEO report on garbacircle.in website"), ("search for red dot in amazon", "search for red dot in amazon"), ("now open behavior bha vye dot versa dot in", "now open behavior bha vye dot versa dot in"),
+                 ("put a dot in the middle", "put a dot in the middle"), ("what is the size of a dot in paint", "what is the size of a dot in paint"), ("type garba circle dot in", "type garba circle dot in")):
+        assert normal(x) == y, (x, normal(x))
+    assert [(s["action"], s["args"].get("url")) for s in route("Open Garba Circle dot in in New Tab in Chrome", [])["steps"]] == [("new_tab", "garbacircle.in")]
+    assert not any(s["args"].get("new_window") for x in ("open chrome and search for cats", "open notepad and write hello", "open chrome in your chrome and type hello") for s in route(x, []).get("steps") or [])
     for x, t in (("open notepad and write we want the same thing", "we want the same thing"), ("open notepad and write hello and goodbye", "hello and goodbye"),
                  ('open notepad and write "milk and the same in blue"', "milk and the same in blue")):
         assert parse_plan(x)[-1]["args"]["text"] == t, parse_plan(x)
@@ -4787,6 +5398,7 @@ if __name__ == "__main__":  # python -m core.router  -> self-check of the routin
     assert tool("Monday, open Chrome.") == [("computer", "open", {"target": "Chrome"})]
     assert tool("Monday, open VS Code.") == [("computer", "open", {"target": "VS Code"})]
     assert tool("take a screenshot of this window") == [("computer", "screenshot", {"window": True})] and tool("take a screenshot of the notepad window") == [("computer", "screenshot", {"window": "notepad"})]
+    assert (route("what's 17% of 2340", P)["intent"], route("234 times 56", P).get("sum")) == ("TIME", "234 times 56") and not any(route(x, P).get("sum") for x in ("what is 9/11", "play 2 times", "type 5 + 3"))
     assert (route("flip a coin", P)["intent"], route("roll two dice", P).get("chance")) == ("TIME", "roll two dice") and plan_words(route("take a screenshot of the notepad window", P)["steps"]) == ["take a picture of only the notepad window (a screenshot) and save it as a file"] and route("start a stopwatch", P)["intent"] == route("stop the stopwatch", P)["intent"] == "REMIND"
     assert tool("Monday, take a screenshot.") == [("computer", "screenshot", {})]
     assert tool("Monday, read what's on my screen.") == [("computer", "read_screen", {"what": "screen"})]
@@ -4812,6 +5424,50 @@ if __name__ == "__main__":  # python -m core.router  -> self-check of the routin
     for q in ("go to a.com and b.com and give me the news", "go to a.com, log in and give me the news", "every morning go to a.com and give me the news", "open github.com",
               "mail me@news.com the summary", "save the news from a.com as a pdf"):
         assert site_ask(q) is None, q
+    for said_, want_ in (("rename my last screenshot to login page", ("rename", {"newest": "screenshots", "kind": "picture", "dst": "login page"})), ("rename the lease pdf to lease 2025", ("rename", {"find": "lease", "kind": "PDF", "dst": "lease 2025"})),
+                         ("delete the lease pdf", ("delete", {"find": "lease", "kind": "PDF"})), ("delete my last screenshot", ("delete", {"newest": "screenshots", "kind": "picture"})),
+                         ("move my last photo to documents", ("move", {"newest": "camera roll", "kind": "picture", "dst": "documents"})), ("move the budget spreadsheet to documents", ("move", {"find": "budget", "kind": "spreadsheet", "dst": "documents"})),
+                         ("open the file I was working on yesterday", ("recent", {"day": "yesterday", "open": True})), ("open the pdf I opened yesterday", ("recent", {"kind": "PDF", "day": "yesterday", "open": True})),
+                         ("what files did I change today", ("recent", {"day": "today", "changed": True})), ("which files did I edit yesterday", ("recent", {"day": "yesterday", "changed": True}))):
+        assert tool(said_) == [("filesystem", *want_)], (said_, tool(said_))
+    for said_ in ("delete it", "delete that", "delete the last paragraph", "remove the background", "rename the variable to count", "delete my last note", "move the window to the left", "delete the last message", "remove the last song", "rename this chat to work", "delete my account"):
+        assert not any(s["tool"] == "filesystem" for s in route(said_, P).get("steps") or []), (said_, route(said_, P).get("steps"))
+    for said_, names_, want_ in (("yes", ["a.pdf"], 0), ("Yes please.", ["a.pdf"], 0), ("haan ji", ["a.pdf"], 0), ("ok, read it", ["a.pdf"], 0), ("no", ["a.pdf"], False), ("nahi", ["a.pdf"], False), ("don't", ["a.pdf"], False), ("yes", ["a.pdf", "b.pdf"], None),
+                                 ("the second one", ["a.pdf", "b.pdf"], 1), ("2", ["a.pdf", "b.pdf"], 1), ("yes, read the first one please", ["a.pdf", "b.pdf"], 0), ("lease 2025", ["lease 2024.pdf", "lease 2025.pdf"], 1),
+                                 ("the third", ["a.pdf", "b.pdf"], None), ("play the last song", ["a.pdf", "b.pdf"], None), ("yes and open chrome", ["a.pdf"], None), ("what time is it", ["a.pdf"], None), ("ok what's the weather", ["a.pdf"], None)):
+        assert file_answer(said_, names_) is want_ or file_answer(said_, names_) == want_ is not False, (said_, file_answer(said_, names_))
+    for said_, want_ in (("copy the lease pdf to my desktop", ("copy", {"name": "lease", "kind": "PDF", "dst": "desktop"})), ("copy report.docx to documents", ("copy", {"name": "report.docx", "dst": "documents"})),
+                         ("copy the last pdf I downloaded to my desktop", ("copy", {"folder": "downloads", "kind": "PDF", "dst": "desktop"})), ("zip the invoices folder", ("zip", {"name": "invoices", "kind": "folder"})),
+                         ("zip my documents folder", ("zip", {"folder": "documents", "kind": "folder"})), ("unzip my last download", ("unzip", {"folder": "downloads", "kind": "zip file"})),
+                         ("unzip photos.zip", ("unzip", {"name": "photos.zip", "kind": "zip file"})), ("extract the invoices zip file", ("unzip", {"name": "invoices", "kind": "zip file"}))):
+        assert tool(said_) == [("filesystem", *want_)], (said_, tool(said_))
+    assert [s["action"] for s in route("zip the invoices folder and send it to my phone", P)["steps"]] == ["zip", "send"] and "that zip file" in plan_words(route("zip the invoices folder and send it to my phone", P)["steps"])[1]
+    for said_ in ("copy this to my desktop", "copy that text", "extract the audio from this video", "extract text from this image", "compress this image", "zip it", "copy the last message", "unpack my bags", "make a copy of this folder"):
+        assert not any(s["tool"] == "filesystem" for s in route(said_, P).get("steps") or []), (said_, route(said_, P).get("steps"))
+    for said_, want_ in (("what does the lease pdf say about the deposit", ("lease", "PDF")), ("summarize the lease pdf", ("lease", "PDF")), ("translate the lease pdf to hindi", ("lease", "PDF")),
+                         ("What is the deposit in the lease agreement pdf?", ("lease agreement", "PDF")), ("how many words are in report.docx", ("report.docx", None)), ("summarize “My final report.pdf”", ("My final report.pdf", None)), ("explain the budget spreadsheet in simple words", ("budget", "spreadsheet")),
+                         ("can you read the lease pdf and tell me the rent", ("lease", "PDF")), ("give me the key points of my seminar presentation", ("seminar", "presentation")), ("lease pdf mein deposit ke baare mein kya likha hai?", ("lease", "PDF")),
+                         ("lease pdf ko hindi mein translate karo", ("lease", "PDF"))):
+        got_ = about_file(said_, P)
+        assert (got_.get("name"), got_.get("kind")) == want_ and not got_.get("folder"), (said_, got_)
+    assert [(about_file(x).get("folder"), about_file(x).get("kind")) for x in ("summarize the last pdf I downloaded", "what's in the last document I downloaded", "describe my last screenshot")] == \
+        [("downloads", "PDF"), ("downloads", "document"), ("screenshots", "picture")], [about_file(x) for x in ("summarize the last pdf I downloaded", "what's in the last document I downloaded", "describe my last screenshot")]
+    for said_ in ("summarize this page", "what is a pdf", "what is the best pdf reader", "explain the difference between a pdf and a word document", "where is the lease pdf", "when did I download the lease pdf",
+                  "is the lease pdf open", "how big is the lease pdf", "open the lease pdf", "send me the lease pdf", "what does garbacircle.in say about passes", "translate good morning to hindi", "what is the size of the lease pdf",
+                  "what does the word document say", "read the lease pdf to me", "what is trade receivables", "find the lease pdf and send it to mom", "who made the lease pdf", "convert report.docx to pdf"):
+        assert about_file(said_, P) == {}, (said_, about_file(said_, P))
+    for first_, then_, want_ in (("find my resume", "send it to my phone", ("send", {"name": "resume"})), ("find my resume", "open it", ("find", {"name": "resume", "open": True})),
+                                 ("take a screenshot", "send it to my phone", ("send", {"folder": "screenshots", "kind": "picture"})), ("open my last download", "now send it to me", ("send", {"folder": "downloads"})),
+                                 ("take a screenshot and send it to me", "open it", ("newest", {"folder": "screenshots", "kind": "picture", "open": True}))):
+        got = page_ask(route(then_, P), {"steps": route(first_, P)["steps"], "message_id": 7}, then_)
+        assert [(s["action"], s["args"]) for s in got["steps"]] == [want_] and exact(got), (first_, then_, got)
+    for first_, then_ in (("open notepad", "open it"), ("what's new in my downloads", "send it to my phone"), ("find my resume", "send it to mom"), ("find my resume", "close it"), ("find my resume", "open it in word")):
+        assert page_ask(route(then_, P), {"steps": route(first_, P).get("steps"), "message_id": 7}, then_) == route(then_, P), (first_, then_)
+    for before_, then_, want_ in (("which phone should I buy", "how long will the battery last", "CHAT"), ("is an electric car worth it", "how long until it is charged", "CHAT"),
+                                  ("which phone should I buy", "how long will my battery last", "SYSTEM"), ("which phone should I buy", "how much battery is left", "SYSTEM"),
+                                  ("tell me a joke", "how long will the battery last", "SYSTEM")):
+        assert page_ask(route(then_, P), {"intent": "CHAT", "request": before_, "message_id": 7}, then_)["intent"] == want_, (before_, then_)
+    assert page_ask(route("how long will the battery last", P), None, "how long will the battery last")["intent"] == "SYSTEM"
     opened = {"steps": route("So go to the researchengine.netlify.app", P)["steps"], "message_id": 7}
     said = "Now, now, give me Top 10 News from this."
     got = page_ask(route(said, P), opened, said)
@@ -4840,6 +5496,11 @@ if __name__ == "__main__":  # python -m core.router  -> self-check of the routin
     assert tool("open notepad and right hello") == tool("open notepad and write hello") and len(tool("open notepad and spotify")) == 2, "heard as “right”: no app's name"
     assert tool("open a new tab") == [("browser", "new_tab", {})] and tool("open a new tab with github.com") == [("browser", "new_tab", {"url": "github.com"})]
     assert tool("close this tab") == [("browser", "close_tab", {})] and tool("close tab 2") == [("browser", "close_tab", {"tab": 2})]
+    for said_, want_ in (("close the YouTube tab", {"tab": "YouTube"}), ("close the second tab", {"tab": 2}), ("close the last tab in chrome", {"tab": -1, "browser": "chrome"}), ("close the second tab in notepad", {"tab": 2, "app": "notepad"}),
+                         ("close the tab called budget 2026", {"tab": "budget 2026"}), ("close tab 3 in brave", {"tab": 3, "browser": "brave"})):
+        assert tool(said_) == [("browser", "close_tab", want_)], (said_, tool(said_))
+    for said_ in ("close the other tabs", "close all the other tabs", "close all tabs", "close the last two tabs", "close every tab"):
+        assert not any(s["action"] == "close_tab" for s in route(said_, P).get("steps") or []), said_
     assert tool("switch to tab 3") == [("browser", "switch_tab", {"tab": 3})] and tool("go to the last tab") == [("browser", "switch_tab", {"tab": -1})]
     # the owner's phone, 2026-11-13 (docs/adr/0035): a tab in the browser in use or the one named, by position or title, never an app to open
     assert tool("Go to first tab") == [("browser", "switch_tab", {"tab": 1})]
@@ -4857,6 +5518,10 @@ if __name__ == "__main__":  # python -m core.router  -> self-check of the routin
     assert tool("check why this website is not loading") == [("browser", "console", {})]
     assert tool("take a screenshot of this page") == [("browser", "page_screenshot", {})]
     assert tool("read this page") == [("browser", "read_page", {})] == tool("what's on this page")
+    for x in ("what is this page about", "what's this website all about", "what is this webiste about", "explain this website", "tell me about this article", "what does this page say?", "tell me what this site is about"):
+        assert tool(x) == [("browser", "read_page", {})], (x, tool(x))
+    for x in ("what is this about", "tell me about the website we made", "explain this website idea to my mom", "what does this page say about refunds"):
+        assert ("browser", "read_page") not in [(s["tool"], s["action"]) for s in route(x, P).get("steps") or []], x
     assert tool("close Chrome") == [("computer", "close", {"target": "Chrome"})], "the app, not a tab"
     assert tool("download this file") == [("browser", "download", {})] and tool("download the report") == [("browser", "download", {"target": "report"})]
     assert permit({"tool": "browser", "action": "download", "args": {}})["decision"] == "ASK", "every download asks"
@@ -4899,7 +5564,14 @@ if __name__ == "__main__":  # python -m core.router  -> self-check of the routin
     assert tool("click the Save button in Notepad's window") == [("computer", "click", {"target": "Save", "app": "Notepad", "button": "left",
                                                                                         "count": 1})] and \
         tool("click Sign in") == [("computer", "click", {"target": "Sign in", "button": "left", "count": 1})], "only an explicit window"
+    assert route("don't disturb me until 5 pm", P)["intent"] == route("you can disturb me again", P)["intent"] == route("be quiet for an hour", P)["intent"] == "REMIND" != route("turn on do not disturb", P)["intent"] and route("be quiet", P)["intent"] == "VOICE" == route("quiet", P)["intent"]
+    assert tool("delete my last note") == [("notes", "delete", {})] and tool("bring that note back") == tool("restore the last deleted note") == [("notes", "restore", {})]
+    assert not any(s["action"] == "delete" and s["tool"] == "notes" for x in ("delete my notes", "delete all my notes", "delete the note about rent", "delete notes.txt", "delete my last download") for s in route(x, P).get("steps") or [])
     assert tool("set the volume to 30") == [("computer", "volume", {"op": "set", "level": 30})]
+    for said, op, level, app in (("set the volume of spotify to 30", "set", 30, "spotify"), ("turn spotify down", "down", None, "spotify"), ("turn down spotify by 10", "down", 10, "spotify"), ("set chrome's volume to 50 percent", "set", 50, "chrome"),
+                                 ("mute discord", "mute", None, "discord"), ("make spotify a bit louder", "up", None, "spotify"), ("spotify volume 40", "set", 40, "spotify"), ("reduce the volume of vlc", "down", None, "vlc")):
+        assert [(s["action"], s["args"]["op"], s["args"].get("level"), s["args"]["app"]) for s in route(said, P)["steps"]] == [("volume", op, level, app)], (said, route(said, P))
+    assert not any((s["args"] or {}).get("app") and s["action"] == "volume" for x in ("turn down the heating", "turn off spotify", "change the volume of spotify", "open spotify", "mute", "turn it down", "set spotify as default") for s in route(x, P).get("steps") or [])
     left_right = [("computer", "window", {"op": "left", "target": "chrome"}), ("computer", "window", {"op": "right", "target": "notepad"})]
     assert tool("put chrome and notepad side by side") == tool("split my screen between chrome and the notepad window") == left_right
     assert tool("open chrome and notepad side by side") == [("computer", "open", {"target": "chrome"}), ("computer", "open", {"target": "notepad"}), *left_right]
@@ -4929,6 +5601,8 @@ if __name__ == "__main__":  # python -m core.router  -> self-check of the routin
                        ("type your last answer in notepad", [("computer", "type", {"text": "my last answer", "content": "last_reply", "field": "notepad"})]),
                        ("type what you said here", [("computer", "type", {"text": "my last answer", "content": "last_reply"})]),
                        ("how many files are in my downloads", [("filesystem", "list", {"folder": "downloads"})]), ("type hello my name is Asha", [("computer", "type", {"text": "hello my name is Asha"})]),
+                       ("zoom in a bit", [("computer", "key", {"keys": ["ctrl", "="]})]), ("zoom out a little", [("computer", "key", {"keys": ["ctrl", "-"]})]),
+                       ("scroll down a bit more", [("computer", "scroll", {"direction": "down", "amount": 4})]), ("what is eating my memory", [("computer", "processes", {"sort": "memory"})]),
                        ("zoom in", [("computer", "key", {"keys": ["ctrl", "="]})]), ("reopen the closed tab", [("computer", "key", {"keys": ["ctrl", "shift", "t"]})]),
                        ("who sings this song", [("computer", "now_playing", {})]), ("close all chrome tabs", [("computer", "close", {"target": "chrome"})]),
                        ("close all my notepad windows", [("computer", "close", {"target": "notepad"})]),
@@ -4992,7 +5666,7 @@ if __name__ == "__main__":  # python -m core.router  -> self-check of the routin
     assert [s["action"] for s in route("open spotify and chrome", P)["steps"]] == ["open", "open"] and route("open notepad and hello there", P)["intent"] != "TOOL", \
         "one verb over a list of names; a part that points at something is no app's name"
     assert route("type hello and enter", P)["steps"][1]["args"] == {"keys": ["enter"]}
-    assert "into" not in route("open chrome and type hello", P)["steps"][1]["args"], "a browser's page is typed into through the page"
+    assert [(s["action"], s["args"]) for s in route("open chrome and type hello", P)["steps"]] == [("type", {"text": "hello", "into": "chrome", "new_window": True})], "never into the page the owner has open"
     assert route("Open Chrome and search for the latest AI news.", P)["steps"][1]["args"] == {"query": "the latest AI news"}
     assert route("Open VS Code and inspect this project.", P)["steps"][1]["action"] == "delegate" and tool("inspect this window") == [("computer", "inspect", {})]
     assert tool("Explain what is on my screen.") == [("computer", "read_screen", {"what": "screen"})]
@@ -5052,6 +5726,13 @@ if __name__ == "__main__":  # python -m core.router  -> self-check of the routin
     assert all(tool(x) == [("computer", w, {"op": "get"})] for x, w in (("how loud is the volume", "volume"), ("what's my volume", "volume"), ("what is the brightness", "brightness"), ("how bright is my screen", "brightness")))
     assert tool("what's using the most memory") == [("computer", "processes", {"sort": "memory"})] == tool("which app is using the most memory")
     assert tool("is chrome running") == [("computer", "processes", {"query": "chrome"})]
+    for x in ("why is my laptop so slow", "my laptop is slow", "why is this pc lagging", "what is slowing down my laptop", "what's making my computer slow", "why is my computer running so slowly today"):
+        assert tool(x) == [("computer", "processes", {"sort": "slow"})], x
+    for x in ("how long will the battery last", "how much battery time is left", "when will the battery run out", "how long until my laptop is fully charged", "how long until it is charged", "when will it be fully charged",
+              "how long does my laptop battery last", "how long will my laptop last on battery", "how long until the battery is full"):
+        assert route(x, P)["intent"] == "SYSTEM", (x, route(x, P)["intent"])
+    for x in ("why is my internet slow", "why is chrome so slow", "make my computer", "how long does a car battery last", "how long does the battery last", "how long will my laptop last", "when will my laptop die", "how long until it is full", "why is my website so slow", "speed up my laptop", "make my laptop faster"):
+        assert not any(s["args"].get("sort") == "slow" for s in route(x, P).get("steps") or []) and route(x, P)["intent"] != "SYSTEM", x
     assert route("is Claude Code still running?", P)["intent"] != "TOOL", "Monday's own agents are task questions"
     assert tool("kill chrome") == [("computer", "kill", {"target": "chrome"})] and route("kill it", P)["intent"] == "STOP"
     assert route("kill the task", P)["intent"] == "STOP" and route("force close spotify", P)["steps"][0]["action"] == "kill"
@@ -5066,6 +5747,18 @@ if __name__ == "__main__":  # python -m core.router  -> self-check of the routin
     for said_, want_ in (("open the last file I worked on", {"open": True}), ("open the last pdf I opened", {"kind": "PDF", "open": True}), ("which files did I open today", {"day": "today"}),
                          ("what files did I work on yesterday", {"day": "yesterday"}), ("show my recent files", {}), ("what was the last file I opened", {})):
         assert tool(said_) == [("filesystem", "recent", want_)], (said_, tool(said_))
+    for said_, want_ in (("send me my last download", {"folder": "downloads"}), ("send the last pdf I downloaded to my phone", {"folder": "downloads", "kind": "PDF"}), ("send me my last photo", {"folder": "camera roll", "kind": "picture"}),
+                         ("send me the last screenshot", {"folder": "screenshots", "kind": "picture"}), ("send me the lease pdf", {"name": "lease", "kind": "PDF"}), ("send report.docx to my phone", {"name": "report.docx"}),
+                         ("put my resume on my phone", {"name": "resume"}), ("meri last photo mere phone par bhejo", {"folder": "camera roll", "kind": "picture"}), ("mujhe lease pdf bhejo", {"name": "lease", "kind": "PDF"})):
+        assert tool(said_) == [("filesystem", "send", want_)], (said_, tool(said_))
+    assert [route(x, P).get("steps") and [s["action"] for s in route(x, P)["steps"]] for x in ("take a screenshot and send it to my phone", "find my resume and send it to me")] == [["screenshot", "send"], ["send"]]
+    assert not any(s["action"] == "send" for x in ("send me a presentation about solar power", "send me an email", "send the lease pdf to mom", "send hi to Dad on whatsapp", "send me the lease pdf on whatsapp",
+                                                   "give me the news", "get me the weather", "send it to my phone", "open chrome and send it to my phone", "find my resume and send it to mom", "put my phone on silent", "give me the last word", "mujhe Amit ka number bhejo",
+                                                   "send me the full seo report for garbacircle.in", "give me the lease pdf", "give me my last photo")
+                   for s in route(x, P).get("steps") or [])
+    for said_, sure_, want_ in (("send me my last photo", 0.32, "TOOL"), ("send me my last photo", 0.1, "TASK"), ("send me the iphone manual pdf", 0.21, "TASK"), ("send me the lease pdf", 0.65, "TOOL")):
+        got_ = policy(route(said_, P), {**J(intent="computer"), "live": {"plan_fits": {"noul": sure_}}}, P)["intent"]
+        assert got_ == want_, (said_, sure_, got_, "what is surely this PC's own passes sooner than a name that may be the web's")
     assert not any(s["action"] == "recent" for x in ("open the last pdf I downloaded", "open the last project I worked on", "which files did you change today") for s in route(x, P).get("steps") or [])
     assert all(tool(x) == [("filesystem", "empty_bin", {})] for x in ("empty the recycle bin", "clear my recycle bin", "empty the trash", "empty the recycle bin on my laptop"))
     assert all(tool(x) == [("filesystem", "bin", {})] for x in ("what's in my recycle bin", "how many files are in the recycle bin", "is my recycle bin full"))
@@ -5089,7 +5782,72 @@ if __name__ == "__main__":  # python -m core.router  -> self-check of the routin
     assert tool("delete old-notes.txt from the desktop") == [("filesystem", "delete", {"name": "old-notes.txt", "folder": "desktop"})]
     assert route("delete the old screenshots on my desktop", P)["intent"] != "TOOL", "a vague set of files isn't an exact step"
     assert tool("write buy milk to todo.txt")[0][:2] == ("filesystem", "write")
-    assert route("click the second result", P)["intent"] != "TOOL", "an ordinal result needs a model to see the page"
+    # what two reviewers found on 2026-12-25
+    for x in ("open chrome and write hello and write bye", "open chrome and write hello and then write hi in notepad"):
+        r = route(x, P)
+        assert all(_new_place(s, r) in (True, False) for s in r.get("steps") or []), x
+    assert not any("what you said" in str(s["args"].get("text")) for s in route("write this down: meeting at 5", P).get("steps") or []), route("write this down: meeting at 5", P)
+    for x in ("write this down: meeting at 5", "write down: meeting at 5", "note this down, meeting at 5", "note this: meeting at 5"):
+        assert [(s["tool"], s["action"], s["args"].get("text")) for s in route(x, P)["steps"]] == [("notes", "create", "meeting at 5")], (x, route(x, P)["steps"])
+    assert route("write this down in Notepad", P)["steps"][0]["args"].get("content") == "last_reply" and route("write this down", P)["steps"][0]["args"].get("content") == "that"
+    assert tool("go to the last slide")[0][2]["keys"] == ["end"] and tool("previous slide")[0][2]["keys"] == ["pageup"]
+    for x in ("write this down meeting at 5", "write this down in my notes: meeting at 5"):
+        assert [(s["tool"], s["args"].get("text")) for s in route(x, P)["steps"]] == [("notes", "meeting at 5")], (x, route(x, P)["steps"])
+    for x in ("write that down then close notepad", "write that down, then close notepad", "write this down again", "write this down so I don't forget"):
+        assert not any(s["args"].get("text", "").startswith(("then", "again", "so")) for s in route(x, P)["steps"]), (x, route(x, P)["steps"])
+    for x in ("write that down here", "write that down there", "write this down again", "write that down below in notepad"):
+        assert route(x, P)["steps"][0]["args"].get("content") == "last_reply", (x, route(x, P)["steps"])
+    assert (route("write this down so I don't forget", P)["steps"] or [{"tool": ""}])[0]["tool"] == "notes" and tool("go back to the last slide")[0][2]["keys"] == ["pageup"]
+    for x in ("no need", "no it's fine", "nahi chahiye", "don't open it"):
+        assert file_answer(x, ["lease.pdf"]) is False, x
+    # a command that waits for its time (2026-12-25; the owner, 2026-11-05: "Taking mom isn't installed on this PC")
+    for x, what, first in (("play lofi at 6 pm", "play lofi", None), ("open Chrome in 10 minutes", "open Chrome", None), ("Now start taking mom and close it after 5 mins", "stop the minutes", "start taking mom"),
+                           ("play lofi and stop it after 20 minutes", "pause the music", "play lofi"), ("start mom and stop after 10 minutes", "stop the minutes", "start mom"), ("open Notepad and close it in 5 minutes", "close notepad", "open Notepad"), ("lock my laptop in 10 minutes", "lock my laptop", None),
+                           ("stop the music at 11 pm", "stop the music", None), ("every day at 9 am open Chrome", "open Chrome", None)):
+        r = route(x, P)
+        assert r["intent"] == "REMIND" and r["remind"]["kind"] == "job" and r["remind"]["what"].lower() == what.lower() and (r["remind"].get("first") or "").lower() == (first or "").lower(), (x, r["intent"], r.get("remind"))
+    for x in ("play lofi", "set the volume at 5", "search for flights at 6 pm", "write hello at 5 pm", "delete notes.txt at 5 pm", "start taking mom at 5 pm", "shut down my computer in 10 minutes", "whatsapp Raj at 6 pm that I'm late",
+              "empty the recycle bin in 10 minutes", "play see you tomorrow", "open Notepad and write hello and close it", "what's open at 6 pm"):
+        assert (route(x, P).get("remind") or {}).get("kind") != "job", (x, route(x, P).get("remind"))
+    assert route("start taking mom", P)["intent"] == "MINUTES" and route("pause it at 6 pm", P)["remind"]["what"] == "pause the music"
+    for x, what, first in (("close Chrome and stop the music at 11 pm", "close Chrome and stop the music", None), ("at 11 pm close Chrome and stop the music", "close Chrome and stop the music", None),
+                           ("open Chrome and Notepad and close them in 10 minutes", "close chrome and notepad", "open Chrome and Notepad"), ("pause the music and resume it in 10 minutes", "resume the music", "pause the music"),
+                           ("play Arijit Singh then stop the music after 30 mins", "stop the music", "play Arijit Singh"), ("open Chrome 10 minutes from now", "open Chrome", None), ("play lofi, then pause it in 15 minutes", "pause the music", "play lofi"),
+                           ("open youtube and play lofi and stop it after 10 minutes", "pause the music", "open youtube and play lofi")):
+        r = route(x, P).get("remind") or {}
+        assert r.get("kind") == "job" and r["what"].lower() == what.lower() and (r.get("first") or "").lower() == (first or "").lower(), (x, r)
+    for x in ("make a note: finish the report and close the deal at 5 pm", "explain this in 2 minutes", "send it at 5 pm", "do it in 5 minutes", "make it at 6 pm", "the meeting ended at 5 pm", "the meeting is over at 5 pm"):
+        assert not str(route(x, P).get("rule")).startswith("remind:"), (x, route(x, P).get("rule"))
+    for x, what, first in (("play music and stop it after 20 minutes", "pause the music", "play music"), ("play music and stop the music after 20 minutes", "stop the music", "play music"),
+                           ("open Notepad and close Notepad in 5 minutes", "close Notepad", "open Notepad"), ("pause the music and resume the music in 10 minutes", "resume the music", "pause the music"),
+                           ("turn off the wifi and turn on the wifi in 10 minutes", "turn on the wifi", "turn off the wifi"), ("turn off the wifi and turn it on in 10 minutes", "turn on wifi", "turn off the wifi"),
+                           ("turn on dark mode and turn it off in an hour", "turn off dark mode", "turn on dark mode"), ("start taking mom and pause it after 10 minutes", "pause the minutes", "start taking mom"),
+                           ("open YouTube and pause it in 30 minutes", "pause the music", "open YouTube"), ("play lofi and turn it down in 10 minutes", "volume down", "play lofi"), ("turn it down in 10 minutes", "volume down", None),
+                           ("mute Chrome and unmute it in 10 minutes", "unmute chrome", "mute Chrome"), ("start taking mom and after 5 minutes close it", "stop the minutes", "start taking mom"),
+                           ("open Chrome and at 5 pm open YouTube", "open YouTube", "open Chrome"),
+                           ("turn on bluetooth and open Spotify and close it in an hour", "close spotify", "turn on bluetooth and open Spotify"), ("play lofi and open Notepad and close it in 5 minutes", "close notepad", "play lofi and open Notepad"),
+                           ("play lofi on Spotify and close Spotify in 30 minutes", "close Spotify", "play lofi on Spotify"), ("open Spotify and pause the music in 30 minutes", "pause the music", "open Spotify")):
+        r = route(x, P).get("remind") or {}
+        assert r.get("kind") == "job" and r["what"].lower() == what.lower() and (r.get("first") or "").lower() == (first or "").lower(), (x, r)
+    for x in ("close Chrome at 11 pm and lock my laptop", "close it in 5 minutes", "stop it after 10 minutes", "stop in 5 minutes", "stop everything in 10 minutes", "minimize this window in 5 minutes", "close this window in 5 minutes", "turn it off in 10 minutes",
+              "play lofi at 6 pm and stop it at 7 pm"):  # never whatever is in front by then, and never at once
+        assert route(x, P)["intent"] == "REMIND" and route(x, P)["remind"]["op"] == "cant", (x, route(x, P)["intent"])
+    for x in ("stop", "stop it", "stop everything", "stop at once"):
+        assert route(x, P)["intent"] == "STOP", (x, route(x, P)["intent"])
+    for x in ("stop the music", "cancel my 5 pm reminder", "don't disturb me for an hour", "no, open Notepad", "stop listening"):
+        assert file_answer(x, ["lease.pdf"]) is None, x
+    for x in ("no", "No thanks.", "don't read it", "never mind", "stop", "no, leave it", "nahi"):
+        assert file_answer(x, ["lease.pdf"]) is False, x
+    assert file_answer("No. 2", ["a.pdf", "b.pdf"]) == 1, file_answer("No. 2", ["a.pdf", "b.pdf"])
+    # an ordinal result is read off the page's own links (executor._open_result, 2026-12-25; until then only a model could); a video or "one" is still the agent's
+    for x, n in (("click the second result", 2), ("open the first link", 1), ("go to the first link", 1), ("click on the first link and let it open", 1), ("open the top result", 1), ("open the third website from the results", 3)):
+        assert tool(x) == [("browser", "open_result", {"n": n})], (x, tool(x))
+    assert [s["action"] for s in route("open chrome and search web whatsapp and click on the first link", P)["steps"]] == ["open", "search", "open_result"]
+    for x in ("open the first link and give me the summary for that", "search cats and open the first link and tell me what it says"):
+        assert [s["action"] for s in route(x, P)["steps"]][-2:] == ["open_result", "read_page"], (x, route(x, P)["steps"])
+    assert plan_words(route("click the second result", P)["steps"]) == ["click the second link of the page in front, which opens it"]
+    for x in ("open the first video", "open the second one", "click the link", "open the first link in my notes", "open the first tab", "show me the first website I made"):
+        assert "open_result" not in [s["action"] for s in route(x, P).get("steps") or []], x
     assert route("open WhatsApp and message Sam that I'm late", P)["intent"] == "TASK", "a message is never a fast-path step"
     assert route("open claude", P)["intent"] == "TOOL" and route("open spotify with hermes", P)["agent"] == "hermes"
     # a clause that asks for something written is a step for an AI, not a rule about its subject (Jev picks the AI; nothing here knows what an SEO report is)
@@ -5118,6 +5876,7 @@ if __name__ == "__main__":  # python -m core.router  -> self-check of the routin
             "how much battery is left": ("SYSTEM", None), "is my laptop charging": ("SYSTEM", None), "battery": ("SYSTEM", None),
             "open your pet for me": ("UI", "pet"), "Monday, show the notch": ("UI", "pet"), "bring back your pet": ("UI", "pet"),
             "go back to the notch": ("UI", "pet"), "hide your pet": ("UI", "pet_hide"), "show yourself": ("UI", "home"),
+            "quit monday": ("UI", "pet"), "exit monday completely": ("UI", "pet"), "close monday fully": ("UI", "pet"), "turn yourself off": ("UI", "pet"), "shut yourself down": ("UI", "pet"),
             "Close ypurself fully": ("UI", "pet"), "quit yourself": ("UI", "pet"), "close yourslef": ("UI", "pet"),
             "close monday": ("UI", "pet"), "Get out of here.": ("UI", "pet"), "hide yourself": ("UI", "pet"), "go away": ("UI", "pet"),
             "start a new chat": ("UI", "new_chat"), "new conversation": ("UI", "new_chat"), "start focus mode": ("UI", "focus_on"), "Turn on focus mode for 25 minutes": ("UI", "focus_on"), "stop focus mode": ("UI", "focus_off"), "turn focus mode off": ("UI", "focus_off"),
@@ -5211,6 +5970,7 @@ if __name__ == "__main__":  # python -m core.router  -> self-check of the routin
     assert permit(S("filesystem", "create", path="C:\\Windows\\x.txt"))["decision"] == "BLOCK", "outside the user folder"
     assert permit(S("filesystem", "read", path=home + "\\proj\\.env"))["decision"] == "BLOCK"
     assert permit(S("filesystem", "move", path=home + "\\a.txt", dest="C:\\Windows"))["decision"] == "BLOCK"
+    assert permit(S("filesystem", "copy", path=home + "\\a.txt", dest="C:\\Windows"))["decision"] == "BLOCK" and permit(S("filesystem", "zip", path=home + "\\Documents\\a"))["decision"] == "SAFE"
     assert permit(S("filesystem", "create", path="E:\\proj\\a.txt"), {"roots": ["E:\\proj"]})["decision"] == "SAFE", "a project folder"
     assert permit(S("computer", "save", path=home + "\\t.txt", overwrite=True))["decision"] == "ASK"
     assert permit(S("computer", "save", path=home + "\\t.txt", overwrite=False))["decision"] == "SAFE"
@@ -5327,7 +6087,8 @@ if __name__ == "__main__":  # python -m core.router  -> self-check of the routin
         assert "Make a note: " not in str(route(t, P)), t
     assert tool("what did i copy last") == [("computer", "clipboard", {"op": "get"})] and tool("paste the last thing i copied") == [("computer", "key", {"keys": ["ctrl", "v"]})] and \
         tool("read my notes")[0][:2] == ("notes", "find") and tool("show my downloads") == [("computer", "open", {"target": "downloads folder"})]
-    for t, want in (("how is the task going", "status"), ("whats the status?", "status"), ("are you done yet", "status"), ("how much space is left on c", "system-status"), ("check for updates", "ui:find")):
+    for t, want in (("how is the task going", "status"), ("whats the status?", "status"), ("are you done yet", "status"), ("how much space is left on c", "system-status"), ("which apps start with windows", "system-status"), ("what are my startup apps", "system-status"),
+                    ("show me the programs that run when I turn my laptop on", "system-status"), ("check for updates", "ui:find")):
         assert route(t, P)["rule"] == want, (t, route(t, P))
     how = lambda t, i="computer": policy(route(t, []), {"status": "ok", "intent": i, "confidence": 0.9, "model_class": "computer_agent"}, [], computer_agent="hermes")  # noqa: E731
     assert [how(t)["rule"] for t in ("how do i open the task manager", "now how to go to c drive using cmd", "can you tell me how to change the wallpaper", "what's the shortcut to lock my pc")] == ["jev:how-to"] * 4
@@ -5470,10 +6231,36 @@ if __name__ == "__main__":  # python -m core.router  -> self-check of the routin
         assert (d_["intent"], d_.get("day")) == ("LOGS", day_), (said_, d_)
     assert not route("what did you do today", P).get("day") and not route("what did I do to deserve this", P).get("day")
     assert tool("read my last note") == tool("what does my last note say") == [("notes", "find", {"last": True})] and tool("read my notes")[0][2] == {}
+    assert tool("check for windows updates") == [("computer", "open", {"target": "update check settings"})] and tool("open windows update settings") == [("computer", "open", {"target": "windows update settings"})] and tool("change my wallpaper") == [("computer", "open", {"target": "wallpaper settings"})]
+    assert "bluetooth" in plan_words(route("open bluetooth settings", P)["steps"])[0] and "Settings app" in plan_words(route("open bluetooth settings", P)["steps"])[0]
+    for said_ in ("write a poem about rain", "write an email to my landlord about the broken tap", "Can you write me a caption for my beach photo?", "write a letter in hindi to my principal", "draft an email to my boss saying I'm sick today"):
+        r = policy(route(said_, P), {"status": "ok", "intent": "computer", "confidence": 0.9, "model_class": "computer_agent"}, P, computer_agent="hermes")
+        assert not route(said_, P).get("steps") and (r["intent"], r["rule"]) == ("CHAT", "jev:written"), (said_, r)
+    assert not any(map(a_draft, ("write a message to Asha on whatsapp", "write an email to a@b.in saying hi", "write a poem and send it to Asha", "write a poem in it", "write hello", "write a message hello there", "write a function to add two numbers")))
+    assert tool("open notepad and write a poem about rain in it") == [("computer", "open", {"target": "notepad"}), ("computer", "type", {"text": "a poem about rain", "content": "compose", "into": "notepad"})]
+    assert tool("write a list of fruits in notepad") == [("computer", "type", {"text": "a list of fruits", "field": "notepad", "content": "compose"})] and not route("open whatsapp and write a poem about rain", P).get("steps")
+    assert tool("open notepad and write hello there")[1][2] == {"text": "hello there", "into": "notepad"} and tool("type a poem")[0][2] == {"text": "a poem"}
+    assert tool("open the last photo I took") == tool("show me the picture I just took") == [("filesystem", "newest", {"folder": "camera roll", "kind": "picture", "open": True})]
+    assert tool("open my last screenshot") == [("filesystem", "newest", {"folder": "screenshots", "kind": "picture", "open": True})] and tool("open the last photo I downloaded")[0][2]["folder"] == "downloads"
+    assert tool("show me my photos") == [("computer", "open", {"target": "photos folder"})] and tool("show me my screenshots") == [("computer", "open", {"target": "screenshots folder"})]
+    assert tool("start the slideshow") == [("computer", "focus", {"target": "powerpoint"}), ("computer", "key", {"keys": ["f5"]})] and "slideshow" in plan_words(route("start the slideshow", P)["steps"])[1]
+    assert tool("next slide") == [("computer", "key", {"keys": ["pagedown"]})] and tool("go back to the previous slide") == [("computer", "key", {"keys": ["pageup"]})]
+    for said_, day_ in (("what's the date next friday", "next friday"), ("what date is it in 10 days", "in 10 days"), ("what day is it tomorrow", "tomorrow"), ("what was the date last monday", "last monday"), ("what day was it two weeks ago", "two weeks ago")):
+        assert (route(said_, P)["intent"], route(said_, P).get("until")) == ("TIME", day_), (said_, route(said_, P))
+    assert not route("what's the date", P).get("until") and not route("what day is the meeting", P).get("until")
+    h = lambda **k: [("computer", "clipboard", {"op": "history", **k})]  # noqa: E731
+    assert tool("what did I copy before this") == tool("what was the previous thing i copied") == h(skip=1) and tool("what did i copy") == [("computer", "clipboard", {"op": "get"})]
+    assert tool("show me the last 3 things I copied") == h(n=3) and tool("what have i copied today") == h(n=5, today=True) and tool("the last two links I copied") == h(n=2, kind="link") and tool("what else did I copy") == h(n=5)
+    assert tool("find the link I copied") == tool("which link did I copy last") == h(kind="link") and tool("what was the last picture I copied") == h(kind="image")
+    assert tool("put back what I copied before this") == [("computer", "clipboard", {"op": "restore", "skip": 1})] and tool("copy the last link I copied again") == [("computer", "clipboard", {"op": "restore", "kind": "link"})]
+    assert not any(s[1] == "clipboard" for x in ("show me the last 5 files", "what did I do before this", "the last 3 links") for s in (tool(x) if route(x, P)["intent"] == "TOOL" else []))
+    assert route("restart monday", P)["intent"] == route("restart yourself", P)["intent"] == "REPAIR" and route("quit monday", P)["quit"] and route("shut down the pc on monday", P)["intent"] != "UI"
     assert tool("clear my clipboard") == [("computer", "clipboard", {"op": "clear"})] and tool("paste my last copied text") == [("computer", "key", {"keys": ["ctrl", "v"]})]
     # the clock's answer is this PC's time and date now, for nothing else
     ti = lambda t: pj(t, intent="system_info")["intent"]  # noqa: E731
-    assert ti("can you tell me what time it is right now") == "TIME" and ti("what time is it in Narnia") == ti("what's the date tomorrow") == "CHAT" \
+    d_ = pj("what's the date tomorrow", intent="system_info")  # tomorrow's own date (the chat's until 2026-12-24), never today's
+    assert (d_["intent"], d_.get("until")) == ("TIME", "tomorrow") and remind.time_until("tomorrow", 1798113600).startswith("Friday, 25 December"), (d_, remind.time_until("tomorrow", 1798113600))
+    assert ti("can you tell me what time it is right now") == "TIME" and ti("what time is it in Narnia") == ti("what's the date of the wedding") == "CHAT" \
         and ti("how is the cpu doing today") == "SYSTEM"
     d_ = pj("what day is Christmas", intent="system_info")  # Christmas's own day (the chat's until 2026-12-24), never today's
     assert (d_["intent"], d_.get("until")) == ("TIME", "Christmas") and ", 25 December " in remind.time_until(d_["until"]), d_
@@ -5592,6 +6379,7 @@ if __name__ == "__main__":  # python -m core.router  -> self-check of the routin
     for _u in ("Now lock the pc and open it again using this password Kite7-Lamp3", "Now open it using this password x1", "unlock my laptop",
                "log in to windows", "sign into my computer"):
         assert route(_u, P)["intent"] == "UNLOCK" == route(without_password(_u), P)["intent"], _u
+        assert not re.search(r"Kite7|\bx1\b", str(route(_u, P))), "the route holds the password"
     assert not any(x in without_password(t) for x, t in (("Kite7", "Now lock the pc and open it again using this password Kite7-Lamp3"), ("Kite7", "the password is Kite7, unlock my laptop"),
                                                           ("4821", "unlock my pc with 4821"), ("Kite7", "Sign into my computer. Kite7 is the password")))
     assert all(without_password(t) == t for t in ("unlock my laptop", "Unlock my laptop.", "my wifi password is Kite7, remember it", "open notepad", "", None)), "nothing else is touched"
@@ -5599,6 +6387,7 @@ if __name__ == "__main__":  # python -m core.router  -> self-check of the routin
               "મારું લેપટોપ અનલોક કરો પાસવર્ડ Kite7", "log into windows, the password is Kite7", "enter my password Kite7 on the lock screen", "type my pin Kite7 to unlock",
               "wake the laptop and sign in with Kite7", "use the password Kite7 to log in to my pc", "unlock my laptop kitelamp"):
         assert route(t, P)["intent"] == "UNLOCK" and "Kite7" not in without_password(t) and "kitelamp" not in without_password(t), (t, route(t, P)["intent"])
+        assert "Kite7" not in str(route(t, P)) and "kitelamp" not in str(route(t, P)), "the route holds the password"
     assert all(route(t, P)["intent"] == "UNLOCK" and without_password(t) == t for t in ("mera laptop unlock karo", "मेरा लैपटॉप अनलॉक करो", "Monday, unlock the screen please"))
     assert all(route(t, P)["intent"] != "UNLOCK" and without_password(t) == t for t in (
         "lock my pc", "laptop lock karo", "मेरा लैपटॉप लॉक करो", "unlock the pdf with password Oak55", "use password Oak55 to unlock the zip", "sign in to github", "type hello in notepad",
@@ -6028,6 +6817,11 @@ if __name__ == "__main__":  # python -m core.router  -> self-check of the routin
     assert is_question("mausam kaisa hai") and is_question("ये क्या है") and not is_question("Chrome kholo")
     for t, k in (("Rahul ko WhatsApp pe hi bhejo", "COMMUNICATION"), ("રાહુલને મેસેજ મોકલો", "COMMUNICATION"), ("ye file mita do", "DELETE"), ("Amazon se phone kharid lo", "FINANCIAL"), ("यह फाइल हटा दो", "DELETE")):
         assert request_risk(t) == (k, "HIGH"), t
+    for t, name, on in (("stop whatsapp from starting with windows", "whatsapp", False), ("please stop Notion from opening by itself when I sign in", "Notion", False), ("turn off notion at startup", "notion", False),
+                        ("don't let steam start with windows", "steam", False), ("don't open Teams at startup", "Teams", False), ("remove Comet from my startup apps", "Comet", False),
+                        ("make spotify start with windows", "spotify", True), ("open slack at startup", "slack", True), ("add ollama to startup", "ollama", True)):
+        assert moves(t) == ("TOOL", [("computer", "startup", {"name": name, "on": on})]), (t, moves(t))
+    assert route("stop hermes from working", P)["intent"] == "STOP" == route("stop it", P)["intent"] and moves("open spotify")[1][0][1] == "open"
     # Windows' light and dark mode: before "go to X" (a page) and "switch to X" (a window)
     for t, mode in (("switch to light mode", "light"), ("dark mode", "dark"), ("go to dark mode", "dark"), ("turn off dark mode", "light"), ("dark mode off", "light"), ("set the theme to dark", "dark"), ("disable light mode", "dark")):
         assert moves(t) == ("TOOL", [("computer", "theme", {"mode": mode})]), (t, moves(t))

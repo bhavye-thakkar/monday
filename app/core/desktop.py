@@ -218,7 +218,7 @@ class Supervisor:
                 out.write(f"\n==== {time.strftime('%Y-%m-%d %H:%M:%S')} Monday Core starting\n".encode())
                 out.flush()
                 self.proc = subprocess.Popen([str(python), "-m", "core"], cwd=ROOT, stdout=out, stderr=subprocess.STDOUT,
-                                             stdin=subprocess.DEVNULL, env={**os.environ, "MONDAY_SUPERVISED": "1", "PYTHONIOENCODING": "utf-8"},
+                                             stdin=subprocess.DEVNULL, env={**os.environ, "MONDAY_SUPERVISED": "1", "PYTHON_DISABLE_REMOTE_DEBUG": "1", "PYTHONIOENCODING": "utf-8"},
                                              **spawn)
             threading.Thread(target=self._announce, args=(self.proc,), daemon=True).start()
             code = self.proc.wait()
@@ -393,28 +393,6 @@ def wait_gone(pid, timeout=RESTART_WAIT_S):
     except psutil.TimeoutExpired:
         return False
     return True
-
-
-GC_EVERY_MS = 1000  # the young generation, on the UI thread
-GC_FULL_EVERY = 60  # ticks: a full collection once a minute (3.14's collect(1) never reaches the old generation)
-
-
-def collect_on_ui_thread(app):
-    """Python's cycle collector, on the UI thread only (2026-12-01): run automatically it fires on whichever thread is allocating, a
-    core-call worker or the event reader, while the UI thread is inside Qt's painting with the GIL released, and frees PySide-wrapped Qt
-    objects there: all 5 of the window's access violations (desktop.log, desktop-faults.log) were "Garbage-collecting" on a worker, and on
-    11-30 Monday was gone ~1.5 h. -> the timer (kept by the app)."""
-    import gc
-    from PySide6.QtCore import QTimer
-    gc.disable()  # ponytail: a timer, not a lock: a worker can still free a cycle by refcount, never by a collection; a full pass a minute
-    t, ticks = QTimer(app), [0]
-
-    def tick():
-        ticks[0] += 1
-        gc.collect(2 if ticks[0] % GC_FULL_EVERY == 0 else 1)
-    t.timeout.connect(tick)
-    t.start(GC_EVERY_MS)
-    return t
 
 
 EAR_LIBS = ("av", "av.libs", "ctranslate2", "scipy", "scipy.libs", "numpy", "numpy.libs", "onnxruntime", "tokenizers")  # what core/hear.py loads (263 MB)
@@ -659,7 +637,6 @@ def launch_qt():
             tray.setToolTip(f"Monday · {ready_words(r)}"[:127])
     bridge.event.connect(ready)
     sup.refresh(then=relay.check.emit)  # (a Core found running older code than is on disk: restarted once it is idle; then the start-up check)
-    collect_on_ui_thread(app)
     win.show()
     win.start()
     code = app.exec()
@@ -1053,8 +1030,8 @@ if __name__ == "__main__":
             second.unlock()
         import gc  # the cycle collector on the UI thread only (2026-12-01: 5 of 5 access violations were a collection on a worker)
         _app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(["check", "-platform", "offscreen"])
-        _gct = collect_on_ui_thread(_app)
-        assert not gc.isenabled() and _gct.isActive() and _gct.interval() == GC_EVERY_MS, "automatic collection off, the UI thread's timer on"
+        _gct = qtkit.collect_on_ui_thread(_app)
+        assert not gc.isenabled() and _gct.isActive() and _gct.interval() == qtkit.GC_EVERY_MS, "automatic collection off, the UI thread's timer on"
         _gct.stop()
         gc.enable()
         assert too_many([0, 10, 20, 30], 40) == ([0, 10, 20, 30], False) and too_many([0, 10, 20, 30, 40], 50)[1]

@@ -98,6 +98,7 @@ void main() {
     await tester.pump(const Duration(milliseconds: 150));
     expect(pc.texts.last, (' 👍\n', true));
 
+    expect(tester.getSize(find.widgetWithText(ActionChip, 'Enter')).height, greaterThanOrEqualTo(48), reason: 'a finger high (2026-12-24: 36)');
     await tester.tap(find.text('Enter'));
     await tester.pump();
     expect(pc.keys.last, 'enter x1');
