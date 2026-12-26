@@ -40,7 +40,7 @@ from datetime import datetime
 from . import clips as C
 from . import island as I
 from . import mixer as X
-from .native import Unsure, not_sent
+from .native import Unsure, deaf, not_sent
 from . import qtisland as Q
 from . import qtkit as K
 from . import qtlooks as L
@@ -4814,9 +4814,10 @@ class Notch(QWidget):
 
     def refresh(self):
         """What it shows now, from State: the closed bar's line and the pet's face; the open views' words and buttons."""
-        self.state.mic = bool(self.win.ear and self.win.ear.on)
+        self.state.deaf = deaf(self.win.ear, self.win.stt)
+        self.state.mic = bool(self.win.ear and self.win.ear.on and not self.state.deaf)
         hk = self.win.hotkeys
-        name = f"Microphone: {'on' if self.state.mic else 'off'}" + (f" ({hk.km['mic']['keys']})" if hk is not None and hk.status("mic")[0] == "on" else "")
+        name = (self.state.deaf or f"Microphone: {'on' if self.state.mic else 'off'}") + (f" ({hk.km['mic']['keys']})" if hk is not None and hk.status("mic")[0] == "on" else "")
         self.mic_btn.set_lit(self.state.mic)
         self.mic_btn.setVisible(self.win.ear is not None)
         if self.mic_btn.accessibleName() != name:
@@ -8943,7 +8944,7 @@ def _check_agent_view(check, n, bridge, core):
     core.answers["/api/agents/handoff"] = {"ok": True, "text": "Started Codex in shop."}
     choices[2][1]()  # (2026-12-23) a new session there, without the note
     bridge.settle()
-    fresh, empty = (n.state.agent_result[:3], core.calls[-1]), [w for w, _f in n.handoff_choices("a", {"note": "", "agents": [{"id": "codex", "name": "Codex"}]})]
+    fresh, empty = (n.state.agent_result[:3], [c for c in core.calls if c[0] == "POST"][-1]), [w for w, _f in n.handoff_choices("a", {"note": "", "agents": [{"id": "codex", "name": "Codex"}]})]
     check("…New Codex session here: started in that folder without the note, offered too when there is nothing to hand off yet",
           fresh == (("done", "Started Codex", "Started Codex in shop."), ("POST", "/api/agents/handoff", {"key": "a", "agent": "codex", "fresh": True}))
           and empty == ["New Codex session here"], f"{fresh} {empty}")
@@ -10044,7 +10045,7 @@ def _check_closed(check, n, bridge, core):
     check("Smaller at rest: after a minute of calm a small one in every look, its own size again under the pointer or with something to say; the minute stops "
           "with it off or hidden", all(v == (True,) * 8 for v in sizes.values()), str(sizes))
     # its buttons
-    n.win.ear = SimpleNamespace(sid="s1", ptt_sid=None, on=True, level=0.3)
+    n.win.ear = SimpleNamespace(sid="s1", ptt_sid=None, on=True, held=False, level=0.3)
     got, held = {}, {}
     for mode in ("classic", "island", "limits"):
         n.set_mode(mode)
@@ -11068,6 +11069,11 @@ def _check_to_agent(check, n, bridge, core):
     off = n.mic_btn.accessibleName()
     n.mic_btn.click()
     on = (n.mic_btn.accessibleName(), n.mic_btn.lit, len(flips))
+    was_stt, n.win.stt = n.win.stt, {"stage": "closed", "engine": {"running": True, "model": None}}
+    n.refresh()
+    check("the ear still loading: the button isn't lit and says why, and the notch doesn't say Listening (2026-12-25)", not n.mic_btn.lit and "starting" in n.mic_btn.accessibleName()
+          and not n.state.mic and "starting" in (n.state.deaf or ""), (n.mic_btn.accessibleName(), n.state.deaf))
+    n.win.stt = was_stt
     n.win.ear = None
     n.refresh()
     check("Chat's microphone button is the window's own switch: lit while the ear listens, named so; not there without an ear",

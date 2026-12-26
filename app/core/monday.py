@@ -4127,6 +4127,13 @@ class Monday:
             bool(was) and router.exact({"intent": "TASK", "rule": was}) and was != "fallback"
         return not exact and not router.named(said or d.get("request") or "", self.name)
 
+    @staticmethod
+    def no_request(d, spoken, said):
+        """Woken by a name that fell in the room's own talk (2026-12-26: Monday asked the room aloud “Which one do you mean?”):
+        long, and Jev reads talk in it, not a request. Tried on all 1,380 spoken sentences kept: 96 are so, every one of them talk in the room."""
+        j = d.get("jev") or {}
+        return spoken == "woke" and d.get("intent") in ("CHAT", "CLARIFY") and j.get("speech_kind") in ("chat", "dictation") and (j.get("ambiguous") or 0) >= 0.75 and len(said.split()) >= 12
+
     async def instant(self, d):
         """An exact plan whose every step is SAFE and whose apps exist here: what early execution (`early`) takes for a sentence that is
         complete as it stands. Until 2026-10-20 such a plan also ran before Jev was asked (the instant lane, the owner's 2026-10-06 wish);
@@ -4448,6 +4455,9 @@ class Monday:
                 self.receipt(None, "quiet.room", "success", {"route": d["intent"], "named_only": True})
                 return self.reply(f"Stayed quiet: I answer what I hear only when it starts with my name (“{self.name}, …”).",
                                   kind="system", meta={"quiet": True, "room": {"named_only": True}})
+            if self.no_request(d, spoken, msg["text"]):  # (shown, never spoken: if it was for Monday after all, the owner sees what was heard)
+                self.receipt(None, "quiet.no_request", "success", {"route": intent})
+                return self.reply(f"Stayed quiet: I found no request in “{msg['text'][:80]}…”. If it was for me, say it again.", kind="system", meta={"quiet": True, "room": {"no_request": True}})
             if self._no_computer(d.get("bot"), intent == "TOOL" or (intent in ("TASK", "REROUTE") and d.get("agent") in router.COMPUTER_AGENTS)):
                 return
             if web_route(d):  # the route records whose browser a web request gets: Monday's Chrome, or the owner's own when they named it
@@ -9882,6 +9892,11 @@ if __name__ == "__main__":  # python -m core.monday: the pure rules here (the re
     assert room("voice:again", "VOICE", "What did you say?", op="again") and not room("voice:again", "VOICE", "Monday, what did you say?", op="again") and not room("voice:pause", "VOICE", "pause", op="pause"), "said to each other"
     assert not room("fast-path") and not room("jev:mcp", overrode="fast-path") and not room("jev:office", said="Monday, make a deck") \
         and not Monday.room_talk(me, {"intent": "TOOL", "rule": "jev:office"}, "held", "and Powerpoint."), "exact, named or held: it runs"
+
+    _long = "So the green chairs go there, Monday, lamps, yes, and then we paint the other wall a bit later on."  # (made up, as every sentence here)
+    _talk = lambda said=_long, spoken="woke", intent="CLARIFY", kind="chat", unclear=0.8: Monday.no_request({"intent": intent, "jev": {"speech_kind": kind, "ambiguous": unclear}}, spoken, said)  # noqa: E731
+    assert _talk() and _talk(intent="CHAT", kind="dictation") and not _talk("Well, well, tell me five facts about owls.") and not _talk(kind="question") and not _talk(kind="command") \
+        and not _talk(unclear=0.3) and not _talk(spoken="held") and not _talk(intent="TOOL") and not Monday.no_request({"intent": "CHAT"}, "woke", _long), "talk in the room is shown, not answered aloud"
 
     async def _gave_up():  # TASK-2026-0309 (2026-10-26): Hermes' only step refused and its words "I cannot…": FAILED, never "Done"
         ended, task = [], {"id": "T", "prompt": "shut down the PC", "project_id": None, "route": {"source": "jev"}}

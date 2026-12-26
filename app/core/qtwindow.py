@@ -29,7 +29,7 @@ from concurrent.futures import ThreadPoolExecutor
 from . import qtkit as K  # noqa: F401  (puts PySide6 on the path first)
 from . import places, qr
 from . import voice as voices
-from .native import Core, Ear, Unsure, mic_help, mic_line, not_sent
+from .native import Core, Ear, Unsure, deaf, mic_help, mic_line, not_sent
 from .qtkit import (DIVIDER, EDGE, GREEN_TEXT, ORANGE, PANEL, PANEL_EDGE, RADIUS_PANEL, RAIL, RAIL_W, TEXT, TEXT_2, TEXT_3,
                     Button, Card, Dot, Empty, GlowCard, Hero, NavItem, Notice, Page, Pet, PetArt, Segmented, _section, dropdown, field,
                     filled, font, label, make_app, named, render)
@@ -1139,8 +1139,7 @@ class Window(QMainWindow):
         self.last_partial = 0.0
         self._poll = QTimer(self)
         self._poll.setInterval(int(POLL_S * 1000))
-        self._poll.timeout.connect(lambda: self.poll() if self.isVisible() or getattr(self.ear, "lost", False) else None)  # (hidden: Core's
-        #                                                        events keep the state; a microphone that was lost still waits for Core)
+        self._poll.timeout.connect(lambda: self.poll() if self.isVisible() or self._ear_unproven() else None)  # (hidden: Core's events keep the state)
         QShortcut(QKeySequence("Ctrl+M"), self, activated=self.toggle_mic)
         QShortcut(QKeySequence("Esc"), self, activated=self.stop_all)
         QShortcut(QKeySequence("Ctrl+K"), self, activated=lambda: (self.rail.find.setFocus(Qt.FocusReason.ShortcutFocusReason), self.rail.find.selectAll()))
@@ -1310,6 +1309,10 @@ class Window(QMainWindow):
         """The open microphone is to be on: this window has one, and the owner didn't switch it off (kept over restarts, 2026-12-23)."""
         return bool(self.ear) and os.environ.get("MONDAY_MIC", "1") != "0" and self.store.get("mic") is not False
 
+    def _ear_unproven(self):
+        """The microphone is lost, or on without the ear's model seen loaded: asked for with the window hidden too, for the notch says it (native.deaf)."""
+        return bool(self.ear) and (getattr(self.ear, "lost", False) or self.ear.on and not ((self.stt or {}).get("engine") or {}).get("model"))
+
     def poll(self):
         self.bridge.get("/api/status", self._got_status)
         self.bridge.get("/api/stt", self._got_stt)
@@ -1377,10 +1380,9 @@ class Window(QMainWindow):
         running = len(st.get("running") or [])
         if running:
             return self.rail.pill.set("info", f"Working on {running} task{'s' if running != 1 else ''}")
-        on = bool(self.ear and self.ear.on)
-        self.rail.pill.set("ok" if on else "off", mic_line(self.stt, self.ptt_ok) if on and self.stt else
-                           ("Listening" if on else "Mic lost: trying again every 15 s" if self.ear and getattr(self.ear, "lost", False)
-                            else "Mic is off: Ctrl+M turns it on"))
+        on, why = bool(self.ear and self.ear.on), deaf(self.ear, self.stt)
+        self.rail.pill.set("wait" if why else "ok" if on else "off", why or (mic_line(self.stt, self.ptt_ok) if on and self.stt else
+                           "Listening" if on else "Mic is off: Ctrl+M turns it on"))
 
     def _online(self, s):
         self.rail.pill.lead(self._leads()[1])
@@ -2282,7 +2284,7 @@ class HomeScreen(Screen):
 
     def mic_changed(self, on):
         self.mic.set_quiet(on)
-        self.mic_words.setText(mic_line(self.win.stt, self.win.ptt_ok) if on and self.win.stt else
+        self.mic_words.setText(deaf(self.win.ear, self.win.stt) or mic_line(self.win.stt, self.win.ptt_ok) if on and self.win.stt or getattr(self.win.ear, "lost", False) else
                                "Off: Monday hears nothing until you turn it on (Ctrl+M) or hold Ctrl+Space.")
         ok, why = mic_help(self.win.stt)
         self.mic_fix.setVisible(ok is False)
@@ -18985,6 +18987,24 @@ def _check():
     win.stt = {"stage": "closed", "microphone": "allowed"}
     home_.mic_changed(False)
     check("home: a microphone Windows keeps from Monday says which switch, with the button; gone once it is on", blocked_ and home_.mic_fix.isHidden())
+    ear_was, stt_was, status_was = win.ear, win.stt, win.status
+    said_ = []
+    win.status = {}
+    for on_, lost_, model_ in ((True, False, None), (False, True, None), (True, False, "base.en"), (False, False, "base.en")):
+        win.ear = types.SimpleNamespace(on=on_, lost=lost_)
+        win.stt = {"stage": "closed", "microphone": "allowed", "engine": {"running": True, "model": model_}}
+        win._pill()
+        home_.mic_changed(on_)
+        said_.append((win.rail.pill.dot, win.rail.pill.words, home_.mic_words.text()))
+    asks_ = []
+    for on_, lost_, stt_ in ((True, False, {}), (True, False, {"engine": {"model": None}}), (False, True, {"engine": {"model": "base.en"}}), (True, False, {"engine": {"model": "base.en"}}), (False, False, {})):
+        win.ear, win.stt = types.SimpleNamespace(on=on_, lost=lost_), stt_
+        asks_.append(win._ear_unproven())
+    win.ear, win.stt, win.status = ear_was, stt_was, status_was
+    check("the ear loading or lost: the rail and Home say so in amber, never “off until you turn it on”; off and on as before (2026-12-25)",
+          said_[0][0] == said_[1][0] == "wait" and all("starting" in x for x in said_[0][1:]) and all(x.startswith("Mic lost") for x in said_[1][1:])
+          and said_[2][0] == "ok" and said_[3][0] == "off" and "until you turn it on" in said_[3][2], said_)
+    check("a hidden window asks for the ear's state until its model is seen loaded, and while the microphone is lost; then no more", [bool(x) for x in asks_] == [True, True, True, False, False], asks_)
     check("greeting by the hour", greeting(time.mktime((2026, 10, 19, 9, 0, 0, 0, 0, -1))) == "Good morning"
           and greeting(time.mktime((2026, 10, 19, 20, 0, 0, 0, 0, -1))) == "Good evening")
     check("durations as the cards say them", (duration(0), duration(42), duration(95), duration(4500)) == ("0 min", "42 s", "2 min", "1 h 15 min"))

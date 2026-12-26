@@ -827,6 +827,8 @@ async def _owner_browser(core, run, s, browser):
         return r
     if action == "back":
         return await c.keys(["alt", "left"], w=w)
+    if action == "close_tab" and a.get("tab") == "others" and len(c.browser_windows(browser)) > 1 and getattr(c.front(), "hwnd", None) != w.hwnd:  # (many tabs at once: never in a window the owner may not see)
+        return failed("More than one browser window is open and none of them is in front, so I closed nothing. Click the one you mean and say it again.", window=w.view())
     if action == "close_tab":
         return await c.close_tab(w, _tab_which(a)) if a.get("tab") else await c.keys(["ctrl", "w"], w=w)
     if action == "open_result":
@@ -5008,6 +5010,12 @@ if __name__ == "__main__":  # python -m core.executor  -> offline check of the p
         _s = router.parse_step(_words)
         _r = asyncio.run(_owner_browser(_tab_core, _tab_run, _s, _s["args"].get("browser")))
         assert _r["verified"] is True and TabPC.picked[-1] == _want, (_words, _s, _r, TabPC.picked)
+    _two = [types.SimpleNamespace(hwnd=h_, pid=90, title="x - Brave", process="brave.exe", view=dict) for h_ in (9, 10)]
+    for _open, _front, _shut in ((_two[:1], None, True), (_two, _two[0], True), (_two, None, False), (_two, types.SimpleNamespace(hwnd=77), False)):  # one window; the one in front; two behind another app
+        _pc, _n = TabPC(), len(TabPC.picked)
+        _pc.browser_windows, _pc.front = lambda name=None, o_=_open: o_, lambda f_=_front: f_
+        _r = asyncio.run(_owner_browser(types.SimpleNamespace(computer=_pc, health=None), _tab_run, router.parse_step("close the other tabs"), None))
+        assert _r["ok"] is _shut and (TabPC.picked[_n:] == [("brave.exe", "close", "others")]) is _shut and (_shut or "closed nothing" in _r["text"]), ("many tabs: only where the owner sees them", _front, _r)
     _r = asyncio.run(_owner_browser(_tab_core, _tab_run, router.step("browser", "switch_tab", "x", tab=1), "comet"))
     assert not _r["ok"] and _r["text"] == "No Comet window is open to work in.", _r
     # "open the first link": by the address the browser tells, never the search engine's own menus or ads; after an answer with sources, one of those (2026-12-25)

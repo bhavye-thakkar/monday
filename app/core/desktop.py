@@ -12,6 +12,7 @@ without a console: restarted after a crash (2 s), at once after a self-repair (e
 (the tray then says so). Core's output goes to data/logs/core.log, the app's own errors to data/logs/desktop.log.
 The old WinForms window (core/native.py, core/notch.py) was retired on 2026-10-19 (the owner: "yes, retire it").
 """
+import contextlib
 import ctypes
 import json
 import os
@@ -42,6 +43,7 @@ MAX_CRASHES, CRASH_WINDOW_S = 5, 120            # this many crashes this close t
 CORE_WAIT_S = 90                                # a cold start (Ollama, the screen driver) answers well within this
 REFRESH_WAIT_S = 600                            # a Core running older code waits this long at most for its work to end before it restarts
 REFRESH_POLL_S = 3                              # how often a refresh asks Core again
+WATCH_S, HUNG_AFTER = 15, 12                    # Core is asked for a sign of life this often; this many unanswered in a row (10 s each: 3-5 minutes), it is ended
 STARTUP_AGAIN_S = 60                            # clicks within this of the last start-up check don't make another (nor another notification)
 RESTART_WAIT_S = 90                             # a restart's new launch (--after) waits this long at most for the Monday before it to end
 STARTUP_WAIT_S = 200                          # the start-up check's answer (Ollama's first start after a reboot alone can take 2 min)
@@ -183,13 +185,33 @@ class Supervisor:
 
     def __init__(self, on_state):
         self.on_state, self.proc, self.quitting, self.state, self.detail = on_state, None, False, "starting", ""
-        self.thread = None
+        self.thread = self.watcher = None
 
     def set(self, state, detail=""):
         self.state, self.detail = state, detail
         self.on_state(state, detail)
 
+    def watch(self):
+        """A Core that runs but answers nobody is ended, and the loop below starts another (2026-12-25: twice in an evening Core ran on, unreachable for minutes,
+        and the loop only waits for its end). Counted in questions, not on the clock: a laptop that slept is no Core that hangs. A Core that is starting has no
+        port yet and isn't "running": it takes the time it needs. What it was doing is kept as interrupted, to be taken up again (docs/adr/0021)."""
+        missed = 0
+        while not self.quitting:
+            time.sleep(WATCH_S)
+            missed = missed + 1 if hello(timeout=10) is None and (self.state == "running" or port_taken()) else 0
+            if missed >= HUNG_AFTER and not self.quitting:
+                missed = 0
+                try:
+                    with open(LOG, "ab") as out:
+                        out.write(f"==== {time.strftime('%Y-%m-%d %H:%M:%S')} Monday Core runs but answered none of {HUNG_AFTER} questions: ended, to start again\n".encode())
+                    self.restart()
+                except Exception as e:  # (a full disk, a Core that left in the same moment: asked on, and tried again)
+                    print(f"{time.strftime('%H:%M:%S')} Monday Core couldn't be ended: {e!r}", flush=True)
+
     def start(self):
+        if not (self.watcher and self.watcher.is_alive()):
+            self.watcher = threading.Thread(target=self.watch, daemon=True)
+            self.watcher.start()
         if not (self.thread and self.thread.is_alive()):
             self.thread = threading.Thread(target=self.run, daemon=True)
             self.thread.start()
@@ -303,7 +325,8 @@ class Supervisor:
             pid = core_pid()
             if pid:
                 import psutil
-                psutil.Process(pid).kill()
+                with contextlib.suppress(psutil.NoSuchProcess):  # (it left in the same moment)
+                    psutil.Process(pid).kill()
         self.start()
 
     def stop(self):
@@ -1134,6 +1157,38 @@ if __name__ == "__main__":
                 assert proc_.killed is killed, ("Restart ends a Core that hangs, and only that", answers, proc_.killed)
         finally:
             hello, ask_core = _hello, _ask
+        # a Core that runs but answers nobody is ended; one that answers now and then, one that is starting and one that was stopped are left alone
+        _watch, _taken, _log = WATCH_S, port_taken, LOG
+        try:
+            WATCH_S = 0.001
+            with tempfile.TemporaryDirectory() as d:
+                LOG = Path(d) / "core.log"
+                for state, port, answers, ended in (("running", False, [None], 1), ("starting", True, [None], 1), ("starting", False, [None], 0), ("stopped", False, [None], 0),
+                                                    ("running", True, [None] * (HUNG_AFTER - 1) + [{}], 0)):
+                    n, stops = [0], []
+                    sup = Supervisor(lambda s, d: None)
+
+                    def hello(timeout=5, n=n, answers=answers, sup=sup):
+                        n[0] += 1
+                        sup.quitting = sup.quitting or n[0] > 3 * HUNG_AFTER
+                        return answers[n[0] % len(answers) - 1]
+                    port_taken = lambda port=port: port  # noqa: E731
+                    sup.state, sup.restart = state, lambda stops=stops, sup=sup: (stops.append(1), setattr(sup, "quitting", True))
+                    sup.watch()
+                    assert len(stops) == ended, ("a Core that hangs is ended, and only that", state, port, answers, stops)
+                assert LOG.read_text().count("answered none of") == 2, "said in core.log"
+                tries, sup = [], Supervisor(lambda s, d: None)
+
+                def once_wrong():
+                    tries.append(1)
+                    sup.quitting = len(tries) == 2
+                    if len(tries) == 1:
+                        raise OSError("no room")
+                hello, port_taken, sup.state, sup.restart = lambda timeout=5: None, lambda: True, "running", once_wrong
+                sup.watch()
+                assert len(tries) == 2, "an error doesn't end the watch: it is tried again"
+        finally:
+            WATCH_S, port_taken, LOG, hello = _watch, _taken, _log, _hello
         assert ready_words({"state": "degraded", "missing": ["Ollama offline"], "internet": "offline"}) == \
             "degraded: Ollama offline, offline: this PC's models only" and ready_words({"state": "ready", "internet": "online"}) == "ready"
         # the start-up check's notification (2026-10-27): shown when its verdict changed since the one last shown, never for the same

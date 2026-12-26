@@ -1491,6 +1491,13 @@ def give_back():
         return False
 
 
+def step_back():
+    """Below the owner's own apps from here on (stt.START_FLAGS: the load was at normal). Before the card's reader is started, and before "ready"."""
+    if sys.platform == "win32":
+        import ctypes
+        ctypes.windll.kernel32.SetPriorityClass(ctypes.c_void_p(-1), 0x00004000)  # (-1: this process; BELOW_NORMAL_PRIORITY_CLASS)
+
+
 def serve():
     """The engine on its pipes: stdout carries only the protocol (anything a library prints goes to stderr)."""
     sys.stdout = sys.stderr
@@ -1511,6 +1518,7 @@ def serve():
         eng.voices = Voices(eng.np)
     except Exception as e:  # (tried again when a sentence needs it, as ever)
         emit(type="log", text=f"ear: the speaker model didn't load: {e!r}"[:200])
+    step_back()
     emit(type="ready", model=name, load_s=round(secs + time.monotonic() - t, 2), threads=THREADS)
 
     # after "ready": on a PC short of memory it takes a minute, and Monday heard nothing for it (75 s, 2026-12-23); the CPU reads until it is there
@@ -1678,6 +1686,13 @@ def wake_check(folder=None, vocab=None, reader="whisper"):
 
 if __name__ == "__main__":
     if "--check" in sys.argv:
+        if sys.platform == "win32":  # the ear steps back behind the owner's apps, and it is really this process that does
+            import ctypes
+            _k, _me = ctypes.windll.kernel32, ctypes.c_void_p(-1)
+            _was = _k.GetPriorityClass(_me)
+            step_back()
+            assert _k.GetPriorityClass(_me) == 0x4000, "below normal after step_back"
+            _k.SetPriorityClass(_me, _was)
         dt = CHUNK / RATE
 
         def drive(ep, plan):
@@ -2491,7 +2506,7 @@ if __name__ == "__main__":
         _enc = once(lambda x: _made.append(1) or len(_made))
         assert [_enc(_a), _enc(_a.copy()), _enc(_b), _enc(_a)] == [1, 1, 2, 3] and "once(m.encode)" in inspect.getsource(load_model), _made
         assert room() is None or room() > 0
-        for _line, _late, _says in ((b"", False, "ended by itself after 0.0 s, exit code 7"), (b"", True, "no answer within 0.2 s"),  # why it went, for the log (2026-12-25: "ended" said
+        for _line, _late, _says in ((b"", False, r"ended by itself after \d+\.\d s, exit code 7"), (b"", True, "no answer within 0.2 s"),  # why it went, for the log (2026-12-25: "ended" said
                                     (b'{"failed": "out of memory"}', False, "the card's reader: out of memory")):  # neither whether our limit did it nor what was wrong)
             _gone = threading.Event()
             _p = SimpleNamespace(kill=_gone.set, wait=lambda t: 7, stdout=SimpleNamespace(readline=lambda: (_late and _gone.wait(10), _line)[1]))
@@ -2500,7 +2515,7 @@ if __name__ == "__main__":
                 Card._answer(_c, 0.2)
                 raise AssertionError("a card without an answer passed for one with")
             except RuntimeError as _e:
-                assert _says in str(_e), (_says, str(_e))
+                assert re.search(_says, str(_e)), (_says, str(_e))  # (who ended it and with what; on a full PC the 0.0 s were 0.2)
         _seen, _was, _kmp = [], sys.modules.get("faster_whisper"), os.environ.pop("KMP_BLOCKTIME", None)
         sys.modules["faster_whisper"] = SimpleNamespace(WhisperModel=lambda *a, **k: _seen.append(os.environ.get("KMP_BLOCKTIME")) or SimpleNamespace(encode=len))
         try:

@@ -888,14 +888,20 @@ def battery_words(busy, groups, b):
     return said + (f" It is plugged in, at {b.percent:.0f}%." if b.power_plugged else f" The battery is at {b.percent:.0f}%. Closing what you don't need of that saves the most, and a darker screen does too: say “brightness down”.")
 
 
+def memory_words(free, total, groups):
+    """“My RAM is full”, “free up some memory”: how full it is, who holds the most (all it holds, `own`: see slow_words), and what helps."""
+    held = sorted((g for g in groups if g["name"].lower() not in ("system", "registry", "memcompression", "memory compression", "secure system")), key=lambda g: -g["own"])[:3]
+    return (("Memory is nearly full: " if free < max(1.5, total / 10) else "") + f"{free:.1f} of {total:.0f} GB " + ("" if free < max(1.5, total / 10) else "of memory ") + "is free. The most is held by "
+            + ", ".join(f"{_known_as(g)} ({g['own'] / 1024:.1f} GB)" for g in held) + ". Closing what you don't need of that helps most.")
+
+
 def slow_words(busy, free, total, groups, disk, days, on_battery):
     """“Why is my laptop so slow?” from what is measured now: the reason first (the first sentence is the one said aloud), and what to do about it. free, total and disk (drive C) in GB.
     An app's memory is all it holds (`own`), also what Windows squeezed or wrote away: 65 Node helpers held 7 GB with 0.2 of it in memory (2026-12-25)."""
-    apps = [g for g in groups if g["name"].lower() not in ("system", "registry", "memcompression", "memory compression", "secure system")]
-    held, load = sorted(apps, key=lambda g: -g["own"])[:3], [g for g in sorted(groups, key=lambda g: -g["cpu"])[:3] if g["cpu"] >= 3]
+    load = [g for g in sorted(groups, key=lambda g: -g["cpu"])[:3] if g["cpu"] >= 3]
     why = []
     if free < max(1.5, total / 10):
-        why.append(f"Memory is nearly full: {free:.1f} of {total:.0f} GB is free. The most is held by " + ", ".join(f"{_known_as(g)} ({g['own'] / 1024:.1f} GB)" for g in held) + ". Closing what you don't need of that helps most.")
+        why.append(memory_words(free, total, groups))
     if busy >= 70:
         why.append(f"The processor is {busy:.0f}% busy" + (": mostly " + ", ".join(f"{_known_as(g)} ({g['cpu']:.0f}%)" for g in load) if sum(g["cpu"] for g in load) >= busy / 2 else "") + ".")
     if disk < 8:
@@ -2194,9 +2200,32 @@ class Computer:
                             window=(seen or w).view(), tab=t["name"])
             await asyncio.sleep(POLL_S)
 
+    async def _close_others(self, w):
+        """Every tab but the one in front, one after the other from the end, each seen gone before the next (a tab further left keeps its place). Pinned ones stay, as in the browser's own
+        "Close other tabs". It stops where a page asks something first, or where the number of tabs isn't what it left: the owner is in there too."""
+        now = lambda: next((x for x in windows() if x.hwnd == w.hwnd), w)  # noqa: E731
+        tabs = await self.tabs(now())
+        keep = next((i for i, t in enumerate(tabs, 1) if t["selected"]), None)
+        if not keep:
+            return failed("I can't see which tab is in front right now (a video in full screen hides them), so I closed none.", window=w.view())
+        pinned = [i for i, t in enumerate(tabs, 1) if i != keep and re.search(r"[-–] pinned\b", t["name"], re.I)]  # (more may follow it: the memory a tab uses)
+        go = [i for i in range(len(tabs), 0, -1) if i != keep and i not in pinned]
+        if not go:
+            return done("There is no other tab to close" + (", only pinned ones." if pinned else "."), verified=True, window=w.view())
+        for shut, i in enumerate(go):
+            same = len(await self.tabs(now())) == len(tabs) - shut
+            r = await self.close_tab(now(), i) if same else {"text": "Then the tabs changed, so I stopped."}
+            if r.get("verified") is not True:
+                return done(f"I closed {shut} of {len(go)} other tabs. {r['text']}", verified=False, window=w.view())
+        await self.select_tab(now(), keep - sum(i < keep for i in go))
+        return done(f"Closed the other {f'{len(go)} tabs' if len(go) > 1 else 'tab'}; “{tabs[keep - 1]['name'][:60]}” stays" + (f", and {len(pinned)} pinned." if pinned else ".") +
+                    (" Ctrl+Shift+T brings them back, one at a time." if browser_of_process(w.process) else ""), verified=True, window=w.view())
+
     async def close_tab(self, w, which):
         """Close the tab the owner named, never another (2026-12-25: "close tab 2" closed the one in front): it comes to the front first, and only once Windows
-        shows it there is it closed. By words of its title, one tab alone must have them all."""
+        shows it there is it closed. By words of its title, one tab alone must have them all. "others": every tab but the one in front."""
+        if which == "others":
+            return await self._close_others(w)
         if isinstance(which, str) and which not in ("next", "previous"):
             tabs, want = await self.tabs(w), set(_norm(which).split()) - FILLER_WORDS - {"tab"}
             fit = [i for i, t in enumerate(tabs, 1) if want and want <= set(_norm(t["name"]).split())]
@@ -3369,7 +3398,7 @@ class Computer:
             return done(f"Yes, {query} is running: {len(hits)} process{'es' if len(hits) != 1 else ''} using {mb:.0f} MB."
                         + (f" Windows: {', '.join(wins)}." if wins else ""), verified=True, running=True, processes=hits[:20])
         if sort in ("slow", "battery"):  # (the processor and who keeps it busy over the same second; three for the battery: one alone is chance)
-            over = 1.0 if sort == "slow" else 3.0
+            over = 3.0 if sort == "battery" else 1.0
             busy, procs = await asyncio.gather(asyncio.to_thread(psutil.cpu_percent, over), asyncio.to_thread(process_table, True, True, over))
         else:
             procs = await asyncio.to_thread(process_table, sort == "cpu")  # every process's memory: off the event loop
@@ -3383,6 +3412,9 @@ class Computer:
             g["cpu"] += x.get("cpu", 0.0)
         if sort == "battery":
             return done(battery_words(busy, by_app(procs).values(), psutil.sensors_battery()), verified=True)
+        if sort == "full":
+            m = psutil.virtual_memory()
+            return done(memory_words(m.available / 2**30, m.total / 2**30, by_app(procs).values()), verified=True)
         if sort == "slow":
             groups = by_app(procs)
             m, d, b = psutil.virtual_memory(), shutil.disk_usage(os.environ.get("SystemDrive", "C:") + os.sep if sys.platform == "win32" else "/"), psutil.sensors_battery()
@@ -3830,6 +3862,21 @@ if __name__ == "__main__":  # python -m core.computer [--live]
             _sel["i"], _lag["title"] = 0, "Inbox - Gmail - Brave"
             r = await _tc.close_tab(_bw, 1)
             assert r["verified"] is True and [t["token"] for t in _strip] == ["t2", "t3"] and "Closed the tab “Inbox - Gmail" in r["text"], ("the tab in front: closed, and told so", r)
+            _strip[:] = [dict(t) for t in _open] + [{"name": "Lofi - YouTube", "token": "t4"}, {"name": "Mail - Pinned - Memory usage - 120 MB", "token": "t5"}]
+            _sel["i"], _lag["title"] = 1, _open[1]["name"] + " - Brave"
+            r = await _tc.close_tab(_bw, "others")
+            assert r["verified"] is True and [t["token"] for t in _strip] == ["t2", "t5"] and _sel["i"] == 0 and "Closed the other 3 tabs" in r["text"] and "1 pinned" in r["text"], ("the one in front and the pinned stay", r, _strip)
+            r = await _tc.close_tab(_bw, "others")
+            assert r["verified"] is True and len(_strip) == 2 and "no other tab" in r["text"], r
+            _strip[:], _sel["i"], _lag["title"] = [dict(t) for t in _open], 0, "Inbox - Gmail - Brave"
+
+            async def _kmore(keys, w=None):  # the owner opens one meanwhile
+                await _kclose(keys)
+                _strip.append({"name": "New", "token": "t9"})
+                _strip.append({"name": "New", "token": "t8"})
+            _tc.keys = _kmore
+            r = await _tc.close_tab(_bw, "others")
+            assert r["verified"] is False and "t2" in [t["token"] for t in _strip] and "I closed" in r["text"], ("tabs that change under it: it stops", r, _strip)
             _strip[:], _sel["i"], _lag["title"] = [dict(t) for t in _open], 0, "Inbox - Gmail - Brave"
 
             async def _kstays(keys, w=None):
@@ -3837,6 +3884,8 @@ if __name__ == "__main__":  # python -m core.computer [--live]
             _tc.keys = _kstays
             r = await _tc.close_tab(_bw, 1)
             assert r["verified"] is False and "still there" in r["text"] and len(_strip) == 3, ("a page that asks first is not told as closed", r)
+            r = await _tc.close_tab(_bw, "others")
+            assert r["verified"] is False and "I closed 0 of 2" in r["text"] and "still there" in r["text"], ("...and it goes no further", r)
             del _tc.keys
 
             async def _no_strip(w):
@@ -4341,6 +4390,8 @@ if __name__ == "__main__":  # python -m core.computer [--live]
     assert battery_words(17, _busy, _bat(46.4, False)).startswith("Chrome works the hardest right now, then Monday, Windows' link to your phone. Of the whole processor: Chrome 5%, Monday 4%, Windows' link to your phone 4%; 17% is in use in all. The battery is at 46%.")
     assert battery_words(2, _busy[3:], _bat(80, True)) == "No app works hard right now: 2% of the processor is in use. It is plugged in, at 80%." and "battery" not in battery_words(9, _busy, None)
     assert slow_words(90, 8, 15.7, _G[:1] + [{"name": "System", "own": 1.0, "cpu": 5.0}], 100, 1, False) == "The processor is 90% busy.", "mostly only when it is most of it"
+    assert memory_words(0.8, 15.7, _G) == "Memory is nearly full: 0.8 of 16 GB is free. The most is held by Chrome (3.0 GB), Windows' virus scanner (0.3 GB). Closing what you don't need of that helps most."
+    assert memory_words(8, 15.7, _G).startswith("8.0 of 16 GB of memory is free. The most is held by Chrome (3.0 GB)"), memory_words(8, 15.7, _G)
     assert slow_words(12, 8, 15.7, _G, 100, 1, False).startswith("Nothing stands out right now") and "Drive C has only 3.0 GB" in slow_words(12, 8, 15.7, _G, 3, 9, True) and "9 days" in slow_words(12, 8, 15.7, _G, 3, 9, True)
     if sys.platform == "win32":  # the idle time is no process, and Windows' one answer says what psutil says of this one
         _t = {x["pid"]: x for x in process_table(cpu=True)}

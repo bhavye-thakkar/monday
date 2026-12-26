@@ -158,6 +158,8 @@ async def lifespan(app):
     (core.db.path.parent / "window.token").write_text(window_token, encoding="utf-8")
     await core.start()
     core.spawn(daily_copies())
+    from .probes import stuck_trace
+    core.spawn(stuck_trace())
     print(f"\n  {core.name} Core {VERSION} on http://127.0.0.1:{PORT} (for Monday's window, core/qtwindow.py; no pages, this computer only)")
     yield
     await core.shutdown()

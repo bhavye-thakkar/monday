@@ -6,6 +6,7 @@
 - git-based change detection for projects
 """
 import asyncio
+import faulthandler
 import json
 import os
 import re
@@ -794,6 +795,17 @@ def _startup_link_here(root, fix):
         return None
 
 
+async def stuck_trace(after=60, every=15, out=None):
+    """A Core that hangs says where: its loop didn't turn for `after` seconds, and Python itself writes every thread's line into core.log (2026-12-25: Core
+    listened and answered nobody for five minutes, and nothing told why). Each turn of the loop puts it off again: 0.1 ms."""
+    try:
+        while True:
+            faulthandler.dump_traceback_later(after, file=out or sys.stderr)
+            await asyncio.sleep(every)
+    finally:
+        faulthandler.cancel_dump_traceback_later()
+
+
 def mandatory(root=ROOT, fix=False, needed=None, link=None):
     """What Monday needs before anything else works: the folders it writes to (made when fix), the packages it imports (said, with the
     command that adds each), and on Windows the start-with-Windows shortcut pointing at this folder (made again when fix). link: the
@@ -1041,6 +1053,19 @@ if __name__ == "__main__":  # python -m core.probes: the checks that need no ser
         assert asyncio.run(m_.gpu())["util"] == 5.0 and asked_ == ["nvidia-smi"] and s_["cpu"] is not None, (asked_, s_)
     finally:
         globals()["run"] = real_run
+    import tempfile
+
+    async def looped(stuck):  # a loop that turns writes nothing; one that is stuck, the line it is stuck at
+        with tempfile.TemporaryFile("w+") as f:
+            t = asyncio.ensure_future(stuck_trace(1, 0.05, f))
+            await asyncio.sleep(1.5)
+            if stuck:
+                time.sleep(1.5)
+            t.cancel()
+            await asyncio.gather(t, return_exceptions=True)
+            f.seek(0)
+            return f.read()
+    assert asyncio.run(looped(False)) == "" and "in looped" in (_t := asyncio.run(looped(True))) and "most recent call first" in _t, _t[:400]
     here = mandatory()
     assert here["ok"], f"this PC is missing something Monday needs: {here['detail']}"
     print("probes self-check: OK")

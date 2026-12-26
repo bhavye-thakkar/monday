@@ -117,6 +117,9 @@ def names(*groups, limit=VOCAB_MAX):
 # and photos are taking too much time to load"): the ear runs Whisper on 4 cores for every phrase the room says, and the owner's own
 # apps (a browser playing a video, Photos) now get the processor first. It only waits when the processor is busy.
 ENGINE_FLAGS = 0x08000000 | 0x00004000 if sys.platform == "win32" else 0  # CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS
+# The ear itself loads at normal priority and steps back when it is ready (hear.step_back): beside a phone build and the virus scanner it got 0.5 s of
+# processor in 6 s while it loaded, and two starts of 180 s ran out; at normal it was ready within 6 s (2026-12-25)
+START_FLAGS = 0x08000000 | 0x00000020 if sys.platform == "win32" else 0  # CREATE_NO_WINDOW | NORMAL_PRIORITY_CLASS
 
 
 class Local:
@@ -181,7 +184,7 @@ class Local:
         budget = ENGINE_LOAD_S if self.ready_once else ENGINE_COLD_S
         self.proc = await asyncio.create_subprocess_exec(self.python, *self.argv, cwd=ROOT, env=env, stdin=asyncio.subprocess.PIPE,
                                                          stdout=asyncio.subprocess.PIPE,
-                                                         creationflags=ENGINE_FLAGS)
+                                                         creationflags=START_FLAGS)
         try:
             line = await asyncio.wait_for(self.proc.stdout.readline(), budget)
             ev = json.loads(line) if line else {"message": f"it exited (code {await self.proc.wait()})"}
@@ -587,6 +590,9 @@ if __name__ == "__main__":  # python -m core.stt: the session bookkeeping, again
         assert loc.status()["available"], "after ENGINE_RETRY_S it may be tried again: the window asks only once the ear is available (2026-11-10: down for good)"
         loc.failed = None
         assert await loc.start("s1")
+        if sys.platform == "win32":
+            import psutil
+            assert psutil.Process(loc.proc.pid).nice() == psutil.NORMAL_PRIORITY_CLASS, "the ear loads at normal priority: it steps back itself, once ready"
         q, got = loc.queue("s1"), []
         while not got or got[-1]["type"] != "end":
             got.append(await asyncio.wait_for(q.get(), 10))

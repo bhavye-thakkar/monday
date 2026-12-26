@@ -240,7 +240,7 @@ def keep_doors(proactor=None):
                 if not told:  # (once for a row of them)
                     print(time.strftime("%H:%M:%S"), f"a connection broke off while it was let in ({e}): the door stays open", flush=True)
                 told = True
-                if getattr(e, "winerror", None) != 64:  # (a visitor that is gone: the next one at once, 300 in a row kept the door shut for minutes. An error
+                if getattr(e, "winerror", None) not in (64, 10054):  # (a visitor that is gone: the next one at once, 300 in a row kept the door shut for minutes. An error
                     pause = min(pause * 2 or 0.05, 2)   # that stays, on a PC out of memory, must not spin)
                     await asyncio.sleep(pause)
     proactor.accept = lambda self, listener: self._loop.create_task(again(self, listener))
@@ -1866,7 +1866,7 @@ async def _doors():
     """keep_doors on a stand-in: 300 visitors that break off, the next comes in without a wait; an error that stays is waited out; a door closed on purpose stays closed."""
     import contextlib
     import io
-    left = [OSError(22, "gone", None, 64)] * 300 + ["a visitor"]
+    left = [OSError(22, "gone", None, 64), OSError(22, "reset", None, 10054)] * 150 + ["a visitor"]
 
     class Door:
         _loop, open = asyncio.get_running_loop(), 5

@@ -491,6 +491,7 @@ class State:
 
     def __init__(self):
         self.online, self.mic, self.speaking, self.asleep = None, False, False, False
+        self.deaf = None            # why it hears nothing although the microphone is on (native.deaf)
         self.tasks, self.steps, self.perms = {}, {}, {}
         self.result = None          # (state, title, text, at, keep_s): the last task's end, an answer, the pet's own line
         self.heard_at, self.heard = float("-inf"), ""
@@ -712,6 +713,8 @@ class State:
             return "sharing", "Watching your screen", f"{(self.sharing.get('what') or 'your screen').capitalize()} · say “stop sharing”"
         if self.asleep:
             return "asleep", STATES["asleep"][1], "Two claps, a snap or a whistle wake me."
+        if self.deaf:
+            return "idle", "Can't hear you yet", self.deaf
         if self.mic:
             return "listening", STATES["listening"][1], "Talk to me · Ctrl+M turns the mic off"
         return "idle", STATES["idle"][1], "Click me, or drop a file on me"
@@ -1169,6 +1172,9 @@ if __name__ == "__main__":
         assert s.view(0)[0] == "idle"
         s.mic = True
         assert s.view(0)[0] == "listening"
+        s.deaf = "The ear is starting"
+        assert s.view(0) == ("idle", "Can't hear you yet", "The ear is starting"), "never “Talk to me” while nobody listens"
+        s.deaf = None
         s.feed({"type": "TASK_CREATED", "data": {"task": {"id": "T1", "title": "Open YouTube and play it", "status": "QUEUED"}}}, now=1)
         s.feed({"type": "TASK_STEP", "task_id": "T1", "data": {"step": {"index": 2, "total": 4, "label": "Open YouTube", "status": "running"}}}, now=2)
         assert s.view(2) == ("working", "Open YouTube and play it", "2/4 · Open YouTube"), s.view(2)

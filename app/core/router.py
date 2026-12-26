@@ -491,6 +491,10 @@ _SWITCH_TAB = re.compile(r"^(?:switch|go|change|move|jump|flip)\s+(?:back\s+)?to
 _CLOSE_NAMED_TAB = re.compile(r"^close\s+(?:the\s+|my\s+)?(?:tab\s+(?:number\s+)?(?P<n>\d{1,2})|(?P<o>" + "|".join(_ORDINAL_TAB) + r")\s+tab|"
                               r"tab\s+(?:with|called|named|titled)\s+(?:the\s+)?(?P<t1>.+?)|(?P<t2>(?!(?:this|that|current|new|other|all|every|any|an?|next|previous)\b)[^\s].{0,60}?)\s+tab)"
                               r"(?:\s+(?:in|on|of)\s+(?:my\s+|the\s+)?(?P<app>[\w .'+-]{2,40}?)(?:\s+(?:browser|window|app))?)?$", re.I)
+_THIS_TAB = r"(?:except|but|besides|apart\s+from|other\s+than)\s+(?:for\s+)?(?:this|the\s+current)"
+_CLOSE_OTHER_TABS = re.compile(rf"^(?:close\s+(?:(?:all\s+)?(?:of\s+)?(?:the\s+|my\s+)?(?:other|remaining)\s+tabs|every\s+other\s+tab|(?:the\s+)?rest\s+of\s+(?:the\s+|my\s+)?tabs|"
+                               rf"(?:all\s+(?:of\s+)?(?:the\s+|my\s+)?(?:other\s+)?tabs|every\s+(?:other\s+)?tab)\s+{_THIS_TAB}(?:\s+(?:one|tab))?|everything\s+{_THIS_TAB}\s+tab)|keep\s+only\s+this\s+tab(?:\s+open)?)"
+                               rf"(?:\s+(?:in|on|of)\s+(?:my\s+|the\s+)?(?P<b>{_BROWSER_WORDS}))?$", re.I)  # (it looked for an app called "other tabs", 2026-12-26)
 _BACK = re.compile(r"^(?:go\s+)?back(?:\s+(?:a|one)\s+page)?$|^(?:go\s+(?:back\s+)?to\s+)?the\s+previous\s+page$", re.I)
 _CONSOLE = re.compile(r"^(?:check|inspect|read|show(?:\s+me)?|open)\s+(?:the\s+)?(?:browser\s+|page(?:'s)?\s+|chrome\s+)?(?:console|dev\s*tools)(?:\s+errors)?$|"
                       r"^(?:what|any)\s+errors?\s+(?:are\s+)?(?:there\s+)?(?:on|in)\s+(?:this|the)\s+(?:web\s*)?page$|"
@@ -1538,6 +1542,9 @@ def parse_step(c, projects=(), first=True):
     m = _CLOSE_TAB.match(c)
     if m:
         return step("browser", "close_tab", f"Close tab {m['n']}" if m["n"] else "Close this tab", tab=int(m["n"]) if m["n"] else None)
+    m = _CLOSE_OTHER_TABS.match(c)
+    if m:
+        return step("browser", "close_tab", "Close every tab except the one in front" + (f" in {m['b']}" if m["b"] else ""), tab="others", **({"browser": m["b"]} if m["b"] else {}))
     closing = _CLOSE_NAMED_TAB.match(c)
     m = closing or _SWITCH_TAB.match(c)
     if m:
@@ -1746,7 +1753,11 @@ def parse_step(c, projects=(), first=True):
                     f"Make {target or 'the window'} {words}", op=op, target=target)
     m = _PROCS.match(c)
     if m:
-        res = (m["res"] or m["res2"] or "memory").lower()
+        res = (m["res"] or m["res2"] or "").lower()
+        if not res and "process" in c.lower():
+            return step("computer", "processes", "List the running processes, the ones that use the most memory first", sort="memory")
+        if not res:  # “my ram is full”, “free up some memory” (as a list of what uses the most: 0.06-0.44 with Jev, so an AI planned them; in these words 0.65-0.73)
+            return step("computer", "processes", "Answer how full this computer's memory (RAM) is, which apps hold the most of it, and which to close to free some", sort="full")
         return step("computer", "processes", "List what's using the most " + ("CPU" if res == "cpu" else "memory"),
                     sort="cpu" if res == "cpu" else "memory")
     if _SLOW.match(c):
@@ -5677,7 +5688,11 @@ if __name__ == "__main__":  # python -m core.router  -> self-check of the routin
     for said_, want_ in (("close the YouTube tab", {"tab": "YouTube"}), ("close the second tab", {"tab": 2}), ("close the last tab in chrome", {"tab": -1, "browser": "chrome"}), ("close the second tab in notepad", {"tab": 2, "app": "notepad"}),
                          ("close the tab called budget 2026", {"tab": "budget 2026"}), ("close tab 3 in brave", {"tab": 3, "browser": "brave"})):
         assert tool(said_) == [("browser", "close_tab", want_)], (said_, tool(said_))
-    for said_ in ("close the other tabs", "close all the other tabs", "close all tabs", "close the last two tabs", "close every tab"):
+    for said_ in ("close other tabs", "close the other tabs", "close all the other tabs", "close every other tab", "close the rest of the tabs", "close all tabs except this one", "close all my tabs but this",
+                  "close everything except this tab", "keep only this tab open"):
+        assert tool(said_) == [("browser", "close_tab", {"tab": "others"})], (said_, tool(said_))
+    assert tool("close the other tabs in brave") == [("browser", "close_tab", {"tab": "others", "browser": "brave"})]
+    for said_ in ("close all tabs", "close the last two tabs", "close every tab", "close everything except this", "close other windows", "close all tabs except the gmail one"):
         assert not any(s["action"] == "close_tab" for s in route(said_, P).get("steps") or []), said_
     assert tool("switch to tab 3") == [("browser", "switch_tab", {"tab": 3})] and tool("go to the last tab") == [("browser", "switch_tab", {"tab": -1})]
     # the owner's phone, 2026-11-13 (docs/adr/0035): a tab in the browser in use or the one named, by position or title, never an app to open
@@ -6021,7 +6036,9 @@ if __name__ == "__main__":  # python -m core.router  -> self-check of the routin
         assert route(x, P).get("power") == "uptime", (x, route(x, P))
     for x in ("is my phone charging", "why is my phone not charging", "which charger should I buy", "is my charger good for a macbook", "why is my charger so hot", "how long has the war been on", "is the battery in my car charging", "charge my card", "how long does charging take"):
         assert not route(x, P).get("power"), (x, route(x, P))
-    assert tool("free up some memory") == tool("my ram is full") == [("computer", "processes", {"sort": "memory"})] and not route("clear your memory", P).get("steps") and not route("my memory is bad", P).get("steps")
+    assert tool("free up some memory") == tool("my ram is full") == tool("why is my memory so full") == [("computer", "processes", {"sort": "full"})]
+    assert tool("what's using my ram") == tool("show me the running processes") == [("computer", "processes", {"sort": "memory"})] and tool("what is using my cpu") == [("computer", "processes", {"sort": "cpu"})]
+    assert not route("clear your memory", P).get("steps") and not route("my memory is bad", P).get("steps")
     for x, until, weeks in (("how many weeks until march", "1 march", True), ("how many weeks until 15 march", "15 march", True), ("how many days until april", "1 april", False), ("how many days until christmas", "christmas", False)):
         assert (route(x, P).get("until"), bool(route(x, P).get("weeks"))) == (until, weeks), (x, route(x, P))
     for x in ("how long will the battery last", "how much battery time is left", "when will the battery run out", "how long until my laptop is fully charged", "how long until it is charged", "when will it be fully charged",
@@ -6584,9 +6601,9 @@ if __name__ == "__main__":  # python -m core.router  -> self-check of the routin
     import time
     for s in ("open" + " " * 800 + "x", "make a table" + " " * 800 + "of my week", "x " + (" " * 119 + "y") * 12, "type " + "exactly this " * 60, "open the " * 200, "play the song " * 100, "remind me " * 100,
               "add a meeting " * 100, "my " * 400, "and " * 400, "please " * 300, "a, " * 500, "what's on " * 100, "0" * 2000):
-        t0 = time.perf_counter()
+        t0 = time.process_time()
         route(s, P)
-        assert time.perf_counter() - t0 < 1.5, (s[:30], len(s), round(time.perf_counter() - t0, 1), "s")
+        assert time.process_time() - t0 < 1.5, (s[:30], len(s), round(time.process_time() - t0, 1), "s")  # (the processor's time, not the clock's: on a full PC the rule only waited its turn, 2026-12-26)
     assert route("pause", P)["op"] == "pause" and route("resume", P)["op"] == "resume", "bare pause/resume stay speech reflexes (Monday also pauses the music)"
     paused = with_context(route("pause it", P), route("play Blinding Lights on Spotify", P))
     assert paused["steps"][0]["args"]["target"] == "spotify" and paused["steps"][0]["label"] == "Pause spotify", paused["steps"]

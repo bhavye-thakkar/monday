@@ -137,6 +137,15 @@ def mic_line(st, ptt=None):
     return words
 
 
+def deaf(ear, st):
+    """Why Monday hears nothing although the owner has the microphone on, or None: its ear is still loading (GET /api/stt: an engine that runs and has
+    no model yet), or gave up and tries again. (2026-12-25: "Listening · Talk to me" for 11 minutes, and nobody listened.)"""
+    e = (st or {}).get("engine") or {}
+    if getattr(ear, "on", False):
+        return "The ear is starting: Monday can't hear you yet" if e.get("running") and not e.get("model") else None
+    return f"Mic lost: trying again every {EAR_BACK_S} s" if getattr(ear, "lost", False) else None
+
+
 NARRATION = re.compile(r"^(?:i\s+am\s+now\b|i'?m\s+now\b|i\s+am\s+(?:checking|deciding|executing|looking|opening|going\s+to)\b|i'?m\s+(?:checking|deciding|executing|looking|opening|going\s+to)\b|"
                        r"i'?ll\s+(?:proceed|now|go\s+ahead|start|check|look|take\s+a\s+look|open|try)\b|let\s+me\b|now\s+i\b|checking\b|executing\b|working\s+on\b|one\s+moment\b|just\s+a\s+moment\b|on\s+it\b)", re.I)
 
@@ -1545,6 +1554,10 @@ if __name__ == "__main__":
         assert perm_question({"title": "Hermes wants to run a command."}) == "Allow Hermes to run a command?"
         assert perm_question({"title": "Delete the folder?"}) == "Delete the folder?"
         assert mic_line({"stage": "speech"}).startswith("Mic: speech detected") and mic_line(None).endswith("isn't answering)")
+        _loads, _up = {"stage": "closed", "engine": {"running": True, "model": None}}, {"stage": "closed", "engine": {"running": True, "model": "base.en"}}
+        _on, _off, _gone = (types.SimpleNamespace(on=o, lost=x) for o, x in ((True, False), (False, False), (False, True)))
+        assert "starting" in deaf(_on, _loads) and deaf(_gone, {}) == "Mic lost: trying again every 15 s", "said while it loads, and while it tries again"
+        assert deaf(_on, _up) is deaf(_on, {}) is deaf(_off, _loads) is deaf(None, _loads) is None, "never when it hears, or the owner turned it off"
         assert all(k in STAGE_WORDS for k in ("unavailable", "blocked", "closed", "open", "capturing", "speech", "partial", "final"))
         from .stt import STAGES
         assert set(STAGE_WORDS) == set(STAGES), "every stage core/stt.py can report has words here"
