@@ -70,7 +70,7 @@ os.environ.setdefault("CT2_USE_MKL", "0")  # before anything loads CTranslate2: 
 #                                            MKL commits packed copies of the layers it barely touches: the live ear held 1.48 GB, 0.29 GB without it
 #                                            (2026-11-20, measured with the owner's go-ahead: the same words, MKL 6% slower; ADR-0037). CT2_USE_MKL=1 overrides.
 from . import PLACE, hinglish, voice as voices
-from .audio import Capture, Cleaner, Voices, loud, similar
+from .audio import Capture, Cleaner, Voices, leave, loud, similar, step_back
 
 RATE = 16000
 CHUNK = 512                         # 32 ms: Silero VAD's window at 16 kHz
@@ -414,7 +414,7 @@ def emit(**ev):
                 if Card.now:
                     Card.now.close()
             finally:
-                os._exit(0)
+                leave()
 
 
 def once(encode):
@@ -485,8 +485,8 @@ def serve_card():
             emit(segs=[{k: getattr(g, k) for k in ("text", "no_speech_prob", "avg_logprob", "compression_ratio")} for g in segs])
         except Exception as e:  # the card is full: said, before it ends (its stderr goes nowhere)
             emit(failed=str(e)[:160])
-            return 1
-    return 0
+            leave(1)
+    leave()  # (from in here, nothing given back first: with the memory full the freeing alone read hundreds of MB from the disk)
 
 
 class Card:
@@ -1491,13 +1491,6 @@ def give_back():
         return False
 
 
-def step_back():
-    """Below the owner's own apps from here on (stt.START_FLAGS: the load was at normal). Before the card's reader is started, and before "ready"."""
-    if sys.platform == "win32":
-        import ctypes
-        ctypes.windll.kernel32.SetPriorityClass(ctypes.c_void_p(-1), 0x00004000)  # (-1: this process; BELOW_NORMAL_PRIORITY_CLASS)
-
-
 def serve():
     """The engine on its pipes: stdout carries only the protocol (anything a library prints goes to stderr)."""
     sys.stdout = sys.stderr
@@ -1549,7 +1542,7 @@ def serve():
             break
     if Card.now:  # the card's reader (1.3 GB) goes first: it waited for this process to end, up to 2 minutes after Core had gone (2026-12-24)
         Card.now.close()
-    return 0
+    leave()
 
 
 def run_wav(path, patience, vocab=None, reader="whisper", wake=None, fast=False, tail_s=4.0, quiet=False, loaded=None, voiceprint=None, locked=False, card=None):
@@ -1686,6 +1679,10 @@ def wake_check(folder=None, vocab=None, reader="whisper"):
 
 if __name__ == "__main__":
     if "--check" in sys.argv:
+        _p = subprocess.run([sys.executable, "-c", "import atexit, sys; from core import audio; atexit.register(print, 'tidied'); print('said', flush=True); audio.leave(7)"], cwd=Path(__file__).resolve().parent.parent,
+                            capture_output=True, text=True, timeout=60)
+        assert (_p.returncode, _p.stdout.split()) == (7, ["said"]), ("gone at once, with its own code", _p)
+        assert "os._" "exit(" not in Path(__file__).read_text(encoding="utf-8"), "every end of the ear goes through leave()"
         if sys.platform == "win32":  # the ear steps back behind the owner's apps, and it is really this process that does
             import ctypes
             _k, _me = ctypes.windll.kernel32, ctypes.c_void_p(-1)
@@ -2542,6 +2539,6 @@ if __name__ == "__main__":
                             and not sys.argv[sys.argv.index("--wake-check") + 1].startswith("-") else None,
                             reader=sys.argv[sys.argv.index("--reader") + 1] if "--reader" in sys.argv else "whisper"))
     elif "--card" in sys.argv:
-        os._exit(serve_card())
+        leave(serve_card())
     else:
-        os._exit(serve())  # (without Python's own tidying: with the PC's memory full it read 900 MB back from the disk first, 2 minutes, 2026-12-24)
+        leave(serve())  # (without Python's own tidying: with the PC's memory full it read 900 MB back from the disk first, 2 minutes, 2026-12-24)

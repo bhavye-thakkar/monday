@@ -878,6 +878,8 @@ def waits_cmd(c, projects):
     d = route(lt["what"], projects)
     if d["intent"] == "STOP":  # ("stop in 5 minutes" stopped at once)
         return {"op": "cant", "why": "I stop my own work only right away: say “stop”. For something else say what, like “stop the music in 10 minutes”."}
+    if d["intent"] == "SLEEP":  # ("go to sleep in 20 minutes" opened a web address, 2026-12-26)
+        return now_only
     if not (d["intent"] in ("MINUTES", "RECORD") and d.get("op") in ("stop", "pause") or d["rule"] == "ui:focus_off" or d["intent"] == "TOOL" and _can_wait(d.get("steps"))):
         return now_only if d["rule"] == "record:run" or d["intent"] == "TOOL" and d.get("steps") and all(s["action"] in _NOW_ONLY.get(s["tool"], ()) for s in d["steps"]) else None
     if lt.pop("bare") and any(s["action"] in ("volume", "brightness") for s in d.get("steps") or []):  # ("set the volume at 5" is a level)
@@ -1037,8 +1039,8 @@ _FOR_TIME = _POWER_DELAY.replace(r"\s+in\s+", r"\s+for\s+(?:the\s+next\s+)?", 1)
 _PC_OR_SCREEN = rf"(?:{_PC}|(?:(?:the|my|this)\s+)?(?:screen|display|monitor))"
 _POWER = (
     ("shutdown", re.compile(rf"{_NO}(?:(?:shut\s*down|shut\s+off|turn\s+off|power\s+(?:off|down)|switch\s+off)\s+{_PC}|"
-                            rf"(?:shut|turn|power|switch)\s+{_PC}\s+(?:down|off)){_POWER_WHEN}$", re.I)),
-    ("restart", re.compile(rf"{_NO}(?:(?:restart|reboot)\s+{_PC}|reboot){_POWER_WHEN}$", re.I)),
+                            rf"(?:shut|turn|power|switch)\s+{_PC}\s+(?:down|off)|shut\s*down(?=\s)){_POWER_WHEN}$", re.I)),  # ("shut down in 20 minutes": with a time it is this PC, 2026-12-26)
+    ("restart", re.compile(rf"{_NO}(?:(?:restart|reboot)\s+{_PC}|reboot|restart(?=\s)){_POWER_WHEN}$", re.I)),
     ("sign_out", re.compile(rf"{_NO}(?:(?:sign|log)\s+(?:me\s+)?(?:out|off)\s+(?:of\s+|from\s+)?(?:windows|{_PC}|my\s+(?:windows\s+)?(?:account|session))|"
                             rf"log\s*off)$", re.I)),
     ("hibernate", re.compile(rf"{_NO}hibernate(?:\s+{_PC})?$", re.I)),
@@ -5879,6 +5881,12 @@ if __name__ == "__main__":  # python -m core.router  -> self-check of the routin
     assert route("fix this error", P)["intent"] == "TASK", "an order is a coding agent's"
     for x in ("run the tests and explain the error to me", "run the tests and explain this error"):
         assert [(st["tool"], st["args"].get("explain")) for st in route(x, P)["steps"]] == [("terminal", True)], (x, route(x, P)["steps"])
+    for said_, step_ in (("shut down in 20 minutes", ("shutdown", 1200)), ("shutdown in half an hour", ("shutdown", 1800)), ("in 20 minutes shut down", ("shutdown", 1200)), ("restart in 10 minutes", ("restart", 600))):
+        assert [(s_["tool"], s_["action"], s_["args"].get("delay")) for s_ in route(said_, P).get("steps") or []] == [("power", *step_)], (said_, route(said_, P))
+    for said_ in ("shut down", "restart", "shut down spotify in 10 minutes", "restart chrome in 10 minutes", "why did it shut down in 20 minutes", "the shop will shut down in 20 minutes", "i shut down at 6 pm every day"):
+        assert not any(s_["tool"] == "power" for s_ in route(said_, P).get("steps") or []), (said_, route(said_, P))
+    for said_ in ("go to sleep in 20 minutes", "sleep in 20 minutes", "go to sleep at 11 pm"):
+        assert route(said_, P)["intent"] == "REMIND" and "only right away" in route(said_, P)["remind"]["why"], (said_, route(said_, P))
     assert route("open chrome 10 minutes from right now", P)["rule"] == route("open chrome 10 minutes from now please", P)["rule"] == "remind:job" and route("set an alarm 30 minutes from now", P)["intent"] == "REMIND"
     for said_, till_ in (("what's 45 days from today", "45 days from today"), ("what date is 45 days from now", "45 days from now"), ("when is 3 months from today", "3 months from today"), ("how many days are left in this year", "end of the year"),
                          ("how many days until the end of the month", "the end of the month"), ("what time will it be in 90 minutes", "in 90 minutes"), ("what time is it going to be 2 hours from now", "in 2 hours")):

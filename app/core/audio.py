@@ -155,7 +155,7 @@ def told(what, off=False, seen=None, level=None):
     got = level(1.0)
     if got.get("error"):
         return f"No: {name} doesn't work now. {got['error']}{more}"
-    if got["peak_dbfs"] <= -120:
+    if got["peak_dbfs"] <= -85:  # (muted in Windows it gives -90.3, one bit, not nothing: "Yes, it works" until 2026-12-26; hear.py's mark too)
         return f"{name} opens, but no sound comes from it at all: it may be muted by a key, a switch or Windows.{more}"
     return f"Yes, {name} works: it gives sound now (at most {got['peak_dbfs']:.0f} dB in the last second).{more}"
 
@@ -459,6 +459,20 @@ class Cleaner:
         self.tail = t[HOP:].copy()
         return t[:HOP]
 
+def leave(code=0):
+    """End this process at once. os._exit still lets Windows call every library's closing routine, after it ended the process's other threads: onnxruntime then waited for one of them
+    for good (2026-12-26: a restarted Monday's old ear stayed, one thread, no processor time, 284 MB)."""
+    if sys.platform == "win32":
+        ctypes.windll.kernel32.TerminateProcess(c_void_p(-1), code)  # (-1: this process)
+    os._exit(code)
+
+
+def step_back():
+    """Below the owner's own apps from here on: an engine loads at normal priority (stt.START_FLAGS) and calls this before it says it is ready."""
+    if sys.platform == "win32":
+        ctypes.windll.kernel32.SetPriorityClass(c_void_p(-1), 0x00004000)  # (-1: this process; BELOW_NORMAL_PRIORITY_CLASS)
+
+
 def loud(audio, np):
     """A turn brought to the level the recognizers were made for: its speech (the loudest frames) at TARGET_DB, its peak under PEAK_DB, by one
     gain over the whole turn, so nothing pumps inside it. A turn with no sound stays as it is."""
@@ -668,6 +682,7 @@ if __name__ == "__main__":
         lev_ = lambda v: lambda s: opened_.append(s) or v  # noqa: E731
         assert told("mic", seen=two_, level=lev_({"peak_dbfs": -38.4})) == "Yes, Array works: it gives sound now (at most -38 dB in the last second). Also connected: Buds."
         assert "no sound comes from it" in told("mic", seen=two_, level=lev_({"peak_dbfs": -120.0})) and told("mic", seen=two_, level=lev_({"error": "In use."})).startswith("No: Array")
+        assert "no sound comes from it" in told("mic", seen=two_, level=lev_({"peak_dbfs": -90.3})), "one bit is what a microphone muted in Windows gives: never a yes"
         opened_.clear()
         assert "switched off" in told("mic", True, two_, lev_({"peak_dbfs": -10})) and not opened_, "off is off: never opened to answer"
         assert told("system", seen=two_) == "The sound goes to Speakers." and told("mic", seen={"mic": []}) == "Windows has no microphone right now."

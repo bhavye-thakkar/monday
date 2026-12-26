@@ -559,10 +559,10 @@ class Natural:
         env.update(PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1", OPENBLAS_NUM_THREADS="1")
         from .desktop import named_python
         from . import stt
-        from .stt import ENGINE_FLAGS  # (no window, below-normal priority: the owner's own apps first)
+        from .stt import START_FLAGS
         proc = await asyncio.create_subprocess_exec(named_python(stt.VOICE_PYTHON), "-m", "core.say", cwd=str(ROOT), env=env, stdin=asyncio.subprocess.PIPE,
                                                     stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL, limit=2 ** 25,
-                                                    creationflags=ENGINE_FLAGS)
+                                                    creationflags=START_FLAGS)  # (it steps back when it is ready)
         try:
             line = await asyncio.wait_for(proc.stdout.readline(), NATURAL_START_S)
             ev = json.loads(line) if line else {"message": "it exited"}

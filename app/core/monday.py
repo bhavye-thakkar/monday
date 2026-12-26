@@ -66,6 +66,7 @@ RESTORE_SEEN_S = 20.0   # a request Monday first sees later than this after it s
 PERMISSION_TIMEOUT_S = 15 * 60   # unanswered approvals are denied, never auto-approved
 LEASE_WAIT_S = 600               # a task waits this long for the screen (or a project) another task holds (workers.resource_of), then fails in words
 SYSTEM_PUSH_S = 3                # metrics cadence while at least one interface is connected
+MIC_LOOK_S = 5.0                 # how often Core asks Windows whether the microphone is muted (13 ms, in a thread)
 LOCK_POLL_S = 1.0                # how often Core looks whether the PC is locked (_lock_watch: the ear lets in only the owner's voice then)
 LOCKED_VOICE = "The PC is locked, so only its owner's voice gets in. Unlock it first."  # (docs/adr/0045: what anyone else is told)
 HEALTH_PUSH_S = 15
@@ -1141,6 +1142,7 @@ class Monday:
         self.spawn(self._first_components())  # after the server is up: the checks took 30-40 s before Core answered at all (2026-10-09)
         self.spawn(self._pulse())
         self.spawn(self._lock_watch())
+        self.spawn(self._mic_watch())
         self._warming = self.spawn(self._warm())
         self.spawn(self.goals.loop())  # check-ins, window or not
         self.spawn(self._watch_loop())  # the owner's own coding agents (core/watch.py), for the notch
@@ -2889,6 +2891,25 @@ class Monday:
                     del self.log_checks[old]
             if self.log_checks[k] is not None:
                 s["test_runs"][-1], s["jev_read"] = self.log_checks[k], True
+
+    async def _mic_look(self):
+        """The microphone muted or on again in Windows: the ear's state says it, and the window and the notch hear of it at once. (2026-12-26: "Listening",
+        and for 25 minutes only silence came.)"""
+        from . import mixer
+        muted = bool(await asyncio.to_thread(mixer.mic_muted))  # ponytail: a look that hangs keeps the last word until Core restarts; a time limit if it is ever seen
+        if muted != self.ear.muted:
+            self.ear.muted = muted
+            print(time.strftime("%H:%M:%S"), "ear: the microphone is muted in Windows: nothing can be heard" if muted else "ear: Windows no longer says the microphone is muted", flush=True)
+            self.emit("MICROPHONE", {"muted": muted}, persist=False)
+
+    async def _mic_watch(self):
+        """_mic_look every MIC_LOOK_S. Apart from _lock_watch: a sound service that hangs must never keep Monday from noticing that the PC is locked."""
+        while True:
+            try:
+                await self._mic_look()
+            except Exception as e:  # (a failed look never stops the watch)
+                print("microphone watch:", repr(e)[:160])
+            await asyncio.sleep(MIC_LOOK_S)
 
     async def _lock_watch(self):
         """The ear told at once when the PC locks or unlocks (docs/adr/0045, the owner: "when the screen is locked i want it to work then too but for me
@@ -9897,6 +9918,34 @@ if __name__ == "__main__":  # python -m core.monday: the pure rules here (the re
     _talk = lambda said=_long, spoken="woke", intent="CLARIFY", kind="chat", unclear=0.8: Monday.no_request({"intent": intent, "jev": {"speech_kind": kind, "ambiguous": unclear}}, spoken, said)  # noqa: E731
     assert _talk() and _talk(intent="CHAT", kind="dictation") and not _talk("Well, well, tell me five facts about owls.") and not _talk(kind="question") and not _talk(kind="command") \
         and not _talk(unclear=0.3) and not _talk(spoken="held") and not _talk(intent="TOOL") and not Monday.no_request({"intent": "CHAT"}, "woke", _long), "talk in the room is shown, not answered aloud"
+
+    async def _muted():  # 2026-12-26: muted in Windows, and every state said it listens
+        from . import mixer
+        real, told = mixer.mic_muted, []
+        me = types.SimpleNamespace(ear=types.SimpleNamespace(muted=False), emit=lambda t, d, persist=True: told.append((t, d["muted"], persist)))
+        try:
+            for says in (False, True, True, None, False):  # (None: Windows doesn't say, no mute)
+                mixer.mic_muted = lambda says=says: says
+                await Monday._mic_look(me)
+        finally:
+            mixer.mic_muted = real
+        assert told == [("MICROPHONE", True, False), ("MICROPHONE", False, False)] and me.ear.muted is False, ("told once when it changes", told)
+        looks = []
+
+        async def _look():
+            looks.append(1)
+            if len(looks) == 1:
+                raise RuntimeError("the sound service is gone")
+        real_s, globals()["MIC_LOOK_S"] = MIC_LOOK_S, 0.0
+        t = asyncio.create_task(Monday._mic_watch(types.SimpleNamespace(_mic_look=_look)))
+        try:
+            while len(looks) < 3 and not t.done():
+                await asyncio.sleep(0)
+        finally:
+            t.cancel()
+            globals()["MIC_LOOK_S"] = real_s
+        assert len(looks) >= 3, "a failed look doesn't end the watch"
+    asyncio.run(_muted())
 
     async def _gave_up():  # TASK-2026-0309 (2026-10-26): Hermes' only step refused and its words "I cannot…": FAILED, never "Done"
         ended, task = [], {"id": "T", "prompt": "shut down the PC", "project_id": None, "route": {"source": "jev"}}

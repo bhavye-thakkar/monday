@@ -64,7 +64,7 @@ def stage(st):
     """The furthest step the ear has proven, from GET /api/stt's evidence: the microphone's switches, then the open session's own counts."""
     if not st["available"]:
         return "unavailable"
-    if str(st["microphone"]).startswith("off"):
+    if str(st["microphone"]).startswith(("off", "muted")):
         return "blocked"
     s = st.get("session")
     if not s:
@@ -152,6 +152,7 @@ class Local:
         self.model, self.failed = None, None   # the model that loaded; (monotonic time, words) of the last failed start
         self.ready_once = False           # an engine of this Core's was ready once: its files are in Windows' memory, a start is quick (ENGINE_COLD_S before)
         self.mic_lost = None              # (epoch time, words) of a lasting microphone refusal the ear is retrying by itself (2026-10-27)
+        self.muted = False                # Core's: the microphone is muted in Windows (Monday._mic_look)
         self.on_microphone = lambda: None  # Core's hook (Monday): the ear got the microphone back, the window may listen again
         self.on_barge = lambda: None       # Core's hook (Monday): speech over Monday's own voice: it stops at once
         self.voiceprint = lambda: None     # Core's: the owner's voice when the ear is to wake only for it
@@ -474,9 +475,10 @@ class Local:
         privacy = f"each phrase goes to {self.CLOUD[reads]}" if reads in self.CLOUD else "not needed (heard on this PC)"
         if name and reads in self.CLOUD:
             privacy = f"what starts with {phrases}, and each phrase after it, goes to {self.CLOUD[reads]} (before it, nothing leaves this PC)"
+        mic = microphone()
         st = {"available": ok and not failed, "detail": why, "listening": self.sid is not None,
               "privacy": privacy, "reader": self.word_reader(), "reads": reads, "wake": phrases,
-              "microphone": microphone(), "microphone_lost": self.mic_lost[1] if self.mic_lost else None,
+              "microphone": "muted in Windows" if self.muted and not mic.startswith("off") else mic, "microphone_lost": self.mic_lost[1] if self.mic_lost else None,
               "capturing": bool(self.cur and self.cur["captured"]),
               "session": dict(self.cur, open_s=round(time.time() - self.cur["opened_at"], 1)) if self.cur else None,
               "recent": list(self.recent), "engine": {"model": self.model,
@@ -490,7 +492,8 @@ class Local:
         k = st["stage"]
         words = STAGES[k] + "."
         if k in ("unavailable", "blocked"):
-            words = st["detail"] or f"{STAGES[k]}: the microphone is {st['microphone']}."
+            refused = "" if st["microphone"].startswith("muted") else f"{STAGES[k]}: "
+            words = st["detail"] or f"{refused}the microphone is {st['microphone']}."
         elif k != "final":
             words += " " + recent_words(st["recent"])
         live = f" (live words: Whisper {self.model}" + (f"; only after {voices.wake_phrases(self.wake())})" if self.wake() else ")")
@@ -516,6 +519,7 @@ if __name__ == "__main__":  # python -m core.stt: the session bookkeeping, again
         assert stage({**base, "capturing": True, "session": none}) == "capturing"
         assert stage({**base, "session": {**none, "captured": True, "speech": 2}}) == "speech"
         assert stage({**base, "microphone": "off for desktop apps", "session": None}) == "blocked"
+        assert stage({**base, "microphone": "muted in Windows", "capturing": True, "session": {**none, "captured": True}}) == "blocked", "an open microphone that is muted hears nothing"
         assert stage({**base, "available": False, "session": None}) == "unavailable"
         assert microphone() in ("allowed", "unknown", "off for this device", "off for apps", "off for desktop apps")
         recent = [{**none, "captured": True, "speech": 1, "partial": 1, "final": 1, "closed_at": time.time() - 3, "why": "ended"}]
@@ -579,6 +583,15 @@ if __name__ == "__main__":  # python -m core.stt: the session bookkeeping, again
         told, line = [], loc._line  # every line the engine sent, before core.log's thinning (Local._line): what each sentence was told
         loc._line = lambda text: (told.append(text), line(text))
         assert loc.status()["stage"] == "closed"
+        real_mic, loc.muted = microphone, True
+        try:  # Core's word of a mute reaches everyone who reads the state, and is told as what it is; a privacy switch that is off comes first
+            globals()["microphone"] = lambda: "allowed"
+            assert (loc.status()["microphone"], loc.status()["stage"]) == ("muted in Windows", "blocked"), loc.status()
+            assert loc.summary()[1].endswith(": the microphone is muted in Windows."), loc.summary()
+            globals()["microphone"] = lambda: "off for apps"
+            assert loc.status()["microphone"] == "off for apps" and "Windows is refusing the microphone: the microphone is off for apps." in loc.summary()[1], loc.summary()
+        finally:
+            globals()["microphone"], loc.muted = real_mic, False
         assert [reader_for(c) for c in (None, "browser", "google", "local", "auto", "wlk", "groq", "flow")] == \
             ["google", "google", "google", "whisper", "google", "google", "google", "google"], \
             "Google reads the words (after the phrase) unless the owner chose this PC alone; the old \"auto\", and \"wlk\" and \"groq\" (gone 2026-11-26), are Google"

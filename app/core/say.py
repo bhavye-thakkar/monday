@@ -22,6 +22,7 @@ import wave
 from pathlib import Path
 
 from . import PLACE
+from .audio import leave, step_back
 
 DIR = Path(os.environ.get("MONDAY_KOKORO_DIR") or os.path.join(PLACE, "voice", "kokoro"))
 MODEL, VOICES, VOCAB = "kokoro-v1.0.fp16.onnx", "voices-v1.0.bin", "config.json"
@@ -132,6 +133,7 @@ def serve():
     except Exception as e:
         tell(type="error", message=f"The voice didn't load: {str(e)[:240]}")
         return 1
+    step_back()
     tell(type="ready", load_s=round(time.monotonic() - t, 2), voices=sorted(k.voices))
     for line in sys.stdin:
         try:
@@ -139,14 +141,14 @@ def serve():
         except ValueError:
             continue
         if c.get("op") == "quit":
-            return 0
+            break
         t = time.monotonic()
         try:
             pcm = k.pcm(k.say(str(c.get("text") or ""), c.get("voice"), float(c.get("speed") or 1.0)))
             tell(id=c.get("id"), wav=base64.b64encode(wav_bytes(pcm)).decode(), ms=round((time.monotonic() - t) * 1000), seconds=round(len(pcm) / 2 / RATE, 2))
         except Exception as e:
             tell(id=c.get("id"), error=str(e)[:240])
-    return 0
+    leave()  # (from in here, nothing given back first: freeing the voice took over 25 s on a full PC, 2026-12-26)
 
 
 if __name__ == "__main__":
@@ -163,4 +165,4 @@ if __name__ == "__main__":
         print(round(time.monotonic() - t, 2), "s for", round(len(pcm) / 2 / RATE, 2), "s of speech")
         Path(sys.argv[i + 2]).write_bytes(wav_bytes(pcm))
     else:
-        os._exit(serve())  # (as core.hear: Windows takes the memory back faster than Python does)
+        leave(serve())  # (as core.hear: Windows takes the memory back faster than Python does)

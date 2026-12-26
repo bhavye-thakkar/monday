@@ -29,7 +29,7 @@ from concurrent.futures import ThreadPoolExecutor
 from . import qtkit as K  # noqa: F401  (puts PySide6 on the path first)
 from . import places, qr
 from . import voice as voices
-from .native import Core, Ear, Unsure, deaf, mic_help, mic_line, not_sent
+from .native import MIC_SETTINGS, Core, Ear, Unsure, deaf, mic_help, mic_line, mic_page, not_sent
 from .qtkit import (DIVIDER, EDGE, GREEN_TEXT, ORANGE, PANEL, PANEL_EDGE, RADIUS_PANEL, RAIL, RAIL_W, TEXT, TEXT_2, TEXT_3,
                     Button, Card, Dot, Empty, GlowCard, Hero, NavItem, Notice, Page, Pet, PetArt, Segmented, _section, dropdown, field,
                     filled, font, label, make_app, named, render)
@@ -1362,6 +1362,8 @@ class Window(QMainWindow):
         if self.ear and getattr(self.ear, "lost", False) and not self.ear.on and (d or {}).get("available"):  # the ear turned itself off on a
             self.ear.back()  # lasting error (a Core reload ends its engine, 2026-10-28): Core answers again, so it listens again (native.EAR_BACK_S)
         self._pill()
+        if self.notch is not None and self.notch.state.deaf != deaf(self.ear, self.stt):  # (it draws itself at Core's events, and this answer is none)
+            self.notch.refresh()
         home = self.screens.get("home")
         if home is not None and home.built:  # Home's "Listen on this computer" line says the same step as the rail
             home.mic_changed(bool(self.ear and self.ear.on))
@@ -1444,6 +1446,8 @@ class Window(QMainWindow):
             self._mic_say(f"Still listening: say it within {float(d.get('seconds') or 8):g} s, no name needed")
         elif t == "AWAKE":  # two claps or a snap, awake (2026-10-20 night): Monday's ear is open, as after its name said alone
             self._yes(f"Yes? I'm listening ({d.get('words') or 'you called'}): say it within {float(d.get('seconds') or 8):g} s")
+        elif t == "MICROPHONE" and "muted" in d:  # muted or on again in Windows (Monday._mic_look): the rail, Home and the notch say it, the window hidden too
+            self.bridge.get("/api/stt", self._got_stt)
         elif t == "MICROPHONE" and self.ear and d.get("ok") and hasattr(self.ear, "back"):  # the ear has a lost microphone back (2026-10-27)
             self.ear.back(force=True)
             self._got_status(self.status, None) if getattr(self, "status", None) else None
@@ -1875,7 +1879,7 @@ class Window(QMainWindow):
         why = ("a call is on already" if self.call is not None else "this window has no microphone" if self.ear is None else
                "Monday's voice is off (Settings → Voice)" if self.speaker is None or not self.speaker.enabled() else
                "a MOM is recording" if self.mom_on else "Monday is asleep" if self.status.get("asleep") else
-               f"Windows has the microphone {self.stt.get('microphone')}" if (self.stt or {}).get("stage") == "blocked" else None)
+               f"the microphone is {self.stt.get('microphone')}" if (self.stt or {}).get("stage") == "blocked" else None)
         if not why:
             self.call = CallWindow(self, target)
             self.call.start()
@@ -2203,8 +2207,8 @@ class HomeScreen(Screen):
         talk.lay.addLayout(row)
         self.mic_words = label("", 13, 400, "#b7bbc2", wrap=True)
         talk.lay.addWidget(self.mic_words)
-        self.mic_fix = Button("Open Windows' microphone settings", "secondary", height=28)  # (2026-12-20: shown while Windows keeps it from Monday)
-        self.mic_fix.clicked.connect(open_mic_settings)
+        self.mic_fix = Button("Open Windows' settings", "secondary", height=28)  # (2026-12-20: shown while Windows keeps it from Monday)
+        self.mic_fix.clicked.connect(lambda: open_mic_settings(self.win.stt))
         self.mic_fix.hide()
         talk.lay.addWidget(self.mic_fix, 0, Qt.AlignmentFlag.AlignLeft)
         more = Button("Voice settings ↓", "link", name="Voice settings: further down this page", height=22)
@@ -2287,6 +2291,8 @@ class HomeScreen(Screen):
         self.mic_words.setText(deaf(self.win.ear, self.win.stt) or mic_line(self.win.stt, self.win.ptt_ok) if on and self.win.stt or getattr(self.win.ear, "lost", False) else
                                "Off: Monday hears nothing until you turn it on (Ctrl+M) or hold Ctrl+Space.")
         ok, why = mic_help(self.win.stt)
+        if mic_page(self.win.stt) != MIC_SETTINGS and not deaf(self.win.ear, self.win.stt):
+            ok = None  # muted in Windows while Monday's own microphone is off: Ctrl+M comes first, and a MOM hears the PC's sound all the same
         self.mic_fix.setVisible(ok is False)
         if ok is False:
             self.mic_words.setText(why)
@@ -11218,10 +11224,9 @@ def bot_face(look, size, mood="idle", name="A bot's face", arts=None):
     return Pet(size, art, mood, live=mood in ("working", "searching", "reviewing", "waiting", "alert") or art.was not in (None, mood), name=name)
 
 
-def open_mic_settings():
-    """Windows' own page with its microphone switches: Monday never turns them."""
-    from .native import MIC_SETTINGS
-    QDesktopServices.openUrl(QUrl(MIC_SETTINGS))
+def open_mic_settings(st=None):
+    """Windows' own page with its microphone switches, or with its mute (GET /api/stt says which): Monday never turns them."""
+    QDesktopServices.openUrl(QUrl(mic_page(st)))
 
 
 class FirstRun(QDialog):
@@ -11269,7 +11274,7 @@ class FirstRun(QDialog):
         self.mic = label("Looking…", 12.5, 400, TEXT_2, wrap=True)
         mic.addWidget(self.mic, 1)
         self.fix = Button("Open Windows' settings", "secondary", height=28)
-        self.fix.clicked.connect(open_mic_settings)
+        self.fix.clicked.connect(lambda: open_mic_settings(self.win.stt))
         self.fix.hide()
         mic.addWidget(self.fix)
         lay.addLayout(mic)
@@ -19005,6 +19010,25 @@ def _check():
           said_[0][0] == said_[1][0] == "wait" and all("starting" in x for x in said_[0][1:]) and all(x.startswith("Mic lost") for x in said_[1][1:])
           and said_[2][0] == "ok" and said_[3][0] == "off" and "until you turn it on" in said_[3][2], said_)
     check("a hidden window asks for the ear's state until its model is seen loaded, and while the microphone is lost; then no more", [bool(x) for x in asks_] == [True, True, True, False, False], asks_)
+    ear_was, stt_was, status_was, answer_was = win.ear, win.stt, win.status, core.answers.get("/api/stt")
+    win.status, win.ear, told_ = {}, types.SimpleNamespace(on=True, lost=False), []
+    notch_was, drawn_ = win.notch, []
+    win.notch = types.SimpleNamespace(state=types.SimpleNamespace(deaf=None))
+    win.notch.refresh = lambda: (setattr(win.notch.state, "deaf", deaf(win.ear, win.stt)), drawn_.append(win.notch.state.deaf))
+    up_ = {"stage": "blocked", "microphone": "muted in Windows", "engine": {"running": True, "model": "base.en"}}
+    for st_ in (up_, up_, {**up_, "stage": "capturing", "microphone": "allowed"}):
+        core.answers["/api/stt"] = st_
+        win.on_event({"type": "MICROPHONE", "data": {"muted": st_ is up_}})
+        bridge.settle()
+        told_.append((win.rail.pill.dot, win.rail.pill.words, home_.mic_words.text(), home_.mic_fix.isHidden()))
+    win.ear, win.stt = types.SimpleNamespace(on=False, lost=False), up_
+    home_.mic_changed(False)
+    off_ = (home_.mic_words.text(), home_.mic_fix.isHidden())
+    win.ear, win.stt, win.status, win.notch, core.answers["/api/stt"] = ear_was, stt_was, status_was, notch_was, answer_was
+    check("the notch is drawn when Monday stops or starts hearing, not only at Core's next event, and once each time", drawn_ == ["Mic muted in Windows", None], drawn_)
+    check("the microphone muted in Windows: the rail says it in amber and Home how to turn it on, with the button; both gone by themselves (2026-12-26)",
+          told_[0][:2] == ("wait", "Mic muted in Windows") and "microphone key" in told_[0][2] and not told_[0][3] and told_[2][0] == "ok" and "muted" not in told_[2][1] + told_[2][2] and told_[2][3], told_)
+    check("muted in Windows with Monday's own microphone off: Home says how to turn Monday's on first", "Ctrl+M" in off_[0] and off_[1], off_)
     check("greeting by the hour", greeting(time.mktime((2026, 10, 19, 9, 0, 0, 0, 0, -1))) == "Good morning"
           and greeting(time.mktime((2026, 10, 19, 20, 0, 0, 0, 0, -1))) == "Good evening")
     check("durations as the cards say them", (duration(0), duration(42), duration(95), duration(4500)) == ("0 min", "42 s", "2 min", "1 h 15 min"))

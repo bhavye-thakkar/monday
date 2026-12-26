@@ -52,8 +52,8 @@ def _activate(dev, iid):
     return out
 
 
-def _master_read():
-    dev = _device(0, 0)
+def _master_read(flow=0):  # 0: the speakers, 1: the microphone
+    dev = _device(flow, 0)
     try:
         ep = _activate(dev, IID_ENDPOINT)
         try:
@@ -90,6 +90,15 @@ def master(level=None, mute=None, read=None, write=None):
     if level is not None or mute is not None:
         (write or _master_write)(None if level is None else max(0, min(100, round(level))), mute)
     return (read or _master_read)()
+
+
+def mic_muted():
+    """Is the default microphone muted in Windows (its key on the keyboard, another app)? It opens all the same and gives silence. Read only: the mute is
+    the owner's. None: no microphone, or Windows doesn't say."""
+    try:
+        return _master_read(1)[1] if available() else None
+    except (AudioError, OSError):
+        return None
 
 
 def _peak(meter):
@@ -365,6 +374,15 @@ class Hush:
 
 def _selfcheck():
     import tempfile
+    real = _master_read
+    if available():
+        try:  # the microphone's own mute, never the speakers'; no microphone is no mute
+            for gives, want in ((lambda flow=0: (80, flow == 1), True), (lambda flow=0: (80, flow == 0), False), (lambda flow=0: _check(-1, "No default device"), None)):
+                globals()["_master_read"] = gives
+                assert mic_muted() is want, (mic_muted(), want)
+        finally:
+            globals()["_master_read"] = real
+        assert mic_muted() in (True, False, None), "this PC's own is read without an error"
 
     class Fake:
         def __init__(self, exe, pid=7, system=False, muted=False, vol=.5):

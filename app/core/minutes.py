@@ -44,6 +44,7 @@ from collections import deque
 from pathlib import Path
 
 from . import meeting as M
+from .audio import leave, step_back
 
 RATE, CHUNK = 16000, 512            # the ear's: 32 ms chunks at 16 kHz (Silero VAD's window)
 TURN_PAUSE_S = 0.8                  # a pause this long ends a turn (a speaker's thought; the next person usually waits that long)
@@ -539,7 +540,7 @@ def emit(**ev):
             OUT.write(json.dumps(ev) + "\n")
             OUT.flush()
         except (OSError, ValueError):  # Core closed its end: no one left to tell. The spool stays; recovery reads it
-            os._exit(0)
+            leave()
 
 
 class Source:
@@ -1297,6 +1298,7 @@ def serve():
     except Exception as e:
         emit(type="error", message=f"MOM's engine couldn't start: {str(e)[:200]}")
         return
+    step_back()
     emit(type="ready")
     for line in sys.stdin:
         try:
@@ -1319,7 +1321,7 @@ def serve():
             eng.frames(cmd)
         elif op == "exit":
             return
-    os._exit(0)  # Core is gone: the spool stays for its recovery
+    leave()  # Core is gone: the spool stays for its recovery
 
 
 # -- the Core side ----------------------------------------------------------------------------------------------------------------------
@@ -1354,9 +1356,9 @@ async def spawn_engine(python=None):
         return None, why
     env = engine_env()
     root = str(Path(__file__).resolve().parent.parent)
-    from .stt import ENGINE_FLAGS  # (no window, below-normal priority: the owner's own apps first)
+    from .stt import START_FLAGS  # (on a full PC the start alone ran past ENGINE_LOAD_S below normal, 2026-12-26)
     proc = await asyncio.create_subprocess_exec(python, "-m", "core.minutes", cwd=root, env=env, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-                                                limit=2 ** 22, creationflags=ENGINE_FLAGS)
+                                                limit=2 ** 22, creationflags=START_FLAGS)
     try:
         line = await asyncio.wait_for(proc.stdout.readline(), ENGINE_LOAD_S)
         ev = json.loads(line) if line else {"message": f"it exited (code {await proc.wait()})"}
@@ -2334,7 +2336,9 @@ for line in sys.stdin:
 
         async def spawn(python, *argv, **kw):
             spawned.append(python)
+            assert kw["creationflags"] == START_FLAGS, "it starts at normal priority"
             return await real(python, fake, **kw)
+        from .stt import START_FLAGS
         asyncio.create_subprocess_exec = spawn
         try:
             m = Minutes(core, python=sys.executable)

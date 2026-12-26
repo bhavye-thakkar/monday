@@ -104,6 +104,11 @@ def perm_question(p):
 MIC_SETTINGS = "ms-settings:privacy-microphone"  # Windows' own page for its microphone switches
 
 
+def mic_page(st):
+    """Windows' page where the microphone is turned on: a muted one on the sound page, its switches on their own."""
+    return "ms-settings:sound" if str((st or {}).get("microphone")).startswith("muted") else MIC_SETTINGS
+
+
 def mic_help(st):
     """Windows' microphone switches (GET /api/stt "microphone") in words: (is it all right, what to say). None: not known."""
     m = str((st or {}).get("microphone") or "")
@@ -111,6 +116,8 @@ def mic_help(st):
         return None, f"Monday can't hear yet: {st.get('detail') or 'what reads your words is not ready'}"
     if m == "allowed":
         return True, "Windows lets Monday use the microphone."
+    if m.startswith("muted"):
+        return False, "The microphone is muted in Windows, so Monday hears nothing. Press the microphone key on your keyboard, or turn it on in Windows' settings; this line changes by itself."
     if m.startswith("off"):
         where = {"off for this device": "“Microphone access”", "off for apps": "“Let apps access your microphone”",
                  "off for desktop apps": "“Let desktop apps access your microphone”"}.get(m, "its microphone switch")
@@ -138,9 +145,11 @@ def mic_line(st, ptt=None):
 
 
 def deaf(ear, st):
-    """Why Monday hears nothing although the owner has the microphone on, or None: its ear is still loading (GET /api/stt: an engine that runs and has
-    no model yet), or gave up and tries again. (2026-12-25: "Listening · Talk to me" for 11 minutes, and nobody listened.)"""
+    """Why Monday hears nothing although the owner has the microphone on, or None: it is muted in Windows, its ear is still loading (GET /api/stt: an engine
+    that runs and has no model yet), or gave up and tries again. (2026-12-25: "Listening · Talk to me" for 11 minutes, and nobody listened.)"""
     e = (st or {}).get("engine") or {}
+    if (getattr(ear, "on", False) or getattr(ear, "lost", False)) and str((st or {}).get("microphone")).startswith("muted"):
+        return "Mic muted in Windows"  # (short: the rail has room for about 26 characters)
     if getattr(ear, "on", False):
         return "The ear is starting: Monday can't hear you yet" if e.get("running") and not e.get("model") else None
     return f"Mic lost: trying again every {EAR_BACK_S} s" if getattr(ear, "lost", False) else None
@@ -1558,6 +1567,10 @@ if __name__ == "__main__":
         _on, _off, _gone = (types.SimpleNamespace(on=o, lost=x) for o, x in ((True, False), (False, False), (False, True)))
         assert "starting" in deaf(_on, _loads) and deaf(_gone, {}) == "Mic lost: trying again every 15 s", "said while it loads, and while it tries again"
         assert deaf(_on, _up) is deaf(_on, {}) is deaf(_off, _loads) is deaf(None, _loads) is None, "never when it hears, or the owner turned it off"
+        _mute = {**_up, "microphone": "muted in Windows"}
+        assert deaf(_on, _mute) == deaf(_gone, _mute) == "Mic muted in Windows" and deaf(_off, _mute) is None
+        assert mic_help(_mute)[0] is False and "microphone key" in mic_help(_mute)[1]
+        assert mic_page(_mute) == "ms-settings:sound" and mic_page(_up) == mic_page(None) == MIC_SETTINGS, "each to the page where it is turned on"
         assert all(k in STAGE_WORDS for k in ("unavailable", "blocked", "closed", "open", "capturing", "speech", "partial", "final"))
         from .stt import STAGES
         assert set(STAGE_WORDS) == set(STAGES), "every stage core/stt.py can report has words here"
