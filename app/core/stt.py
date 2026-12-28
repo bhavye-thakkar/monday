@@ -493,7 +493,7 @@ class Local:
         words = STAGES[k] + "."
         if k in ("unavailable", "blocked"):
             refused = "" if st["microphone"].startswith("muted") else f"{STAGES[k]}: "
-            words = st["detail"] or f"{refused}the microphone is {st['microphone']}."
+            return k, st["detail"] or f"{refused}the microphone is {st['microphone']}."  # (alone: behind who reads the words, the start-up notice cut it off)
         elif k != "final":
             words += " " + recent_words(st["recent"])
         live = f" (live words: Whisper {self.model}" + (f"; only after {voices.wake_phrases(self.wake())})" if self.wake() else ")")
@@ -587,7 +587,7 @@ if __name__ == "__main__":  # python -m core.stt: the session bookkeeping, again
         try:  # Core's word of a mute reaches everyone who reads the state, and is told as what it is; a privacy switch that is off comes first
             globals()["microphone"] = lambda: "allowed"
             assert (loc.status()["microphone"], loc.status()["stage"]) == ("muted in Windows", "blocked"), loc.status()
-            assert loc.summary()[1].endswith(": the microphone is muted in Windows."), loc.summary()
+            assert loc.summary()[1] == "the microphone is muted in Windows.", loc.summary()
             globals()["microphone"] = lambda: "off for apps"
             assert loc.status()["microphone"] == "off for apps" and "Windows is refusing the microphone: the microphone is off for apps." in loc.summary()[1], loc.summary()
         finally:

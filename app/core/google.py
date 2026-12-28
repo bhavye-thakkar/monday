@@ -125,10 +125,10 @@ def span(text, now=None):
         return max(sat, today), sat + dt.timedelta(days=2), "this weekend"
     if re.search(r"\b(this week|the week)\b", t):
         return today, today + dt.timedelta(days=7 - today.weekday()), "this week"
-    m = re.search(r"\b(?:on\s+)?(?:this\s+|next\s+)?(" + "|".join(WEEKDAYS) + r")\b", t)
+    m = re.search(r"\b(next\s+)?(" + "|".join(WEEKDAYS) + r")\b", t)
     if m:
-        d = today + dt.timedelta(days=(WEEKDAYS.index(m[1]) - today.weekday()) % 7)
-        return d, d + dt.timedelta(days=1), m[1].title()
+        d = today + dt.timedelta(days=(WEEKDAYS.index(m[2]) - today.weekday()) % 7 or (7 if m[1] else 0))  # ("next friday" said on a Friday is no longer today, 2026-12-26)
+        return d, d + dt.timedelta(days=1), ("next " if (d - today).days == 7 else "") + m[2].title()
     return None
 
 
@@ -542,7 +542,7 @@ class Google:
             again = True  # it exists already: this request ran before
         got = await self.api("calendar", "GET", f"{CAL}/{eid}")
         ok = got.get("summary") == summary and got.get("status") != "cancelled"
-        when = start.strftime("%a %d %b %H:%M") + "–" + end.strftime("%H:%M")
+        when = start.strftime("%a %d %b %Y %H:%M" if (start.date() - dt.date.today()).days > 300 else "%a %d %b %H:%M") + "–" + end.strftime("%H:%M")
         if not ok:
             return failed(f"Google didn't show the event “{summary}” afterwards, so I'm not calling it added.")
         return done(f"{'It was already on your calendar' if again else 'Added to your calendar'}: {summary}, {when}.",
@@ -698,6 +698,9 @@ if __name__ == "__main__":  # python -m core.google: offline (a fake Google over
     assert span("what's on tomorrow", now)[2] == "tomorrow" and span("anything today?", now)[0] == _day(now)
     assert span("this week", now)[1] == _day(now) + dt.timedelta(days=3) and span("next week", now)[0].weekday() == 0
     assert span("on tuesday", now)[0].weekday() == 1 and span("the doc from yesterday", now)[2] == "yesterday" and span("my notes", now) is None
+    _wd = WEEKDAYS[now.weekday()]
+    assert [(span(x, now)[0] - _day(now)).days for x in (_wd, f"on {_wd}", f"this {_wd}", f"next {_wd}")] == [0, 0, 0, 7] and \
+        (span(f"next {WEEKDAYS[(now.weekday() + 1) % 7]}", now)[0] - _day(now)).days == 1, "said on a Friday, next Friday is the one in a week"
     assert span("day after tomorrow", now)[0] == _day(now) + dt.timedelta(days=2) and span("next week on friday", now)[0] == _day(now) + dt.timedelta(
         days=11 - now.weekday()) and span("friday next week", now)[2] == "Friday next week" and span("next week", now)[2] == "next week"  # (2026-12-23)
     assert clock("tomorrow at 3pm") == (15, 0) and clock("at 15:30") == (15, 30) and clock("at noon") == (12, 0) and clock("12am") == (0, 0)

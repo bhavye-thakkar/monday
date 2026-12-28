@@ -132,7 +132,7 @@ def over(hwnd):
 
 def behind(hwnd):
     """Is one ordinary window of another app over ALL of the window `hwnd`, so nobody sees what moves in it (core/qtkit.py `behind`)? Several that hide
-    it only together don't count, nor does anything see-through; in doubt it is in sight."""
+    it only together don't count, nor does anything see-through; in doubt it is in sight. On a locked PC every window is."""
     if sys.platform != "win32":
         return False
     try:
@@ -145,6 +145,9 @@ def behind(hwnd):
             return r.left, r.top, r.right, r.bottom
         if not u.IsWindowVisible(hwnd):
             return False
+        from . import computer
+        if computer.locked():  # (the lock screen is over everything: the window's banner went on painting under it, 20-30 % of a core, 2026-12-26)
+            return True
         mine, h = frame(hwnd), u.GetWindow(hwnd, 3)
         for _ in range(MOST):
             if not h:
@@ -202,6 +205,12 @@ if __name__ == "__main__":
     assert over(0) in (True, False) and over(123456789) in (True, False) and button_down() in (True, False), "the real reading: a bool, whatever it is asked about"
     if sys.platform == "win32":
         hwnd = ctypes.windll.user32.GetDesktopWindow()
+        from . import computer
+        real, seen = computer.locked, []
+        for computer.locked in (lambda: True, lambda: False):
+            seen.append(behind(hwnd))
+        computer.locked = real
+        assert seen == [True, False], f"locked: nobody sees it; unlocked: in sight: {seen}"
         over(hwnd)
         t0 = time.perf_counter()
         for _ in range(20):

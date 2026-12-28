@@ -802,7 +802,7 @@ def is_test(cmd):
 
 # What puts the work in front of others (Dotpals' story.js SHIPS / ships, 2026-12-05): a commit, a push, a pull request, a publish; not a
 # rebase, merge or tag (how an agent may fix things), and not `npm test && git commit`, which commits only when the tests pass
-SHIPS = re.compile(r"^git(?:\s+-[cC]\s+\S+|\s+--?[\w-]+(?:=\S+)?)*\s+(?:commit|push)\b|^gh\s+pr\s+create\b|^npm\s+publish\b|^gh\s+release\s+create\b", re.I)
+SHIPS = re.compile(r"""^git(?:\.exe)?(?:\s+-[cC]\s+(?!-)(?:"[^"]*"|'[^']*'|\S)++|\s+--?\w[\w-]*(?:=\S+)?)*\s+(?:commit|push)\b|^gh\s+pr\s+create\b|^npm\s+publish\b|^gh\s+release\s+create\b""", re.I)
 
 
 def ships(cmd):
@@ -1019,7 +1019,8 @@ ASSERTION = re.compile(r"\b(?:assert\w*|expect)\s*[.(]|^assert\s|\bt\.(?:equal|d
 SKIPS = re.compile(r"\b(?:it|test|describe|context)\.(?:skip|todo|only)\b|\bx(?:it|test|describe)\s*\(|@pytest\.mark\.(?:skip|xfail)|"
                    r"@unittest\.skip|\bt\.Skip(?:Now|f)?\(|#\[ignore\]|\bskip:\s*true\b")
 COMMENT = re.compile(r"^(?://|#(?!\[)|/\*|\*|--)")
-VALUES = re.compile(r"([\"'`])(?:\\.|(?!\1).)*\1|-?\b\d[\d_.]*\b|\b(?:true|false|null|undefined|None|True|False|nil)\b")
+# (each backslash has one reading: with two, a string that never closes doubled the time for every one, and Monday stood still, 2026-12-26)
+VALUES = re.compile(r"(?<!\\)([\"'`])(?:\\.|(?!\1)[^\\\n])*\1|-?\b\d[\d_.]*\b|\b(?:true|false|null|undefined|None|True|False|nil)\b")
 
 
 def _values(text):
@@ -1141,18 +1142,21 @@ _STOP = [
     ("aws_access_key", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")),
     ("github_token", re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,})")),
     ("slack_token", re.compile(r"\bxox[abposr]-[A-Za-z0-9-]{10,}")),
+    ("google_key", re.compile(r"\b(?:AIza|AQ\.)[A-Za-z0-9_-]{30,}")),
     ("anthropic_key", re.compile(r"\bsk-ant-[A-Za-z0-9_-]{20,}")),
     ("openai_key", re.compile(r"\bsk-(?!ant-)(?:proj-|svcacct-|admin-)?[A-Za-z0-9_-]{20,}")),
     ("typesafe_key", re.compile(r"\bapikey_[0-9a-f]{16,}_[0-9a-f]{16,}", re.I)),
     ("jwt", re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}")),
 ]
-_URL_CRED = re.compile(r"\b([a-z][a-z0-9+.-]*://[^\s:@/]+:)([^\s@/]+)(@)", re.I)
-_ASSIGN = re.compile(r"([A-Za-z_][A-Za-z0-9_.-]*)([\"']?\s*[:=]\s*[\"'`]?)([^\s\"'`,;)}\]]+)")
+# (each of these starts only where a run of its characters starts: from every letter, 20,000 without a space took 24 s, and Monday stood still, 2026-12-26)
+_URL_CRED = re.compile(r"(?<![a-z0-9+.-])([0-9+.-]*[a-z][a-z0-9+.-]*://[^\s:@/]+:)([^\s@/]+)(@)", re.I)
+_ASSIGN = re.compile(r"(?<![A-Za-z0-9_.-])([0-9.-]*[A-Za-z_][A-Za-z0-9_.-]*)([\"']?\s*[:=]\s*[\"'`]?)([^\s\"'`,;)}\]]+)")
 _SECRET_NAME = re.compile(r"key|token|secret|passw(?:or)?d|pwd", re.I)
 _NOT_SECRET_NAME = re.compile(r"page|cursor|next|continuation|label|placeholder|hint|length|type|name|algorithm", re.I)
 _ID_NAME = re.compile(r"(?:[_.-](?:id|ID)|Id|ID)$")
 _PLACEHOLDER = re.compile(r"^(?:x{3,}|\*{3,}|\.{3}|changeme|your[_-].*|example.*|dummy.*|fake.*|test.*|placeholder.*|redacted.*|\$.*|process\.env.*|env\..*)$", re.I)
-_EMAIL = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}\b")
+_C, _D = r"[A-Za-z0-9._%+-]", r"[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}\b"  # (an address's name, its domain; signs before the name stay: a diff's "+")
+_EMAIL = re.compile(rf"(?<!{_C})(?:(?<=\w){_C}+|([.%+-]*)[A-Za-z0-9_]{_C}*)@{_D}(?:{_C}+@{_D})*")
 _IPV4 = re.compile(r"\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b")
 
 
@@ -1187,7 +1191,7 @@ def redact(text, home=None, secrets=()):
     if len(home) > 1:
         for h in {home, home.replace("\\", "/")}:
             out = out.replace(h, "~")
-    out = _EMAIL.sub("[REDACTED:email]", out)
+    out = _EMAIL.sub(r"\1[REDACTED:email]", out)
 
     def ip(m):
         before, after = m.string[max(0, m.start() - 10):m.start()], m.string[m.end():m.end() + 2]
@@ -1245,7 +1249,7 @@ _NOT_A_FILE = re.compile(r"^(?:node|next|nuxt|vue|react|express|three|chart|d3|d
 _SAID_COMMIT = re.compile(r"\b(?:committed|created\s+a\s+commit|made\s+a\s+commit)\b", re.I)
 _SAID_PUSH = re.compile(r"\bpushed\b(?=\s*(?:$|[.,;:!)]|\s+(?:it|them|this|that|everything|upstream|to\b|the\s+(?:branch|changes?|commits?|fix|work))))",
                         re.I)
-GIT_COMMIT, GIT_PUSH = re.compile(r"git\s+(?:-C\s+\S+\s+|-\S+\s+)*commit\b", re.I), re.compile(r"git\s+(?:-C\s+\S+\s+|-\S+\s+)*push\b", re.I)
+GIT_COMMIT, GIT_PUSH = (re.compile(rf"""git\s+(?:-C\s+(?!-)(?:"[^"]*"|'[^']*'|\S)++\s+|-\S+\s+)*{x}\b""", re.I) for x in ("commit", "push"))
 
 
 def _sentences(text):
@@ -1537,6 +1541,18 @@ if __name__ == "__main__":  # python -m core.evidence
     for c in ("git commit -m x", "git -C repo push origin main", "gh pr create --fill", "npm publish", "cd app; git add -A; git commit -m wip",
               "if ($?) { git commit -m 'wip' }", "npm test || git commit -m x", "bash -c \"git push\""):
         assert ships(c), c
+    import time
+    t0 = time.process_time()
+    assert not VALUES.search("'" + r"\a" * 60) and not any(rx.match("git" + x * 60 + " log") for rx in (GIT_COMMIT, GIT_PUSH) for x in (" -C", " -c a", ' -C "')), "nothing to find"
+    assert time.process_time() - t0 < 1 and VALUES.findall(r"x == 'it\'s' + 'b'") == ["'", "'"], "an open string, many options: no time lost"
+    assert GIT_COMMIT.match('git -C "E:/my project" commit -m x') and GIT_PUSH.match("git -C repo -q push") and not GIT_COMMIT.match("git log"), "a folder with a space"
+    assert GIT_COMMIT.match('git -c user.name="A B" commit -m x') and ships('git -c user.name="A B" commit -m x') and ships('git -C E:/"my project" push'), "quotes inside a value"
+    t0 = time.process_time()
+    assert not VALUES.search("\\'" * 10000) and time.process_time() - t0 < 1, f"many quotes, none closed: {time.process_time() - t0:.1f} s"
+    assert ships('git -C "E:/my project" push') and ships("git.exe push") and not ships('git -C "E:/my project" log'), "a folder with a space"
+    import time as _time
+    _t0 = _time.perf_counter()
+    assert not any(ships("git" + x * 60 + " log") for x in (" -a", " --ab", " -c", " --ab c", ' -c "')) and _time.perf_counter() - _t0 < 1, "many options: no time lost"
     for c in ("npm test && git commit -m x", "pytest -q && git push", "git log --oneline", "git rebase main", "git merge x", "git tag v1",
               "echo git commit", "git status"):
         assert not ships(c), c
@@ -1591,6 +1607,13 @@ if __name__ == "__main__":  # python -m core.evidence
     assert r == {"why": "assert 401 == 200", "where": "tests/test_a.py:12"}, r
     assert reason("all good") is None
     # what is kept of an output
+    t0 = time.process_time()
+    assert not any("REDACTED" in redact(x * 60000) for x in ("abcdefghij", "a.b.c.", "a-b_", "a1.")) and time.process_time() - t0 < 3, "a long run without a space: read once"
+    assert [redact(x) for x in ("12:API_KEY=Kite7Lamp3Moss9", "--api-key=Kite7Lamp3Moss9", "2.https://ravi:Oak55@x.test/a", ".ravi@x.test")] == [
+        "12:API_KEY=[REDACTED:secret_assignment]", "--api-key=[REDACTED:secret_assignment]", "2.https://ravi:[REDACTED:url_credentials]@x.test/a", ".[REDACTED:email]"]
+    assert not any("@" in redact(x) for x in ("ravi@x.test-asha@y.test", "a@x.test-" + "k7" * 42 + "@y.test", "https://" + "k7" * 42 + "@dev.x.test/a")), "two in one run; a key as the name before the @"
+    assert redact("sent " + "AQ." + "Kite7Lamp3-Moss9_" * 3 + " and AIza" + "Kite7Lamp3" * 4) == "sent [REDACTED:google_key] and [REDACTED:google_key]"
+    assert [redact(x) for x in ('+@app.route("/x")', "-@pytest.fixture", "+ravi@x.test")] == ['+@app.route("/x")', "-@pytest.fixture", "+[REDACTED:email]"], "a diff keeps its signs and its decorators"
     red = redact("key sk-ant-api03-abcdefghijklmnopqrstuv and password = Xy7$kk92mmPPq! mail me@x.com at 10.1.2.3, node v18.17.0, C:\\Users\\me\\p",
                  home="C:\\Users\\me")
     assert "sk-ant" not in red and "Xy7" not in red and "me@x.com" not in red and "10.1.2.3" not in red and "v18.17.0" in red and "~\\p" in red, red

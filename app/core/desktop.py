@@ -24,7 +24,7 @@ from pathlib import Path
 
 import httpx
 
-from . import BUNDLED, PLACE
+from . import BUNDLED, PLACE, port_free
 from .files import write_whole
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -46,6 +46,7 @@ REFRESH_POLL_S = 3                              # how often a refresh asks Core 
 WATCH_S, HUNG_AFTER = 15, 12                    # Core is asked for a sign of life this often; this many unanswered in a row (10 s each: 3-5 minutes), it is ended
 STARTUP_AGAIN_S = 60                            # clicks within this of the last start-up check don't make another (nor another notification)
 RESTART_WAIT_S = 90                             # a restart's new launch (--after) waits this long at most for the Monday before it to end
+LAST_CALLS_S = 2                                # when the window's process ends, calls already on their way to Core get this long
 STARTUP_WAIT_S = 200                          # the start-up check's answer (Ollama's first start after a reboot alone can take 2 min)
 STARTUP_SAID = "startup_said"                   # data/desktop.json: the start-up check's last verdict shown, [title, words] (startup_said)
 LOG_MAX = 5_000_000
@@ -68,7 +69,8 @@ def exit_meaning(code):
 def hello(timeout=1.5):
     """Core's handshake (GET /api/hello: its name, process, app folder, code stamp, busy, readiness), or None when nothing answers."""
     try:
-        h = httpx.get(f"{BASE}/api/hello", timeout=timeout).json()
+        h = httpx.get(f"{BASE}/api/hello", timeout=timeout, verify=False).json()  # (plain HTTP on this PC, so no certificate is asked for: verify=False only spares reading
+        # all 272 kB of them, 0.38 s of the processor each time, every WATCH_S; 2026-12-27)
         return h if isinstance(h, dict) else None
     except (httpx.HTTPError, ValueError):
         return None
@@ -167,7 +169,7 @@ def too_many(crashes, now):
 
 def ask_core(path, **body):
     try:
-        httpx.post(f"{BASE}{path}", json=body, timeout=5, headers={"Origin": BASE})
+        httpx.post(f"{BASE}{path}", json=body, timeout=5, headers={"Origin": BASE}, verify=False)
         return True
     except httpx.HTTPError:
         return False
@@ -225,7 +227,7 @@ class Supervisor:
             python = monday_exe(gui=False) or Path(sys.base_exec_prefix) / "python.exe"
         spawn = {"creationflags": NO_WINDOW | NEW_GROUP} if sys.platform == "win32" else {"start_new_session": True}
         while not self.quitting:
-            if port_taken():  # a Core holds the port (started elsewhere: a terminal, the window before this one): watch it, start ours when
+            if not port_free(PORT) and port_taken():  # a Core holds the port (started elsewhere: a terminal, the window before this one): watch it, start ours when
                 # it's gone. The port, not one answer: on 2026-10-21 a Core slow to answer for a moment was taken for gone, a second one
                 # started, found it running and left (exit 0), which read as "stopped": the tray said so and this watch ended, Core running on
                 h = hello(timeout=5)
@@ -298,6 +300,8 @@ class Supervisor:
                     asked = ask_core("/api/shutdown", restart=True)
                     if not asked:
                         self.set("running", "older code: restarts once it's idle")
+                    elif self.detail == "started outside the app":  # (two threads: the loop above had met this Core a moment before and said so after this)
+                        self.set("restarting", "Monday Core was running older code: restarting it to load the newest")
                 elif fit == "stale" and not asked and self.detail != "older code: restarts once it's idle":
                     self.set("running", "older code: restarts once it's idle")
                 time.sleep(REFRESH_POLL_S)
@@ -508,6 +512,9 @@ def launch_qt():
             early["emit"](s, d)
     sup = Supervisor(sup_state)
     sup.start()
+    built = threading.Event()  # (the window is there: a start-up check has someone to tell)
+    # A Core found running older code than is on disk: restarted once it is idle, while the window loads (2026-12-26: asked only once the window stood, 2 minutes later on a full PC); then the start-up check
+    sup.refresh(then=lambda: (built.wait(), relay.check.emit()))
     if sys.platform == "win32":
         threading.Thread(target=look_ahead, daemon=True).start()
     from .hotkeys import Hotkeys
@@ -568,9 +575,12 @@ def launch_qt():
     relay.done.connect(app.quit)
 
     def open_window():
+        at = time.monotonic()
         win.showNormal()
         win.raise_()
         win.activateWindow()
+        if (took := time.monotonic() - at) > 0.5:  # (2026-12-26: on a full PC Windows took seconds to show a self-check's windows; does it to the owner's?)
+            print(time.strftime("%H:%M:%S"), f"Monday's window took {took:.1f} s to open", flush=True)
 
     def restart():
         if sup.state in ("failed", "stopped"):
@@ -659,13 +669,24 @@ def launch_qt():
         if r and sup.state == "running":
             tray.setToolTip(f"Monday · {ready_words(r)}"[:127])
     bridge.event.connect(ready)
-    sup.refresh(then=relay.check.emit)  # (a Core found running older code than is on disk: restarted once it is idle; then the start-up check)
+    built.set()
     win.show()
     win.start()
     code = app.exec()
     keys.close()
-    bridge.stop()
-    return code
+    tray.hide()  # (its picture stays in the tray otherwise)
+    bridge.stop(LAST_CALLS_S)
+    if sys.platform == "win32" and QGuiApplication.clipboard().ownsClipboard():
+        ctypes.windll.ole32.OleFlushClipboard()  # (what was copied here stays there for the other apps)
+    server.close()
+    lock.unlock()
+    # At once (2026-12-26): Python's own end waits for every call still on its way (a pool's threads are joined, whatever shutdown(wait=False) says) and takes
+    # the whole window apart, and at a restart the new Monday waits for that (wait_gone)
+    from .audio import leave
+    for f in (sys.stdout, sys.stderr):
+        if f:
+            f.flush()
+    leave(code)
 
 
 # -- install: the icon and the shortcuts ---------------------------------------------------------------------------
@@ -1118,6 +1139,15 @@ if __name__ == "__main__":
                 ask_core = lambda path, asks=asks, **body: asks.append(path) or True  # noqa: E731
                 Supervisor(lambda s, d: None).refresh(then=lambda checks=checks: checks.append(1)).join(5)
                 assert (len(asks), len(checks)) == (want_asks, want_checks), (said, asks, checks)
+            seq, told_ = [stale_idle, None, here], []  # the loop tells of the old Core in the moment refresh asks it to restart: "restarting" stays (2026-12-26)
+            hello = lambda timeout=5: seq.pop(0) if len(seq) > 1 else seq[0]  # noqa: E731
+            race_ = Supervisor(lambda s, d: told_.append(s))
+            ask_core = lambda path, **body: race_.set("running", "started outside the app") or True  # noqa: E731
+            race_.refresh().join(5)
+            assert told_ == ["restarting", "running", "restarting"], told_
+            import inspect
+            src_ = inspect.getsource(launch_qt)
+            assert src_.index("sup.start()") < src_.index("sup.refresh(then=") < src_.index("from .qtwindow import"), "an old Core restarts while the window loads, not after it"
         finally:
             hello, ask_core, REFRESH_POLL_S = _hello, _ask, 3
         # Quit (2026-10-26): Monday's own Core is asked to stop even when it doesn't answer a quick hello, and isn't killed for it
@@ -1218,7 +1248,7 @@ if __name__ == "__main__":
         held.bind(("127.0.0.1", 0))
         held.listen(4)  # a Core that holds its port but doesn't answer (busy, or on its way out): never accepted, never answered
         PORT, BASE = held.getsockname()[1], f"http://127.0.0.1:{held.getsockname()[1]}"
-        assert port_taken(), "a listening port is taken"
+        assert port_taken() and not port_free(PORT), "a listening port is taken"
         seen = []
         sup = Supervisor(lambda s, d: seen.append(s))
         sup.start()
@@ -1227,6 +1257,8 @@ if __name__ == "__main__":
         assert sup.proc is None and "starting" not in seen and "stopped" not in seen, \
             ("a Core slow to answer is watched, not taken for gone: no second Core, no 'stopped' (2026-10-21)", seen)
         held.close()
+        t0 = time.monotonic()
+        assert port_free(PORT) and time.monotonic() - t0 < 0.5, "a closed port is free, said at once: a start doesn't wait for a knock (2026-12-27)"
         assert not port_taken(), "a closed port is free"
         if sys.platform == "win32":
             import win32api

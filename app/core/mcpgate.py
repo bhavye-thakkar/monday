@@ -55,7 +55,7 @@ def core_asker(base=CORE, token=TOKEN):
 
     async def ask(method, path, body, wait):
         try:
-            async with httpx.AsyncClient(base_url=base, timeout=httpx.Timeout(wait, connect=5)) as c:
+            async with httpx.AsyncClient(base_url=base, timeout=httpx.Timeout(wait, connect=5), verify=False) as c:
                 r = await c.request(method, path, json=body, headers={"Authorization": f"Bearer {token}"})
         except httpx.HTTPError as e:
             raise MCPError(code=types.INTERNAL_ERROR, message=f"Monday isn't answering: {type(e).__name__}")

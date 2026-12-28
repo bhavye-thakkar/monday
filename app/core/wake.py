@@ -76,7 +76,8 @@ WHISTLE_S = 0.36
 WHISTLE_GLIDE = 0.30         # the tone may glide this much from one frame to the next
 COOLDOWN_S = 2.0
 SILENT_S = 4.0               # a microphone that gives exact silence this long is blocked, not quiet
-NBUF = 8
+NBUF = 16                    # the sound Windows may hold for the listener: 0.32 s
+LOOK_S = 0.06                # how often it takes what came: a gesture is judged 0.6 s after it anyway (every 5 ms, day and night, until 2026-12-26)
 NAMES = {"double_clap": "you clapped twice", "snap": "you snapped your fingers", "whistle": "you whistled", "asked": "you asked", "message": "you wrote",
          "name": "you said my name"}
 
@@ -148,13 +149,14 @@ class Ears:
         rms = float(np.sqrt(np.mean(np.square(x))))
         self.silent_for = self.silent_for + FRAME / RATE if rms == 0.0 else 0.0
         db = 20 * np.log10(rms + 1e-9)
+        if db < ABS_MIN_DB - 30 and self.loud is None and self.tail is None and not self.events:  # a muted microphone (-90 dB): nothing to search,
+            self.tonal, self.tone_f, self.tone_db, self.tone_pure = 0, None, 0.0, 0.0             # and the room's floor stays as it was
+            return []
         spec = np.abs(np.fft.rfft(x * self.window, FFT_N)) ** 2
         total = float(spec.sum()) + 1e-12
         centroid = float((self.freqs * spec).sum() / total)
         hf = float(spec[self.freqs >= 3000].sum() / total)
         if self.floor is None:  # the first frames after the microphone opens are near-silent: the floor starts at the room's own level
-            if db < ABS_MIN_DB - 30:
-                return []
             self.floor = db
         above = db - self.floor
         self.last = {"db": round(db, 1), "floor": round(self.floor, 1), "centroid": round(centroid), "hf": round(hf, 2)}
@@ -297,6 +299,9 @@ class Listener:
             if not self.stop_ev.is_set():
                 return
             self.thread.join(2)  # (just told to stop: it ends first, or this start would be lost)
+        if os.environ.get("MONDAY_MIC") == "0":  # (a test Core: the claps' microphone is the ear's, and this one opened it all the same; 2026-12-27)
+            self.error = "The microphone is switched off here (MONDAY_MIC=0)."
+            return
         self.stop_ev.clear()
         self.error = None
         self.thread = threading.Thread(target=self._run, name="monday-wake", daemon=True)
@@ -333,7 +338,7 @@ class Listener:
             while not self.stop_ev.is_set():
                 h = hdrs[i]
                 if not h.dwFlags & WHDR_DONE:
-                    time.sleep(0.005)
+                    time.sleep(LOOK_S)
                     continue
                 x = np.frombuffer(ctypes.string_at(bufs[i], h.dwBytesRecorded), np.int16).astype(np.float32) / 32768.0
                 h.dwFlags = WHDR_PREPARED
@@ -574,4 +579,52 @@ if __name__ == "__main__":  # python -m core.wake [--listen [seconds]] [--yawn]
         time.sleep(secs)
         lis.stop()
         print("error:", lis.error)
+    # the listener's own loop on a microphone made up here: every piece of sound once and in order, few looks; a muted microphone moves no floor (2026-12-26)
+    class _Mic:
+        def __init__(self):
+            self.q, self.n, self.on = [], 0, True
+
+        def waveInAddBuffer(self, _h, ref, _size):
+            self.q.append(ref._obj)
+            return 0
+
+        def waveInStart(self, _h):
+            threading.Thread(target=self.fill, daemon=True).start()
+            return 0
+
+        def waveInReset(self, _h):
+            self.on = False
+            return 0
+
+        def __getattr__(self, _name):
+            return lambda *a: 0
+
+        def fill(self):
+            while self.on:
+                time.sleep(0.005)
+                if self.q:
+                    h_, self.n = self.q.pop(0), self.n + 1
+                    ctypes.memmove(h_.lpData, np.full(FRAME, self.n % 1000, np.int16).tobytes(), FRAME * 2)
+                    h_.dwBytesRecorded = FRAME * 2
+                    h_.dwFlags |= WHDR_DONE
+    np, mic_, dll_, feed_, got_ = _np(), _Mic(), ctypes.WinDLL if os.name == "nt" else None, Ears.feed, []
+    if dll_:
+        try:
+            ctypes.WinDLL, Ears.feed = lambda _name: mic_, lambda self, x: (got_.append(round(float(x[0]) * 32768)), [])[1]
+            lis_, mic_was = Listener(lambda g: None), os.environ.get("MONDAY_MIC")
+            os.environ["MONDAY_MIC"] = "0"
+            lis_.start()
+            assert lis_.thread is None and "MONDAY_MIC" in lis_.error, "switched off for a test: no microphone is opened"
+            os.environ["MONDAY_MIC"] = "1"
+            lis_.start()
+            time.sleep(0.5)
+            lis_.stop()
+        finally:
+            ctypes.WinDLL, Ears.feed = dll_, feed_
+            os.environ.pop("MONDAY_MIC") if mic_was is None else os.environ.update(MONDAY_MIC=mic_was)
+        assert len(got_) >= NBUF and got_ == list(range(1, len(got_) + 1)) and not lis_.running, ("each piece once, in order", got_[:40])
+    ears_, rng_ = Ears(), np.random.default_rng(3)
+    for x_ in [rng_.normal(size=FRAME).astype(np.float32) * 2e-3 for _ in range(100)] + [np.full(FRAME, 3e-5, np.float32)] * 200:
+        assert ears_.feed(x_) == []
+    assert -60 < ears_.floor < -48, ("muted for four seconds: the room's own floor stays", ears_.floor)
     print("wake self-check: OK")

@@ -628,7 +628,8 @@ def minutes_words(st):
     srcs = st.get("sources")
     if st.get("on") and not st.get("paused") and (st.get("state") == "starting" or (isinstance(srcs, dict) and not any((s or {}).get("state") == "on" for s in srcs.values()))):
         bad = next((s for s in (srcs or {}).values() if (s or {}).get("state") in ("lost", "silent")), None)  # (never "Recording" before a device opened: 2026-11-10)
-        return "Starting MOM", f"{bad.get('label')}: {bad.get('words')}"[:60] if bad else "Opening the audio…", True
+        begun = any((s or {}).get("state") == "silent" for s in (srcs or {}).values())  # (open, and nothing comes in: muted)
+        return "Recording MOM" if begun else "Starting MOM", f"{bad.get('label')}: {bad.get('words')}" if bad else "Opening the audio…", True
     if st.get("on"):
         from .minutes import clock
         n = st.get("lines") or 0
@@ -637,7 +638,7 @@ def minutes_words(st):
     if st.get("state") in ("stopping", "processing"):
         return "Writing the MOM", "Reading the last words" if st.get("state") == "stopping" else "Writing it up", False
     if st.get("error"):
-        return "MOM", str(st["error"])[:60], False
+        return "MOM", str(st["error"]), False
     return "MOM", WIDGETS["minutes"][2], False
 
 
@@ -782,8 +783,11 @@ def _check():
           and minutes_words({"on": True, "seconds": 5, "lines": 1, "reading": True}) == ("Recording MOM", "00:05 · 1 line · reading…", True)
           and minutes_words({"on": True, "seconds": 5, "lines": 1, "language": "Hindi"})[1] == "00:05 · 1 line · Hindi"
           and minutes_words({"error": "The microphone didn't open."})[1].startswith("The microphone")
+          and minutes_words({"error": "x" * 90})[1] == "x" * 90  # (its tile cuts it, with "…")
           and minutes_words({"on": True, "state": "starting"}) == ("Starting MOM", "Opening the audio…", True)
           and minutes_words({"on": True, "state": "recording", "sources": {}})[0] == "Starting MOM"
+          and minutes_words({"on": True, "state": "recording", "sources": {"mic": {"state": "silent", "words": "muted", "label": "Microphone"}}})[0] == "Recording MOM"
+          and minutes_words({"on": True, "state": "recording", "sources": {"mic": {"state": "lost", "words": "gone", "label": "Microphone"}}})[0] == "Starting MOM"
           and minutes_words({"on": True, "state": "recording", "sources": {"mic": {"state": "silent", "words": "only silence", "label": "Microphone"}}})[1] == "Microphone: only silence"
           and minutes_words({"on": True, "state": "recording", "seconds": 5, "lines": 0, "sources": {"mic": {"state": "on"}}})[0] == "Recording MOM")
     t0 = time.mktime((2026, 10, 26, 12, 0, 0, 0, 0, -1))  # a Monday noon, this PC's own time

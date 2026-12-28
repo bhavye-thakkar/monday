@@ -43,7 +43,14 @@ _MONTHLY = (rf"(?:(?:every|each)\s+month\s+on\s+{_NTH}|(?:on\s+)?{_NTH}\s+(?:of\
 _EVERY = (rf"(?:{_MONTHLY}|{re.sub('[?]P<gap>', '?:', _OFTEN)}|every\s+(?:day|weekday|weekend|{_PART}|(?:{_DAY})(?:(?:\s*,\s*|\s+and\s+|\s*,\s*and\s+)(?:{_DAY}))*(?:\s+{_PART})?)|daily|"
           rf"on\s+(?:weekdays|weekends|(?:{_DAY})s))")
 _YEAR = r"(?:\s*,?\s+(?:of\s+)?20\d\d(?!\s*(?:[ap]\.?m\b|hours|hrs)|:))?"  # ("… on 15 august 2028 at 10 am" was set for tomorrow at 10 until 2026-12-24)
-_DATE = rf"(?:on\s+)?(?:the\s+)?(?:\d{{1,2}}(?:st|nd|rd|th)?\s+(?:of\s+)?{_MON}|{_MON}\s+(?:the\s+)?\d{{1,2}}(?:st|nd|rd|th)?){_YEAR}\b|on\s+the\s+{_TH}|(?:on\s+)?the\s+last\s+day\s+of\s+(?:the|this)\s+month"
+# the days whose date is the same every year (the owner is in India); in a reminder only after "on" or "at" ("buy a Christmas cake" names no day), and
+# not with another day after it ("ask what we do on new year's eve tomorrow at 5 pm" is for tomorrow)
+_FEASTS = {"christmas eve": (24, 12), "christmas": (25, 12), "new year eve": (31, 12), "new year": (1, 1), "republic day": (26, 1), "valentine": (14, 2), "independence day": (15, 8),
+           "uttarayan": (14, 1), "gandhi jayanti": (2, 10)}
+_FIXED = r"(?:christmas(?:\s+(?:day|eve))?|new\s+year(?:'?s)?(?:\s+(?:day|eve))?|republic\s+day|valentine'?s?(?:\s+day)?|independence\s+day|uttarayan|gandhi\s+jayanti)\b"
+_MOVES = {"diwali": "diya", "deepavali": "diya", "deepawali": "diya", "holi": "colours"}  # on another day each year: notch.FESTIVALS has the dates
+_FEAST = rf"(?:{_FIXED}|(?:{'|'.join(_MOVES)})\b)"
+_DATE = rf"(?:on|at)\s+{_FEAST}(?!\s+(?:(?:on|this|next|coming)\s+)?(?:today|tonight|tomorrow|{_DAY})\b|\s+(?:on\s+)?(?:{_DAY_MON}\b|the\s+{_TH}|(?:the\s+)?day\s+after\s+tomorrow)|\s+(?:next\s+(?:week|month)|this\s+{_PART}|every|daily)\b|\s+(?:in|after)\s+{_DUR})|(?:on\s+)?(?:the\s+)?(?:\d{{1,2}}(?:st|nd|rd|th)?\s+(?:of\s+)?{_MON}|{_MON}\s+(?:the\s+)?\d{{1,2}}(?:st|nd|rd|th)?){_YEAR}\b|on\s+the\s+{_TH}|(?:on\s+)?the\s+last\s+day\s+of\s+(?:the|this)\s+month"
 _TIME = (rf"(?:(?:in|after)\s+{_DUR}|{_DUR}\s+from\s+now|{_EVERY}|{_DATE}|{_CLOCK}|(?:on\s+)?(?:(?:this|next|coming)\s+)?(?:{_DAY})(?:\s+{_PART})?|"
          rf"next\s+week(?:\s+on)?|today|tonight|(?:(?:on\s+)?(?:the\s+)?day\s+after\s+)?tomorrow(?:\s+{_PART})?|(?:this|in\s+the)\s+{_PART})")
 _TIMES = rf"(?:{_DUR}\s+before\s+)?{_TIME}(?:\s*,?\s+{_TIME})*"
@@ -65,8 +72,31 @@ _TAIL_REPEAT = re.compile(rf"\s+({_EVERY})$", re.I)  # "at 9 am to take my medic
 _TAIL_CLOCK = re.compile(rf"\s+(at\s+(?:\d{{1,2}}(?:[:.]\d{{2}})?(?:\s*(?:am|pm|a\.m\.?|p\.m\.?))?|noon|midnight|{_NUM}))$", re.I)  # "tomorrow to pay rent at 5 pm"; "by 6 pm" and "for 7 pm" are the thing's own
 _TAIL_MORE = re.compile(rf"\band\s+(?:again\s+|then\s+)?(?:at|in)\s+(?:{_NUM}|\d)[^,]*$|\s(?:every|each)\s+(?:other\s+|second\s+|{_NUM}\s+)?(?:days?|weeks?|months?|years?)$", re.I)
 # Short ways to say it (2026-12-24), as the rules above read them
-_SHORT = ((re.compile(r"^add\s+(\w+)\s+more\s+", re.I), r"add \1 "), (re.compile(r"^alarm\s+(?=(?:at|for|in)\b|\d)", re.I), "set an alarm "), (re.compile(rf"^(?:timer|countdown)\s+(?:for\s+|of\s+)?(?={_DUR}$)", re.I), "set a timer for "),
-          (re.compile(r"\b(?:at|by)\s+(?:the\s+)?end\s+of\s+(?:the\s+)?day\b", re.I), "at 6 pm"), (re.compile(r"\bthis\s+weekend\b", re.I), "on saturday"))
+_ORD = ("first second third fourth fifth sixth seventh eighth ninth tenth eleventh twelfth thirteenth fourteenth fifteenth sixteenth seventeenth eighteenth nineteenth twentieth twenty-first twenty-second twenty-third "
+        "twenty-fourth twenty-fifth twenty-sixth twenty-seventh twenty-eighth twenty-ninth thirtieth thirty-first").split()
+_THEN = r"(?=\s*(?:$|,|(?:at|to|about|on|by|today|tomorrow|tonight)\b))"  # what may follow a time that is one: its day or hour, what to remember, nothing
+_CLOCKS = (  # a time alone, whatever it is for: reminders, commands that wait and "shut down my pc" read it through here (2026-12-26: 21 of 81 everyday ways weren't read)
+          (re.compile(r"\btoday\s+(?=(?:morning|afternoon|evening)\b(?!'))", re.I), "this "), (re.compile(r"\btoday\s+night\b(?!')", re.I), "tonight"), (re.compile(r"\b(at|by|until|till)\s+midday\b", re.I), r"\1 noon"),
+          (re.compile(r"\bin\s+a\s+quarter\s+of\s+an\s+hour\b", re.I), "in 15 minutes"), (re.compile(r"\bin\s+a\s+few\s+min(?:ute)?s\b", re.I), "in 5 minutes"), (re.compile(r"\bin\s+a\s+few\s+(hours|days)\b", re.I), r"in 3 \1"),
+          (re.compile(r"\b(at|by|around|for)\s+(\d{1,2})([0-5]\d)\s*(?=(?:am|pm|a\.m|p\.m)\b)", re.I), r"\1 \2:\3 "), (re.compile(r"\bat\s+([01]\d|2[0-3])([0-5]\d)\s*(?:hours|hrs)\b", re.I), r"at \1:\2"),  # ("at 530 pm": as the ear writes it)
+          (re.compile(rf"\bat\s+(1[3-9]|2[0-3])\s+([0-5]\d){_THEN}", re.I), r"at \1:\2"), (re.compile(rf"({_CLOCK})\s+(?:sharp|exactly|on\s+the\s+dot){_THEN}", re.I), r"\1"))
+_SHORT = (*_CLOCKS,
+          (re.compile(rf"\b({_DAY_MON}|on\s+the\s+{_TH})\s+(?={_PART}\b(?!'))", re.I), r"\1 in the "),  # ("on 30 december morning")
+          (re.compile(rf"\bon\s+the\s+({'|'.join(sorted((x.replace('-', '[ -]') for x in _ORD), key=len, reverse=True))})(?=\s*(?:$|,|(?:at|to|about)\b|of\s+(?:{_MON}|next|the|this|every|each)\b))", re.I),
+           lambda m: f"on the {_ORD.index(m[1].lower().replace(' ', '-')) + 1}th"),
+          (re.compile(r"\b(?:at|by|on)\s+(?:the\s+)?end\s+of\s+(?:the|this)\s+month\b", re.I), "on the last day of this month"),
+          (re.compile(rf"\b({_DUR})\s+from\s+today\b", re.I), r"in \1"), (re.compile(rf"^(remind\s+me\s+(?:to\s+.+\s+)?)(?:after\s+)?({_DUR})\s+later{_THEN}", re.I), r"\1in \2"),
+          (re.compile(rf"\b(?:weekly|once\s+a\s+week)\s+on\s+(?=(?:{_DAY})\b)", re.I), "every "),
+          (re.compile(r"^(?:get\s+me\s+up|make\s+sure\s+(?:that\s+)?i(?:'m|\s+am)\s+(?:up|awake))\s+(?=(?:at|by|in|on|tomorrow|every)\b)", re.I), "wake me up "),
+          (re.compile(r"^(?:don't|dont|do\s+not)\s+let\s+me\s+(?:over)?sleep\s+(?:past|after|beyond)\s+(?=\w)", re.I), "wake me up at "),
+          (re.compile(r"^(?:an?\s+|the\s+|my\s+)?(\d{1,2}(?::\d{2})?\s?(?:am|pm)|\d{1,2}:\d{2})\s+alarm$", re.I), r"set an alarm at \1"),
+          (re.compile(r"^add\s+(\w+)\s+more\s+", re.I), r"add \1 "), (re.compile(r"^alarm\s+(?=(?:at|for|in)\b|\d)", re.I), "set an alarm "), (re.compile(rf"^(?:timer|countdown)\s+(?:for\s+|of\s+)?(?={_DUR}$)", re.I), "set a timer for "),
+          (re.compile(r"\b(?:at|by)\s+(?:the\s+)?end\s+of\s+(?:the\s+)?day\b", re.I), "at 6 pm"), (re.compile(r"\bthis\s+weekend\b", re.I), "on saturday"),
+          (re.compile(rf"^((?:set|create|add|make|put|give\s+me|i\s+need)\s.*?\b(?:reminder|alarm))\s+for\s+(?={_FEAST}\s*(?:$|,|(?:at|to|about|in)\b))", re.I), r"\1 on "),  # (not "a reminder for Christmas shopping")
+          (re.compile(rf"\b(?:the\s+day|a\s+day)\s+before\s+(?=(?:{_FEAST}|{_DAY_MON})\s*(?:$|,|(?:at|to|about)\b))", re.I), "1 day before "),
+          (re.compile(rf"\b({_DUR}\s+before)\s+(?={_FEAST}\s*(?:$|,|(?:at|to|about)\b))", re.I), r"\1 on "),
+          (re.compile(rf"\bevery\s+({_TH})(?:\s+of\s+(?:the|every|each)\s+month)?(?=\s*(?:$|,|(?:at|to|about)\b))", re.I), r"every month on the \1"),  # (not "every 2nd day")
+          (re.compile(rf"\bevery\s+(?:year\s+(?:on|at)\s+)?({_FIXED})(?=\s*(?:$|,|(?:at|to|about)\b))", re.I), lambda m: "every year on {} {}".format(_feast(m[1])[0], _MONTHS[_feast(m[1])[1] - 1])))
 _BARE = re.compile(rf"^remind\s+me\s+(?P<when>{_TIMES})\s*[,:]?\s+(?P<what>.+)$", re.I)  # "add a reminder tomorrow 9 am dentist": only after "add a reminder"
 _LATER = re.compile(r"remind\s+me\s+(?:later|soon|some\s?time)\b|remind\s+me\s+(?:to|about)\s+.+\s+(?:later|soon)$", re.I)
 _PLACE = re.compile(r"remind\s+me\s+(?:(?:to|about|that)\s+.+\s+)?(?:when(?:ever)?|once|as\s+soon\s+as)\s+(?:i|we)(?:'m|\s+am)?\s+(?:get|reach|arrive|leave|am|back|at|come|enter|near)\b(?!\s+(?:a|an|the)\s+(?:email|mail|message|call|reply))", re.I)
@@ -113,11 +143,24 @@ _NEXT = re.compile(r"\bnext\s+(?:reminder|timer|alarm)\b", re.I)
 _WATCH = re.compile(r"^(?:(?P<start>(?:start|begin|run|set|restart|reset)\s+(?:a\s+|the\s+|my\s+)?(?:new\s+)?stop\s?watch)|(?P<stop>(?:stop|end|cancel|finish)\s+(?:the\s+|my\s+)?stop\s?watch)|"
                     r"(?:(?:check|show|read)\s+(?:me\s+)?(?:the\s+|my\s+)?|(?:what(?:'s|\s+is)|what\s+does)\s+(?:the\s+time\s+)?(?:on\s+)?(?:the\s+|my\s+)|how\s+(?:long|much\s+time)\s+(?:is\s+|has\s+)?(?:on\s+)?(?:the\s+|my\s+)?)"
                     r"stop\s?watch(?:\s+(?:say|at|show|running|been\s+running|now))*)$", re.I)
-_CANCEL = re.compile(r"^(?:cancel|stop|delete|remove|clear|turn\s+off|switch\s+off|end|forget)\s+(?P<all>all\s+(?:of\s+)?|every\s+)?(?:my\s+|the\s+|that\s+|this\s+)?(?:(?P<name>[\w: ]+?)\s+)?"
+# Asked about one that is set, or told something about it (2026-12-26): a chat AI answered these, which can't see the list and could only guess
+_KIND_WORD = r"(?:reminder|timer|alarm)"
+_IS_SET = re.compile(rf"^(?:(?:is|are)\s+(?:my|the|that)\s+{_KIND_WORD}s?\s+(?:still\s+)?(?:set|on|running|active|there)|is\s+there\s+(?:still\s+)?an?\s+{_KIND_WORD}(?:\s+(?:set|on|running))?|(?:did|have)\s+you\s+set\s+(?:my|the|an?|that)\s+{_KIND_WORD}|"
+                     rf"how\s+(?:long|much\s+(?:time|longer))(?:\s+(?:is|do\s+i\s+have))?(?:\s+(?:is\s+)?left)?\s+(?:until|till|before|to|on)\s+(?:my|the)\s+(?:next\s+)?{_KIND_WORD}(?:\s+(?:rings|goes\s+off|ends|is\s+up))?)$", re.I)
+_SKIP = re.compile(r"^(?:(?:skip|cancel|stop|turn\s+off|switch\s+off|disable|delete|remove)\s+(?:(?:my|the)\s+)?(?:(?P<day>today|tonight|tomorrow)(?:'s)?\s+(?P<k>alarm|reminder)|(?P<next>next)\s+(?P<k2>alarm|reminder)|(?P<k3>alarm|reminder)\s+(?:for\s+)?(?P<day2>today|tonight|tomorrow))|"
+                   r"(?:no|i\s+(?:don'?t|do\s+not)\s+need\s+(?:an|my|the))\s+(?P<k4>alarm)\s+(?:for\s+)?(?P<day3>today|tonight|tomorrow)|(?:don'?t|do\s+not)\s+wake\s+me(?:\s+up)?\s+(?P<day4>today|tomorrow))$", re.I)
+_BACK_ON = re.compile(r"^(?:(?:turn|switch|put)\s+(?:my|the|that)\s+(?P<k>alarm|reminder)\s+(?:back\s+)?on(?:\s+again)?|(?:turn|switch)\s+(?:back\s+)?on\s+(?:my|the|that)\s+(?P<k2>alarm|reminder)(?:\s+again)?|"
+                      r"(?:bring|put)\s+(?:back\s+(?:my|the|that)\s+(?P<k3>alarm|reminder)|(?:my|the|that)\s+(?P<k4>alarm|reminder)\s+back))$", re.I)
+_REPEAT = re.compile(r"^(?:(?:repeat|ring)\s+(?:my|the|that)\s+(?P<k>alarm|reminder)|make\s+(?:my|the|that)\s+(?P<k2>alarm|reminder)\s+(?:repeat|ring))\s+(?P<to>every\s+.+|daily|(?:on\s+)?weekdays|(?:on\s+)?weekends)$", re.I)
+_TIMER_HOLD = re.compile(r"^(?:(?P<on>resume|unpause|continue|carry\s+on\s+with)|pause|hold|freeze)\s+(?:my|the|that|this)\s+timer$", re.I)
+# "set two timers for 5 and 10 minutes" (the agent went to the Clock app), "a timer for 5 minutes and another for 10" (it "couldn't read a time in that", 2026-12-26)
+_TIMERS = re.compile(rf"^(?:set|start|put|make|create|run)\s+(?:on\s+)?(?:me\s+)?(?:(?:(?P<n>two|three|four|five|[2-5]|some|a\s+few)\s+)?timers\s+(?:for|of|at)\s+|(?:an?|one)\s+timer\s+(?:for|of)\s+(?={_DUR}(?:\s*,)?\s+and\s+(?:another|an?|one|a\s+second)\b))(?P<all>.+)$", re.I)
+_TIMER_AGAIN = re.compile(r"^(?:(?:restart|reset)\s+(?:my|the|that)\s+timer|(?:start|run|set)\s+(?:(?:my|the|that)\s+timer|the\s+same\s+timer)\s+again)$", re.I)
+_CANCEL = re.compile(r"^(?P<verb>cancel|stop|delete|remove|clear|turn\s+off|switch\s+off|shut\s+off|disable|silence|mute|shut\s+up|end|forget)\s+(?P<all>all\s+(?:of\s+)?|every\s+)?(?:my\s+|the\s+|that\s+|this\s+)?(?:(?P<name>[\w: ]+?)\s+)?"
                      r"(?P<kind>reminder|timer|alarm)(?P<many>s)?(?:\s+(?:to|about|for|at|called)\s+(?P<what>.+))?$", re.I)
 # Asked for, and no rule above reads it (a time put another way, a second request in the same breath): said so, never left to an AI's promise
 _MEANT = re.compile(r"^(?:remind\s+me\s+(?:in|at|on|by|after|every|tomorrow|today|tonight|this|next)\b|(?:set|start)\s+(?:me\s+)?(?:an?\s+|the\s+)?(?:new\s+)?(?:timer|alarm|reminder)\b|"
-                    r"wake\s+me\s+(?:up\s+)?(?:at|in|by|on|tomorrow)\b)(?!.*\b(?:app|code|project|script|website|component|function|python|javascript|react)\b)", re.I)
+                    r"wake\s+me\s+(?:up\s+)?(?:at|in|by|on|before|after|around|when|tomorrow)\b)(?!.*\b(?:app|code|project|script|website|component|function|python|javascript|react)\b)", re.I)
 _ELSEWHERE = re.compile(r"\b(?:google|todoist|calendar|outlook|notion|apple|iphone|microsoft\s+to\s?-?do|clock\s+app|windows\s+clock)\b", re.I)
 
 
@@ -125,6 +168,7 @@ def later(c, now=None):
     """“play lofi at 6 pm”, "in 10 minutes open Chrome", "every day at 9 am open Chrome" -> {"op": "set", "kind": "job", "what": the command, "at", "every", "bare"}, or None. The time as a reminder's
     is read (parse), and only a clock time or a length: "play see you tomorrow" is a song. bare: "at 6" with nothing after it. Which commands may wait is the router's to say."""
     c = re.sub(r"\s+", " ", (c or "").replace("’", "'")).strip(" .!?,")
+    c = clock_words(c) if len(c) <= 200 else c
     if len(c) > 200 or re.search(r"\bremind|\b(?:timer|alarm|snooze)", c, re.I):
         return None
     first = re.match(rf"(?P<when>{_TIMES})\s*,?\s+(?P<what>\S.*)$", c, re.I)
@@ -140,6 +184,13 @@ def later(c, now=None):
     return {**d, "kind": "job", "bare": bool(re.search(rf"\bat\s+{_NUM}\s*$", when_, re.I))}
 
 
+def clock_words(c):
+    """A command with its time as _CLOCK and _DUR read it: "shut down at 1130 pm sharp" -> "shut down at 11:30 pm"."""
+    for rx, full in _CLOCKS:
+        c = rx.sub(full, c)
+    return _said(c)
+
+
 def _said(c):
     """The ways a clock time is said, as the rules above read it: "half past five" 5:30, "quarter to 6" 5:45, "9 at night" 9 pm, "8 in the morning" 8 am."""
     n = lambda w: int(w) if w.isdigit() else _N[w.lower()]  # noqa: E731
@@ -147,6 +198,7 @@ def _said(c):
     c = re.sub(rf"\b(?:a\s+)?quarter\s+past\s+({_NUM})\b", lambda m: f"{n(m[1])}:15", c, flags=re.I)
     c = re.sub(rf"\b(?:a\s+)?quarter\s+to\s+({_NUM})\b", lambda m: f"{(n(m[1]) - 2) % 12 + 1}:45", c, flags=re.I)
     c = re.sub(rf"\b({_NUM}|\d{{1,2}}:\d{{2}})\s+(?:o'?\s?clock\s+)?(?:at\s+night|in\s+the\s+(morning|afternoon|evening))\b", lambda m: _with_part(m[1], m[2]), c, flags=re.I)
+    c = re.sub(r"^((?:.*\s)?(?:timer|alarm)\b.*?)\s+and\s+(?:call|name|label)\s+it\s+", r"\1 called ", c, flags=re.I)  # ("set a timer for 5 minutes and call it pasta")
     return re.sub(rf"\bevery\s+week\s+on\s+(?=(?:{_DAY})\b)", "every ", c, flags=re.I)
 
 
@@ -196,6 +248,20 @@ def when(text, now, wake=False):
     set. An hour said without am or pm is the next one to come ("at 5" said at 2 pm: 17:00); on a named day 1 to 6 is the afternoon; a
     waking hour is the morning's. The answer always says the time, so a wrong guess is seen."""
     t = re.sub(r"\s+", " ", text.lower()).strip()
+    if re.search(r"\bnew\s+year(?:'?s)?\s+eve\b", t):  # ("on new year's eve at 12": nobody means noon)
+        t = re.sub(r"\bat\s+(?:12|twelve)\b(?!\s*(?:[:.]\s*\d|noon|[ap]\.?m\b))", "at 12 am", t)
+    late = re.search(r"\bmidnight\b|\b12(?:[:.]\d\d)?\s*(?:am\b|a\.m)", t)
+
+    def named_day(m):  # midnight on New Year's Eve is the one that begins the 1st
+        if moves := _moving(m[0], datetime.fromtimestamp(now)):
+            return f"on {moves.day} {_MONTHS[moves.month - 1]} {moves.year}"
+        if any(x in m[0] for x in _MOVES):
+            raise ValueError("I don't have that festival's date yet. Say the date itself.")
+        d, mo = _feast(m[0])
+        d, mo = (d + 1, mo) if late and m[0].endswith("eve") and d < 31 else (1, 1) if late and m[0].endswith("eve") else (d, mo)
+        return f"on {d} {_MONTHS[mo - 1]}"
+    if not re.search(rf"\b(?:today|tonight|tomorrow|next\s+(?:week|month)|{_DAY})\b|\b{_DAY_MON}\b|\bon\s+the\s+{_TH}|\b(?:in|after)\s+{_DUR}", t):
+        t = re.sub(rf"\b(?:on|at)\s+{_FEAST}", named_day, t)  # ("add christmas party tomorrow at 7 pm": the feast is the party's name)
     m = re.match(rf"({_DUR})\s+before\s+(.+)$", t)
     if m:  # "10 minutes before 5 pm"
         at, every = when(m[2], now, wake)
@@ -249,7 +315,7 @@ def when(text, now, wake=False):
         every = {"type": "daily", "time": f"{h + 12 if not sure and h < 7 else h:02d}:{mi:02d}", "weekdays": sorted(days)}
         return routines.next_occurrence(every, now), every
     day, named = base.replace(hour=0, minute=0, second=0, microsecond=0), True
-    m = re.search(rf"(\d{{1,2}})(?:st|nd|rd|th)?\s+(?:of\s+)?({_MON})\b|\b({_MON})\s+(?:the\s+)?(\d{{1,2}})(?!\d|:)|on the (\d{{1,2}})(?:st|nd|rd|th)", t)
+    m = re.search(rf"(\d{{1,2}})(?:st|nd|rd|th)?\s+(?:of\s+)?({_MON})\b|\b({_MON})\s+(?:the\s+)?(\d{{1,2}})(?!\d|:)|on the (\d{{1,2}})(?:st|nd|rd|th)(?!\s+(?:of\s+)?{_MON}\b)", t)  # ("on the 2nd of february" was 2 january until 2026-12-26)
     year = m and re.match(rf"(?:st|nd|rd|th)?{_YEAR}", t[m.end():])
     year = re.search(r"20\d\d", year[0]) if year else None
     span = google.span(t, base.astimezone())
@@ -269,6 +335,8 @@ def when(text, now, wake=False):
     if named and not sure and 1 <= h <= 6:
         h += 12
     at = day.replace(hour=h, minute=mi)
+    if at.timestamp() <= now and h < 6 and "tonight" in t:  # "tonight at midnight", "tonight at 1 am": the night's other half
+        at += timedelta(days=1)
     if at.timestamp() <= now and not re.search(r"\b(?:today|tonight|this)\b", t):  # it has passed: the next one there is
         if re.search(rf"\b(?:{_DAY})\b", t):
             at += timedelta(days=7)
@@ -290,9 +358,22 @@ def _in_words(c):
     return re.sub(r"\b(\d{1,2})[/.-](\d{1,2})[/.-](20\d\d)\b|\b(20\d\d)-(\d{1,2})-(\d{1,2})\b", said, c)
 
 
-_FEASTS = {"christmas": (25, 12), "new year": (1, 1), "republic day": (26, 1), "valentine": (14, 2), "independence day": (15, 8)}  # (the owner is in India; those whose date is the same every year)
+def _moving(text, today, year=None):
+    """The day Diwali or Holi is on: the next one, or that year's. None when `text` names neither, or the table ends before it."""
+    from .notch import FESTIVALS
+    what = next((v for k, v in _MOVES.items() if re.search(rf"\b{k}\b", text.lower())), None)
+    days = sorted(datetime(*d) for d, v in FESTIVALS.items() if v == what)
+    return next((d for d in days if (d.year == year if year else d.date() >= today.date())), None)
+
+
+def _feast(text):
+    """(day, month) of a day with a name in `text`, else (None, None)."""
+    t = re.sub(r"\s+", " ", text.lower().replace("'s", "").replace("years", "year"))
+    return next((v for k, v in _FEASTS.items() if k in t), (None, None))
+
+
 SOME_DAY = (rf"(?:the\s+)?(?:(?:\d{{1,2}}(?:st|nd|rd|th)?\s+(?:of\s+)?{_MON}|{_MON}\s+(?:the\s+)?\d{{1,2}}(?:st|nd|rd|th)?)(?:\s*,?\s+(?:of\s+)?\d{{4}})?|\d{{1,2}}[/.-]\d{{1,2}}[/.-]20\d\d|"
-            r"christmas(?:\s+day)?|new\s+year(?:'?s)?(?:\s+day)?|republic\s+day|valentine'?s?(?:\s+day)?|independence\s+day|end\s+of\s+(?:the|this)\s+(?:year|month|week))")
+            rf"{_FEAST}(?:\s+(?:in\s+)?20\d\d|\s+(?:this|next|last)\s+year)?|end\s+of\s+(?:the|this)\s+(?:year|month|week))")
 
 
 # A day said from today: "next friday", "in 10 days", "yesterday"
@@ -326,8 +407,11 @@ def day_of(text, now=None):
     today, t = datetime.fromtimestamp(now or time.time()).replace(hour=0, minute=0, second=0, microsecond=0), _in_words(text.lower())
     if m := re.search(r"\bend\s+of\s+(?:the|this)\s+(year|month|week)", t):
         return today + timedelta(days=6 - today.weekday()) if m[1] == "week" else today.replace(month=12, day=31) if m[1] == "year" else today.replace(day=calendar.monthrange(today.year, today.month)[1])
-    n, month = next((v for k, v in _FEASTS.items() if k in t), (None, None))
+    t = re.sub(r"\b(this|next|last)\s+year$", lambda m: str(today.year + ("last", "this", "next").index(m[1]) - 1), t)
     year = re.search(r"\b\d{4}\b", t)
+    if any(re.search(rf"\b{x}\b", t) for x in _MOVES):
+        return _moving(t, today, year and int(year[0]))
+    n, month = _feast(t)
     if not n:
         n = re.search(r"\b(\d{1,2})(?!\d)", t)
         month = next((i for i, x in enumerate(_MONTHS, 1) if re.search(rf"\b{x[:3]}", t)), None)
@@ -360,17 +444,51 @@ def parse(c, now=None):
     c = _in_words(re.sub(r"\s+", " ", (c or "").replace("’", "'")).strip())
     for rx, full in _SHORT:
         c = rx.sub(full, c)
+    ahead = _MONTHS[datetime.fromtimestamp(now).month % 12]  # ("the 30th of next month" was set in this one until 2026-12-26)
+    c = re.sub(rf"\b(?:on\s+)?(?:the\s+)?({_TH})\s+(?:of\s+)?next\s+month\b|\bnext\s+month\s+on\s+(?:the\s+)?({_TH})\b", lambda m: f"on {m[1] or m[2]} {ahead}", c, flags=re.I)
     m = _QUIET.match(c)
     if m:
         return quiet_said(m, now)
+    c = _said(c)  # (for all of them: "set an alarm for half past six" was "couldn't read a time" until 2026-12-26, only reminders knew it)
     if len(c) > 400 or not re.search(r"\b(?:remind|reminders?|timers?|alarms?|wake\s+me|snooze|stop\s?watch)\b", c, re.I) or _ELSEWHERE.search(c):
         return None
     m = _WATCH.match(c)
     if m:
         return {"op": "watch", "do": "start" if m["start"] else "stop" if m["stop"] else "read"}
     day = _LIST_DAY.search(c)
-    if _LIST.match(c[:day.start()] if day else c):
-        return {"op": "list", "kind": next((k for k in KINDS if k in c.lower()), None), "day": day["day"].lower() if day else None, **({"next": True} if _NEXT.search(c) else {})}
+    asked = _IS_SET.match(c[:day.start()] if day else c)
+    if asked or _LIST.match(c[:day.start()] if day else c):
+        left = bool(asked) and c.lower().startswith("how")
+        return {"op": "list", "kind": next((k for k in KINDS if k in c.lower()), None), "day": day["day"].lower() if day else None, **({"next": True} if _NEXT.search(c) or left else {}), **({"left": True} if left else {})}
+    m = _SKIP.match(c)
+    if m:
+        g = m.groupdict()
+        return {"op": "skip", "kind": (g["k"] or g["k2"] or g["k3"] or "alarm").lower(), "day": (g["day"] or g["day2"] or g["day3"] or g["day4"] or "").lower() or None}
+    m = _BACK_ON.match(c)
+    if m:
+        return {"op": "back", "kind": next(filter(None, m.groups())).lower()}
+    m = _REPEAT.match(c)
+    if m:
+        to = re.sub(r"^(?:on\s+)?(weekday|weekend)s$", r"every \1", re.sub(r"^daily$", "every day", m["to"], flags=re.I), flags=re.I)
+        return {"op": "move", "kind": (m["k"] or m["k2"]).lower(), "what": "", "next": False, "to": to, "by": None}
+    if _TIMER_AGAIN.match(c):
+        return {"op": "restart", "kind": "timer"}
+    m = _TIMER_HOLD.match(c)
+    if m:
+        return {"op": "resume" if m["on"] else "pause", "kind": "timer"}
+    m = _TIMERS.match(c)
+    if m:
+        parts = [re.sub(r"^(?:(?:another|an?|one|a\s+second|the\s+other)\s+)?(?:(?:one|timer)\s+)?(?:for\s+|of\s+)", "", x.strip(), flags=re.I) for x in re.split(r"\s*,\s*(?:and\s+)?|\s+and\s+", m["all"])]
+        unit = ""
+        for i in range(len(parts) - 1, -1, -1):  # ("5 and 10 minutes": the unit that follows)
+            u = re.search(r"[a-z]+$", parts[i], re.I)
+            unit = u[0] if u else unit
+            parts[i] = parts[i] if u else f"{parts[i]} {unit}"
+        n = {"two": 2, "three": 3, "four": 4, "five": 5}.get((m["n"] or "").lower(), int(m["n"]) if (m["n"] or "").isdigit() else 0)
+        each = [parse(f"set a timer for {x}", now) for x in parts]
+        if 1 < len(each) <= 5 and n in (0, len(each)) and all(x and x["op"] == "set" and x["kind"] == "timer" for x in each):
+            return {"op": "several", "kind": "timer", "all": each}
+        return {"op": "cant", "why": "Tell me how long each one runs, like “set two timers for 5 and 10 minutes”."}
     m = _DONT.match(c)
     if m:
         return {"op": "cancel", "kind": "reminder", "what": m["what"].strip(" ."), "all": False}
@@ -391,7 +509,8 @@ def parse(c, now=None):
             return {"op": "cant", "why": str(e)}
     m = _CANCEL.match(c)
     if m:
-        return {"op": "cancel", "kind": m["kind"].lower(), "what": " ".join(x for x in (m["name"], m["what"]) if x).strip(), "all": bool(m["all"] or m["many"])}
+        d = {"op": "cancel", "kind": m["kind"].lower(), "what": " ".join(x for x in (m["name"], m["what"]) if x).strip(), "all": bool(m["all"] or m["many"])}
+        return {**d, "hush": "only" if re.match(r"silence|mute|shut\s+up", m["verb"], re.I) else True} if not d["what"] and not d["all"] and re.match(r"stop|end|turn|switch|silence|mute|shut|disable", m["verb"], re.I) else d
     kind, what, phrase, wake = "reminder", "", None, False
     m = _TIMER.match(c)
     m = m if m and (m["a"] or m["b"]) else _TIMER_LAST.match(c)
@@ -412,7 +531,7 @@ def parse(c, now=None):
         kind, what, phrase, wake = "alarm", m["what"] or ("wake up" if m["wake"] else ""), m["when"], bool(m["wake"])
         wake = wake or bool(re.search(rf"\btomorrow\b|\b(?:{_DAY})\b|{_DATE}", phrase, re.I))  # (an alarm for another day at 6 is the morning's)
     else:
-        said, c = c, re.sub(rf"^remind me (?:called|named|titled|saying)\s+(.+?)(?:\s+for)?\s+(?={_TIMES}$)", r"remind me to \1 ", _said(_SET.sub("remind me ", c)), flags=re.I)
+        said, c = c, re.sub(rf"^remind me (?:called|named|titled|saying)\s+(.+?)(?:\s+for)?\s+(?={_TIMES}$)", r"remind me to \1 ", _SET.sub("remind me ", c), flags=re.I)
         i, m = next(((i, m) for i, m in enumerate(rx.match(c) for rx in _ASKS) if m), (0, None))
         if not m and _SET.match(said):
             i, m = 1, _BARE.match(c)
@@ -507,10 +626,17 @@ def about(d, asked, answer):
     return {**d, "what": f"“{said if len(said) <= 160 else said[:160].rsplit(' ', 1)[0] + '…'}”"}
 
 
+SLEEPS_S = 1800  # an alarm or a command this far off: the PC may sleep before it, and then nothing rings
+
+
+def awake_words(r, now):
+    return " This PC has to be awake then." if r["kind"] in ("job", "alarm") and (r["at"] - now > SLEEPS_S or r.get("every")) else ""
+
+
 def set_words(r, now):
     if r["kind"] == "timer":
         return f"Timer set for {say_length(r['at'] - now)}{': ' + r['text'] if r['text'] else ''}. It ends at {datetime.fromtimestamp(r['at']).strftime('%H:%M')}."
-    rep = f" That repeats: {routines.schedule_words(r['every'])}." if r.get("every") else ""
+    rep = (f" That repeats: {routines.schedule_words(r['every'])}." if r.get("every") else "") + awake_words(r, now)
     if r["kind"] == "job":
         return f"I'll do this {_at(r['at'], now)}: {r['text']}. Say “cancel it” to call it off.{rep}"
     if r["kind"] == "alarm":
@@ -680,8 +806,63 @@ def answer(db, d, now=None):
             a, b, _ = google.span(day, datetime.fromtimestamp(now).astimezone())
             rows = [r for r in rows if a.timestamp() <= r["at"] < b.timestamp()]
         rows = sorted(rows, key=lambda r: r["at"])[:1] if d.get("next") else rows
+        if d.get("left") and rows and rows[0]["kind"] != "timer":  # (a timer's line says it anyway)
+            return f"{line(rows[0], now)}. That is in {say_length(max(60, round((rows[0]['at'] - now) / 60) * 60))}."
         none = f"You have no {d.get('kind') or 'reminder'}s set{' for ' + (day if day.startswith('to') else day.title()) if day else ''}."
         return "\n".join(f"- {line(r, now)}" for r in rows) if len(rows) > 1 else f"{line(rows[0], now)}." if rows else none
+    if d["op"] == "skip":  # that day's only: one that repeats goes on after it (2026-12-26)
+        rows, end = sorted(pending(db, d["kind"]), key=lambda r: r["at"]), None
+        if d["day"]:
+            a, b, _ = google.span(d["day"], datetime.fromtimestamp(now).astimezone())
+            rows, end = [r for r in rows if a.timestamp() <= r["at"] < b.timestamp()], b.timestamp()
+        else:
+            rows = rows[:1]
+        if not rows:
+            left = pending(db, d["kind"])
+            return f"There is no {d['kind']} set" + (f" for {d['day']}." if d["day"] else ".") + (f" Set: {'; '.join(line(r, now) for r in left[:6])}." if left else "")
+        said = []
+        for r in rows:
+            at = routines.next_occurrence(r["every"], r["at"]) if r["every"] else None
+            while at and end and at < end:
+                at = routines.next_occurrence(r["every"], at)
+            db.update("reminders", "id", r["id"], **({"at": at} if at else {"cancelled_at": now}))
+            said.append(f"Skipped: {line({**r, 'every': None}, now)}. It goes on after that: {line({**r, 'at': at}, now)}." if at else f"Cancelled: {line(r, now)}.")
+        return " ".join(said)
+    if d["op"] == "back":
+        rows = pending(db, d["kind"])
+        if rows:
+            return f"{'It is' if len(rows) == 1 else 'They are'} on: {'; '.join(line(r, now) for r in rows[:6])}."
+        r = db.one("SELECT * FROM reminders WHERE kind=? AND cancelled_at>? AND rung_at IS NULL ORDER BY cancelled_at DESC, id DESC LIMIT 1", d["kind"], now - 7 * 86400)
+        at = r and (r["at"] if r["at"] > now else routines.next_occurrence(r["every"], now) if r["every"] else None)
+        if not at:
+            return f"I have no {d['kind']} to turn back on. Say its time, like “{'wake me up at 7' if d['kind'] == 'alarm' else 'remind me at 5 pm to call the bank'}”."
+        db.update("reminders", "id", r["id"], at=at, cancelled_at=None)
+        d["id"] = r["id"]
+        return f"Back on: {line({**r, 'at': at}, now)}.{awake_words({**r, 'at': at}, now)}"
+    if d["op"] == "several":
+        return " ".join(answer(db, x, now) for x in d["all"])
+    if d["op"] == "pause":
+        rows = pending(db, "timer")
+        if len(rows) != 1:
+            return f"Which timer? You have {'; '.join(line(r, now) for r in rows[:6])}. I can pause one when it's the only one." if rows else "No timer is running with me. For the one in the notch, say “pause the focus timer”."
+        db.update("reminders", "id", rows[0]["id"], cancelled_at=now)
+        return f"Paused, with {say_length(max(1, round(rows[0]['at'] - now)))} left. Say “resume the timer” to go on."
+    if d["op"] == "resume":
+        r = db.one("SELECT * FROM reminders WHERE kind='timer' AND rung_at IS NULL AND cancelled_at>? AND at>cancelled_at ORDER BY cancelled_at DESC, id DESC LIMIT 1", now - 86400)
+        if not r:
+            rows = pending(db, "timer")
+            return f"It is running: {'; '.join(line(x, now) for x in rows[:6])}." if rows else "No timer is paused. Say how long, like “set a timer for 10 minutes”."
+        held = now - r["cancelled_at"]  # (both moved by as long as it stood still: "restart the timer" still knows how long it was asked for)
+        db.update("reminders", "id", r["id"], at=r["at"] + held, created_at=r["created_at"] + held, cancelled_at=None)
+        d["id"] = r["id"]
+        return f"Going on: {line({**r, 'at': r['at'] + held}, now)}."
+    if d["op"] == "restart":  # as long again as it was asked for
+        rows = pending(db, "timer") or db.all("SELECT * FROM reminders WHERE kind='timer' AND rung_at>? ORDER BY rung_at DESC, id DESC LIMIT 1", now - JUST_RANG_S)
+        if len(rows) != 1:
+            return f"Which timer? You have {'; '.join(line(r, now) for r in rows[:6])}. Say which one to cancel, then set it again." if rows else "No timer runs or rang just now. Say how long, like “set a timer for 10 minutes”."
+        if rows[0]["rung_at"] is None:
+            db.update("reminders", "id", rows[0]["id"], cancelled_at=now)
+        return answer(db, {"op": "set", "kind": "timer", "what": rows[0]["text"], "at": now + rows[0]["at"] - rows[0]["created_at"], "every": None}, now)
     if d["op"] == "rang":
         rows = [r for r in db.all("SELECT * FROM reminders WHERE rung_at>? ORDER BY rung_at, id", now - 86400) if r["kind"] == d["kind"]]
         clock = lambda t: ("" if datetime.fromtimestamp(t).date() == datetime.fromtimestamp(now).date() else "yesterday at ") + datetime.fromtimestamp(t).strftime("%H:%M")  # noqa: E731
@@ -697,7 +878,15 @@ def answer(db, d, now=None):
             return f"{e} Nothing is changed."
         db.update("reminders", "id", rows[0]["id"], at=at, every=every)
         d["id"] = rows[0]["id"]
-        return f"Changed: {line({**rows[0], 'at': at, 'every': every}, now)}."
+        r = {**rows[0], "at": at, "every": every}
+        return f"Changed: {line(r, now)}.{awake_words(r, now)}"
+    if d.get("hush"):  # just after a ring it means the one that rang: a daily alarm "stopped" at 7:01 was cancelled for good (2026-12-26)
+        rang, left = db.one("SELECT * FROM reminders WHERE rung_at>? AND kind=? ORDER BY rung_at DESC, id DESC LIMIT 1", now - AGAIN_S, d["kind"]), pending(db, d["kind"])
+        if rang and all(r["created_at"] <= rang["rung_at"] for r in left):
+            still = f" Still set: {'; '.join(line(r, now) for r in left[:6])}. To end {'it' if len(left) == 1 else 'one'} too, say “cancel” and its words." if left else ""
+            return f"That {d['kind']} is over, it rang at {datetime.fromtimestamp(rang['rung_at']):%H:%M}.{still}"
+        if d["hush"] == "only":
+            return "Nothing is ringing now." + (f" Set: {'; '.join(line(r, now) for r in left[:6])}." if left else "")
     gone, which = cancel(db, d, now)
     if which:
         return f"Which {d['kind']}? You have " + "; ".join(line(r, now) for r in which[:6]) + f". Say its words, or “cancel all {d['kind']}s”."
@@ -736,6 +925,10 @@ def zones_of(place):
 def time_until(text, now=None, weeks=False):
     """"3 hours 52 minutes until 18:00.", for a clock time as `when` reads it; for a day "Sunday, 15 August 2027: 234 days from now."."""
     now = now or time.time()
+    if text in ("week number", "day of the year"):  # (2026-12-26: Jev called it the PC's state, or an AI guessed it)
+        d = datetime.fromtimestamp(now)
+        y, w, _ = d.isocalendar()
+        return f"It's week {w} of {y}." if text == "week number" else f"Today is day {d.timetuple().tm_yday} of {d.year}."
     if re.fullmatch(rf"{SOME_DAY}|{NEAR_DAY}", text.strip(), re.I):
         d = day_of(text, now) if re.fullmatch(SOME_DAY, text.strip(), re.I) else near_day(text, now)
         n = (d.date() - datetime.fromtimestamp(now).date()).days
@@ -837,6 +1030,8 @@ def _selfcheck():
             ("timer for pasta 10 minutes", "timer", "pasta", now + 600), ("set a timer for 1 hour and 5 minutes", "timer", "", now + 3900),
             ("set a 5-minute pasta timer", "timer", "pasta", now + 300), ("start a timer for 90 seconds for the eggs", "timer", "eggs", now + 90),
             ("timer for an hour", "timer", "", now + 3600),
+            ("set an alarm for half past six", "alarm", "", at(2026, 12, 23, 18, 30)), ("wake me at half past six tomorrow", "alarm", "wake up", at(2026, 12, 24, 6, 30)), ("wake me at quarter to seven", "alarm", "wake up", at(2026, 12, 24, 6, 45)),
+            ("get me up at 7", "alarm", "wake up", at(2026, 12, 24, 7)), ("make sure i'm up by 7 am", "alarm", "wake up", at(2026, 12, 24, 7)), ("don't let me sleep past 8", "alarm", "wake up", at(2026, 12, 24, 8)), ("6 am alarm", "alarm", "", at(2026, 12, 24, 6)),
             ("set an alarm for 7 am", "alarm", "", at(2026, 12, 24, 7)), ("wake me up at 7", "alarm", "wake up", at(2026, 12, 24, 7)),
             ("wake me up in 30 minutes", "alarm", "wake up", now + 1800), ("wake me up tomorrow at 6:30", "alarm", "wake up", at(2026, 12, 24, 6, 30)),
             # (2026-12-23: "for 6" was refused, "at 6" worked)
@@ -897,7 +1092,11 @@ def _selfcheck():
         assert follow("make it 10 minutes later", one, now)["by"] == 600 and follow("cancel it", one)["op"] == follow("no, delete that", one)["op"] == "cancel"
         assert not any(follow(s, one, now) for s in ("make it shorter", "change it to blue", "make it a pdf", "set it on the table", "cancel my flight", "stop", "move it to documents", "open it"))
         assert "Nothing was said" in about(parse("remind me about that tomorrow", now), "", "")["why"] and about({"op": "list"}, "a", "b") == {"op": "list"}
-        assert say("wake me up at 7") == "Alarm set tomorrow at 07:00."
+        assert say("wake me up at 7") == "Alarm set tomorrow at 07:00. This PC has to be awake then."
+        assert "awake" not in say("wake me up in 20 minutes") and "awake" not in say("remind me tomorrow at 9 to pay the gas"), "soon, or a reminder (it is told late): not said"
+        assert awake_words({"kind": "alarm", "at": now + 600, "every": {"type": "daily"}}, now) and not awake_words({"kind": "alarm", "at": now + 600, "every": None}, now), \
+            "a repeating one rings again long after"
+        db.c.execute("DELETE FROM reminders WHERE text = 'pay the gas' OR (kind = 'alarm' AND at < ?)", (now + 3600,))
         assert say("remind me every day at 9 pm to stretch") == "I'll remind you at 21:00: stretch. That repeats: " + routines.schedule_words(
             {"type": "daily", "time": "21:00", "weekdays": list(range(7))}) + "."
         assert say("how long is left on my timer", now + 60) == "Timer: 9 minutes left."
@@ -930,6 +1129,14 @@ def _selfcheck():
         assert parse("don't disturb me until 5 pm", t1)["until"] == when("5 pm", t1)[0] and parse("be quiet for an hour", t1)["until"] == t1 + 3600 and parse("don't disturb me until the meeting is over", t1)["op"] == "cant"
         assert not any((parse(x, t1) or {}).get("op") == "quiet" for x in ("be quiet", "quiet", "don't disturb the other tasks", "turn on focus mode", "start a 25 minute focus timer", "leave me alone", "disturb me", "turn on do not disturb", "turn off do not disturb", "do not disturb mode on"))
         thu = datetime(2026, 12, 24, 16, 0).timestamp()  # a Thursday
+        dec_, late_ = at(2026, 12, 24, 10), at(2028, 10, 20, 10)
+        for said_, now_, want_ in (("diwali", dec_, "Friday, 29 October 2027: 309 days from now."), ("holi", dec_, "Monday, 22 March 2027: 88 days from now."), ("diwali this year", dec_, "Sunday, 8 November 2026: 46 days ago."),
+                                   ("diwali", late_, "Monday, 5 November 2029: 381 days from now."), ("uttarayan", dec_, "Thursday, 14 January 2027: 21 days from now."), ("christmas next year", dec_, "Saturday, 25 December 2027: 366 days from now.")):
+            assert time_until(said_, now_) == want_, (said_, time_until(said_, now_))
+        assert parse("remind me on diwali at 7 pm to light the lamps", dec_)["at"] == at(2027, 10, 29, 19) and day_of("diwali 2050", dec_) is None, "the table ends: no day is made up"
+        for said_, at_ in (("remind me a week before christmas to buy gifts", at(2027, 12, 18, 9)), ("remind me to book tickets 2 weeks before diwali", at(2027, 10, 15, 9)), ("remind me the day before 15 january to pay", at(2027, 1, 14, 9)), ("remind me the day before holi at 6 pm to call dad", at(2027, 3, 21, 18))):
+            assert (parse(said_, dec_ + 2 * 86400) or {}).get("at") == at_, (said_, parse(said_, dec_ + 2 * 86400))
+        assert (parse("remind me every diwali to light the lamps", dec_) or {}).get("op") != "set", "never the same date every year"
         for said_, want_ in (("tomorrow", "Friday, 25 December 2026: tomorrow."), ("last friday", "Friday, 18 December 2026: 6 days ago."), ("in 10 days", "Sunday, 3 January 2027: 10 days from now."),
                              ("two weeks ago", "Thursday, 10 December 2026: 14 days ago."), ("the day after tomorrow", "Saturday, 26 December 2026: 2 days from now."), ("last thursday", "Thursday, 17 December 2026: 7 days ago.")):
             assert time_until(said_, thu) == want_, (said_, time_until(said_, thu))
@@ -946,7 +1153,7 @@ def _selfcheck():
         for s, want in (("move my 5 pm reminder to 6", "Changed: “call Mia” at 18:00."), ("change the reminder to call Mia to tomorrow", "Changed: “call Mia” tomorrow at 18:00."),
                         ("push my call Mia reminder back by 30 minutes", "Changed: “call Mia” tomorrow at 18:30."), ("move the call Mia reminder to 4 pm", "Changed: “call Mia” tomorrow at 16:00."),
                         ("change the pills reminder to 10", "Changed: “take my pills” tomorrow at 10:00 (Every day at 10:00)."), ("move my pills reminder to every monday at 8 am", "Changed: “take my pills” on 4 January at 08:00 (Mon at 08:00)."),
-                        ("change my alarm from 6 to 7", "Changed: Alarm tomorrow at 07:00."), ("move my alarm 10 minutes earlier", "Changed: Alarm tomorrow at 06:50."), ("add 5 minutes to the timer", "Changed: Timer: 15 minutes left."),
+                        ("change my alarm from 6 to 7", "Changed: Alarm tomorrow at 07:00. This PC has to be awake then."), ("move my alarm 10 minutes earlier", "Changed: Alarm tomorrow at 06:50. This PC has to be awake then."), ("add 5 minutes to the timer", "Changed: Timer: 15 minutes left."),
                         ("change the timer to 20 minutes", "Changed: Timer: 20 minutes left."), ("move my reminder to 6", "Which reminder? You have "), ("move my dentist reminder to 6", "There is no reminder like that set."),
                         ("push my pills reminder by 10 minutes", "That one repeats."), ("move the pills reminder to tomorrow", "That one repeats, and that is one day only.")):
             before = [(r["id"], r["at"], r["every"]) for r in pending(db)]
@@ -964,6 +1171,61 @@ def _selfcheck():
         db.c.execute("DELETE FROM reminders WHERE text='call Mia'")
         assert say("snooze it for 5 minutes", t1 + 80).startswith("I'll remind you at 13:06") and say("cancel all reminders", t1 + 81).startswith("Cancelled")
         assert say("snooze", t1 + 7200).startswith("Nothing rang"), "long over: not what is meant"
+        # about one that is set (2026-12-26): asked, skipped for a day, back on, repeated, silenced
+        t4 = at(2027, 1, 4, 22, 0)
+        assert say("is my alarm on", t4) == "You have no alarms set." and say("mute the alarm", t4) == "Nothing is ringing now." and say("turn my alarm back on", t4).startswith("I have no alarm to turn back on")
+        say("set an alarm for 7 am every day", t4)
+        for s in ("is my alarm on", "did you set the alarm", "is there an alarm set for tomorrow", "is there an alarm for tomorrow"):
+            assert say(s, t4).startswith("Alarm tomorrow at 07:00"), (s, say(s, t4))
+        assert say("how long until my alarm rings", t4).endswith("That is in 9 hours.") and say("silence the alarm", t4).startswith("Nothing is ringing now. Set: Alarm tomorrow")
+        got = say("skip tomorrow's alarm", t4)
+        assert got.startswith("Skipped: Alarm tomorrow at 07:00. It goes on after that: Alarm") and [r["at"] for r in pending(db, "alarm")] == [at(2027, 1, 6, 7, 0)], got
+        assert say("no alarm tomorrow", t4).startswith("There is no alarm set for tomorrow. Set: ") and len(pending(db, "alarm")) == 1
+        assert say("repeat my alarm every weekday", t4).startswith("Changed: Alarm") and pending(db, "alarm")[0]["every"]["time"] == "07:00"
+        say("cancel my alarm", t4)
+        got = say("turn my alarm back on", t4)
+        assert got.startswith("Back on: Alarm") and len(pending(db, "alarm")) == 1 and say("turn on my alarm", t4).startswith("It is on: Alarm"), got
+        say("cancel all alarms", t4), say("wake me up at 6 am tomorrow", t4)
+        assert say("don't wake me up tomorrow", t4).startswith("Cancelled: ") and not pending(db, "alarm")
+        say("set a timer for 10 minutes", t4)
+        got = say("restart the timer", t4 + 300)
+        assert [r["at"] for r in pending(db, "timer")] == [t4 + 900], (got, pending(db, "timer"))
+        due(db, t4 + 901)
+        assert say("start the timer again", t4 + 960) and [r["at"] for r in pending(db, "timer")] == [t4 + 1560]
+        db.c.execute("DELETE FROM reminders WHERE kind!='reminder' AND created_at>=?", (t4,))
+        for s in ("is there an alarm app for windows", "how long is the timer function", "did the alarm component get fixed", "repeat my alarm code", "turn on the alarm light", "is the timer in python precise", "skip the reminder email", "restart the timer service"):
+            assert parse(s, t4) is None or parse(s, t4)["op"] not in ("list", "skip", "back", "restart", "move"), (s, parse(s, t4))
+        # paused, several at once (2026-12-26)
+        for r in pending(db, "timer"):
+            db.update("reminders", "id", r["id"], cancelled_at=1.0)
+        tell = lambda x, at: answer(db, parse(x, at), at)  # noqa: E731
+        assert tell("pause the timer", t4).startswith("No timer is running with me.") and tell("resume the timer", t4).startswith("No timer is paused")
+        tell("set a timer for 10 minutes", t4)
+        assert tell("pause the timer", t4 + 240).startswith("Paused, with 6 minutes left") and not pending(db, "timer") and tell("resume the timer", t4 + 1240).startswith("Going on: ")
+        assert [round(r["at"] - t4) for r in pending(db, "timer")] == [1600] and tell("resume my timer", t4 + 1241).startswith("It is running: ")
+        tell("restart the timer", t4 + 1300)
+        assert [round(r["at"] - t4) for r in pending(db, "timer")] == [1900], "as long as it was asked for, the pause left out"
+        for x, want in (("set two timers for 5 and 10 minutes", [300, 600]), ("set a timer for 5 minutes and another for 10 minutes", [300, 600]), ("set timers for 1, 2 and 3 minutes", [60, 120, 180]),
+                        ("set a timer for 30 seconds and a timer for 1 hour", [30, 3600])):
+            assert [round(y["at"] - t4) for y in parse(x, t4)["all"]] == want, (x, parse(x, t4))
+        assert parse("set a timer for 1 hour and 10 minutes", t4)["op"] == "set" and parse("set two timers for 5 minutes", t4)["op"] == "cant" and parse("set three timers for 5 and 10 minutes", t4)["op"] == "cant"
+        assert tell("set two timers for 5 and 10 minutes", t4 + 1300).count("imer") >= 2 and len(pending(db, "timer")) == 3 and tell("pause the timer", t4 + 1301).startswith("Which timer?")
+        for x in ("pause the music", "resume the meeting", "hold the timer for me", "continue the timer app"):
+            assert parse(x, t4) is None or parse(x, t4)["op"] not in ("pause", "resume"), x
+        db.c.execute("DELETE FROM reminders WHERE kind='timer'")
+        # "stop the alarm" as it rings: that ring, never tomorrow's; "cancel" means what it says, and so does "stop" for one set since, or long after the ring (2026-12-26)
+        t3 = at(2027, 1, 4, 7, 0)
+        say("set an alarm for 7 am every day", t3 - 3600)
+        assert [r["kind"] for r in due(db, t3 + 1)] == ["alarm"]
+        for s in ("stop the alarm", "turn off the alarm", "turn off my alarm"):
+            got = say(s, t3 + 60)
+            assert got.startswith("That alarm is over, it rang at 07:00. Still set: Alarm tomorrow at 07:00") and len(pending(db, "alarm")) == 1, (s, got)
+        assert say("stop the alarm", t3 + 3600).startswith("Cancelled: Alarm tomorrow") and not pending(db, "alarm"), "an hour later: the one that is set"
+        say("set a timer for 1 minute", t3), due(db, t3 + 61)
+        assert say("stop the timer", t3 + 70) == "That timer is over, it rang at 07:01."
+        say("set a timer for 10 minutes", t3 + 80)
+        assert say("stop the timer", t3 + 90).startswith("Cancelled: Timer"), "set after the ring: that one"
+        db.c.execute("DELETE FROM reminders WHERE kind!='reminder' AND created_at>=?", (t3 - 3600,))
         say("set a timer for 10 minutes")
         say("remind me every weekday at 9 am to stand up")
         rows = shown(db, now)  # the Tasks page's: what, when, and Cancel on each
@@ -976,6 +1238,43 @@ def _selfcheck():
             assert [r["what"] for r in shown(db, now)] == ["stand up"]
         db.c.close()
     at_ = datetime(2026, 12, 24, 3, 0, tzinfo=zoneinfo.ZoneInfo("Asia/Kolkata"))
+    # New Year is near (2026-12-26): a day with a name in a reminder, only after "on" or "at"; its eve; and the next Friday, said on a Friday
+    monday_, friday_ = at(2026, 12, 28, 10), at(2027, 1, 1, 0, 30)
+    for said_, then_ in (("remind me on new year's eve at 6 pm to buy cake", at(2026, 12, 31, 18)), ("remind me to call home on christmas", at(2027, 12, 25, 9)), ("remind me at new year to call home", at(2027, 1, 1, 9)),
+                         ("remind me on christmas eve at 7 pm to call home", at(2027, 12, 24, 19)), ("remind me to buy a christmas cake tomorrow at 5 pm", at(2026, 12, 29, 17)), ("set a reminder for new year's eve at 6 pm", at(2026, 12, 31, 18)),
+                         ("set an alarm for new year's day at 8 am", at(2027, 1, 1, 8)), ("set a reminder for christmas shopping", None),
+                         ("remind me on new year's eve at midnight to call mom", at(2027, 1, 1)), ("set an alarm for midnight on new year's eve", at(2027, 1, 1)), ("remind me on christmas eve at 12 am to call mom", at(2027, 12, 25)),
+                         ("remind me on new year's day at midnight to call mom", at(2027, 1, 1)), ("remind me to ask what we do on new year's eve tomorrow at 5 pm", at(2026, 12, 29, 17)), ("remind me tonight at midnight to call mom", at(2026, 12, 29)),
+                         ("remind me tonight at 8 to call mom", at(2026, 12, 28, 20)), ("remind me next friday to water the plants", at(2027, 1, 1, 9))):
+        assert (got_ := parse(said_, monday_)).get("at") == then_, (said_, got_)
+    for said_, then_, day_ in (("remind me every 5th to pay rent", at(2027, 1, 5, 9), 5), ("remind me every 5th of the month at 10 am to pay rent", at(2027, 1, 5, 10), 5), ("remind me to pay rent every 31st", at(2026, 12, 31, 9), 31),
+                               ("remind me every christmas to call home", at(2027, 12, 25, 9), 25), ("remind me every year on new year's day at 8 am to call home", at(2027, 1, 1, 8), 1)):
+        assert (got_ := parse(said_, monday_)).get("at") == then_ and got_["every"]["day"] == day_, (said_, got_)
+    for way_, then_ in (("on the 30th of next month", at(2027, 1, 30, 9)), ("next month on the 5th at 6 pm", at(2027, 1, 5, 18)), ("on the first", at(2027, 1, 1, 9)), ("on the thirty first at 5 pm", at(2026, 12, 31, 17)),
+                        ("on the second of february", at(2027, 2, 2, 9)), ("on the 2nd of february", at(2027, 2, 2, 9)), ("on the 5th march at 6 pm", at(2027, 3, 5, 18)), ("on the 15th of august 2028", at(2028, 8, 15, 9)), ("at the end of the month", at(2026, 12, 31, 9)), ("today evening", at(2026, 12, 28, 18)), ("today night at 10", at(2026, 12, 28, 22)),
+                        ("at midday", at(2026, 12, 28, 12)), ("in a quarter of an hour", at(2026, 12, 28, 10, 15)), ("in a few minutes", at(2026, 12, 28, 10, 5)), ("a week from today", at(2027, 1, 4, 10)), ("two hours later", at(2026, 12, 28, 12)),
+                        ("at 530 pm", at(2026, 12, 28, 17, 30)), ("at 1230 pm", at(2026, 12, 28, 12, 30)), ("at 17 30", at(2026, 12, 28, 17, 30)), ("at 1730 hours", at(2026, 12, 28, 17, 30)), ("at 5 pm sharp", at(2026, 12, 28, 17)),
+                        ("weekly on friday", at(2027, 1, 1, 9)), ("on 30 december morning", at(2026, 12, 30, 9)), ("on the 31st evening", at(2026, 12, 31, 18)), ("on 30 december night", at(2026, 12, 30, 20))):
+        for said_ in (f"remind me {way_} to call home", f"remind me to call home {way_}"):
+            assert ((got_ := parse(said_, monday_)) or {}).get("at") == then_ and got_["what"] == "call home", (said_, got_)
+    assert [parse(x, monday_)["what"] for x in ("remind me tomorrow at 9 to buy the first book of the series", "remind me at 6 pm to ask about the end of the month sale", "remind me tomorrow to sell it at 2000 rupees")] == [
+        "buy the first book of the series", "ask about the end of the month sale", "sell it at 2000 rupees"], "words of what is to be remembered stay"
+    assert [parse(x, monday_)["op"] for x in ("remind me every 2nd day to water the plants", "remind me every 5th friday to pay")] == ["cant"] * 2, "no day of the month"
+    for said_, then_, what_ in (("remind me to order cake for the party on new year's eve on 30 december at 5 pm", at(2026, 12, 30, 17), "order cake for the party on new year's eve"),
+                                ("remind me to check the sale on new year next week", at(2027, 1, 4, 9), "check the sale on new year"), ("remind me on new year's eve at 12 to wish everyone", at(2027, 1, 1), "wish everyone"),
+                                ("remind me on new year's eve at 12 noon to cook", at(2026, 12, 31, 12), "cook"), ("remind me on new year's eve at 12:30 pm to cook", at(2026, 12, 31, 12, 30), "cook")):
+        got_ = parse(said_, monday_)
+        assert (got_.get("at"), got_.get("what")) == (then_, what_), (said_, got_)
+    for said_, then_ in (("add christmas party tomorrow at 7 pm to my calendar", at(2026, 12, 29, 19)), ("add a new year party on 31 december at 9 pm to my calendar", at(2026, 12, 31, 21)), ("add republic day rehearsal on friday at 8 am to my calendar", at(2027, 1, 1, 8)),
+                         ("add new year party at 9 pm to my calendar", at(2026, 12, 28, 21)), ("add dinner on new year's eve at 8 pm to my calendar", at(2026, 12, 31, 20))):
+        assert when(said_, monday_)[0] == then_, (said_, when(said_, monday_))
+    assert [parse(x, monday_)["op"] for x in ("cancel the reminder for new year", "cancel the alarm for new year's day", "cancel my reminder for christmas", "move my reminder for new year to 8 am")] == ["cancel"] * 3 + ["move"]
+    assert parse("remind me to ask what we do on new year's eve tomorrow at 5 pm", monday_)["what"] == "ask what we do on new year's eve"
+    assert [parse(f"remind me on new year's eve at {x} to call mom", at(2026, 12, 31, 20)).get("at") for x in ("6 pm", "midnight")] == [None, at(2027, 1, 1)], "said that evening: 6 pm has passed, midnight is to come"
+    assert parse("remind me tonight at 1 am to sleep", at(2026, 12, 29, 0, 30))["at"] == at(2026, 12, 29, 1), "said after midnight: this night's"
+    assert parse("remind me to buy a christmas cake tomorrow at 5 pm", monday_)["what"] == "buy a christmas cake" and parse("remind me next friday to water the plants", friday_)["at"] == at(2027, 1, 8, 9)
+    assert [time_until(x, monday_) for x in ("new year's eve", "new years eve", "christmas", "new year's day", "valentine's day")] == ["Thursday, 31 December 2026: 3 days from now."] * 2 + [
+        "Saturday, 25 December 2027: 362 days from now.", "Friday, 1 January 2027: 4 days from now.", "Sunday, 14 February 2027: 48 days from now."]
     assert zones_of("London") == zones_of("the UK") == ("Europe/London",) and zones_of("new  york") == ("America/New_York",) and zones_of("Narnia") == zones_of("the morning") == zones_of("") == ()
     assert all(zoneinfo.ZoneInfo(z) for zs in _PLACES for z in zs.split()), "every zone in the list is one"
     here_ = at_.astimezone()

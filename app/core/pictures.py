@@ -33,7 +33,9 @@ FOLDER = Path(__file__).resolve().parent.parent / "data" / "tmp" / "pictures"
 
 async def _get(url, params=None, timeout=SEARCH_S):
     import httpx
-    async with httpx.AsyncClient(headers=HEADERS, timeout=timeout, follow_redirects=True) as c:
+
+    from .probes import tls
+    async with httpx.AsyncClient(verify=tls(), headers=HEADERS, timeout=timeout, follow_redirects=True) as c:
         r = await c.get(url, params=params)
         r.raise_for_status()
         return r.content

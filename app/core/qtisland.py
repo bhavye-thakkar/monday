@@ -24,7 +24,7 @@ from . import clips as C
 from . import island as I
 from . import qtkit as K
 from . import qtlooks as L
-from .notch import CARD_R, OPEN_W, PAD, STATES, bezier, pill_name
+from .notch import CARD_R, OPEN_W, PAD, STATES, bezier, pill_name, with_rest
 from .qtkit import TEXT, TEXT_2, TEXT_3, Button, Elided, IconButton, font, label, mix, reduced_motion
 from PySide6.QtCore import QLocale, QObject, QPoint, QPointF, QRectF, QSize, Qt, QTimer, QVariantAnimation, Signal
 from PySide6.QtGui import QBrush, QColor, QFontMetricsF, QImage, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap
@@ -1165,7 +1165,7 @@ class AiTile(Tile):
             kind.setVisible(i < len(shown))
             ln.setVisible(i < len(shown))
             ln.setFont(font(13 if on else 11.5, 500))
-            ln.setStyleSheet(f"color: {'#F5F6F8' if on else '#6B7079'}; background: transparent;")
+            ln.setStyleSheet(f"color: {'#F5F6F8' if on else TEXT_3}; background: transparent;")
             ln.set(words, live and on)
         self.line = self.rows[min(at - top, 2)] if shown else self.rows[1]
         self.title.set(name)
@@ -1228,8 +1228,8 @@ class AiTile(Tile):
         self.rest.set(rest)
         stood = getattr(self, "name_lb", None) is not None  # (the island's tile: its title has the whole line; the rest is in its tip, 2026-12-02)
         self.rest.setVisible(bool(rest) and not stood)
-        if stood:
-            self.title.setToolTip(K.tip(f"{name} · {rest}") if rest else "")
+        if stood and rest:
+            self.title.setToolTip(K.tip(f"{name} · {rest}"))
         if self.size == "big" and (rows or mine):  # a session: its last steps where the last task was (newest last, bright); Monday's own
             self.line.hide()                        # tasks: the newest first, bright
             self.sub.hide()
@@ -1348,12 +1348,12 @@ class AgentsTile(Tile):
             items = [pl for pl in items if not (pl.get("session") and pl["session"] == (self.n.card_session or {}).get("key"))]
         if self.size == "small" and not self.card:
             self.title.set("Agents")
-            self.line.set(f"{len(items)} open" + (f" · {asks} asks you" if asks else "") if items else I.WIDGETS["agents"][2])
+            self.line.set(f"{len(items)} open" + (f" · {asks} ask{'s' * (asks == 1)} you" if asks else "") if items else I.WIDGETS["agents"][2])
             self.setAccessibleName(f"Agents: {self.line.accessibleName()}")
             return
         cols = 1 if self.card and not any(it["size"] == "wide" for it in row) else 2  # (a third of the island's row holds one, Grid.rect_of)
         most = 3 * cols if self.card else 4 if self.size == "big" else 2
-        shown = items[:most] if len(items) <= most else items[:most - 1] + [{"name": f"{len(items) - most + 1} more", "more": True}]
+        shown = with_rest(items, most)
         sig = (cols, *((pl.get("name"), pl.get("session"), pl.get("hwnd"), pl.get("folder"), pl.get("exe"), str(pl.get("state")), self.n.pill_badge(pl))
                        for pl in shown))  # (its window too: a click goes to the one that is open now)
         if sig != getattr(self, "_sig", None):
@@ -1374,7 +1374,7 @@ class AgentsTile(Tile):
                 self.pills.append(pill)
         self.empty.setText("" if items else "No agents or IDEs open. Pick the ones to keep here in Settings › Agents.")
         self.empty.setVisible(not items)
-        self.setAccessibleName(f"Agents: {', '.join(pl.get('name') or '?' for pl in items) or 'none open'}" + (f"; {asks} asks you" if asks else ""))
+        self.setAccessibleName(f"Agents: {', '.join(pl.get('name') or '?' for pl in items) or 'none open'}" + (f"; {asks} ask{'s' * (asks == 1)} you" if asks else ""))
         if self.card:
             self.grid.solo()  # (its first agent came, or its last went: the overview's two cards, or the one)
 
@@ -1798,6 +1798,7 @@ class MinutesView(QWidget):
         self.past_btn = K.Button("Past MOMs", "glass", height=28, weight=500, name="Past MOMs")
         self.past_btn.clicked.connect(lambda: self.n.minutes_open())
         self.up_btn = K.Button("Upload", "glass", height=28, weight=500, name="Upload a meeting recording for Monday to read")  # (docs/adr/0036: a recording the owner already has)
+        self.up_btn.setToolTip(self.up_btn.accessibleName())
         self.up_btn.clicked.connect(lambda: self.n.minutes_upload())
         self.open_btn = K.Button("Open", "glass", height=28, weight=500, name="Open the whole MOM in Monday's window")
         self.open_btn.clicked.connect(lambda: self.n.minutes_open())
@@ -1887,7 +1888,7 @@ class MinutesView(QWidget):
         self.dot.set("wait" if paused or writing else "bad" if on else "off")
         self.dot.setVisible(on or writing)
         self.state.set(title if on or writing else ("MOM saved" if st.get("status") == "complete" else "MOM isn't finished" if st.get("status") == "incomplete" else "MOM"))
-        self.clock.setText(f"{clock(st.get('seconds') or 0)} · {st.get('lines') or 0} lines" if (on or writing or saved) else "")
+        self.clock.setText(f"{clock(st.get('seconds') or 0)} · {st.get('lines') or 0} line{'s' * (st.get('lines') != 1)}" if (on or writing or saved) else "")
         self.clock.setVisible(bool(self.clock.text()))
         self.btn.setEnabled(not writing)
         self.btn.setText("Stop MOM" if on else "Start MOM")
@@ -2111,7 +2112,8 @@ class Grid(QWidget):
     # the mouse on a tile (forwarded by Tile)
     def pressed(self, tile, e):
         at = tile.mapTo(self, e.position().toPoint())
-        self._press = {"tile": tile, "at": at, "glob": e.globalPosition().toPoint(), "held": False, "moved": False, "t": time.monotonic()}
+        self._press = {"tile": tile, "at": at, "glob": e.globalPosition().toPoint(), "held": False, "moved": False, "t": time.monotonic(),
+                       "real": QApplication.mouseButtons() != Qt.MouseButton.NoButton}  # (the mouse's own, not one a check sent straight to the tile)
         if self.editing:
             return self.over.press_at(QPointF(at))
         self._hold.start()
@@ -2155,6 +2157,9 @@ class Grid(QWidget):
     def _held(self):
         pr = self._press
         if pr is None or pr["moved"] or not self.isVisible():
+            return
+        if pr["real"] and QApplication.mouseButtons() == Qt.MouseButton.NoButton:  # let go on a control in the tile (a session's dot, a pill): its release never came here
+            self._press = None
             return
         pr["held"] = True
         self.edit(True)

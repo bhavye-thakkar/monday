@@ -246,6 +246,18 @@ def plain_step(s):
     return s
 
 
+def why_first(error):
+    """What went wrong alone, for a place with room for a line or two: a plan's error says what worked first, then "Then: " what didn't (executor.run_plan)."""
+    return str(error or "").split("\nThen: ")[-1]
+
+
+def asks_back(error):
+    """Whether what stopped a task is a question to the owner ("Which one do you mean?"): theirs to answer, no fault. Monday's stands first, last or after
+    "Then: "; one in the middle is a program's (npm's "Did you mean this?")."""
+    lines = str(error or "").splitlines()
+    return any(x.rstrip().endswith("?") for i, x in enumerate(lines) if i in (0, len(lines) - 1) or x.startswith("Then: "))
+
+
 def writer(name):
     """The AI that wrote an answer, as the owner knows it: three models are only called "whichever" by their maker
     (2026-12-24: "default wrote this from them" under the news)."""
@@ -352,6 +364,10 @@ if __name__ == "__main__":
                           ('get_window_state: snapshot_id=s02: act on a control by its element_token "s02:<n>"', "Read the window"),
                           ("open the_file.txt", "open the_file.txt"), ("", ""), (None, "")):
             assert plain_step(raw) == said_ == plain_step(said_), (raw, plain_step(raw))
+        assert why_first("Opened A.\nOpened B.\nThen: I couldn't find C.") == "I couldn't find C." and why_first("Then: x") == "Then: x" and why_first(None) == "", "what went wrong alone"
+        assert not asks_back("npm error Missing script: \"strt\"\nDid you mean this?\n  npm run start"), "a program's own question in the middle"
+        assert asks_back("Opened A.\nThen: Which one do you mean?\n1. x\n2. y") and asks_back("2 of 3 done. Which Notepad do you mean?\nOpened Calculator.") and not asks_back("Opened Calculator.\nThen: Ghost isn't installed.") and not asks_back(None), \
+            "a question to the owner is none of Monday's faults, wherever it stands"
         assert plan_lines([{"label": "Read", "status": "done"}, {"label": "Edit", "status": "running"}, {"label": "Test", "status": "pending"},
                            {"label": "", "status": "pending"}, "x"]) == [("✓", "Read"), ("●", "Edit"), ("○", "Test")]
         long_plan = plan_lines([{"label": f"p{i}", "status": "done" if i < 9 else "running" if i == 9 else "pending"} for i in range(14)])

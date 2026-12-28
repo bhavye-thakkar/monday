@@ -248,11 +248,12 @@ class Parts:
                 self.task.cancel()
 
     async def _fetch(self, key, left):
+        from .probes import tls
         name = PARTS[key]["name"]
         self.receipt(True, f"Fetching {name} ({mb(self.total[key])})")
         try:
             TMP.mkdir(parents=True, exist_ok=True)
-            async with httpx.AsyncClient(follow_redirects=True, timeout=httpx.Timeout(30, read=60), headers={"User-Agent": "Monday", "Accept-Encoding": "identity"}) as c:
+            async with httpx.AsyncClient(verify=tls(), follow_redirects=True, timeout=httpx.Timeout(30, read=60), headers={"User-Agent": "Monday", "Accept-Encoding": "identity"}) as c:
                 for item in left:
                     if self.stopping:
                         raise asyncio.CancelledError

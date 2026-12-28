@@ -19,7 +19,7 @@ import faulthandler  # noqa: E402
 
 faulthandler.enable()  # a native crash (an access violation in a Windows API call) prints its Python stack instead of vanishing
 
-from . import repair  # noqa: E402  (standard library only: a repair cut short may have left the rest of Monday broken)
+from . import port_free, repair  # noqa: E402  (standard library only: a repair cut short may have left the rest of Monday broken)
 
 try:
     repair.CUT_SHORT = repair.undo_unfinished()
@@ -40,12 +40,12 @@ def open_hud():
 
 def core_answers():
     try:
-        return httpx.get(f"http://127.0.0.1:{PORT}/api/hello", timeout=1.5).json().get("version") is not None
+        return httpx.get(f"http://127.0.0.1:{PORT}/api/hello", timeout=1.5, verify=False).json().get("version") is not None
     except (httpx.HTTPError, ValueError):
         return False
 
 
-if core_answers():
+if not port_free(PORT) and core_answers():
     print(f"Monday Core is already running on http://127.0.0.1:{PORT}")
     if "--open" in sys.argv:
         open_hud()

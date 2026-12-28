@@ -2378,7 +2378,7 @@ class Chip(QLabel):
         bg, fg, edge = {"amber": (AMBER_BG, AMBER, None), "lit": ("#2a1d1d", TEXT, "#7a3a40"),
                         "plain": ("#1f2226", "#c4c7cc", None), "dark": ("#1c1c20", TEXT_2, None),  # (dark: the recording's chips, no edge)
                         "glass": (alpha("#ffffff", 0.07 + 0.05 * self._hover.value), "#b9bdc4", None),  # (the notch's: Coucou 0.9.1's)
-                        "plan": ("#0e0f11", "#6b7079", None)}[self.tone]
+                        "plan": ("#0e0f11", TEXT_3, None)}[self.tone]
         if self.tone == "plan":  # (its colour at its edge, 14 %; under the pointer or the focus 55 %, its ground 18 % and its words in it too)
             k, c = 1.0 if self.hasFocus() else self._hover.value, self.dot_color
             bg, fg, edge = mix(bg, c, 0.18 * k), mix(fg, mix(c, "#ffffff", 0.3), k), alpha(c, 0.14 + 0.41 * k)
@@ -2498,12 +2498,11 @@ class Elided(QLabel):
         self.setStyleSheet(f"color: {color}; background: transparent;")
         self.setMinimumWidth(20)
         self.setTextFormat(Qt.TextFormat.PlainText)
-        self._full = ""
+        self._full = self._tip = ""
         self.set(text)
 
     def set(self, text: str):
-        self._full = " ".join(str(text or "").split())
-        self.setToolTip(tip(self._full) if len(self._full) > 40 else "")
+        self._full, self._tip = " ".join(str(text or "").split()), self.toolTip()
         self.setAccessibleName(self._full)
         self._fit()
 
@@ -2512,7 +2511,11 @@ class Elided(QLabel):
         super().resizeEvent(e)
 
     def _fit(self):
-        super().setText(self.fontMetrics().elidedText(self._full, Qt.TextElideMode.ElideRight, max(20, self.width())))
+        cut = self.fontMetrics().elidedText(self._full, Qt.TextElideMode.ElideRight, max(20, self.width()))
+        super().setText(cut)
+        if self.toolTip() == self._tip:  # (its page gave it none of its own)
+            self._tip = tip(self._full) if cut != self._full or len(self._full) > 40 else ""
+            self.setToolTip(self._tip)
 
     def sizeHint(self):
         return QSize(min(600, self.fontMetrics().horizontalAdvance(self._full) + 4), super().sizeHint().height())
@@ -3431,12 +3434,31 @@ def collect_on_ui_thread(app):
     return t
 
 
+def out_of_sight():
+    """A self-check's (or a picture run's) windows on a desktop of their own, before this thread has any window. (2026-12-26: on the owner's they took the
+    focus from what the owner was typing in, read the owner's own pointer, and Windows took seconds to show each one: 3.7 s of work in 294 s, where the same
+    check aside ended green in 69.) -> moved, or None: nothing to move, or not Windows."""
+    if sys.platform != "win32" or not {"--check", "--shot"} & set(sys.argv) or QApplication.instance() is not None:
+        return None
+    import ctypes
+    from ctypes import wintypes as w
+    u = ctypes.WinDLL("user32", use_last_error=True)
+    u.CreateDesktopW.restype, u.CreateDesktopW.argtypes = w.HANDLE, (w.LPCWSTR, ctypes.c_void_p, ctypes.c_void_p, w.DWORD, w.DWORD, ctypes.c_void_p)
+    u.SetThreadDesktop.argtypes = (w.HANDLE,)
+    d = u.CreateDesktopW(f"monday-check-{os.getpid()}", None, None, 0, 0x1FF, None)  # (its own for each check: two at once don't meet either)
+    ok = bool(d and u.SetThreadDesktop(d))
+    if not ok:
+        print(f"this check's windows stay on the owner's desktop (Windows' error {ctypes.get_last_error()})", file=sys.stderr)
+    return ok
+
+
 def make_app(argv=None) -> QApplication:
     """The one QApplication: Fusion (the same controls on every OS), dark (Windows and macOS draw dark title bars for it), the
     platform's UI face, the style sheet above, Monday's icon."""
     app = QApplication.instance()
     if app is not None:
         return app
+    out_of_sight()
     QGuiApplication.setHighDpiScaleFactorRoundingPolicy(Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
     app = QApplication(list(argv) if argv else sys.argv[:1])
     app.setApplicationName("Monday")
@@ -3596,6 +3618,14 @@ def _check():
         nonlocal ok
         print(("ok   " if cond else "FAIL ") + name + (f"  ({detail})" if detail else ""))
         ok = ok and bool(cond)
+
+    if sys.platform == "win32":
+        import ctypes
+        from ctypes import wintypes as w
+        u, at = ctypes.WinDLL("user32"), ctypes.create_unicode_buffer(80)
+        u.GetThreadDesktop.restype, u.GetUserObjectInformationW.argtypes = w.HANDLE, (w.HANDLE, ctypes.c_int, ctypes.c_void_p, w.DWORD, ctypes.c_void_p)
+        u.GetUserObjectInformationW(u.GetThreadDesktop(ctypes.windll.kernel32.GetCurrentThreadId()), 2, at, ctypes.sizeof(at), None)
+        check("a check's windows open out of the owner's sight, on a desktop of their own", at.value == f"monday-check-{os.getpid()}", at.value)
 
     for fg, bg, need, what in ((TEXT, CARD, 4.5, "text on a card"), (TEXT_2, CARD, 4.5, "descriptions on a card"),
                                (TEXT_3, PANEL, 4.5, "section labels on the panel"), (TEXT_3, FIELD, 4.5, "hints in a field"), (TEXT_2, CARD_UP, 4.5, "words on a stat card"),

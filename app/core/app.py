@@ -28,7 +28,7 @@ from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
-from . import apps, bots, chats, chrome, google, memory, notes, parts as partsmod, probes, providers, reviews, router, side, speech, teamfile, tools, webhooks
+from . import apps, bots, chats, chrome, google, mail, memory, notes, parts as partsmod, probes, providers, reviews, router, side, speech, teamfile, tools, webhooks
 from . import files as files_mod
 from .db import ACTIVE as TASK_ACTIVE
 from .db import copy_db, damaged
@@ -121,8 +121,10 @@ async def daily_copies():
                    f"What came after that isn't in it; the damaged file is kept in {r['kept']}.", kind="error")
     if core.routines.lost:
         core.reply(core.routines.lost, kind="error")
-    told = None
+    told = day = None
     while not os.environ.get("MONDAY_DB"):
+        if day != (day := time.strftime("%A, %d %B %Y")):  # (its lines carry only the time: yesterday's 17:12 was read as today's twice, 2026-12-26)
+            print(time.strftime("%H:%M:%S"), f"today is {day}", flush=True)
         try:
             core.routines.copy_day()
             gone = core.old_files(UPLOADS)
@@ -299,6 +301,9 @@ class SettingsIn(BaseModel):
     remote_access: bool | None = None  # the phone companion's listener (core/remote.py, docs/adr/0009): off by default; the window only
     keep_files: Literal[0, 30, 90, 365] | None = None  # days the copies of attached files are kept (0: for good); the window only
     test_repairs: int | None = None  # times a coding task's failing tests go back to its agent (0 to TEST_REPAIRS_MAX); the window only
+    work_review: Literal["ask", "always", "never"] | None = None  # finished work looked at by another AI (core/orchestra.py); the window only
+    recall_share: Literal["ask", "always", "never"] | None = None  # may passages of the owner's own things go to the AI that answers from them (core/recall.py)
+    work_split: Literal["ask", "never"] | None = None  # a big coding job: asked whether several AIs share it
     hidden_tests: bool | None = None  # another AI writes tests before a coding agent starts, and the agent never sees them; the window only
     tests_double_check: bool | None = None  # Jev double-checks a test run that can't be read (when Jev is configured); the window only
     # the owner's own coding agents (2026-12-05, Dotpals'): the fix loop, the two-agents guard (ask / tell / off, and its window in minutes),
@@ -403,7 +408,7 @@ async def settings(body: SettingsIn, request: Request):
             raise HTTPException(400, f"Monday can't make its .monday folder in {where}: {e.strerror or e}.")
         core.db.set_setting("save_folder", str(where))
         changed["save_folder"] = str(where)
-    if any(getattr(body, k) is not None for k in ("test_repairs", "tests_double_check", "hidden_tests", "fix_loop", "guard_mode", "guard_minutes", "share_agents",
+    if any(getattr(body, k) is not None for k in ("test_repairs", "tests_double_check", "hidden_tests", "work_review", "work_split", "recall_share", "fix_loop", "guard_mode", "guard_minutes", "share_agents",
                                                     "agents_off")):
         owner_only(request, "change how a coding task's tests are checked")  # how an agent's work is checked: never an agent's own call
         if body.guard_minutes is not None and not GUARD_MINUTES_MIN <= body.guard_minutes <= GUARD_MINUTES_MAX:
@@ -413,7 +418,7 @@ async def settings(body: SettingsIn, request: Request):
         from . import watch
         if body.agents_off is not None and not set(body.agents_off) <= set(watch.AGENTS):
             raise HTTPException(400, f"Monday watches only these agents: {', '.join(watch.AGENTS)}.")
-    for key in ("confirm_launch", "can_act", "can_look", "jev_images", "gemini_pictures", "approval_mode", "restore_points", "vision_cloud", "keep_files", "test_repairs", "tests_double_check", "hidden_tests", "fix_loop", "guard_mode",
+    for key in ("confirm_launch", "can_act", "can_look", "jev_images", "gemini_pictures", "approval_mode", "restore_points", "vision_cloud", "keep_files", "test_repairs", "tests_double_check", "hidden_tests", "work_review", "work_split", "recall_share", "fix_loop", "guard_mode",
                 "guard_minutes", "share_agents", "agents_off"):
         if getattr(body, key) is not None:
             core.db.set_setting(key, getattr(body, key))
@@ -523,7 +528,8 @@ class AskIn(BaseModel):
 async def agents_ask(body: AskIn):
     """One of the owner's agents asking permission (Claude Code's or Codex's PermissionRequest hook, core/approve_hook.py) -> {"id"} to wait on.
     The notch shows it; only the owner answers it."""
-    return {"id": core.ask_open(body.model_dump())}
+    d = body.model_dump()
+    return {"id": core.ask_open(d, await asyncio.to_thread(core.ask_leak, d))}
 
 
 @app.get("/api/agents/ask/{aid}")
@@ -1515,7 +1521,7 @@ def _entry_view(e, added):
     """A directory entry as the window draws it (the registries' public data; whether it is added already)."""
     hit = added.get(e["name"]) or next((added[r["url"].rstrip("/")] for r in e["remotes"] if r["url"].rstrip("/") in added), None)
     return {**{k: e.get(k) for k in ("name", "source", "title", "description", "publisher", "check", "stars", "version", "website",
-                                     "repository", "published", "updated", "remotes", "packages")}, "icon": bool(e.get("icon")), "added": hit}
+                                     "repository", "published", "updated", "remotes", "packages", "via")}, "icon": bool(e.get("icon")), "added": hit}
 
 
 async def _catalog_again(read=None):
@@ -2024,6 +2030,79 @@ class RecallIn(BaseModel):
     on: bool | None = None
     off: list[str] | None = Field(None, max_length=20)
     agents: bool | None = None
+
+
+# -- the owner's mail (core/mail.py, docs/adr/0065): the window's alone, reading too; no mail and no password goes into an event, the database or a log
+class MailAccount(BaseModel):
+    address: str = Field(max_length=254)
+    password: str = Field(max_length=200)
+    server: str | None = Field(None, max_length=253)
+
+
+class MailAsk(BaseModel):
+    view: str = Field("inbox", max_length=20)
+    account: str | None = Field(None, max_length=20)
+    q: str | None = Field(None, max_length=200)
+    page: int = Field(0, ge=0, le=10_000)
+    go: bool = False  # the mail in the owner's browser comes on the screen only when they ask for it
+
+
+class MailId(BaseModel):
+    id: str = Field(max_length=1000)
+    pictures: bool = False
+    i: int = Field(0, ge=0, le=500)
+
+
+async def _mail(request, job):
+    owner_only(request, "read your mail")
+    try:
+        return await job
+    except mail.MailError as e:
+        raise HTTPException(400, str(e))
+
+
+@app.get("/api/mail/accounts")
+async def mail_accounts(request: Request):
+    return {"accounts": await _mail(request, asyncio.to_thread(core.mail.accounts))}
+
+
+@app.put("/api/mail/accounts")
+async def mail_add(body: MailAccount, request: Request):
+    got = await _mail(request, asyncio.to_thread(core.mail.add, body.address, body.password, body.server))
+    core.receipt(None, "mail.account_added", "success", {"service": got["service"]})
+    return got
+
+
+@app.delete("/api/mail/accounts/{aid}")
+async def mail_remove(aid: str, request: Request):
+    if aid == "web":
+        await _mail(request, asyncio.to_thread(core.mail.accounts))  # (the owner's own window only)
+        core.db.set_setting("mail_web", False)
+        return {"removed": True}
+    return {"removed": await _mail(request, asyncio.to_thread(core.mail.remove, aid))}
+
+
+@app.put("/api/mail/web")
+async def mail_web(request: Request):
+    """"I'm signed in in my browser": the mail there is read on the screen, no password (core/mail.py Web)."""
+    await _mail(request, asyncio.to_thread(core.mail.accounts))
+    core.db.set_setting("mail_web", True)
+    return {"on": True}
+
+
+@app.post("/api/mail/list")
+async def mail_list(body: MailAsk, request: Request):
+    return await _mail(request, core.mail.list(body.view, body.account, body.q, body.page, body.go))
+
+
+@app.post("/api/mail/read")
+async def mail_read(body: MailId, request: Request):
+    return {"mail": await _mail(request, core.mail.read(body.id, body.pictures))}
+
+
+@app.post("/api/mail/save")
+async def mail_save(body: MailId, request: Request):
+    return {"path": str(await _mail(request, core.mail.save(body.id, body.i)))}
 
 
 class RecallUpdate(BaseModel):
@@ -2607,11 +2686,7 @@ async def task(tid: str):
 @app.get("/api/tasks/{tid}/pr")
 async def task_pr_plan(tid: str):
     """What "Open a PR" will do for this task, or why it can't (core/pr.py; 2026-12-12, Phase 5). Reads only."""
-    from . import pr
-    t, why = core.pr_task(tid)
-    if not t:
-        return {"ok": False, "why": why}
-    return await asyncio.to_thread(pr.plan, t["project_path"], t["title"], t.get("files_changed") or [], tid)
+    return (await core.pr_plan(tid))[1]
 
 
 @app.post("/api/tasks/{tid}/pr")
@@ -2620,13 +2695,10 @@ async def task_pr_open(tid: str, request: Request):
     It publishes, so only Monday's own window may ask (never an agent, never the phone)."""
     from . import pr
     owner_only(request, "open a pull request")
-    t, why = core.pr_task(tid)
-    if not t:
-        raise HTTPException(409, why)
-    p = await asyncio.to_thread(pr.plan, t["project_path"], t["title"], t.get("files_changed") or [], tid)
+    t, p = await core.pr_plan(tid)
     if not p["ok"]:
         raise HTTPException(409, p["why"])
-    r = await asyncio.to_thread(pr.open_pr, t["project_path"], p, core.pr_body(t))
+    r = await asyncio.to_thread(lambda: pr.open_pr(t["project_path"], p, core.pr_body(t)))
     core.receipt(tid, "github.pr", "success" if r["ok"] else "failed", {"url": r["url"], "branch": p["branch"], "steps": r["steps"]})
     core.reply(("Opened the PR:\n" if r["ok"] else "The PR wasn't opened:\n") + pr.words(r), task_id=tid)
     return r
@@ -3362,6 +3434,7 @@ async def note_duplicate(nid: str):
 class BoardDrawIn(BaseModel):
     what: str
     id: str | None = None
+    depth: Literal["regular", "detailed"] | None = None  # (the page's own choice; None: what the words say)
 
 
 @app.post("/api/board/draw")
@@ -3376,7 +3449,7 @@ async def board_draw(body: BoardDrawIn):
             notes.get(core.db, body.id)
         except KeyError as e:
             raise HTTPException(404, e.args[0])
-    core.spawn(core.draw_board(what[:2000], body.id))
+    core.spawn(core.draw_board(what[:2000], body.id, body.depth or router.depth_said(what)))
     return {"ok": True, "id": body.id}
 
 

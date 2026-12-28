@@ -43,7 +43,9 @@ REGISTRY = "mcp.json"
 CALL_TIMEOUT_S = 60.0       # one tools/call at most, unless the server's config says otherwise
 CONNECT_TIMEOUT_S = 45.0    # start (a stdio server's npx may download), handshake and discovery
 DISCOVER_PAGES = 20         # pages of one list at most (a paginator that never ends can't hang discovery)
+REMOTE_PINGS = 10            # a service on the web (http) is asked that often times less: forty of them would be a request a second for nothing (2026-12-27)
 PING_EVERY_S = 30.0         # a connected server is pinged this often; no answer within its liveness budget = disconnected
+LIST_EVERY = 10             # a server on this PC: its whole list of tools every this many pings (a change it didn't tell of), a bare ping in between
 PING_TIMEOUT_S = 15.0       # the budget's floor; a server measured slower gets LIVE_FACTOR x its slowest answer, up to CONNECT_TIMEOUT_S
 LIVE_FACTOR = 2.0           # (2026-11-12: Firecrawl's handshakes took 8-31 s for a while; a flat 15 s dropped it 8 times, then gave up)
 HEAL_EVERY_S = 60.0         # a tool wanted from a server that dropped: one reconnect now, at most this often per server
@@ -575,6 +577,8 @@ class Conn:
             self.hub.changed(self.id)
 
     async def _life(self):
+        with contextlib.suppress(Exception):  # (0.9-1.3 s of loading at a start, just when Monday's window asks for its first things: beside the loop, 2026-12-27; one that
+            await asyncio.to_thread(__import__, "mcp")  # can't be loaded is said by _session, as any failed connection)
         while not self._stop:
             # what the HTTP client saw (a 401/403: the SDK's transport says only "an error response"), and whether the owner asked this
             # attempt to sign in (one attempt: a reconnect an hour later never opens their browser)
@@ -654,10 +658,11 @@ class Conn:
                 # (oauth_address)? Asked at connect, not only after a refused call, which a restart forgets (2026-11-01: Firecrawl's
                 # offer was gone after one). Offered, never forced: Sign in instead keeps the key aside (use_oauth)
                 self._probe = asyncio.get_running_loop().create_task(self.hub._probe_oauth(self.id))
+            self.looks, self.pings = 0, self.cfg.get("transport") == "stdio"
             while not self._stop:
                 self._wake.clear()
                 try:
-                    await asyncio.wait_for(self._wake.wait(), self.hub.ping_every)
+                    await asyncio.wait_for(self._wake.wait(), self.hub.ping_every * (REMOTE_PINGS if self.cfg.get("transport") in ("http", "sse") else 1))
                 except asyncio.TimeoutError:
                     live = self.live_s()
                     self.seen["waited"] = live  # (what a timeout here is said as: not the handshake's 45 s)
@@ -665,7 +670,9 @@ class Conn:
                         asked = time.monotonic()  # way: asked once more first (Firecrawl, 12-19 to 12-24: 209 drops, back in 5 s; one cut a search off)
                         try:
                             async with asyncio.timeout(live):
-                                await self._alive(c)
+                                await self._alive(c, whole=last)
+                            if last:
+                                self.pings = False  # (a ping it left unanswered, a list it answered: the list from now on)
                             break
                         except Exception:  # (the second one raises out of here: disconnected)
                             if last:
@@ -686,10 +693,20 @@ class Conn:
         own limit. A slow server is slow, not gone (2026-11-12, Firecrawl)."""
         return max(PING_TIMEOUT_S, min(self.hub.connect_timeout, LIVE_FACTOR * self.slow_s))
 
-    async def _alive(self, c):
+    async def _alive(self, c, whole=True):
         """Is it still there? Its first page of tools asked again (no cache), on every protocol: ping is deprecated with mode "auto" and
         gone in the 2026-07-28 stateless era ("Method not found": seen live 2026-10-30, each 2026 server dropped and reconnected every
-        30 s). The answer also catches a tool list that changed without a notification."""
+        30 s). The answer also catches a tool list that changed without a notification. A program on this PC gets a bare ping in between (LIST_EVERY,
+        2026-12-27): "Method not found" is an answer too, and REA's list (229 tools, 3.5 MB) held Core's loop for 0.15 s every 30 s, a ping 1 ms."""
+        self.looks += 1
+        if self.pings and not whole and self.looks % LIST_EVERY:
+            try:
+                await c.session.send_ping()
+            except Exception as e:
+                if getattr(getattr(e, "error", None), "code", None) != -32601:  # (anything else, a closed connection among it: no sign of life)
+                    raise
+                self.no_ping = True
+            return
         caps = c.server_capabilities
         if caps.tools:
             page = await c.list_tools(cache_mode="refresh")
@@ -820,7 +837,7 @@ class Hub:
             text = text.replace(v, SECRET_SHOWN)
         text = re.sub(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]{8,}", rf"\1{SECRET_SHOWN}", text)
         text = re.sub(r"(?i)([?&](?:api[_-]?key|key|token|access[_-]?token|auth|secret|password)=)[^&\s#\"']{8,}", rf"\1{SECRET_SHOWN}", text)
-        return re.sub(r"\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|xox[abprs]-[A-Za-z0-9-]{10,}|AIza[A-Za-z0-9_-]{30,}|"
+        return re.sub(r"\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|xox[abprs]-[A-Za-z0-9-]{10,}|AIza[A-Za-z0-9_-]{30,}|AQ\.[A-Za-z0-9_-]{30,}|"
                       r"fc-[A-Za-z0-9]{20,}|fco_[A-Za-z0-9_-]{16,}|AKIA[0-9A-Z]{16})", SECRET_SHOWN, text)  # (Firecrawl's keys and tokens too)
 
     def log(self, sid, text):
@@ -1012,7 +1029,12 @@ class Hub:
         kind, i = (pick or ("remote", 0))[:2]
         if kind == "package" and not run_code:
             raise Invalid("Adding it runs its publisher's code on this PC: confirm that first.")
+        if e.get("via"):
+            raise Invalid(f"{e['title']} gives Monday no sign-in of its own. " + ("Add it on the Mail page." if e["via"] == "mail" else "Connect it under Apps."))
         cfg, vault = connector_config(e, (kind, int(i)), values)
+        same = sum((c.get("catalog") or {}).get("name") == e["name"] for c in self.servers_cfg.values())
+        if same:  # (several accounts of one service, 2026-12-27: each with its own sign-in under its own id)
+            cfg["name"] = f"{cfg['name']} {same + 1}"
         return await self.add(cfg, "registry", secrets=vault, signin=kind == "remote")
 
     def added(self):
@@ -1817,9 +1839,11 @@ def _unmangle(text):
 
 def _field(f):
     """A value an entry declares (an environment variable, a header, an address's variable) as the add dialog asks for it."""
-    return {"name": str(f.get("name") or ""), "description": _unmangle(str(f.get("description") or ""))[:300],
-            "required": bool(f.get("isRequired")), "secret": bool(f.get("isSecret")),
-            "default": str(f.get("value") or f.get("default") or "")[:500], "choices": [str(c) for c in f.get("choices") or []][:50]}
+    shape, inner = str(f.get("value") or "")[:500], next(iter((f.get("variables") or {}).values()), None) or {}
+    shape = shape if re.search(r"\{\w+\}", shape) else ""  # ("Bearer {token}": what is typed goes into its place, 2026-12-27; before it went out as it stands)
+    return {"name": str(f.get("name") or ""), "description": _unmangle(str(f.get("description") or inner.get("description") or ""))[:300],
+            "required": bool(f.get("isRequired") or shape and inner.get("isRequired")), "secret": bool(f.get("isSecret") or inner.get("isSecret")), "shape": shape,
+            "default": "" if shape else str(f.get("value") or f.get("default") or "")[:500], "choices": [str(c) for c in f.get("choices") or []][:50]}
 
 
 def catalog_entry(item, source):
@@ -1882,14 +1906,66 @@ def _when(text):
         return None
 
 
-# One click (2026-12-12, Phase 5; Dotpals' connectors.js PRESETS): each service's own hosted server, signed in on its own page (OAuth)
-PRESETS = tuple(catalog_entry({"server": {"name": n, "title": t, "description": d, "websiteUrl": w,
-                                          "remotes": [{"type": "streamable-http", "url": u}]}}, "preset") for n, t, d, w, u in (
+# Everything Claude has (2026-12-27, docs/adr/0066, the owner: "it should have ever plugin like we have in claude" and "work after i logged out of the claude too"): each service's
+# own server, signed in on its own page (OAuth) with Monday as the app, so nothing of Claude's is used. Before it: One click (2026-12-12, Dotpals' connectors.js PRESETS).
+# (its name, title, what it gives, website, address | {"npm": package, "args"} | "apps": no sign-in of its own for Monday, so through Composio | "mail": Monday's Mail page, its key's words)
+_KEY = "Authorization"
+PRESETS = tuple({**(catalog_entry({"server": {"name": n, "title": t, "description": d, "websiteUrl": w,
+                                              **({"packages": [{"registryType": "npm", "identifier": u["npm"], "packageArguments": [{"type": "positional", "value": x} for x in u.get("args", ())]}]} if isinstance(u, dict) else
+                                                 {"remotes": [{"type": "streamable-http", "url": u if u.startswith("https:") else "https://connect.composio.dev/mcp",
+                                                               "headers": [{"name": _KEY, "description": k[0], "value": "Bearer {key}", "isRequired": True, "isSecret": True}] if k else []}]})}}, "preset")),
+                 "check": "preset", "via": u if isinstance(u, str) and not u.startswith("https:") else None} for n, t, d, w, u, *k in (
+    ("ai.exa/mcp", "Exa", "Searches the web and reads pages. No sign-in.", "https://exa.ai", "https://mcp.exa.ai/mcp"),
+    ("ai.parallel/search", "Parallel", "Searches the web and reads pages, made for AIs. No sign-in.", "https://parallel.ai", "https://search.parallel.ai/mcp"),
+    ("com.context7/mcp", "Context7", "The current documentation of code libraries. No sign-in.", "https://context7.com", "https://mcp.context7.com/mcp"),
+    ("com.claude/docs", "Claude developer docs", "The documentation of Claude's programming interface. No sign-in.", "https://platform.claude.com", "https://platform.claude.com/docs/mcp"),
     ("com.notion/mcp", "Notion", "Your Notion pages and databases: find, read and draft.", "https://www.notion.so", "https://mcp.notion.com/mcp"),
     ("app.linear/linear", "Linear", "Your Linear issues, projects and comments.", "https://linear.app", "https://mcp.linear.app/mcp"),
-    ("io.sentry/sentry", "Sentry", "Your Sentry errors and issues: what broke, and where.", "https://sentry.io", "https://mcp.sentry.dev/mcp"),
     ("dev.composio/connect", "Composio", "Gmail, Slack, Google Calendar and 2,500+ other apps through one sign-in. What you ask of them passes through Composio's servers.",
-     "https://composio.dev", "https://connect.composio.dev/mcp")))
+     "https://composio.dev", "https://connect.composio.dev/mcp"),
+    ("com.google/gmail", "Gmail", "Your mail, whole and from several accounts: on Monday's own Mail page.", "https://mail.google.com", "mail"),
+    ("com.google/calendar", "Google Calendar", "Your calendar, through Composio.", "https://calendar.google.com", "apps"),
+    ("com.google/drive", "Google Drive", "Your files in Google Drive, through Composio.", "https://drive.google.com", "apps"),
+    ("com.todoist/mcp", "Todoist", "Your tasks, projects and reminders.", "https://www.todoist.com", "https://ai.todoist.net/mcp"),
+    ("com.supabase/mcp", "Supabase", "Your Supabase projects: tables, queries, logs and functions.", "https://supabase.com", "https://mcp.supabase.com/mcp"),
+    ("com.render/mcp", "Render", "Your services, databases and logs on Render.", "https://render.com", "https://mcp.render.com/mcp", "Your Render API key (Account settings, API keys)"),
+    ("computer.ample/mcp", "Ample Computer", "Servers, databases and sites you run on Ample.", "https://ample.computer", "https://api.ample.computer/mcp"),
+    ("dev.21st/mcp", "21st", "Interface parts, themes and pages to build with.", "https://21st.dev", "https://21st.dev/api/mcp"),
+    ("pro.opus/clip", "OpusClip", "Short clips made from your long videos.", "https://www.opus.pro", "https://api.opus.pro/api/mcp"),
+    ("health.telo/mcp", "Telo", "Your Apple Health history: sleep, heart rate, workouts and food.", "https://telo.health", "https://telo.health/mcp"),
+    ("io.coupler/mcp", "Coupler.io", "Your business data from 400+ services, asked in plain words.", "https://www.coupler.io", "https://mcp.coupler.io/mcp"),
+    ("com.canva/mcp", "Canva", "Your Canva designs: find, make and export them.", "https://www.canva.com", "https://mcp.canva.com/mcp"),
+    ("com.figma/mcp", "Figma", "Your Figma files, as design and as code.", "https://www.figma.com", "https://mcp.figma.com/mcp"),
+    ("com.atlassian/mcp", "Atlassian (Jira, Confluence)", "Your Jira issues and Confluence pages.", "https://www.atlassian.com", "https://mcp.atlassian.com/v1/mcp"),
+    ("com.monday/mcp", "monday.com", "Your boards and items on monday.com (the work app, not me).", "https://monday.com", "https://mcp.monday.com/mcp"),
+    ("com.clickup/mcp", "ClickUp", "Your ClickUp tasks and documents.", "https://clickup.com", "https://mcp.clickup.com/mcp"),
+    ("com.gitlab/mcp", "GitLab", "Your GitLab projects, issues and merge requests.", "https://gitlab.com", "https://gitlab.com/api/v4/mcp"),
+    ("io.sentry/sentry", "Sentry", "Your Sentry errors and issues: what broke, and where.", "https://sentry.io", "https://mcp.sentry.dev/mcp"),
+    ("com.apify/mcp", "Apify", "Ready-made programs that collect data from websites.", "https://apify.com", "https://mcp.apify.com/"),
+    ("tech.hex/mcp", "Hex", "Your Hex data projects and notebooks.", "https://hex.tech", "https://app.hex.tech/mcp"),
+    ("com.amplitude/mcp", "Amplitude", "Your product's numbers in Amplitude.", "https://amplitude.com", "https://mcp.amplitude.com/mcp"),
+    ("com.amplitude/mcp-eu", "Amplitude (EU)", "The same, for accounts kept in the EU.", "https://amplitude.com", "https://mcp.eu.amplitude.com/mcp"),
+    ("com.datadoghq/mcp", "Datadog", "Your Datadog logs, metrics and alerts.", "https://www.datadoghq.com", "https://mcp.datadoghq.com/api/unstable/mcp-server/mcp"),
+    ("io.pendo/mcp", "Pendo", "How people use your product, from Pendo.", "https://www.pendo.io", "https://app.pendo.io/mcp/v0/shttp"),
+    ("com.intercom/mcp", "Intercom", "Your Intercom conversations and customers.", "https://www.intercom.com", "https://mcp.intercom.com/mcp"),
+    ("ai.fireflies/mcp", "Fireflies", "Your meeting recordings and their notes.", "https://fireflies.ai", "https://api.fireflies.ai/mcp"),
+    ("com.similarweb/mcp", "Similarweb", "How much traffic websites get, and from where.", "https://www.similarweb.com", "https://mcp.similarweb.com/mcp"),
+    ("com.ahrefs/mcp", "Ahrefs", "Search rankings, keywords and links of websites.", "https://ahrefs.com", "https://api.ahrefs.com/mcp/mcp"),
+    ("com.klaviyo/mcp", "Klaviyo", "Your Klaviyo campaigns and lists.", "https://www.klaviyo.com", "https://mcp.klaviyo.com/mcp"),
+    ("com.supermetrics/mcp", "Supermetrics", "Your marketing numbers from many places.", "https://supermetrics.com", "https://mcp.supermetrics.com/mcp"),
+    ("com.egnyte/mcp", "Egnyte", "Your files in Egnyte.", "https://www.egnyte.com", "https://mcp-server.egnyte.com/mcp"),
+    ("com.slack/mcp", "Slack", "Your Slack channels and messages, through Composio.", "https://slack.com", "apps"),
+    ("com.github/mcp", "GitHub", "Your repositories, issues and pull requests.", "https://github.com", "https://api.githubcopilot.com/mcp/", "A GitHub personal access token (Settings, Developer settings)"),
+    ("com.asana/mcp", "Asana", "Your Asana tasks and projects, through Composio.", "https://asana.com", "apps"),
+    ("com.hubspot/mcp", "HubSpot", "Your HubSpot contacts and deals, through Composio.", "https://www.hubspot.com", "apps"),
+    ("com.box/mcp", "Box", "Your files in Box, through Composio.", "https://www.box.com", "apps"),
+    ("com.docusign/mcp", "Docusign", "Your envelopes and signatures, through Composio.", "https://www.docusign.com", "apps"),
+    ("com.pagerduty/mcp", "PagerDuty", "Your alerts and who is on call, through Composio.", "https://www.pagerduty.com", "apps"),
+    ("com.mongodb/mcp", "MongoDB", "Your MongoDB databases: look into them and ask them things.", "https://www.mongodb.com", {"npm": "mongodb-mcp-server"}),
+    ("com.google/firebase", "Firebase", "Your Firebase projects.", "https://firebase.google.com", {"npm": "firebase-tools", "args": ["mcp"]}),
+    ("com.microsoft/playwright", "Playwright", "A browser that programs drive, for testing pages.", "https://playwright.dev", {"npm": "@playwright/mcp"}),
+    ("io.modelcontextprotocol/pdf", "PDF viewer", "Opens PDFs and reads what is in them.", "https://github.com/modelcontextprotocol/ext-apps", {"npm": "@modelcontextprotocol/server-pdf", "args": ["--stdio"]}),
+))
 
 
 def connector_config(e, pick, values=None):
@@ -1909,6 +1985,8 @@ def connector_config(e, pick, values=None):
                 if f["required"]:
                     raise Invalid(f"{f['name']} is needed" + (f": {f['description']}" if f["description"] else "."))
                 continue
+            if f.get("shape") and not v.lower().startswith(f["shape"].split("{")[0].lower() or "\0"):
+                v = re.sub(r"\{\w+\}", lambda _m, v=v: v, f["shape"])
             if f["choices"] and v not in f["choices"]:
                 raise Invalid(f"{f['name']}: one of {', '.join(f['choices'])}.")
             if f["secret"]:
@@ -1970,7 +2048,9 @@ class Catalog:
 
     def client(self):
         import httpx
-        return httpx.AsyncClient(timeout=httpx.Timeout(60, connect=15), transport=self.transport,
+
+        from .probes import tls
+        return httpx.AsyncClient(verify=tls(), timeout=httpx.Timeout(60, connect=15), transport=self.transport,
                                  headers={"User-Agent": "Monday (MCP connectors)"})  # (GitHub's pages, readmes and all, took 30 s+ at times)
 
     def stale(self):
@@ -2045,7 +2125,8 @@ class Catalog:
         popular = sorted(self.curated, key=lambda e: -(e.get("stars") or 0))
         updated = sorted((e for e in self.curated if (e.get("stars") or 0) >= 100), key=lambda e: -(e.get("updated") or 0))
         new = one_each(sorted((e for e in self.fresh if e["icon"] and e["description"]), key=lambda e: -(e.get("published") or 0)))
-        return [("presets", "One click", "Their own servers, signed in on their own page", list(PRESETS)),
+        return [("presets", "Everything Claude has", "Yours directly: you sign in at each service itself, so it all stays when you sign out of Claude. Add a service again for a second account. "
+                 "(Claude's own browser, documents and artifacts exist only inside Claude.)", list(PRESETS)),
                 ("popular", "Popular connectors", "On GitHub's MCP registry, by GitHub stars", popular),
                 ("updated", "Recently updated", "On GitHub's MCP registry with 100+ stars, by when its code last changed", updated),
                 ("new", "New connectors", f"Published to the official MCP Registry in the last {NEW_HOURS} hours, with a logo and a "
@@ -2372,7 +2453,7 @@ async def _check_connectors(hub, tmp, spec, proj):
     assert catalog_entry({"server": {"name": "com.notion/mcp", "remotes": [{"type": "sse", "url": "https://mcp.notion.example/sse"}]}},
                          "official")["title"] == "Notion", "a name that is only 'mcp': its publisher's"
     hits, err = await cat.search("calendar")
-    assert err is None and [e["name"] for e in hits] == ["dev.composio/connect", "ai.cal/calendar"], hits  # (the one-click ones are found too, first)
+    assert err is None and [e["name"] for e in hits] == ["com.google/calendar", "dev.composio/connect", "ai.cal/calendar"], hits  # (the one-click ones are found too, first)
     n = len(calls)
     assert (await cat.get("official", "ai.cal/calendar"))["title"] == "Calendar" and len(calls) == n, "added from Core's own copy"
     assert [e["name"] for e in (await cat.search("notion"))[0]][:2] == ["com.notion/mcp", "makenotion/notion-mcp-server"]
@@ -2460,7 +2541,7 @@ async def _check_connectors(hub, tmp, spec, proj):
 
     async def browser(url):  # (the owner's browser, standing in: the service's page sends it straight back to Monday)
         opened.append(url)
-        async with httpx.AsyncClient() as h:
+        async with httpx.AsyncClient(verify=False) as h:
             r = await h.get(url)
         q = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(r.headers["location"]).query))
         ok, words = hub.oauth_back(q.get("state"), None if answer["error"] else q.get("code"), answer["error"], q.get("iss"))
@@ -2579,7 +2660,8 @@ async def _check_healing():
         async with _watched(seen)() as hc:
             await hc.event_hooks["response"][-1](types.SimpleNamespace(status_code=404, request=types.SimpleNamespace(method="POST")))
         assert seen.get("wrong") == want, (seen, want)
-    global RETRY_FIRST_S, RETRY_MAX_S
+    global RETRY_FIRST_S, RETRY_MAX_S, REMOTE_PINGS
+    REMOTE_PINGS = 1  # (the check's own servers speak http and are to be missed within seconds)
     keep, (RETRY_FIRST_S, RETRY_MAX_S) = (RETRY_FIRST_S, RETRY_MAX_S), (0.001, 0.001)
     try:
         fake = types.SimpleNamespace(signing={}, transport=lambda sid, cfg, seen: None, log=lambda *a: None, changed=lambda *a: None,
@@ -2640,6 +2722,52 @@ async def _check_healing():
         assert why is None, f"one lost answer isn't a server that is gone: asked again, and it stays (2026-12-24): {why!r}"
         why = await asyncio.wait_for(gone(3, 4), 20)
         assert isinstance(why, TimeoutError), f"two in a row: dropped, and connected anew: {why!r}"
+
+        async def looked(ping, looks):  # a server on this PC, looked at `looks` times: (its lists asked, connect's among them; its pings; does it stand?)
+            import mcp
+            lists, pings = [], []
+
+            class There:
+                protocol_version, server_info, instructions = "x", None, ""
+                server_capabilities = types.SimpleNamespace(tools=True, resources=None, prompts=None, model_dump=lambda **k: {})
+                list_resources = list_resource_templates = list_prompts = None
+                __init__ = lambda self, *a, **k: None  # noqa: E731
+
+                async def __aenter__(self):
+                    self.session = types.SimpleNamespace(send_ping=self.ping)
+                    return self
+
+                async def __aexit__(self, *a):
+                    return False
+
+                async def ping(self):
+                    pings.append(1)
+                    if ping == "silent":
+                        await asyncio.sleep(3600)
+                    if ping:
+                        raise types.new_class("MCPError", (Exception,), {}, lambda ns: ns.update(error=types.SimpleNamespace(code=ping)))()
+
+                async def list_tools(self, **k):
+                    lists.append(1)
+                    return types.SimpleNamespace(tools=[], next_cursor=None)
+            c = Conn(types.SimpleNamespace(connect_timeout=5.0, ping_every=0.001, version="0", log=lambda *a: None, changed=lambda *a: None), "there", {"transport": "stdio"})
+            c.live_s, real, mcp.Client = lambda: 0.05, mcp.Client, There
+            t = asyncio.get_running_loop().create_task(c._session(None))
+            try:
+                while not t.done() and getattr(c, "looks", 0) < looks:
+                    await asyncio.sleep(0.001)
+                return len(lists), len(pings), (repr(t.exception()) if t.done() else True)
+            finally:
+                mcp.Client = real
+                t.cancel()
+                with contextlib.suppress(BaseException):
+                    await t
+        for ping in (None, -32601):  # it answers a ping, or knows none and says so
+            n, p, stands = await asyncio.wait_for(looked(ping, 2 * LIST_EVERY + 1), 20)
+            assert stands is True and n == 3 and p >= 2 * LIST_EVERY - 2, ("its list at connect and at every LIST_EVERY-th look, pings between", ping, n, p, stands)
+        for ping in (-32000, "silent"):  # no sign of life: its list is asked at once, and stays the way it is asked
+            n, p, stands = await asyncio.wait_for(looked(ping, 8), 20)
+            assert stands is True and p == 1 and n >= 6, ("a ping that failed isn't trusted again", ping, n, p, stands)
         hub = Hub.__new__(Hub)
         hub.connect_timeout, hub.log = 2.0, lambda *a: None
         fake.connect_timeout = 2.0
@@ -2876,7 +3004,7 @@ async def _check():
         assert t["ok"] and t["call"]["text"] == "Hi T!" and len(t["tools"]) == 4, t
         shown = json.dumps([hub.view(bad, full=True), receipts, hub.tail(bad)], default=str)
         assert token not in shown and "wrong-token-123" not in shown, "secrets never shown"
-        assert hub.redact(f"Authorization: Bearer {token}") == f"Authorization: Bearer {SECRET_SHOWN}"
+        assert hub.redact(f"Authorization: Bearer {token}") == f"Authorization: Bearer {SECRET_SHOWN}" and hub.redact("key " + "AQ." + "Kite7Lamp3-Moss9_" * 3) == f"key {SECRET_SHOWN}"
         # a key in the address itself: into the vault, the config keeps a reference, and it is filled in to connect (2026-11-01)
         keyed = await hub.add({"name": "Key in URL", "url": f"{url}?api_key=abcd1234efgh5678", "headers": {"Authorization": f"Bearer {token}"}})
         assert hub.servers_cfg[keyed]["url"] == f"{url}?api_key=${{secret:URL_API_KEY}}", hub.servers_cfg[keyed]["url"]
@@ -2999,9 +3127,20 @@ async def _check():
     assert never({"name": "sendMessage"}) and never({"name": "create_page", "annotations": {"title": "Publish page"}}) and \
         never({"name": "delete_issue"}) and not never({"name": "create_draft"}) and not never({"name": "get_posts"}) and \
         not never({"name": "list_shared_drives"}), "the never-list: what sends, posts, shares, deletes or pays; drafts and reads stay"
-    assert [(e["title"], urllib.parse.urlsplit(e["remotes"][0]["url"]).netloc) for e in PRESETS] == [
-        ("Notion", "mcp.notion.com"), ("Linear", "mcp.linear.app"), ("Sentry", "mcp.sentry.dev"), ("Composio", "connect.composio.dev")] and all(
-        e["source"] == "preset" and e["remotes"][0]["url"].startswith("https://") and e["remotes"][0]["type"] == "http" for e in PRESETS), PRESETS
+    by_name, hosts = {e["title"]: e for e in PRESETS}, [r["url"] for e in PRESETS if not e["via"] for r in e["remotes"]]
+    assert all(None not in (e, e["name"]) and e["source"] == "preset" for e in PRESETS) and len({e["name"] for e in PRESETS}) == len(PRESETS) >= 45 and len(set(hosts)) == len(hosts), len(PRESETS)
+    assert all(u.startswith("https://") for u in hosts) and all(e["remotes"][0]["type"] == "http" for e in PRESETS if e["remotes"]), hosts
+    assert [urllib.parse.urlsplit(by_name[t]["remotes"][0]["url"]).netloc for t in ("Notion", "Linear", "Sentry", "Composio", "Exa", "Parallel")] == [
+        "mcp.notion.com", "mcp.linear.app", "mcp.sentry.dev", "connect.composio.dev", "mcp.exa.ai", "search.parallel.ai"]
+    assert by_name["Gmail"]["via"] == "mail" and by_name["Slack"]["via"] == "apps" and not by_name["Render"]["via"] and by_name["Firebase"]["packages"][0]["args"] == ["mcp"], by_name["Firebase"]
+    for typed in ("rnd_abc", "Bearer rnd_abc"):  # a key alone or with its word before it: sent once, kept in the vault
+        cfg_, vault_ = connector_config(by_name["Render"], ("remote", 0), {_KEY: typed})
+        assert cfg_["headers"] == {_KEY: "${secret:AUTHORIZATION}"} and vault_ == {"AUTHORIZATION": "Bearer rnd_abc"}, (cfg_, vault_)
+    try:
+        connector_config(by_name["GitHub"], ("remote", 0), {})
+        raise SystemExit("a key that is missing was let through")
+    except Invalid as e_:
+        assert "personal access token" in str(e_), e_
     _check_composio()
     assert category({"name": "search", "annotations": {"read_only_hint": True, "open_world_hint": True}})[0] == "network"
     got = parse_import(json.dumps({"mcpServers": {"gh": {"command": "npx", "args": ["x"], "env": {"GITHUB_TOKEN": "ghp_abcdefghijklmnopqrstu"}},

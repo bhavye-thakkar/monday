@@ -60,9 +60,9 @@ def who_words(s):
     return f"{short(comp) if comp else 'N/A'} · {short(code) if code else 'N/A'} ▾"
 
 
-STAGE_WORDS = {"unavailable": "Mic: speech recognition isn't available", "blocked": "Mic: blocked by a Windows switch", "closed": "Mic: off",
+STAGE_WORDS = {"unavailable": "Mic: no speech recognition", "blocked": "Mic: blocked by Windows", "closed": "Mic: off",
                "open": "Mic: open, no capture seen yet", "capturing": "Mic: capturing, no speech yet",
-               "speech": "Mic: speech detected, no words yet", "partial": "Mic: hearing words", "final": "Mic: hearing sentences"}
+               "speech": "Mic: speech detected", "partial": "Mic: hearing words", "final": "Mic: hearing sentences"}
 
 
 # -- pure parts (the self-check runs these without a window) ------------------------------------------------------------------------
@@ -151,7 +151,7 @@ def deaf(ear, st):
     if (getattr(ear, "on", False) or getattr(ear, "lost", False)) and str((st or {}).get("microphone")).startswith("muted"):
         return "Mic muted in Windows"  # (short: the rail has room for about 26 characters)
     if getattr(ear, "on", False):
-        return "The ear is starting: Monday can't hear you yet" if e.get("running") and not e.get("model") else None
+        return "The ear is still starting" if e.get("running") and not e.get("model") else None
     return f"Mic lost: trying again every {EAR_BACK_S} s" if getattr(ear, "lost", False) else None
 
 
@@ -302,7 +302,7 @@ def memory_rows(data):
         when = time.strftime("%Y-%m-%d", time.localtime(at)) if isinstance(at, (int, float)) else str(at or "N/A")
         words = it.get("text") or ""
         shown = MEMORY_MARKS.sub(lambda m: m[1] or "", words).replace(f" ({when})", "")  # (its day stands beside it) (Correct… still gets the words as they are kept)
-        out.append((it.get("id"), when, it.get("kind") or "", shown + (" (may be out of date)" if it.get("stale") else ""), it.get("note") or "", words))
+        out.append((it.get("id"), _day(at) if isinstance(at, (int, float)) else when, it.get("kind") or "", shown + (" (may be out of date)" if it.get("stale") else ""), it.get("note") or "", words))
     return out
 
 
@@ -326,7 +326,11 @@ ALL_GROUPS, NO_GROUP = "all", "none"  # the Tasks tab's group filter, besides a 
 
 
 def _day(at):
-    return time.strftime("%Y-%m-%d", time.localtime(at)) if isinstance(at, (int, float)) else "N/A"
+    """"26 Dec"; with its year when that isn't this one."""
+    if not isinstance(at, (int, float)):
+        return "N/A"
+    t = time.localtime(at)
+    return f"{t.tm_mday} " + time.strftime("%b" if t.tm_year == time.localtime().tm_year else "%b %Y", t)
 
 
 def _organized(items, state, kind, group, archived):
@@ -482,7 +486,7 @@ def bot_line(b):
         return "Working" + title
     if not last:
         return "Idle · no tasks yet"  # (its chat answers aren't tasks: Core counts tasks)
-    return ("Idle · last" + title + (" · failed" if last.get("status") == "FAILED" else "")
+    return ("Idle · last" + (" failed" if last.get("status") == "FAILED" else "") + title  # (before the title: a long one cut it off)
             + (f" · {last['tests']}" if last.get("tests") else ""))
 
 
@@ -799,7 +803,7 @@ class Unsure(str):
 
 def not_sent(err):
     """What to tell the owner about a message that failed: never a flat "Not sent" when Monday may have it (2026-12-23: an order sent again ran twice)."""
-    return "Monday may still have it: look in the chat before you send it again." if isinstance(err, Unsure) else f"Not sent: {err}"
+    return "Look in the chat before you send it again: Monday may still have it." if isinstance(err, Unsure) else f"Not sent: {err}"
 
 
 def no_answer(status):
@@ -815,7 +819,7 @@ class Core:
         app = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # Core's own rule for its database: MONDAY_DB, a relative one in app/
         db = os.environ.get("MONDAY_DB") or os.path.join(app, "data", "monday.db")
         self.token_file, self.token = os.path.join(app, os.path.dirname(db), "window.token"), (None, "")  # (its mtime, the token)
-        self.http = httpx.Client(base_url=base, timeout=httpx.Timeout(15.0, connect=3.0), event_hooks={"request": [self._token]})
+        self.http = httpx.Client(base_url=base, verify=False, timeout=httpx.Timeout(15.0, connect=3.0), event_hooks={"request": [self._token]})
 
     def _token(self, request):
         """Core's per-boot token (window.token beside its database), sent on every call: it tells Core an Approve, a Deny or a setup
@@ -1707,7 +1711,11 @@ if __name__ == "__main__":
             "/api/projects": {"projects": [{"id": 1, "name": "Monday Core", "path": "E:\\monday\\app", "aliases": "monday repo"}]},
             "/api/learned": {"apps": {"yputube": {"app": "YouTube", "why": "you then opened YouTube", "uses": 0}},
                              "recipes": [{"goal": "click photo", "app": "camera", "steps": [{}, {}], "wins": 2}], "browser": {"default": "yours"}}}
-        assert memory_rows(SAMPLE["/api/memory"])[1] == ("0f0e0d0c0b0a0908", "2026-06-01", "decision", "Uses Vite (may be out of date)",
+        _now = time.localtime()
+        assert _day(time.time()) == f"{_now.tm_mday} {time.strftime('%b')}" and _day(time.mktime((2019, 3, 5, 9, 0, 0, 0, 0, -1))) == "5 Mar 2019" and _day(None) == "N/A"
+        _dated = time.mktime((2019, 3, 5, 9, 0, 0, 0, 0, -1))
+        assert memory_rows({"items": [{"id": "a", "at": _dated, "text": "Likes tea (2019-03-05)"}]})[0][1:4] == ("5 Mar 2019", "", "Likes tea"), "its day once, beside it"
+        assert memory_rows(SAMPLE["/api/memory"])[1] == ("0f0e0d0c0b0a0908", _day(time.mktime((2026, 6, 1, 9, 0, 0, 0, 0, -1))), "decision", "Uses Vite (may be out of date)",
                                                           "Decisions", "Uses Vite"), "an old memory says it may be out of date"
         kept = "[[The news (2026-12-21)]]: read in [[a/b|Chrome]] (see it) (task:TASK-2026-0703)"
         assert memory_rows({"items": [{"text": kept}]})[0][3::2] == ("The news (2026-12-21): read in Chrome (see it)", kept), "read as words, kept as written"
@@ -1783,7 +1791,7 @@ if __name__ == "__main__":
         assert [b["name"] for b in roster_rows(SAMPLE["/api/bots"])] == ["Scout"] and len(roster_rows(SAMPLE["/api/bots"], True)) == 2, \
             "a hidden bot is folded away until shown"
         assert (bot_line(sc), bot_mood(sc)) == ("Working · Compare laptops", "working")
-        assert (bot_line(old), bot_mood(old)) == ("Idle · last · Fix login · failed · Tests failed · 1 failed", "sad"), "said as Core said it"
+        assert (bot_line(old), bot_mood(old)) == ("Idle · last failed · Fix login · Tests failed · 1 failed", "sad"), "said as Core said it"
         assert bot_line({"status": {"state": "waiting", "last": {"title": "Pay the bill"}}}) == "Waiting for you · Pay the bill"
         assert bot_line({}) == "Idle · no tasks yet" and bot_mood({}) == "idle", "no status from Core: nothing invented"
         assert [bot_mood({"status": {"state": s_, "last": {"agent": a_, "status": t_}}, **x_}) for s_, a_, t_, x_ in (
@@ -1834,7 +1842,8 @@ if __name__ == "__main__":
                                                         ("CLOUDFLARE_API_TOKEN", "CLOUDFLARE_API_TOKEN"), ("FISH_AUDIO_API_KEY", "FISH_AUDIO_API_KEY")]
         SAMPLE["/api/vision"] = {"available": True, "detail": None, "camera": "off", "watching": 0, "last": None,
                                  "known": [{"label": "my mug", "views": 4, "at": t0, "from": "camera"}]}
-        assert camera_line(SAMPLE["/api/vision"]) == "Camera off" and known_rows(SAMPLE["/api/vision"]) == [("my mug", "4", "2026-10-01", "camera")]
+        assert camera_line(SAMPLE["/api/vision"]) == "Camera off" and [(a, b, d) for a, b, _w, d in known_rows(SAMPLE["/api/vision"])] == [("my mug", "4", "camera")] \
+            and known_rows(SAMPLE["/api/vision"])[0][2].startswith("1 Oct")
         assert camera_line({"available": False, "detail": "OpenCV isn't installed here (cv2)."}) == \
             "The camera view isn't available: OpenCV isn't installed here (cv2)."
         assert camera_line({"available": True, "camera": "on", "last": {"text": "This is your mug."}}) == "Camera on · last look: This is your mug."

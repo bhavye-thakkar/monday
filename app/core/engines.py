@@ -44,6 +44,8 @@ def path_for(data_dir):
 # Chrome). The harness has none of those: its screen agent read 12 KB of them first, "browsers are read-only" among it, then worked out they weren't
 # about its tools. What its own are and how they go is Monday's note (workers.Acp.note).
 SKILL_SKIP = re.compile(r"meeting|^(?:computer-use|built-in-browser|chrome-browser)$", re.I)
+KEPT_SKILLS = Path(__file__).resolve().parent.parent / "data" / "skills"  # Monday's own copy of them (keep_skills)
+SKILL_MOST = 100 * 2 ** 20  # a skill bigger than this is linked, not copied
 
 
 def claude_skill_roots(home=None):
@@ -56,7 +58,41 @@ def claude_skill_roots(home=None):
         roots += [Path(e["installPath"]) / "skills" for es in installed.values() for e in es[:1] if e.get("installPath")]
     except (OSError, ValueError, AttributeError, KeyError, TypeError):
         pass
-    return roots
+    return roots if home else [*roots, KEPT_SKILLS]  # (last: Claude's own, newer ones win while they are there)
+
+
+def _files_of(folder):
+    """{relative path: (size, when it was written)} of a skill's files; no links followed, no git history."""
+    out = {}
+    for at, dirs, names in os.walk(folder):
+        dirs[:] = [d for d in dirs if d != ".git" and not Path(at, d).is_junction() and not Path(at, d).is_symlink()]
+        for n in names:
+            st = os.stat(os.path.join(at, n))
+            out[os.path.relpath(os.path.join(at, n), folder)] = (st.st_size, int(st.st_mtime))
+    return out
+
+
+def keep_skills(folder, roots):
+    """A copy of every skill in `roots` in `folder`, the new and the changed ones only -> how many were copied. For the day the owner signs out of Claude (2026-12-27: "it should
+    work after i logged out of the claude too"): what Claude fetched for its account goes with the account, and a skill that is gone there stays here."""
+    folder, n = Path(folder), 0
+    for name, src in found_skills(roots).items():
+        dst, part = folder / name, folder / f".{name}.part"
+        try:
+            has = _files_of(src)
+            if src.parent == folder or sum(s for s, _t in has.values()) > SKILL_MOST or dst.is_dir() and _files_of(dst) == has:
+                continue
+            shutil.rmtree(part, ignore_errors=True)
+            for rel in has:
+                (part / rel).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src / rel, part / rel)
+            if dst.exists():
+                shutil.rmtree(dst)
+            os.replace(part, dst)
+            n += 1
+        except OSError as e:  # (one it can't read or that is open: next time; the others go on)
+            print(f"skills: {name} wasn't copied: {type(e).__name__}", flush=True)
+    return n
 
 
 def _target(p):
@@ -332,7 +368,15 @@ if __name__ == "__main__":  # python -m core.engines
             assert _target(out / "graphify") == os.path.normcase(str(h / ".claude/skills/graphify")), "the owner's own skill wins a name"
             assert (out / "mine").is_dir() and not (out / "mine").is_junction() and not os.path.lexists(out / "old") and _gone.is_dir()
             assert link_skills(out, roots) == got and (out / "debug" / "SKILL.md").is_file(), "run again: the same, read through the link"
-            assert link_skills(out, roots[:1]) == ["graphify"] and (h / ".claude/plugins/synced/acct/engineering/skills/debug").is_dir(), \
+            kept = Path(d) / "kept"  # Monday's own copy, for the day Claude is signed out
+            assert keep_skills(kept, roots) == 4 and keep_skills(kept, roots) == 0 and sorted(p.name for p in kept.iterdir()) == got, sorted(p.name for p in kept.iterdir())
+            (h / ".claude/plugins/synced/acct/engineering/skills/debug/more.md").write_text("new", encoding="utf-8")
+            assert keep_skills(kept, roots) == 1 and (kept / "debug" / "more.md").read_text() == "new", "only what changed is copied again"
+            shutil.rmtree(h / ".claude/plugins/synced")
+            assert keep_skills(kept, [*roots, kept]) == 0 and link_skills(out, [*roots, kept]) == got, "signed out: every skill is still there"
+            assert _target(out / "debug") == os.path.normcase(str(kept / "debug")) and slash("/debug x", has, [*roots, kept])[0] == SLASH_AGENT
+            assert claude_skill_roots()[-1] == KEPT_SKILLS
+            assert link_skills(out, roots[:1]) == ["graphify"] and (kept / "debug").is_dir(), \
                 "a skill gone from the roots: its link goes, the skill itself stays"
     print("engines self-check: OK", f"(built in: {', '.join(BUILTIN)})")
     sys.exit(0)

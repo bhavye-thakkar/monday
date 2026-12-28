@@ -392,7 +392,7 @@ async def _check():
         assert await R.sync() and R.state()["listening"]
         base, hid, auth = f"http://127.0.0.1:{R.port}", h["id"], {"authorization": f"Bearer {secret}"}
         last = lambda: db.one("SELECT * FROM hook_deliveries ORDER BY id DESC LIMIT 1")  # noqa: E731
-        async with httpx.AsyncClient(base_url=base, trust_env=False) as c:
+        async with httpx.AsyncClient(base_url=base, trust_env=False, verify=False) as c:
             async def post(body=b"", hook=hid, **head):
                 return await c.post(f"/hooks/{hook}", content=body, headers=head)
             assert (await c.get("/health")).json()["ready"] and (await c.get("/api/hello")).status_code == 404, "nothing of Core's is here"

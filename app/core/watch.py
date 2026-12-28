@@ -436,7 +436,7 @@ def _server(tool):
 
 
 BUILD = re.compile(r"\b(build|tsc|make|compile|cargo\s+check)\b", re.I)
-_CMD = re.compile(r"""\bcmd\s*:\s*(["'`])((?:\\.|(?!\1).)*)\1""", re.S)
+_CMD = re.compile(r"""\bcmd\s*:\s*(["'`])((?:\\.|(?!\1)[^\\])*)\1""", re.S)  # (one reading of a backslash: evidence.VALUES)
 _PATCH_FILE = re.compile(r"^\*\*\* (?:Update|Add|Delete) File: (.+)$", re.M)
 _PATCH_PATH = re.compile(r"^\s*\*\*\* (?:(?:Update|Add|Delete) File|Move to): (.+)$", re.M)  # (Codex reads a patch's lines trimmed)
 
@@ -1252,40 +1252,59 @@ def own_secrets(texts, env=None):
     return {v for v in found if len(v) >= 6} | {v for k, v in (env or {}).items() if len(v) >= 12 and (evidence._SECRET_NAME.search(k) or "ngrok" in v)}
 
 
-def leak_reason(cmd, cwd, secrets):
+def leak_reason(cmd, cwd, secrets, only=None):
     """("ask", why) when what a commit or push would publish (the changed lines, new files, commits not pushed yet, the command) holds one of `secrets`, else
-    None: what is published once can't be taken back (2026-12-24)."""
-    said = [re.sub(r"^/([a-zA-Z])/", r"\1:/", p.strip("\"'")) for p in re.findall(r"(?:\bcd|\s-C)\s+(\"[^\"]+\"|'[^']+'|[^\s;&|]+)", cmd or "")]
-    root = next((p for p in [*said, cwd] if p and os.path.isdir(p)), None)
+    None: what is published once can't be taken back (2026-12-24). `only`: of the changes, these files of `cwd` alone (Monday's own pull request)."""
+    said = [os.path.join(cwd or "", os.path.expanduser(re.sub(r"^/([a-zA-Z])/", r"\1:/", p.strip("\"'")))) for p in re.findall(r"(?:\b(?i:cd|pushd|set-location)|\s-C)\s+(\"[^\"]+\"|'[^']+'|[^\s;&|]+)", cmd or "")]
+    said = [Path(p) for p in (*said, cwd) if p and os.path.isabs(p) and os.path.isdir(p)]  # (never a folder of the same name beside Core: 2026-12-26, "cd docs && git commit")
+    root = next((str(p) for p in said if any((d / ".git").exists() for d in (p, *p.parents))), said and str(said[0]))  # ("cd <a work folder> && ... && cd <the project> && git push")
     if not root or not secrets:
         return None
+    end, late = time.monotonic() + LEAK_S, []
 
     def git(*a):
         try:
-            r = subprocess.run([*probes.GIT, "-C", root, *a], capture_output=True, encoding="utf-8", errors="replace", timeout=GIT_TIMEOUT_S,
+            r = subprocess.run([*probes.GIT, "-c", "core.quotepath=false", "-C", root, *a], capture_output=True, encoding="utf-8", errors="replace", timeout=max(0.1, min(GIT_TIMEOUT_S, end - time.monotonic())),
                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             return r.stdout if r.returncode == 0 else ""
-        except (OSError, subprocess.SubprocessError):  # ponytail: a repository too big to read in time is let through
-            return ""
-    root = git("rev-parse", "--show-toplevel").strip() or root
-    lines = [("the command", x) for x in cmd.splitlines()]
-    for a in (["diff", "-U0", "HEAD" if git("rev-parse", "-q", "--verify", "HEAD") else "--cached"],
-              *([["log", "-p", "-U0", "--format=%B", "HEAD", "--not", "--remotes"]] if git("remote").strip() else [])):
+        except subprocess.TimeoutExpired:  # (a full PC, a repository too big: asked about below)
+            late.append(a[0])
+        except (OSError, subprocess.SubprocessError):
+            pass
+        return ""
+    if only is None:  # (its files are said from `cwd`: git's answers too, then)
+        root = git("rev-parse", "--show-toplevel").strip() or root
+    part = ["--", *(only or ())]
+    lines, new = [("the command", x) for x in cmd.splitlines()], []
+    for a in (*([] if only == [] else [["diff", "--relative", "-U0", "HEAD" if git("rev-parse", "-q", "--verify", "HEAD") else "--cached", *part]]),
+              *([["log", "-p", "-U0", "--format=%x00%B", "HEAD", "--not", "--remotes"]] if git("remote").strip() else [])):
         where = "a commit message"
         for x in git(*a).splitlines():
+            if x[:1] == "\0":  # (the next commit's message: a "-" there is a list, no line taken out)
+                where, x = "a commit message", x[1:]
             if x.startswith("+++ "):
                 where = x[6:]
-            elif not x.startswith("-"):
+            elif m := re.match(r"Binary files .* and b/(.+) differ$", x):  # (Windows PowerShell's ">" writes UTF-16: git calls it that)
+                new.append(m[1])
+            elif where == "a commit message" or not x.startswith("-"):
                 lines.append((where, x))
-    for f in git("ls-files", "-o", "--exclude-standard").splitlines()[:300]:
+    if only or only is None and re.search(r"\b(?:add|stage|publish|release)\b", cmd):  # (a new file stays here until it is added: no question about it before)
+        new += git("ls-files", "-o", "--exclude-standard", *part).splitlines()
+    if len(new) > 300:  # ponytail: a new file over 1 MB isn't looked at (asking about every picture would teach the owner to say yes)
+        late.append("files")
+    for f in new[:300]:
+        if time.monotonic() > end:
+            late.append("files")
+            break
         p = Path(root) / f
         try:
-            lines += [(f, x) for x in p.read_text(encoding="utf-8").splitlines()] if p.stat().st_size < 1_000_000 else []
-        except (OSError, UnicodeDecodeError):
+            lines += [(f, x) for x in p.read_bytes().replace(b"\0", b"").decode("utf-8", "replace").splitlines()] if p.stat().st_size < 1_000_000 else []
+        except OSError:
             pass
     hit = next(((w, x) for w, x in lines if any(v in x for v in secrets)), None)
     if not hit:
-        return None
+        return ("ask", "Monday's gate: I couldn't look at all of it (git is slow just now, or there are too many new files), so it may hold a password or key from the owner's own messages or .env. "
+                       "Try again in a moment, or look at the changes first: once it is published it can't be taken back. Go on anyway?") if late else None
     where, line = hit
     for v in sorted(secrets, key=len, reverse=True):  # (the asking agent reads this too: the line, never the value or how long it is)
         line = line.replace(v, "•••")
@@ -1316,6 +1335,7 @@ BIG_CONTEXT = 200_000      # Claude Code past this many tokens is on its 1M wind
 COMPACT_PCT, COMPACT_USED = 0.6, 120_000   # Copy /compact is offered from 60% full, or 120k tokens when the window isn't known (Dotpals')
 CROSS_S, CROSS_WITHIN_S, CROSS_MAX = 2 * 3600.0, 30 * 60.0, 4   # Share with your agents and the crossing note: the last 2 h, 30 min apart
 GIT_TIMEOUT_S = 3.0
+LEAK_S = 6.0               # leak_reason's git calls and new files together: its answer must be there before the agent's hook gives up on Monday (10 s) and lets it go
 _window_cache = [None, {}]  # (claude-limits.json's mtime, its sizes)
 
 
@@ -3173,6 +3193,53 @@ if __name__ == "__main__":
             assert "new.py" in leak_reason("git push", _r, _own)[1], "committed, not pushed yet: asked before it is public"
             _g("push", "-q", "origin", "HEAD")
             assert leak_reason("git push", _r, _own) is None and leak_reason("git push", os.path.join(_d, "none"), _own) is None
+            _deep = _f.parent / "core" / "deep.py"  # (Core runs beside a folder of that name)
+            _deep.parent.mkdir(), _deep.write_text("p = 'Kite7-Lamp3'\n", encoding="utf-8")
+            assert os.path.isdir("core") and "deep.py" in (leak_reason("cd core && git add -A && git commit -m x", _r, _own) or ("", ""))[1], "a folder named in the command is the project's"
+            assert leak_reason("cd core && git commit -m x", "", _own) is None, "no project known: never Core's own folder"
+            assert "deep.py" in (leak_reason(f'cd "{_d}" && ls && cd "{_r}" && git add -A && git commit -m x', _d, _own) or ("", ""))[1], "the first folder named that is in a repository"
+            assert leak_reason("git commit -am x", _r, _own) is None and leak_reason("git push", _r, _own) is None, "a new file nobody adds stays here: no question"
+            _deep.unlink(), _deep.parent.rmdir()
+            for _name, _code in (("caf\u00e9.py", "utf-8"), ("note.txt", "utf-16"), ("old.txt", "cp1252")):  # (a name git writes in quotes; what Windows PowerShell's ">" writes)
+                (_f.parent / _name).write_text("caf\u00e9 = 'Kite7-Lamp3'\n", encoding=_code)
+                assert _name in (leak_reason("git add -A", _r, _own) or ("", ""))[1], f"a new file {_name}"
+                _g("add", ".")
+                assert _name in (leak_reason("git commit -m x", _r, _own) or ("", ""))[1], f"added before: {_name}"
+                _g("rm", "-qf", _name)
+            _f.write_text("x = 5\n", encoding="utf-8"), _g("commit", "-qam", "the words\n\n- signing in with Kite7-Lamp3")
+            _f.write_text("x = 6\n", encoding="utf-8"), _g("commit", "-qam", "after it")
+            assert "a commit message holds" in (leak_reason("git push", _r, _own) or ("", ""))[1], "a list in a commit's message isn't a line taken out"
+            _g("reset", "-q", "--hard", "HEAD~2")
+            _real, _given, _budget = subprocess.run, [], LEAK_S
+
+            def _slow(cmd, **k):  # git gives no answer in time (2026-12-26: it was let through without a word)
+                _given.append(k.get("timeout"))
+                if "diff" in cmd:
+                    raise subprocess.TimeoutExpired(cmd, k.get("timeout"))
+                return _real(cmd, **k)
+            subprocess.run = _slow
+            try:
+                _late = leak_reason("git commit -am three", _r, _own)
+                assert _late and _late[0] == "ask" and "couldn't look at all" in _late[1], _late
+                assert "Kite7" not in _late[1] and "password or key" in leak_reason("git commit -m Kite7-Lamp3", _r, _own)[1], "what was seen is still said"
+                assert leak_reason("git commit -am three", _r, set()) is None and max(_given) <= GIT_TIMEOUT_S, "nothing to look for: nothing asked"
+                (_f.parent / "late.py").write_text("p = 'Kite7-Lamp3'\n", encoding="utf-8")
+                subprocess.run = lambda cmd, **k: _real(cmd, **{**k, "timeout": 20})  # git answers, but the time is up before the new files are read
+                globals()["LEAK_S"] = -1.0
+                assert "couldn't look at all" in leak_reason("git add -A", _r, _own)[1], "the new files count against the same time"
+            finally:
+                subprocess.run = _real
+                globals()["LEAK_S"] = _budget
+            assert "late.py" in leak_reason("git add -A", _r, _own)[1], "with time enough it is found"
+            for _i in range(301):
+                (_f.parent / f"n{_i}.txt").write_text("x", encoding="utf-8")
+            (_f.parent / "late.py").unlink()
+            assert leak_reason("git commit -m four", _r, _own) is None and leak_reason("git add -A", _r, _own)[0] == "ask", "too many new files: asked only when they go in"
+            os.mkdir(os.path.join(_r, "sub")), (_f.parent / "sub" / "mine.py").write_text("p = 'Kite7-Lamp3'\n", encoding="utf-8")  # Monday's own pull request: these files only
+            assert leak_reason("", _r, _own, []) is None and leak_reason("", _r, _own, ["n1.txt"]) is None, "another file's password isn't in it"
+            assert "mine.py" in leak_reason("", _r, _own, ["sub/mine.py"])[1] and "mine.py" in leak_reason("", os.path.join(_r, "sub"), _own, ["mine.py"])[1], "a new one, and from a project inside it"
+            _f.write_text("x = 1\np = 'Kite7-Lamp3'\n", encoding="utf-8")
+            assert "a.py" in leak_reason("", _r, _own, ["a.py"])[1] and leak_reason("", _r, _own, ["n1.txt"]) is None, "a changed one"
     leaks()
     other = claude([{**recs[0], "cwd": r"C:\Users\dev\shop"}, recs[3]])
     me = {"edits": {}}

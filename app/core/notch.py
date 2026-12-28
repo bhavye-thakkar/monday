@@ -20,7 +20,7 @@ import re
 import time
 from pathlib import Path
 
-from .chat import plain_step, plan_lines, step_lines
+from .chat import plain_step, plan_lines, step_lines, why_first
 
 OPEN_W = 640                 # the open notch's width: the owner's reference (2026-10-17, 797 px wide at 125 %)
 PAD = 10                     # the black shell around the cards
@@ -524,7 +524,7 @@ class State:
                 # an interrupted task (Core stopped under it, docs/adr/0021) shows as stopped, its error saying why
                 st = {"COMPLETED": "done", "FAILED": "failed", "CANCELLED": "cancelled", "INTERRUPTED": "cancelled"}[t["status"]]
                 tests = t.get("tests") if isinstance(t.get("tests"), dict) and t["tests"].get("changed") else None
-                text = (t.get("error") if st != "done" else t.get("result")) or t.get("title") or ""
+                text = (why_first(t.get("error")) if st != "done" else t.get("result")) or t.get("title") or ""
                 if st == "done" and tests:  # code changed: its tests say whether it's done for sure (core/evidence.py), never the agent's word
                     st, text = ("verified" if tests.get("state") == "passing" else "unverified"), f"{tests.get('line') or ''}\n{text}".strip()
                 self.tasks.pop(t["id"], None)
@@ -854,6 +854,12 @@ def said(m):
     """What the notch shows of Monday's reply: its words, or, for a long answer made into a document (2026-10-25), its brief: what it says
     first and where the whole of it is."""
     return (m.get("meta") or {}).get("brief") or m.get("text") or ""
+
+
+def with_rest(items, n):
+    """At most n of the dock's agents; with more, the last pill says how many are left, and its tip which."""
+    left = items[n - 1:]
+    return items if len(items) <= n else items[:n - 1] + [{"name": f"{len(left)} more", "more": True, "folder": ", ".join(dict.fromkeys(str(x.get("name") or "?") for x in left))}]
 
 
 def pill_name(pl, shown):
@@ -1188,6 +1194,10 @@ if __name__ == "__main__":
         assert s.view(4.5) == ("hearing", "Hearing you", "open you") and s.view(4 + HEARD_S + 0.1)[0] == "working"
         s.feed({"type": "TASK_FAILED", "data": {"task": {"id": "T1", "title": "Open YouTube", "status": "FAILED", "error": "YouTube isn't installed."}}}, now=10)
         assert s.view(11) == ("failed", "Failed", "YouTube isn't installed.") and s.view(10 + RESULT_S + 1)[0] == "listening", s.view(11)
+        s.feed({"type": "TASK_FAILED", "data": {"task": {"id": "T1", "title": "Open it", "status": "FAILED", "error": "Opened YouTube.\nThen: I couldn't find “Subscribe”."}}}, now=10)
+        assert s.view(11)[2] == "I couldn't find “Subscribe”.", ("why it failed, not what worked before", s.view(11))
+        assert with_rest([{"name": "a"}, {"name": "b"}], 2) == [{"name": "a"}, {"name": "b"}] and with_rest([{"name": x} for x in "abcc"], 3)[1:] == [
+            {"name": "b"}, {"name": "2 more", "more": True, "folder": "c"}], "the last pill says how many are left and which"
         # a coding task: proud only when the tests passed after its change (core/evidence.py); its word alone is "not verified"
         passing = {"changed": True, "state": "passing", "line": "Tests passed · 3 passed (Monday ran them after the last change)"}
         s.feed({"type": "TASK_TESTS", "data": {"task": {"id": "T2", "title": "Fix the sum", "status": "RUNNING", "tests": {**passing, "state": "failing"}}}}, now=12)

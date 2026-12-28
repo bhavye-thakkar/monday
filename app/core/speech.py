@@ -634,7 +634,8 @@ class Speech:
 
     def client(self):
         if self._client is None:
-            self._client = httpx.AsyncClient(timeout=HTTP_TIMEOUT_S)
+            from .probes import tls
+            self._client = httpx.AsyncClient(timeout=HTTP_TIMEOUT_S, verify=tls())
         return self._client
 
     async def aclose(self):

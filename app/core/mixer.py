@@ -67,8 +67,8 @@ def _master_read(flow=0):  # 0: the speakers, 1: the microphone
         _release(dev)
 
 
-def _master_write(level, mute):
-    dev = _device(0, 0)
+def _master_write(level, mute, flow=0):
+    dev = _device(flow, 0)
     try:
         ep = _activate(dev, IID_ENDPOINT)
         try:
@@ -99,6 +99,12 @@ def mic_muted():
         return _master_read(1)[1] if available() else None
     except (AudioError, OSError):
         return None
+
+
+def mic_mute(on, read=None, write=None):
+    """The default microphone muted, or on again, for every app: only on the owner's own word (2026-12-27: Monday told them it was muted, and couldn't turn it on when asked). -> is it muted now, read back."""
+    (write or _master_write)(None, on, 1)
+    return (read or _master_read)(1)[1]
 
 
 def _peak(meter):

@@ -128,7 +128,10 @@ REPAIR_AGENT_MIN = 0.70    # ... and that another agent could do the same reques
 # the screen go only with the owner's yes (setting `gemini_pictures`, off).
 GEMINI_MODEL = "gemini-decision-2"
 GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/decisions"
-GEMINI_AFTER_S = 1.2
+# (the owner, 2026-12-26: "we will use 2, both") Of 633 decisions in 14 days half took Jev 0.32 s, one in ten over 0.5 s; Gemini takes 0.39 s. Asked at once it
+# would win nothing on a usual one, and its free limit (50,000 tokens a minute) holds for about 15 decisions: so it is asked from 0.5 s on.
+GEMINI_AFTER_S = 0.5
+GEMINI_OPTION = re.compile(r"(?=.{1,128}$)[^\s\x00-\x1f\x7f](?:(?:[^\s\x00-\x1f\x7f]| )*[^\s\x00-\x1f\x7f])?")  # an option's name: no space at an end, inside it only plain ones
 USD_PER_MTOK_IN = 0.042    # jev-1.13.0, per million input tokens; output is free (docs.typesafe.ai/models, 2026-09-30)
 # Replies with none of these words cannot claim an outside action, so the judge (and the speech hold) skips them. Wide on
 # purpose: a miss lets a false "done" through, a hit only costs one ~300 ms call.
@@ -381,7 +384,11 @@ def gemini_request(state, questions, pictures=False):
         if q.type == "score":
             out[k]["criteria"] = [words(c) for c in crit]
         elif crit:
-            out[k]["criteria"] = {(f"{o}_description" if q.type == "noul" else o): words(c) for o, c in dict(crit).items()}
+            out[k]["criteria"] = {(f"{o}_description" if q.type == "noul" else o): words(c) for o, c in dict(crit).items() if q.type == "noul" or GEMINI_OPTION.fullmatch(o)}
+        # Google refuses the whole request for one name it doesn't take (aistudio.google.com/docs/decisions-api, Limits, 2026-12-26): a project called " x" is left out, and a
+        # question with fewer than two options is one Gemini can't be asked
+        if q.type == "choice" and not 2 <= len(out[k].get("criteria") or {}) <= 255 or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", k):
+            return None
     if shots:
         return None
     text = json.dumps(plain(state), ensure_ascii=False, default=str)
@@ -857,16 +864,36 @@ class JevService:
     async def _gemini(self, req, budget):
         """One request to the Gemini Decisions API. Raises on anything but an answer; the key goes in a header, never in the address or a log."""
         import httpx
+
+        from .probes import tls
         if self._gemini_http is None:
-            self._gemini_http = httpx.AsyncClient(limits=httpx.Limits(keepalive_expiry=KEEPALIVE_S))
+            self._gemini_http = httpx.AsyncClient(verify=tls(), limits=httpx.Limits(keepalive_expiry=KEEPALIVE_S))
         r = await self._gemini_http.post(GEMINI_URL, json=req, headers={"x-goog-api-key": setting("GEMINI_API_KEY")}, timeout=budget)
+        if r.status_code == 429:  # its free limit is used up, and it says for how long ("retry-after: 6"): not asked again before that
+            wait = r.headers.get("retry-after") or ""
+            self._gemini_rests = time.monotonic() + min(int(wait) if wait.isdecimal() else 20, 600)
         r.raise_for_status()
         return gemini_answer(r.json())
 
+    async def gemini_try(self):
+        """Its key just saved: one small question to the Decisions API -> what happened, in words (a key the models list accepts may still not reach it)."""
+        import httpx
+        from typesafe_sdk import Noul
+        t0 = time.perf_counter()
+        try:
+            got = await self._gemini(gemini_request({"request": "good morning"}, {"greets": Noul(instructions="Is `request` a greeting?")}), 10)
+            return f"its Decisions API answered in {time.perf_counter() - t0:.1f} s, so it steps in when Jev is late" if got.nouls["greets"].noul > 0.5 else "its Decisions API answered, but got an easy question wrong"
+        except httpx.HTTPStatusError as e:
+            return f"its Decisions API refused the question (HTTP {e.response.status_code}), so it can't step in for Jev" + (": the free limit is used up for now" if e.response.status_code == 429 else "")
+        except (httpx.HTTPError, KeyError, ValueError) as e:
+            return f"its Decisions API didn't answer ({type(e).__name__})"
+
     gemini_pictures = staticmethod(lambda: False)  # Monday sets this to its `gemini_pictures` setting
 
+    _gemini_rests = 0.0  # (its free limit is used up until then, `_gemini`)
+
     def _gemini_can(self):
-        return bool(setting("GEMINI_API_KEY"))
+        return time.monotonic() >= self._gemini_rests and bool(setting("GEMINI_API_KEY"))
 
     async def _first(self, client, state, questions, budget, away=False, **extra):
         """Jev's answer, or Gemini's when Jev is late or fails (GEMINI_AFTER_S): the first good one within `budget`. With neither, what went
@@ -1464,8 +1491,8 @@ DEST_SUITE = [
     ("write a short birthday message for my sister", None, "words"),
     ("thanks, that's all", None, "words"),
     ("Go on over here.", None, "words"),  # * (a clap let it in; Jev called it ambiguous)
-    ("Ultra plan, अब 24,000. हाँ ये Ultra plan है, नहीं मेरा मतलब था कि 24, 8X, एक चीज.", None, "words"),  # * room talk: went to the agent as jev:mcp (TASK-2026-0632)
-    ("Bye bye, મોકલી દેવાની છે. એ રીતે ફાઇનલ કરી દેજે, અને PPT તો અચાનક મોકલી દેજે.", None, "words"),  # *
+    ("Gold pass, अब 500. हाँ ये Gold pass है, नहीं मेरा मतलब था कि 50, 6X, एक चीज.", None, "words"),  # * room talk: went to the agent as jev:mcp (TASK-2026-0632)
+    ("Bye bye, આપી દેવાની છે. એ રીતે નક્કી કરી દેજે, અને PPT તો હમણાં મોકલી દેજે.", None, "words"),  # *
     ("Summarize the attached file in a few plain sentences", None, "words"),  # * (its file aside)
     ("what did we decide in the last meeting", None, "words"),
     ("thanks", "fix the failing test in my calc project", "words"),
@@ -1824,6 +1851,20 @@ if __name__ == "__main__":
     assert gemini_request({"screen": shot}, asked) is None, "no picture goes to Google without the owner's yes"
     seen = gemini_request({"screen": shot, "goal": "g"}, asked, pictures=True)["input"]
     assert "picture 1" in seen[0]["text"] and seen[2]["type"] == "image" and seen[2]["mime_type"] == "image/png"
+    odd = gemini_request({}, {"p": Choice(instructions="w?", criteria={"Plain one": "a", " edge": "b", "tab\tin": "c", "x" * 129: "d", "भारत 2": "e", "none": ""})})
+    assert list(odd["questions"]["p"]["criteria"]) == ["Plain one", "भारत 2", "none"], "a name Google doesn't take is left out, not the whole request refused"
+    assert gemini_request({}, {"p": Choice(instructions="w?", criteria={"only": "a"})}) is None and gemini_request({}, {"a b": Noul(instructions="q?")}) is None
+
+    async def tried(noul=None, status=None):
+        import httpx
+
+        async def answer(req, budget):
+            assert budget <= 10 and req["model"] == GEMINI_MODEL
+            if status:
+                raise httpx.HTTPStatusError("no", request=httpx.Request("POST", GEMINI_URL), response=httpx.Response(status))
+            return gemini_answer({"answers": {"greets": {"type": "noul", "noul": noul, "confidence": 0.9}}})
+        return await JevService.gemini_try(SimpleNamespace(_gemini=answer))
+    assert "answered in" in asyncio.run(tried(0.97)) and "wrong" in asyncio.run(tried(0.1)) and "HTTP 404" in asyncio.run(tried(status=404)) and "used up" in asyncio.run(tried(status=429))
     assert gemini_request({}, {"w": Box(instructions="where")}, True) is None and gemini_request({}, {"w": Choice(instructions="w", criteria={"x": {"looks": shot}})}, True) is None
     routing = gemini_request({"request": "hi"}, q)["questions"]
     assert set(routing) == set(q) and all(re.fullmatch(r"[A-Za-z0-9_-]{1,64}", k) for k in routing), "every routing question can be asked of Gemini"
@@ -1851,6 +1892,24 @@ if __name__ == "__main__":
     assert asyncio.run(race(0.01, 0.01, jev_ok=False))[:2] == ("ok", GEMINI_MODEL) and asyncio.run(race(0.3, 0.01, gem_ok=False))[:2] == ("ok", "jev")
     assert asyncio.run(race(9, 9))[0] == "timeout" and "jev" in asyncio.run(race(0.01, 0.01, jev_ok=False, gem_ok=False))[3], "neither: Jev's own error"
     assert asyncio.run(race(9, 0.01, key=False))[:3] == ("timeout", None, ["jev"]), "no key: as before"
+
+    async def rests(head, status=429):
+        import httpx
+        k = JevService()
+
+        async def post(*a, **kw):
+            return httpx.Response(status, headers=head, json={}, request=httpx.Request("POST", GEMINI_URL))
+        k._gemini_http = SimpleNamespace(post=post)
+        try:
+            await k._gemini({}, 1)
+        except httpx.HTTPStatusError:
+            pass
+        return round(k._gemini_rests - time.monotonic())
+    assert [asyncio.run(rests(h)) for h in ({"retry-after": "6"}, {}, {"retry-after": "99999"})] == [6, 20, 600], "used up: left alone for as long as Google says"
+    assert asyncio.run(rests({"retry-after": "6"}, 500)) < 0, "another failure is no reason to rest"
+    k = JevService()
+    k._gemini_rests = time.monotonic() + 5
+    assert not k._gemini_can(), "while it rests, Jev is asked alone"
     k = JevService()
     for ok in (True, True, False):
         k._outcome(ok)
@@ -1867,7 +1926,7 @@ if __name__ == "__main__":
                 raise TypeSafeAPIConnectionError("dropped")
             return ours
         k._get_client, k._gemini_can = (lambda: SimpleNamespace(system_one=drops)), (lambda: False)
-        assert (asyncio.run(k.ask({"request": "hi"}, asked, budget=0.4))["status"], len(tries)) == want, (falls, tries)
+        assert (asyncio.run(k.ask({"request": "hi"}, asked, budget=5.0))["status"], len(tries)) == want, (falls, tries)
     was, JEV_AGAIN_S = JEV_AGAIN_S, 0.05
     for waits, want in (((9, 0.01), ("ok", 2)), ((0.12, 9), ("ok", 2)), ((9, 9), ("timeout", 2)), ((0.01,), ("ok", 1)), ((0.1, None), ("ok", 2)), ((None,), ("error", 1))):
         k, tries = JevService(), []  # (a stuck question is asked once more; the first answer counts, a failure only when both have failed)
@@ -1880,7 +1939,8 @@ if __name__ == "__main__":
                 raise OSError("jev")
             return ours
         k._get_client, k._gemini_can = (lambda: SimpleNamespace(system_one=sticks)), (lambda: False)
-        assert (asyncio.run(k.ask({"request": "hi"}, asked, budget=0.4))["status"], len(tries)) == want, (waits, tries)
+        got = asyncio.run(k.ask({"request": "hi"}, asked, budget=0.4 if want[0] == "timeout" else 5.0))["status"], len(tries)  # (a full PC takes longer than 0.4 s; without the second question: "timeout")
+        assert got == want, (waits, got, want)
     JEV_AGAIN_S = was
     k, budgets = JevService(), []
 

@@ -26,7 +26,7 @@ import urllib.parse
 from pathlib import Path
 
 from . import PLACE
-from .computer import SEARCH, browser_info, done, failed, site_word, url_for
+from .computer import SEARCH, browser_info, calm, done, failed, hurry, site_word, url_for
 
 PROFILE = Path(PLACE) / "chrome-profile"  # beside the app (E:\monday\chrome-profile here): a large, busy folder, never in OneDrive
 SHOTS = Path(__file__).resolve().parent.parent / "data" / "screenshots"
@@ -34,6 +34,9 @@ MAX_ELEMENTS = 40      # per observation: a small state judges better (Jev 1.13 
 TEXT_MAX = 1500        # page text in an observation; read() returns more
 READ_MAX = 6000
 NAV_TIMEOUT_MS = 20000
+# The connection, not the page (2026-12-27: a third of the packets lost on the Wi-Fi; the page came at the next try). Not a refusal, nor a download (ERR_ABORTED)
+_BLIP = re.compile(r"net::ERR_(?:SOCKET_NOT_CONNECTED|CONNECTION_(?:RESET|CLOSED|ABORTED|TIMED_OUT|FAILED)|NETWORK_\w+|INTERNET_DISCONNECTED|NAME_NOT_RESOLVED|ADDRESS_UNREACHABLE|TIMED_OUT|EMPTY_RESPONSE|QUIC_\w+)")
+BLIP_S = 1.5
 NETWORK_IDLE_MS = 5000  # an audit waits this long for a loaded page to go quiet before it measures it
 ACT_TIMEOUT_MS = 5000
 SETTLE_S = 0.5         # after a click or Enter, before looking at what changed
@@ -50,6 +53,7 @@ FOCUS_WATCH_S = 1.0         # after an action, this long the keyboard is watched
 CLOSE_S = 4.0               # Monday's Chrome closing: this long, whatever its processes still do
 FOCUS_WATCH_LAUNCH_S = 4.0  # after a launch: measured 2026-10-09, Chrome took the keyboard later than 0.2 s after launching
 FOCUS_POLL_S = 0.1
+FAST_S = 8.0                # Monday's Chrome keeps the fast cores this long after the last page it was asked for (Chrome._fast)
 FRAME_STALL_S = 1.5    # no new frame this long while the page in front isn't the one last shown: one screenshot of it instead
 FRAME_KEEPALIVE_S = 10  # a still page: the same picture again this often, so the viewer's connection stays open
 CAPTCHA =re.compile(r"/sorry/|captcha|unusual traffic|are you a robot|verify you are human|made by a human", re.I)
@@ -496,7 +500,8 @@ class Chrome:
         self.logs = {}          # page -> its console errors/warnings, uncaught exceptions and failed requests
         self.previous = None    # the last action and what came of it (BrowserState.previous)
         self.box = self.box_left = None  # what a page's own box asked during the last action, already answered; one left for the owner (_box)
-        self.pids = {}          # window process id -> is it Monday's Chrome (its command line names Monday's profile)
+        self.born, self.fast_till = 0.0, None  # when Monday's Chrome was started; until when it has the fast cores (_quick)
+        self.pids = {}          # (process id, window) -> is it Monday's Chrome (its command line names Monday's profile)
         self.bing_reloaded = False  # Bing reloads the first search of each browser session (~0.8 s after load, &rdr=1)
         self.reading = None     # the tab Monday reads the web in (reading_tab): whatever else plays (a video) keeps its own
         self.fetching = False   # the download step is waiting for its file (download)
@@ -519,9 +524,43 @@ class Chrome:
             self.profile = PROFILE.with_name("edge-profile")
         self.profile.mkdir(parents=True, exist_ok=True)
         self.pw = self.pw or await async_playwright().start()
+        self.born = time.time() - 1
+        self._quick()
         async with self._keep_focus(FOCUS_WATCH_LAUNCH_S):
             await self._launch()
         return self.ctx
+
+    def _quick(self):
+        """Monday's Chrome starts, or is asked for a page: it gets the fast cores for FAST_S. It is out of sight, so Windows ran it on the slow ones: 0.95 s to start
+        it and 1.16 for a heavy page, 0.48 and 0.51 with the fast ones (2026-12-27, seven times each)."""
+        on, self.fast_till = self.fast_till, time.monotonic() + FAST_S
+        if on is None and os.name == "nt":
+            self._spawn(self._fast())
+
+    async def _fast(self):
+        held = {}
+        try:
+            while time.monotonic() < self.fast_till:
+                await asyncio.to_thread(hurry, self.born, held, self._own)  # (a page of another site gets a program of its own)
+                await asyncio.sleep(0.1)
+        finally:
+            self.fast_till = None
+            calm(held)
+
+    def _own(self, pid):
+        """Is this program part of Monday's Chrome? Its command line names Monday's profile. Never kept by its number alone: Windows gives a dead one's number to the
+        next program, and the owner's own window would be taken for Monday's and moved out of sight."""
+        import psutil
+        try:
+            cmd = " ".join(psutil.Process(pid).cmdline())
+        except Exception:
+            return False
+        return str(self.profile).lower().replace("\\", "/") in cmd.lower().replace("\\", "/")
+
+    def _own_window(self, pid, hwnd):
+        if (pid, hwnd) not in self.pids:
+            self.pids[pid, hwnd] = self._own(pid)
+        return self.pids[pid, hwnd]
 
     async def _launch(self):
         self.ctx = await self.pw.chromium.launch_persistent_context(
@@ -583,8 +622,7 @@ class Chrome:
             return []
         import ctypes
         from ctypes import wintypes
-        import psutil
-        user32, out, mine = ctypes.windll.user32, [], str(self.profile).lower().replace("\\", "/")
+        user32, out = ctypes.windll.user32, []
 
         @ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
         def each(h, _):
@@ -596,13 +634,7 @@ class Chrome:
                 return True
             pid = wintypes.DWORD()
             user32.GetWindowThreadProcessId(h, ctypes.byref(pid))
-            if pid.value not in self.pids:
-                try:
-                    cmd = " ".join(psutil.Process(pid.value).cmdline())
-                except Exception:
-                    cmd = ""
-                self.pids[pid.value] = mine in cmd.lower().replace("\\", "/")
-            if self.pids[pid.value]:
+            if self._own_window(pid.value, h):
                 out.append(h)
             return True
         user32.EnumWindows(each, 0)
@@ -686,14 +718,7 @@ class Chrome:
     def mine(self, w):
         """Is this window Monday's own Chrome (its profile in the process's command line)? Then it is never "the owner's browser"
         (computer.Computer.browser_windows, docs/adr/0035)."""
-        if w.pid not in self.pids:
-            try:
-                import psutil
-                cmd = " ".join(psutil.Process(w.pid).cmdline())
-            except Exception:
-                cmd = ""
-            self.pids[w.pid] = str(self.profile).lower().replace("\\", "/") in cmd.lower().replace("\\", "/")
-        return self.pids[w.pid]
+        return self._own_window(w.pid, w.hwnd)
 
     def _watch(self, page):
         log = self.logs.setdefault(page, [])
@@ -706,9 +731,11 @@ class Chrome:
         page.on("requestfailed", lambda r: add("request failed", f"{r.method} {r.url[:120]} ({r.failure})"))
 
         def started(r):
-            if r.is_navigation_request() and r.frame == page.main_frame and page is self.page:
-                self.loading = True
-                self.changed()
+            if r.is_navigation_request() and r.frame == page.main_frame:
+                self._quick()
+                if page is self.page:
+                    self.loading = True
+                    self.changed()
 
         def loaded(*_):
             if page is self.page:
@@ -878,10 +905,14 @@ class Chrome:
             async with self._keep_focus():
                 self.page = await self.ctx.new_page()
         self.logs[self.page] = []  # errors are counted from this load on
-        try:
-            resp = await self.page.goto(target, wait_until="domcontentloaded", timeout=NAV_TIMEOUT_MS)
-        except Exception as e:
-            return self._did(f"go to {target}", failed(f"Chrome couldn't load {target}: {short(e)}"))
+        for again in (True, False):
+            try:
+                resp = await self.page.goto(target, wait_until="domcontentloaded", timeout=NAV_TIMEOUT_MS)
+                break
+            except Exception as e:
+                if not again or not _BLIP.search(str(e)):
+                    return self._did(f"go to {target}", failed(f"Chrome couldn't load {target}: {short(e)}"))
+                await asyncio.sleep(BLIP_S)
         if front:
             await self._front()
         return self._did(f"go to {target}", await self._landed(target, resp.status if resp else None))
@@ -1842,6 +1873,26 @@ if __name__ == "__main__":  # python -m core.chrome [--live]: offline checks; --
     assert coverage_words({"coverage": {"stopped": "steps", "scrollers": [{"screens": 80}]}, "access": "ok"}) == \
         "scrolled 80 screens, not to the bottom (too long), its loaded text read"
     assert coverage_words({"access": "failed", "why": "net::ERR_NAME_NOT_RESOLVED"}) == "it didn't load: net::ERR_NAME_NOT_RESOLVED"
+
+    def _goes(*errors):  # each try of a page: the error it ends in, or None when it loads
+        from types import SimpleNamespace as NS
+        left, tries = list(errors), []
+
+        async def goto(url, **k):
+            tries.append(url)
+            if e := left.pop(0):
+                raise RuntimeError(f"Page.goto: net::{e} at {url}")
+
+        async def nothing(*a):
+            pass
+
+        async def landed(*a):
+            return done("there", verified=True)
+        c = NS(control="monday", _keep_focus=contextlib.AsyncExitStack, ensure=nothing, page=type("P", (), {"goto": staticmethod(goto)})(), logs={}, _did=lambda what, r: r, _front=nothing, _landed=landed)
+        return asyncio.run(Chrome.navigate(c, "https://a.test/"))["ok"], len(tries)
+    BLIP_S = 0
+    assert _goes("ERR_SOCKET_NOT_CONNECTED", None) == _goes("ERR_NETWORK_CHANGED", None) == (True, 2), "a connection that dropped for a moment: once more"
+    assert _goes("ERR_INTERNET_DISCONNECTED", "ERR_INTERNET_DISCONNECTED", None) == (False, 2) and _goes("ERR_CONNECTION_REFUSED", None) == _goes("ERR_ABORTED", None) == (False, 1) and _goes(None) == (True, 1)
     # an e-mail-first sign-in has no password field yet: its address and its few words say it (live 2026-10-30: signin.ollama.com read as a page)
     _s = page_view({**_f, "url": "https://signin.ollama.com/?client_id=x", "text": "Sign in\nContinue with email", "headings": []})
     assert _s["access"] == "signin" and coverage_words({**_s, "asked": "https://ollama.com/upgrade?plan=pro"}) == "it asked to sign in (signin.ollama.com)"
@@ -1944,6 +1995,10 @@ if __name__ == "__main__":  # python -m core.chrome [--live]: offline checks; --
         assert (await c.view()) == {"running": False, "control": "monday", "driver": None, "taken": None, "headless": False, "viewers": 0,
                                     "window": "panel"}, "not open; its window would live out of sight (the panel shows its pages)"
         assert Chrome(headless=True).window == "screen" and Chrome(window="screen").window == "screen"
+        c, said = Chrome(), [True, False]  # (2026-12-27) Monday's Chrome ended, and Windows gave its number to the owner's editor: that window is theirs
+        c._own = lambda pid: said.pop(0)
+        w = lambda h: type("W", (), {"pid": 7, "hwnd": h})()  # noqa: E731
+        assert c.mine(w(1)) and c.mine(w(1)) and not c.mine(w(2)), said
 
         # a page's own box (2026-12-23): said and answered Cancel for Monday, left alone while the owner has the window in front of them
         class Box:
@@ -1995,6 +2050,21 @@ if __name__ == "__main__":  # python -m core.chrome [--live]: offline checks; --
                 await c.ensure()
                 await c.page.set_content(page)
                 print(f"started in {time.perf_counter() - t0:.2f}s")
+                if os.name == "nt":  # (2026-12-27) its programs have the fast cores while a page is asked for, and only those; then Windows decides again
+                    from .computer import _speed, kernel32
+                    globals()["FAST_S"], keep = 2.0, FAST_S
+                    try:
+                        await c.page.goto("data:text/html,<title>quick</title>")
+                        await asyncio.sleep(0.3)
+                        hs = [kernel32.OpenProcess(0x1000, False, p) for p in __import__("psutil").pids() if c._own(p)]
+                        on = [_speed(h) for h in hs if h]
+                        c.fast_till = c.fast_till and time.monotonic() + 0.2
+                        await asyncio.sleep(0.8)
+                        assert on.count((1, 0)) >= 3 and (1, 0) not in [_speed(h) for h in hs if h] and c.fast_till is None, (on, [_speed(h) for h in hs if h], c.fast_till)
+                        [kernel32.CloseHandle(h) for h in hs if h]
+                        await c.page.set_content(page)
+                    finally:
+                        globals()["FAST_S"] = keep
                 s = await c.observe()
                 roles = [(e["role"], e["name"]) for e in s["elements"]]
                 assert ("textbox", "Name") in roles and ("button", "Go") in roles and ("link", "Second page") in roles, roles

@@ -22,7 +22,7 @@ import 'task_card.dart';
   }
   final task = s.taskFor(p);
   if (task != null) {
-    final line = task.live ? (task.now.isNotEmpty ? task.now : 'Working…') : (task.error ?? task.result ?? '');
+    final line = task.live ? (task.now.isNotEmpty ? task.now : 'Working…') : (task.error?.split('\nThen: ').last ?? task.result ?? '');
     return (word: TaskCard.word(task.status), color: stateColor(task.status), line: line);
   }
   final answers = s.answersFor(p);

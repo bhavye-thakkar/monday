@@ -67,7 +67,7 @@ from pydantic import BaseModel, Field
 
 from . import asks as asks_mod
 from . import feedback, watch
-from .chat import plain_step, tests_line, writer
+from .chat import plain_step, tests_line, why_first, writer
 
 ROOT = Path(__file__).resolve().parent.parent
 REMOTE_HOST = "0.0.0.0"          # every interface: the phone comes in over the LAN (or ngrok, which connects to 127.0.0.1)
@@ -346,10 +346,11 @@ def firewall_words(rules, current, port=REMOTE_PORT, enabled=lambda bit: True, d
             also.append(name)
     if not now:
         return ""
-    here = " and ".join(name for bit, name in FW_PROFILES.items() if current & bit)
+    active = [name for bit, name in FW_PROFILES.items() if current & bit]
+    here, some = " and ".join(active), len(now) < len(active)  # (on two networks at once, and one of them lets it in)
     fix = ("each “Monday” rule → Properties → General: Allow the connection; Advanced: tick Private and Public" if rules else
            f"New Rule → Program: {exe} → Allow the connection → Private and Public")
-    return (f"Windows Firewall keeps your phone out: {'; '.join(now)}, and this network is {here}"
+    return (f"Windows Firewall keeps your phone out{' on one of this PC’s networks' if some else ''}: {'; '.join(now)}, and this {'PC is on' if some else 'network is'} {here}"
             + (f" (a rule also blocks it on {' and '.join(also)} networks)" if also else "")
             + f". To let it in: Windows Defender Firewall with Advanced Security → Inbound Rules → {fix}.")
 
@@ -1013,7 +1014,7 @@ class Remote:
                          "kind": "bot" if route.get("bot") else "coder" if t.get("agent") in CODERS else "computer", "task_id": t["id"],
                          "state": "done" if t["status"] == "COMPLETED" else "failed", "step": t.get("current_action") or "", "tool": "",
                          "waiting": False, "progress": self._progress(t.get("steps")), "result": _text(t.get("result")),
-                         "error": t.get("error") or ("Stopped" if t["status"] in ("CANCELLED", "INTERRUPTED") else None)})
+                         "error": why_first(t.get("error")) or ("Stopped" if t["status"] in ("CANCELLED", "INTERRUPTED") else None)})
         try:
             from . import bots
             for b in bots.all_(db):
@@ -2958,6 +2959,9 @@ def _selfcheck():
     allow = {"action": 1, "profiles": 6, "protocol": 6, "ports": "*"}
     assert firewall_words([allow], 4) == "" and firewall_words([allow, tcp_block], 4) == "", "allowed where it is now: nothing to say"
     assert firewall_words([allow, tcp_block], 2) != "", "a block wins over an allow"
+    out = firewall_words([allow, tcp_block], 6)
+    assert out.startswith("Windows Firewall keeps your phone out on one of this PC’s networks: a rule blocks Monday on Private networks, and this PC is on Private and Public."), \
+        "on two networks, one of them open (2026-12-26: a red “keeps your phone out” over a phone seen just now)"
     assert firewall_words([], 4, enabled=lambda bit: False) == "" and firewall_words([], 4, default_block=lambda bit: False) == ""
     assert "New Rule → Program: x.exe" in firewall_words([{**allow, "ports": "8000"}], 4, exe="x.exe"), "another port's rule doesn't count"
     assert firewall_words([{**allow, "protocol": 17}], 4) != "", "a UDP rule doesn't let a TCP phone in"

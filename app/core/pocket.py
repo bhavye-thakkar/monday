@@ -428,7 +428,7 @@ def _selfcheck():
         import httpx
         nonlocal gate
         gate = asyncio.Event()
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://t") as a:
+        async with httpx.AsyncClient(verify=False, transport=httpx.ASGITransport(app), base_url="http://t") as a:
             first = asyncio.ensure_future(a.post("/remote/voice", content=b"held", headers=all_))
             while heard[-1:] != [b"held"]:
                 await asyncio.sleep(0.01)

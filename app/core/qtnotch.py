@@ -40,6 +40,7 @@ from datetime import datetime
 from . import clips as C
 from . import island as I
 from . import mixer as X
+from .chat import why_first
 from .native import Unsure, deaf, not_sent
 from . import qtisland as Q
 from . import qtkit as K
@@ -53,7 +54,7 @@ from .notch import (ACCENT, ACTIONS, AGENT_TAIL, AGENT_TURNS, ANSWER_MAX, AUTOCL
                     STATES, THREAD_STATES, TURN_CHARS, WATCH_SHOWN_S, Spring, State, _head, _plain, _tail, agent_actions, agent_words, ask_words, chat_turns,
                     breakable, code_card, dock_pills, recap_words, examine, folder_words, meter_rows, perm_words, prefs, rewind_button, rewind_words,
                     said_elsewhere, say_words, size_words, steps_view, think_words, THINK_TAIL, plan_view, tone_wav, wear_now, dragging, bezier)
-from .notch import HATS as WEAR_HATS, MD_TABLE_RULE, WEAR, pill_name  # noqa: E402  (the wardrobe's outfits; a table's line of dashes)
+from .notch import HATS as WEAR_HATS, MD_TABLE_RULE, WEAR, pill_name, with_rest  # noqa: E402  (the wardrobe's outfits; a table's line of dashes)
 from .notch import BRIEF_S, CTX_FRESH, CTX_FULL, CTX_WARN, LOOP_NOTIFY, LOOP_TITLES  # noqa: E402  (the brief; the fix loop's and the context's notes)
 from .qtkit import (EDGE, GREEN, ICON, PALS, RED, TEXT, TEXT_2, TEXT_3, Button, Chip, IconButton, PetArt, Toggle, font, label, mix,
                     reduced_motion)
@@ -1242,8 +1243,9 @@ class Dots(QWidget):
 
     def set(self, keys, at):
         self.keys, self.n, self.at = list(keys), len(keys), at
-        self.setFixedSize(int(self.GAP * max(self.n, 1) + self.R * 2), 10)
+        self.setFixedSize(int(self.GAP * max(self.n, 1) + self.R * 2), 20)
         self.setAccessibleName(f"Session {at + 1} of {self.n}: click a dot to show another")
+        self.setToolTip(self.accessibleName())
         self.update()
 
     def paintEvent(self, _e):
@@ -1251,7 +1253,7 @@ class Dots(QWidget):
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         p.setPen(Qt.PenStyle.NoPen)
         for i in range(self.n):
-            p.setBrush(QColor(TEXT if i == self.at else K.alpha(TEXT_2, 0.45)))
+            p.setBrush(QColor(TEXT if i == self.at else K.alpha(TEXT_2, 0.55)))
             p.drawEllipse(QPointF(self.R + 1 + i * self.GAP, self.height() / 2), self.R, self.R)
         p.end()
 
@@ -1323,7 +1325,8 @@ class Pill(QWidget):
         if self.logo is not None:
             self.logo.paint(p, int(r.left() + 9), int(r.center().y() - 8), 16, 16)
         else:
-            self.art.draw(p, QRectF(r.left() + 3, r.center().y() - 16, 32, 32), 1.0, "idle")
+            k = 32 if isinstance(self.art, K.Clawd) else 25
+            self.art.draw(p, QRectF(r.left() + 17 - k / 2, r.center().y() - k / 2, k, k), 1.0, "idle")
         dot = 12 if self.state else 0
         if self.state and not self.badge:
             p.setPen(Qt.PenStyle.NoPen)
@@ -1424,7 +1427,7 @@ class Others(QWidget):
     def fill(self):
         items = self.items()
         self.setVisible(bool(items))
-        shown = items[:self.MOST] if len(items) <= self.MOST else items[:self.MOST - 1] + [{"name": f"{len(items) - self.MOST + 1} more", "more": True}]
+        shown = with_rest(items, self.MOST)
         sig = [(pl.get("name"), pl.get("session"), pl.get("hwnd"), pl.get("exe"), pl.get("folder")) for pl in shown]
         if sig == self._sig:
             return
@@ -2161,6 +2164,7 @@ class Notch(QWidget):
         self.lined = self.p["lined"]                  # swiped up: the closed bar folded to a thin line (LINE), as the owner left it
         self._fs = (-1e9, False)                      # (when Windows was last asked whether a full-screen app has the screen, its answer)
         self._full, self.tucked = False, False        # a full-screen app has this notch's screen; the notch left it for that (_full_look)
+        self._locked = False                          # the PC is locked (_full_look): nobody sees a frame, so none is drawn (_tick)
         self.quiet_until = 0.0                        # the owner wants no disturbance until then (remind.quiet_until; Core tells it, the clock ends it)
         self._hover_from = QPoint()                   # where the pointer came to rest (_hover_arm)
         self._phones_hid = set()                      # the phones' cards the owner put away, (id, since): the red light stays (home_card_now)
@@ -2465,6 +2469,7 @@ class Notch(QWidget):
         ch.setSpacing(6)
         for key, words, _ask in L.CHIPS:
             b = Button(words, "glass", height=24, size=11.5, weight=500, name=f"{words} your latest copy")  # (Coucou 0.9.1's chips, MIT)
+            b.setToolTip(b.accessibleName())  # (over the chat, they looked as if they worked on it)
             b.clicked.connect(lambda _=False, k=key: self.chip_ask(k))
             ch.addWidget(b)
         ch.addStretch(1)
@@ -4249,7 +4254,9 @@ class Notch(QWidget):
     def _full_look(self):
         """Once a second: while a full-screen app has the notch's screen the closed notch leaves it (a real hide, so a game keeps its direct way to the
         screen), unless something has to be seen: what waits for the owner, a ring, their own opening, the talk key held, or what watches or records
-        them (mini). Back without its arrival. The owner, 2026-12-23; General's "Hide over full-screen apps"."""
+        them (mini). Back without its arrival. The owner, 2026-12-23; General's "Hide over full-screen apps". And whether the PC is locked."""
+        from . import computer
+        self._locked = computer.locked()
         if self.desk is not None and self.p["desk"]:
             self.desk.look_full()
         full, ear, st = bool(self.p["full_hide"] and self.p["visible"] and self.full_screen()), self.win.ear, self.state
@@ -4358,7 +4365,7 @@ class Notch(QWidget):
         return self.lined and not self.opened and self.height() <= LINE[1] + 4 and not (self._leave or self.watched_by()) and self._face_k() >= 1
 
     def _tick(self):
-        if self.stage_b.on or self.stage_v.on:  # (_step draws what moves)
+        if self._locked or self.stage_b.on or self.stage_v.on:  # (nobody sees it; or _step draws what moves)
             return
         if self.opened and self.view == "drop" and self.zone.isVisible():
             self.zone.dash = (self.clock() % DASH_S) / DASH_S * 7.33  # (one dash and its gap, in pens of 1.5 px: 11 px)
@@ -4608,6 +4615,9 @@ class Notch(QWidget):
         elif page == "aichats" and "aichats" in getattr(self.win, "screens", {}):  # "search my chats for …" (Monday.cmd_chats): the page on that search
             self.open_window(page)
             self.win.screens["aichats"].ask((d or {}).get("q"), (d or {}).get("ai"), (d or {}).get("view"))
+        elif page == "mail" and "mail" in getattr(self.win, "screens", {}):  # "show my mail", "open the last mail from …" (Monday.cmd_mail): the page on it
+            self.open_window(page)
+            self.win.screens["mail"].ask(d or {})
         elif page == "find" and hasattr(self.win, "go_to"):  # one of the window's settings by its words ("open your voice settings")
             self.win.go_to(str((d or {}).get("q") or ""))
             self.open_window(self.win.current)
@@ -4751,7 +4761,7 @@ class Notch(QWidget):
             took = (t.get("finished_at") or now) - (t.get("started_at") or t.get("created_at") or now)
             if took >= LONG_TASK_S and not d.get("goes_on") and self.tell_once(t.get("id")):
                 self._news(f"{'Done' if k == 'TASK_COMPLETED' else 'Failed'} · {t.get('title') or 'a task'}",
-                           _line(t.get("error") or t.get("result") or "", 200) or f"It took {round(took / 60)} min.")
+                           _line(why_first(t.get("error")) or t.get("result") or "", 200) or f"It took {round(took / 60)} min.")
 
     def _watch_notes(self, sessions, now=None):
         """Dotpals' notes on the owner's sessions as they change (2026-12-05): one that finished says so (a request of LONG_TASK_S or more, or
@@ -5158,7 +5168,7 @@ class Notch(QWidget):
         else:
             items = self._dock_items()
             n = Q.PILLS_ON_AI
-            shown = items[:n] if len(items) <= n else items[:n - 1] + [{"name": f"{len(items) - n + 1} more", "more": True}]
+            shown = with_rest(items, n)
         sig = (id(self.dock_grid), bool(live), tuple((pl.get("name"), pl.get("session"), pl.get("exe"), pl.get("folder"), str(pl.get("state")),
                                                        self.pill_badge(pl)) for pl in shown))
         if sig == getattr(self, "_dock_sig", None) and self.dock_grid.count():
@@ -5608,7 +5618,7 @@ class Notch(QWidget):
         if k in ("TASK_COMPLETED", "TASK_FAILED", "TASK_INTERRUPTED") and t.get("id") in self._flow:  # (interrupted: its error says why)
             self._flow.discard(t["id"])
             ok = k == "TASK_COMPLETED"
-            first = next((x.strip() for x in str((t.get("result") if ok else t.get("error")) or t.get("title") or "").split("\n") if x.strip()), "Done.")
+            first = next((x.strip() for x in str((t.get("result") if ok else why_first(t.get("error"))) or t.get("title") or "").split("\n") if x.strip()), "Done.")
             self._finished = {"kind": "done" if ok else "failed", "id": ("task", t["id"]), "who": "Monday", "dot": self.p["body"],
                               "verb": "finished" if ok else "couldn't finish", "badge": "done" if ok else "failed", "result": _head(first, 140),
                               "go": "Show", "at": time.monotonic()}
@@ -10731,6 +10741,19 @@ def _check_pace(check, n, bridge, core):
           all(v == (FRAME_MS, FAST_MS, FAST_MS, FRAME_MS, FRAME_MS) for v in got.values()), str(got))
     n.close_notch()
     rests, draws, n.update = {}, [], lambda *a: draws.append(1) or QWidget.update(n, *a)  # (review 2026-12-03: the line was drawn 13 times a second)
+    from . import computer
+    away, real_lock = [], computer.locked
+    try:
+        for on in (False, True, False):
+            computer.locked = lambda on=on: on
+            n._full_look()
+            draws.clear()
+            n._tick()
+            away.append(bool(draws))
+    finally:
+        computer.locked = real_lock
+        n._full_look()
+    check("the closed notch draws no frame while the PC is locked, and goes on when it is unlocked", away == [True, False, True], str(away))
     keep_read, n.media.read = n.media.read, lambda: None  # (never the owner's own media sessions in a check)
     for mode in ("island", "classic", "limits"):
         n.set_mode(mode)
@@ -11618,6 +11641,34 @@ def _check_island(check, n, bridge, core, win):
     check("a quick click on a tile is its own: Tray opens the drop card (the + tab's), nothing wiggles", n.view == "drop" and not g.editing
           and n.tab_btns["drop"].lit, n.view)
     n.show_view("home")
+    # the mouse's own click on a session's dot, on a pill: let go there, so no hold of the tile comes of it (2026-12-26: Home began to be arranged)
+    arranged = []
+    for w_ in (Dots(), Pill("Codex", "#8B6CF0")):
+        w_.setParent(g.tiles["ai"])
+        w_.set(["a", "b"], 0) if isinstance(w_, Dots) else w_.resize(90, 28)
+        w_.move(30, 30)
+        w_.show()
+        w_.raise_()
+        at_ = w_.mapTo(n, w_.rect().center())
+        QTest.mousePress(n.windowHandle(), Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, at_)
+        QTest.mouseRelease(n.windowHandle(), Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, at_)
+        QTest.qWait(Q.HOLD_MS + 120)
+        arranged.append(g.editing)
+        g.edit(False) if g.editing else None
+        w_.hide()
+        w_.deleteLater()
+    check("a click on a control in a tile is no hold: Home isn't arranged", arranged == [False, False], str(arranged))
+    line_ = K.Elided("Look at every picture here", 11.5)
+    line_.resize(60, 16)
+    line_._fit()  # (hidden, it hears of its size only when shown)
+    short_, own_ = line_.toolTip(), K.Elided("one two three four")
+    line_.resize(400, 16)
+    line_._fit()
+    own_.setToolTip("its page's own")
+    own_.resize(30, 16)
+    own_._fit()
+    check("words cut off have them all in their tip, however short; whole ones have none, and a page's own tip stays", (short_, line_.toolTip(), own_.toolTip())
+          == ("Look at every picture here", "", "its page's own"), str((short_, line_.toolTip(), own_.toolTip())))
     # hold a widget: everything wiggles (the recording's 3.5 s)
     tray = g.tiles["tray"]
     QTest.mousePress(tray, Qt.MouseButton.LeftButton, pos=tray.rect().center())
@@ -12906,7 +12957,7 @@ def _check_motion(check, n):
         pets[0] += art is n.art and r.width() > 20
         return real(art, p, r, *a, **k)
 
-    def run(act, s=1.5):
+    def run(act, s=10.0):  # (it ends as soon as the notch rests; 1.5 s was too short on a full PC)
         """-> (ms to nine tenths in, the most pets on one frame, ms to rest)"""
         t0, read, most = time.monotonic(), None, 0
         act()
@@ -12952,7 +13003,7 @@ def _check_motion(check, n):
     def flown(act):
         act()
         went.append((d.pos(), d._placing))
-        end = time.monotonic() + 1.5
+        end = time.monotonic() + 10
         while d._placing and time.monotonic() < end:
             QApplication.processEvents()
             time.sleep(0.005)
@@ -13071,6 +13122,8 @@ def _check():
                                           {"id": "google_free", "label": "Google", "status": "available"}]},
                                       "/api/command": {"message": {"id": 7, "role": "user"}}, "/api/agents/ask/": {"ok": True},
                                       "/api/permissions/": {"id": 5}, "/api/tasks/": {}})
+    from . import computer
+    computer.locked = lambda: False  # (checked while the PC is locked too: this notch draws all the same)
     n = Notch(win, show_on_start=False)
     n._front_key = lambda: None  # (no app of the owner's screen in front in a check, unless one says so)
     win.store["brief_day"] = time.strftime("%Y-%m-%d")  # (today's brief as shown: the openings below are other checks'; _check_brief has its own)
@@ -13631,6 +13684,9 @@ def _check():
     n.on_event({"type": "TASK_FAILED", "data": {"task": {"id": "T10", "status": "FAILED", "title": "Long note", "created_at": t0 - 600, "finished_at": t0,
                                                          "result": "Done.", "error": "The screen doesn't show it."}}})
     check("…a failed one says why, not its agent's “Done.” (2026-12-22)", toasts.pop() == ("Failed · Long note", "The screen doesn't show it."), str(toasts))
+    n.on_event({"type": "TASK_FAILED", "data": {"task": {"id": "T12", "status": "FAILED", "title": "Long plan", "created_at": t0 - 600, "finished_at": t0,
+                                                         "error": "Opened a page.\nThen: I couldn't find “Subscribe”."}}})
+    check("…and a plan what didn't work, not what did before it", toasts.pop() == ("Failed · Long plan", "I couldn't find “Subscribe”."), str(toasts))
     n.on_event({"type": "TASK_FAILED", "data": {"goes_on": True, "task": {"id": "T11", "status": "FAILED", "title": "Long read", "created_at": t0 - 600, "finished_at": t0,
                                                                           "error": "Its AI dropped."}}})
     check("…and one that carries on by itself isn't told as failed (2026-12-24)", not any("Long read" in str(x) for x in toasts), str(toasts))

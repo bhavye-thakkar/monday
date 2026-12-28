@@ -248,7 +248,7 @@ async def _until(app, pred, timeout):
 
 
 async def control(op, app=None):
-    """play | pause | toggle | next | previous | shuffle (on if it was off, and back) on a media session, checked against what Windows shows afterwards.
+    """play | pause | toggle | next | previous | shuffle (on if it was off, and back) | shuffle on | shuffle off on a media session, checked against what Windows shows afterwards.
     None when the sessions can't be read here (the caller then presses the media key, and says it couldn't check)."""
     try:
         found = await sessions()
@@ -278,10 +278,12 @@ async def control(op, app=None):
                                 media=view(now or x))
         return done(f"{'Playing' if want else 'Paused'} {describe(now or x)} in {name}." if ok else
                     f"I asked {name} to {op}, but Windows still shows it {'paused' if want else 'playing'}.", verified=ok, media=view(now or x))
-    if op == "shuffle":
+    if op.startswith("shuffle"):
         if not (x.get("can") or {}).get("shuffle"):
             return failed(f"{name} doesn't let Windows change its shuffle.", media=view(x))
-        want = not x["shuffle"]
+        want = not x["shuffle"] if op == "shuffle" else op == "shuffle on"
+        if op != "shuffle" and x["shuffle"] is not None and bool(x["shuffle"]) == want:
+            return done(f"Shuffle is already {'on' if want else 'off'} in {name}.", verified=True, media=view(x))
         await x["s"].try_change_shuffle_active_async(want)
         now = await _until(x["app"], lambda y: bool(y["shuffle"]) == want, STATE_WAIT_S)
         ok = bool(now) and bool(now["shuffle"]) == want
@@ -609,6 +611,10 @@ async def music(c, args, say=lambda _t: None, skip=0):
     (choose); the owner's Liked Songs or one of their playlists is their REAL library, read from Spotify's window, never a text
     search. Verified against Windows' media session (that playback started; the current track where a specific one was named)."""
     mode = args.get("mode", "track")
+    if args.get("shuffle") and mode != "liked":  # (Liked Songs have it in their own page, before they start)
+        r = await music(c, {**args, "shuffle": None}, say, skip)
+        s = await control("shuffle on", r.get("app") or SPOTIFY) if r.get("ok") else None
+        return {**r, "text": f"{r['text']} {s['text']}"} if s else r
     if mode in ("track", "album", "artist"):
         return await spotify_play(c, args.get("query", ""), say=say, skip=skip,
                                   kind={"album": "album", "artist": "artist"}.get(mode))
@@ -961,6 +967,8 @@ if __name__ == "__main__":
             x["can"]["shuffle"], x["shuffle"], wait = True, None, globals()["STATE_WAIT_S"]
             r, back = await control("shuffle"), await control("shuffle")
             assert r["verified"] is True and r["text"] == "Shuffle is on in Spotify." and r["media"]["shuffle"] is True and "off" in back["text"] and x["shuffle"] is False, (r, back)
+            r, again, off = await control("shuffle on"), await control("shuffle on"), await control("shuffle off")
+            assert r["text"] == "Shuffle is on in Spotify." and again["text"] == "Shuffle is already on in Spotify." and again["verified"] and off["text"] == "Shuffle is off in Spotify." and x["shuffle"] is False, (r, again, off)
             heeds[0], globals()["STATE_WAIT_S"] = False, 0.0
             r = await control("shuffle")
             globals()["STATE_WAIT_S"] = wait

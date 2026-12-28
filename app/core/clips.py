@@ -32,7 +32,7 @@ DOC_EXT = {".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".txt", ".
 _URL = re.compile(r"^(?:https?|ftp)://\S+$", re.I)
 # computer._SECRETISH's patterns (core/computer.py): card numbers, API keys, tokens, private keys; and one long mixed word with nothing else
 _SECRETISH = re.compile(r"\b(?:sk|pk|rk)-[A-Za-z0-9_-]{16,}|\bAKIA[0-9A-Z]{16}\b|\bgh[pousr]_[A-Za-z0-9]{20,}|"
-                        r"\bxox[abprs]-[A-Za-z0-9-]{10,}|\bAIza[0-9A-Za-z_-]{30,}|-----BEGIN [A-Z ]*PRIVATE KEY-----", re.I)
+                        r"\bxox[abprs]-[A-Za-z0-9-]{10,}|\bAIza[0-9A-Za-z_-]{30,}|\bAQ\.[0-9A-Za-z_-]{30,}|-----BEGIN [A-Z ]*PRIVATE KEY-----", re.I)
 _CARD = re.compile(r"\b[2-6](?:[ -]?\d){12,18}\b")  # (its last digit is a check on the others: `_luhn`; two dates or an order's number fail it)
 _MIXED = re.compile(r"^\S{8,128}$")
 _CALL = re.compile(r"^[A-Za-z_]\w*(?:\.\w+)*\([^()\s]*\)$")  # getUserById(42): code
@@ -306,6 +306,7 @@ if __name__ == "__main__":  # python -m core.clips: entries of each kind on file
     import tempfile
     from io import BytesIO
     assert looks_secret("sk-abcdefghijklmnopqrstuvwxyz") and looks_secret("4111 1111 1111 1111") and looks_secret("Xy9#kLm2pQ7vR4tW")
+    assert looks_secret("this is the key " + "AQ." + "Kite7Lamp3-Moss9_" * 3 + " for the file"), "Google's new kind of key, inside a sentence"
     assert not looks_secret("hello world") and not looks_secret("https://example.com/a/b") and not looks_secret("buy milk")
     assert not looks_secret("C:\\Users\\bhavy\\Videos\\clip-2026.mp4") and not looks_secret("E:/monday/app/core/qtnotch.py")
     # (2026-12-23: a copied YouTube link was "a password", so "what's on my clipboard" refused to read it)

@@ -8,6 +8,7 @@ import time
 
 from . import remind
 from .bots import worth_notifying
+from .chat import why_first
 from .clips import looks_secret
 from .notch import LOOP_NOTIFY, LOOP_TITLES, perm_words
 from .router import without_password
@@ -74,7 +75,7 @@ class Notices:
         if typ in ENDS:
             t = d.get("task") or {}
             return None if not t.get("id") or t.get("source") == TEST or d.get("goes_on") else (
-                t["id"], "task", f"{ENDS[typ]}: {t.get('title') or t.get('prompt') or t['id']}", t.get("error") or t.get("result"), t["id"])
+                t["id"], "task", f"{ENDS[typ]}: {t.get('title') or t.get('prompt') or t['id']}", why_first(t.get("error")) or t.get("result"), t["id"])
         if typ == "MESSAGE_CREATED":
             return self._message(d.get("message") or {})
         if typ == "PERMISSION_REQUIRED" and (d.get("permission") or {}).get("id"):

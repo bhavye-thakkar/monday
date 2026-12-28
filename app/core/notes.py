@@ -65,7 +65,7 @@ def text_of(md):
         s = _TAG.sub("", s)
         s = _LINK.sub(r"\1", s)
         s = re.sub(r"\*\*|__|~~|`", "", s)
-        s = re.sub(r"(?<![\w\\])[*_](?=\S)(.+?)(?<=\S)[*_](?!\w)", r"\1", s)
+        s = re.sub(r"(?<![\w\\])[*_](?=\S)(.{1,300}?)(?<=\S)[*_](?!\w)", r"\1", s)  # ponytail: 300 characters at most (to the line's end, a pasted line of JSON with many "_id" took seconds)
         s = _ESC.sub(r"\1", s)
         out.append(s.strip())
     return re.sub(r"\n{3,}", "\n\n", "\n".join(out)).strip()
@@ -129,6 +129,16 @@ def on_list(md, words, done=False):
             continue
         did.append(hit[1] if hit else w)
     return md, did
+
+
+def is_on(md, words):
+    """(the words that are open on a list as they stand there, those that are ticked off, those that aren't on it)"""
+    rows, open_, off, no = boxes(md), [], [], []
+    for w in words:
+        hits = [r for r in rows if re.search(rf"(?<!\w){re.escape(w)}(?!\w)", r[1], re.I)]
+        live = next((r for r in hits if not r[2]), None)
+        (open_ if live else off if hits else no).append(live[1] if live else hits[0][1] if hits else w)
+    return open_, off, no
 
 
 def todo_count(md):
@@ -315,11 +325,33 @@ def list_(db, q=None, archived=False, folder=None, tag=None, limit=LIST_MAX):
 
 
 def find(db, q, limit=FIND_MAX):
-    """The notes a request means by its words ("the note about the Harness architecture"): every note that isn't deleted, title hits first."""
-    rows = list_(db, q, archived=None, limit=LIST_MAX)
-    words = [w.lower() for w in re.split(r"\s+", str(q or "").strip()) if w]
+    """The notes a request means by its words ("the note about the Harness architecture"): every note that isn't deleted, title hits first.
+    The little words say nothing ("the plumber" is found in "Plumber: ring after six"), and a plural finds the one ("taxes": "tax")."""
+    from .memory import COMMON
+    words = [w.lower().strip(".,?!'\"“”") for w in re.split(r"\s+", str(q or "").strip())]
+    words = [w for w in words if w and w not in COMMON] or [w for w in words if w]
+    rows = list_(db, " ".join(words), archived=None, limit=LIST_MAX)
+    if not rows and any(len(w) > 4 and w.endswith("s") for w in words):
+        rows = list_(db, " ".join(re.sub(r"(?<=\w{3})(?:es|s)$", "", w) for w in words), archived=None, limit=LIST_MAX)
     score = lambda r: (sum(w in (r["title"] or "").lower() for w in words), r["pinned"], r["updated_at"])  # noqa: E731
     return sorted(rows, key=score, reverse=True)[:limit]
+
+
+def of_day(db, day, now=None, limit=FIND_MAX):
+    """The notes made or changed on that day ("yesterday", "monday": the last one, "this week", "last month"), newest first."""
+    from datetime import datetime, timedelta
+    t0 = datetime.fromtimestamp(now or time.time()).replace(hour=0, minute=0, second=0, microsecond=0)
+    if day.endswith("week"):
+        a = t0 - timedelta(days=t0.weekday() + (7 if day.startswith("last") else 0)); b = a + timedelta(days=7)
+    elif day.endswith("month"):
+        b = (t0.replace(day=1) + timedelta(days=32)).replace(day=1); a = t0.replace(day=1)
+        if day.startswith("last"):
+            a, b = (a - timedelta(days=1)).replace(day=1), a
+    else:
+        names = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
+        a = t0 - timedelta(days=0 if day == "today" else 1 if day == "yesterday" else (t0.weekday() - names.index(day)) % 7); b = a + timedelta(days=1)
+    a, b = a.timestamp(), b.timestamp()
+    return sorted((r for r in list_(db, archived=None, limit=LIST_MAX) if a <= r["created_at"] < b or a <= r["updated_at"] < b), key=lambda r: r["updated_at"], reverse=True)[:limit]
 
 
 def last(db):
@@ -391,7 +423,19 @@ if __name__ == "__main__":  # python -m core.notes: the rows on a temporary data
     from pathlib import Path
     from .db import DB
 
+    from datetime import datetime as _dt
+    with tempfile.TemporaryDirectory() as _d:  # notes of a day (2026-12-26 is a Saturday)
+        _db = DB(Path(_d) / "n.db")
+        _at = lambda *x: _dt(2026, *x).timestamp()  # noqa: E731
+        for _t, _w in (("sat", _at(12, 26, 9)), ("fri", _at(12, 25, 23, 59)), ("mon", _at(12, 21, 0)), ("sunday before", _at(12, 20, 23)), ("november", _at(11, 30, 12))):
+            _db.update("notes", "id", create(_db, _t, "x")["id"], created_at=_w, updated_at=_w)
+        for _day, _want in (("today", ["sat"]), ("yesterday", ["fri"]), ("friday", ["fri"]), ("saturday", ["sat"]), ("sunday", ["sunday before"]), ("this week", ["sat", "fri", "mon"]), ("last week", ["sunday before"]),
+                            ("this month", ["sat", "fri", "mon", "sunday before"]), ("last month", ["november"]), ("tuesday", [])):
+            assert [r["title"] for r in of_day(_db, _day, _at(12, 26, 12))] == _want, (_day, [r["title"] for r in of_day(_db, _day, _at(12, 26, 12))])
+        _db.c.close()
     md = "# Meeting\n\nPlain **bold** and <u>under</u> [a link](https://x.y) `code`.\n\n- [ ] one\n    - [x] nested\n- two\n\n```py\nprint(1)\n```\n\n---\n\n> quoted\n"
+    t0 = time.process_time()
+    assert text_of("some *words* and _more_ " + '{"_id":"5f1a","name":"x"},' * 4000).startswith("some words and more {") and time.process_time() - t0 < 2, "a long pasted line costs no time"
     assert text_of(md) == "Meeting\n\nPlain bold and under a link code.\n\none\nnested\ntwo\n\nprint(1)\n\nquoted", repr(text_of(md))
     assert title_of(md) == "Meeting" and title_of("just words\nmore") == "just words" and title_of("") == "Untitled"
     assert title_of("x" * 100).endswith("…") and len(title_of("x" * 100)) == 80
@@ -450,5 +494,8 @@ if __name__ == "__main__":  # python -m core.notes: the rows on a temporary data
         assert on_list("- [x] milk\n", ["milk", "eggs"])[0] == "- [ ] milk\n- [ ] eggs\n", "bought before: open again, not twice there"
         assert words_for([], "x") == "I found no note about x." and words_for(list_(db)).startswith("2 notes:")
         assert words_for(find(db, "harness")) == "Found it: “Untitled”."
+        p_ = create(db, title="Plumber", body="Ring after six, 40 rupees of tax")
+        assert [r["id"] for r in find(db, "the plumber")] == [r["id"] for r in find(db, "my plumbers?")] == [p_["id"]] and find(db, "taxes")[0]["id"] == p_["id"] and find(db, "the electrician") == []
+        assert find(db, "the")[0]["id"], "only little words: they are looked for as they are"
         db.c.close()
     print("notes self-check: OK")

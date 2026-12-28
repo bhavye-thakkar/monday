@@ -98,7 +98,8 @@ def summary(db, days=30):
     """The learning view (GET /api/learning): counts by kind, per agent how its tasks ended and how many were checked, the error classes
     that repeat, the newest corrections (masked), false completions, clarifications. Only what the rows say."""
     since = time.time() - days * 86400
-    rows = db.all("SELECT kind, task_id, agent, model, project_id, detail, ts FROM feedback WHERE ts >= ? ORDER BY id", since)
+    rows = db.all("SELECT kind, task_id, agent, model, project_id, detail, ts FROM feedback WHERE ts >= ? "
+                  "AND (task_id IS NULL OR task_id NOT IN (SELECT id FROM tasks WHERE source = 'preflight')) ORDER BY id", since)  # (Monday's own tests aren't the owner's work)
     kinds = {k: sum(r["kind"] == k for r in rows) for k in KINDS}
     agents = {}
     for r in rows:
@@ -158,6 +159,9 @@ if __name__ == "__main__":
         assert s["counts"]["correction"] == 2 and s["agents"]["hermes"] == {"tasks": 3, "completed": 0, "checked": 0, "failed": 3, "cancelled": 0}
         assert s["agents"]["codex"]["checked"] == 1 and s["repeated"] == [["not seen on screen", 3]] and s["false_completions"][0]["task_id"] == "T5"
         assert "not reinforcement learning" in s["method"]
+        db.c.execute("INSERT INTO tasks (id, title, prompt, agent, status, source, created_at) VALUES ('T-test', 'a check', 'a check', 'codex', 'COMPLETED', 'preflight', ?)", (time.time(),))
+        record(db, "outcome", task_id="T-test", agent="codex", status="COMPLETED", checked=True)
+        assert summary(db)["agents"] == s["agents"], "Monday's own tests aren't counted as the owner's tasks (2026-12-26: 113 for 27)"
         # the owner's thumbs (2026-12-01): 👍 is one row; 👎 on a "done" task is a false completion, and its words a correction for that project
         assert verdict_of(db, "T7") is None
         verdict(db, {"id": "T7", "status": "FAILED", "agent": "codex", "project_id": 1}, "good", by="phone:Infinix")

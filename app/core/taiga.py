@@ -10,11 +10,13 @@ that runs it (torch, numpy, safetensors) is hundreds of MB on disk and in memory
 Source and weights: E:\\monday\\taiga\\biome-s1 (a git clone; release/hf holds the Hugging Face repo's files). MONDAY_TAIGA_DIR overrides.
 Self-check: python -m core.taiga [--infer]
 """
+import functools
 import json
 import os
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 from . import PLACE
@@ -56,7 +58,13 @@ print(json.dumps({"params": parameter_count(model), "load_s": round(load, 3), "p
 
 
 def freecad():
-    """FreeCAD on this PC (the only thing Taiga-S1 operates), or None."""
+    """FreeCAD on this PC (the only thing Taiga-S1 operates), or None: looked for every 5 minutes. Core asks every 15 s, on its loop, and a program that isn't
+    here is the dearest to look for: three names, 56 ms (2026-12-27)."""
+    return _freecad(int(time.time() // 300))
+
+
+@functools.lru_cache(maxsize=1)
+def _freecad(_when):
     for name in ("FreeCAD", "FreeCADCmd", "freecad"):
         p = shutil.which(name)
         if p:

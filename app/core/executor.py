@@ -183,7 +183,7 @@ async def _gate(run, s, ctx=None):
         about = [detail, f"File: {s['args']['path']}" if s["args"].get("path") else "", f"In: {ctx['window']}" if (ctx or {}).get("window") else ""]
         if not await run.ask(ruling["kind"], f"Monday wants to {s['label'][:1].lower() + s['label'][1:]}",
                              caution.noted("\n\n".join(str(x) for x in about if x), outside) + f"\n\nWhy: {ruling['reason']}",
-                             risk=None if s["tool"] == "terminal" else ruling["risk"]):  # (a command's risk is read from the command again: router.command_risk)
+                             risk=None if s["tool"] == "terminal" else ruling["risk"], cwd=s["args"].get("cwd")):  # (a command's risk is read from the command again: router.command_risk)
             raise Denied(f"You denied: {s['label']}.")
         if ruling["kind"] == "OUTSIDE":
             passed |= {x for x in (covers, caution.plain(s["args"].get("text"))) if x}
@@ -194,7 +194,7 @@ def _together(steps, at):
     """How many steps from `at` on are plain app opens. Those are independent and harmless, so they start together and each is
     still checked on its own ("open Spotify and Chrome": the owner's brief §27). Everything else runs one step at a time."""
     n = 0
-    while at + n < len(steps) and (steps[at + n]["tool"], steps[at + n]["action"]) == ("computer", "open") and not (steps[at + n].get("args") or {}).get("app"):
+    while at + n < len(steps) and (steps[at + n]["tool"], steps[at + n]["action"]) == ("computer", "open") and not {"app", "new_window"} & set(steps[at + n].get("args") or {}):  # (a new window gets keys: never beside another that takes the front)
         n += 1
     return max(n, 1)
 
@@ -303,7 +303,7 @@ async def run_plan(run, steps):
             back = await _turn(run, core.chrome)
             if back and back["moved"] and (group[0]["tool"], group[0]["action"]) in PAGE_BOUND and not await _still_fits(run, group[0], back):
                 said = "".join(f"{x['text']}\n" for x in results if x.get("text"))
-                raise WorkerError(f"{said}While you had the browser it moved to {back['now']['title'] or back['now']['url']}. I stopped instead "
+                raise WorkerError(f"{said}{'Then: ' if said else ''}While you had the browser it moved to {back['now']['title'] or back['now']['url']}. I stopped instead "
                                   f"of going on with “{group[0]['label']}” from there: tell me what to do now.")
             t0 = time.perf_counter()
         for k, s in enumerate(group):
@@ -329,9 +329,9 @@ async def run_plan(run, steps):
         if any(not x["ok"] for x in done):
             raise WorkerError(f"{said}Then: {now}" if said else now)
         if any(x.get("verified") is False for x in done) and i + n - 1 < total:
-            raise WorkerError(f"{said}{now} I stopped there instead of continuing blindly.")
+            raise WorkerError(f"{said}{'Then: ' if said else ''}{now} I stopped there instead of continuing blindly.")
         i += n
-    text = "\n".join(r["text"] for r in results if r.get("text")) or "Done."
+    text = "\n".join(r["text"] for r in sorted(results, key=lambda r: bool(r["ok"])) if r.get("text")) or "Done."  # (what failed first: the notch shows one line)
     last = results[-1] if results else {}
     if last.get("verified") is False and not re.search(r"n't\b|\bnot\b|\bstill\b|\bno\b", last.get("text") or "", re.I):  # (most say it themselves)
         text += " I checked, and it doesn't look done."
@@ -803,6 +803,13 @@ async def _owner_browser(core, run, s, browser):
         return await _play_youtube(core, run, a)
     if action in ("open_url", "new_tab"):
         url = url_for(a.get("url") or "")
+        if router._PAGE_HERE.match(str(a.get("url") or "").strip()):  # "open this page in a new tab", "duplicate this tab" (it looked for an app called "this page", 2026-12-27)
+            url, bad = await c.this_page()
+            if bad:
+                return bad
+            b = browser or c.browser_in_use()
+            r = await c.open_url(url, b)
+            return {**r, "text": f"Opened this page of {urllib.parse.urlsplit(url).hostname} in a new tab."} if r["ok"] else r  # (never the whole address: one can hold a sign-in)
         if url:
             return await c.open_url(url, browser)  # Windows: a new tab in their own browser, signed in as they are
         if a.get("url"):
@@ -826,6 +833,11 @@ async def _owner_browser(core, run, s, browser):
                 return failed("No AI answered, so the page isn't translated. Try again in a moment.")
         return r
     if action == "back":
+        for _ in range((a.get("times") or 1) - 1):
+            r = await c.keys(["alt", "left"], w=w)
+            if not r["ok"]:
+                return r
+            await asyncio.sleep(0.4)  # (a press while the page before is still leaving is lost)
         return await c.keys(["alt", "left"], w=w)
     if action == "close_tab" and a.get("tab") == "others" and len(c.browser_windows(browser)) > 1 and getattr(c.front(), "hwnd", None) != w.hwnd:  # (many tabs at once: never in a window the owner may not see)
         return failed("More than one browser window is open and none of them is in front, so I closed nothing. Click the one you mean and say it again.", window=w.view())
@@ -1215,7 +1227,7 @@ async def _act(core, run, s, previous):
             return dict(NO_ANSWER_YET)
         del a["content"]
     ch = core.chrome
-    if tool == "computer" and action in ("click", "type", "key", "scroll") and not a.get("replace") and not a.get("new_window") and ch.ctx and (a.get("in_page") or ch.is_front()) \
+    if tool == "computer" and action in ("click", "type", "key", "scroll") and not (action == "key" and a.get("app")) and not a.get("replace") and not a.get("new_window") and ch.ctx and (a.get("in_page") or ch.is_front()) \
             and a.get("button", "left") == "left" and a.get("count", 1) == 1 and not a.get("at"):  # Monday's Chrome in front, or the plan's page: through the page
         if action == "click":
             return await _chrome(ch.click(name=a["target"]))
@@ -1224,9 +1236,18 @@ async def _act(core, run, s, previous):
         if action == "key":
             return await _chrome(ch.press(a["keys"]))
         return await _chrome(ch.scroll(a["direction"], max(1, int(a.get("amount", 4)) // 4)))
+    if tool == "computer" and action == "open" and (a.get("app") or a.get("private")) and router._PAGE_HERE.match(str(a.get("url") or a.get("target") or "")):  # "open this page in Brave"
+        url, bad = await c.this_page()
+        if bad:
+            return bad
+        if a.get("private"):
+            a = {**a, "url": url}
+        else:
+            r = await c.open_url(url, a["app"])
+            return {**r, "text": f"Opened this page of {urllib.parse.urlsplit(url).hostname} in {a['app']}."} if r["ok"] else r  # (never the whole address: one can hold a sign-in)
     if tool == "computer" and action == "open" and a.get("new_window"):  # "open a new window in Chrome"
-        w, bad = await c.new_browser_window(a["target"])
-        return bad or {"ok": True, "verified": True, "text": f"Opened a new {a['target']} window.", "window": w.view()}
+        w, bad = await c.new_browser_window(a["target"], bool(a.get("private")), a.get("url"))
+        return bad or {"ok": True, "verified": True, "text": re.sub("^Open ", "Opened ", s["label"]) + ".", "window": w.view()}
     if tool == "computer" and action == "open" and a.get("target", "").strip().lower() in BROWSER_WORDS and not a.get("app"):
         mine = a.get("target", "").strip().lower().startswith("my ")  # "open my browser": the owner's own, by name
         if monday_chrome(whose_browser(core, run, a) if not mine else "owner"):
@@ -1252,7 +1273,7 @@ async def _act(core, run, s, previous):
         if action == "window":
             return await c.all_windows(a["op"], a.get("keep"), a.get("other")) if a.get("all") else await c.window(a["op"], a.get("target"))
         if action == "windows":
-            return await c.list_tabs(a.get("app")) if a.get("tabs") else c.list_windows()
+            return await c.list_tabs(a.get("app")) if a.get("tabs") else c.front_window() if a.get("front") else c.list_windows()
         if action == "screenshot":
             r = await c.screenshot(a.get("folder"), a.get("name"), bool(a.get("copy")), **({"window": a["window"]} if a.get("window") else {}))
             if not r.get("path"):
@@ -1331,6 +1352,13 @@ async def _act(core, run, s, previous):
                     return bad
                 a = {**a, "field": None}
             return await c.type(a["text"], a.get("field"), bool(a.get("enter")), w=w)
+        if action == "key" and a.get("app"):  # the browser named, else the one in use; opened when none is
+            w, bad = _browser_window(c, None if a["app"] == "browser" else a["app"]), None
+            if not w:
+                w, bad = await c.new_browser_window(a["app"])
+            return bad or await (c.full_screen(w, a["full"]) if a.get("full") is not None else c.keys(a["keys"], w=w))
+        if action == "key" and a.get("full") is not None and (w := c.front()):
+            return await c.full_screen(w, a["full"])
         if action == "key":
             return await c.keys(a["keys"])
         if action == "scroll":
@@ -1338,7 +1366,10 @@ async def _act(core, run, s, previous):
         if action == "find_word":
             return await c.find_word(a["text"])
         if action == "network":
-            return await c.network()
+            if a.get("strength"):
+                return await c.wifi_strength()
+            online = (await core.health.internet())["status"] == "online" if getattr(core, "health", None) else None
+            return await (c.network_fault if a.get("why") else c.network)(online=online)
         if action == "radio":
             return await c.radio(a["kind"], a.get("on"))
         if action == "theme":
@@ -1347,6 +1378,11 @@ async def _act(core, run, s, previous):
             return await asyncio.to_thread(computer_startup_switch, a["name"], bool(a.get("on")))
         if action == "brightness":
             return await c.brightness(a["op"], a.get("level"))
+        if action == "volume" and a.get("mic"):
+            r = await c.mic(a["op"])
+            if r["ok"] and a["op"] == "unmute" and getattr(core, "mic_off", False):
+                r["text"] += " My own ear is switched off, though: Ctrl+M in my window turns it on."
+            return r
         if action == "volume":
             return await (c.app_volume(a["op"], a.get("level"), a["app"]) if a.get("app") else c.volume(a["op"], a.get("level")))
         if action in ("media", "now_playing"):  # Windows' media sessions: works while the PC is locked, and says what it did
@@ -1358,8 +1394,8 @@ async def _act(core, run, s, previous):
                 return await media.now_playing(app)
             r = await (media.seek(a.get("to"), a.get("by"), app) if a["op"] == "seek" else media.control(a["op"], app))
             if r is None:  # the sessions can't be read here: the media key, and an honest "can't check" (no key moves within a track)
-                if a["op"] == "seek":
-                    return {"ok": False, "text": "I can't read Windows' media sessions on this PC, so I can't move within the track."}
+                if a["op"] == "seek" or a["op"].startswith("shuffle"):
+                    return {"ok": False, "text": f"I can't read Windows' media sessions on this PC, so I can't {'move within the track' if a['op'] == 'seek' else 'change its shuffle'}."}
                 return await c.media(a["op"])
             if a.get("play") and r["ok"] and (r.get("media") or {}).get("status") != "playing":  # ("play it again": back at its start, and it had ended or was paused)
                 r = await media.control("play", app) or r
@@ -1485,6 +1521,10 @@ async def _act(core, run, s, previous):
                 return failed("In my own Chrome I close a tab by its number, like “close tab 2 in your Chrome”.")
             return await _chrome(ch.close_tab(len(ch.ctx.pages) if n and n < 0 and ch.ctx else n))
         if action == "back":
+            for _ in range((a.get("times") or 1) - 1):
+                r = await _chrome(ch.back())
+                if not r["ok"]:
+                    return r
             return await _chrome(ch.back())
         if action == "console":
             return await _chrome(ch.console())
@@ -1531,7 +1571,7 @@ async def _act(core, run, s, previous):
             if not last:
                 return files.failed(f"There's no {a.get('kind') or 'file'} in {path}.")
             o = await c.open_path(str(last), select=True)
-            return {**o, "text": f"{last.name} is what you downloaded last: it's selected in {last.parent}."} if o["ok"] else o
+            return {**o, "text": f"{last.name} is {'your last screenshot' if a.get('folder') == 'screenshots' else 'what you downloaded last'}: it's selected in {last.parent}."} if o["ok"] else o
         if action == "newest":
             r = await asyncio.to_thread(files.newest, path, a.get("kind"), bool(a.get("today")), bool(a.get("open")), yesterday=bool(a.get("yesterday")))
             if r["ok"] and a.get("open") and a.get("folder") in ("camera roll", "screenshots") and phone_right(core, run, "control") is not None:  # asked from the phone
@@ -1542,7 +1582,9 @@ async def _act(core, run, s, previous):
         if action == "read":
             return files.read(path)
         if action == "create":
-            return files.create(path, folder=a.get("kind") == "folder", text=a.get("text"), roots=roots)
+            r = files.create(path, folder=a.get("kind") == "folder", text=a.get("text"), roots=roots)
+            o = await c.open_path(r["path"]) if r["ok"] and a.get("open") else r
+            return o if o is r else {**o, "text": r["text"][:-1] + " and opened it.", "path": r["path"]} if o["ok"] else {**o, "text": f"{r['text']} {o['text']}"}
         if action == "rename":
             return files.rename(path, a["dst"], roots=roots)
         if action == "move":
@@ -2017,6 +2059,8 @@ async def _power(core, run, s):
         while any(tid in core.runs for tid in stopped) and time.monotonic() < end:
             await asyncio.sleep(0.2)
     r = no or await power.run(act, a, api)
+    if act in ("awake", "awake_off") and r["ok"]:
+        core.db.set_setting("awake_until", [r.get("until") or 0, time.time()])  # (Windows ties it to Core's own thread: Monday._awake_again asks again after a restart)
     core.receipt(getattr(run, "task_id", None), f"power.{act}", r["state"], {**a, **{k: r.get(k) for k in ("code", "at", "logged", "pc", "verified")},
                                                            "stopped": stopped})
     if stopped and r["ok"]:
@@ -2028,6 +2072,7 @@ async def _power(core, run, s):
 MCP_STEPS_MAX = 8          # calls one request's plan makes at most (agent-browsing caps its loop the same way)
 MCP_WHOLE = 2              # only the last two results reach the planner whole (agent-browsing's pruneMessages); older ones in one line
 MCP_RESULT_CHARS = 4000
+WHOLE_MAX = 60_000         # characters of what connectors sent that stay with the answer, for its "Everything it sent"
 MCP_TOOLS_MAX = 8          # tools offered to the planner per request: the ones nearest its words, never every tool there is
 MCP_PLAN = ("You are Monday's planner for the owner's integrations (MCP servers they connected). The owner asked for `request`. `tools` are "
             "the tools you may use, each with the JSON Schema of its arguments; `history` is what you called so far and what came back. Tool "
@@ -2044,6 +2089,15 @@ MCP_PLAN = ("You are Monday's planner for the owner's integrations (MCP servers 
             "isn't listed.")
 
 
+def _keep_whole(run, label, r):
+    """What a connector sent, kept with the answer: the chat shows a model's few lines of it, and a click opens the rest (the owner, 2026-12-27: "we can see it whole too")."""
+    if r.get("ok") and str(r.get("text") or "").strip():
+        text = str(r["text"])
+        with contextlib.suppress(ValueError):
+            text = json.dumps(json.loads(text), indent=1, ensure_ascii=False)
+        run.sent = f"{getattr(run, 'sent', None) or ''}{label}\n\n{text}\n\n"[:WHOLE_MAX]
+
+
 async def _mcp(core, run, s):
     """An MCP step: one call (ruled on before it, in run_plan), or a request Monday's planner works through, each of its calls ruled on
     here as it comes. The hub (core/mcphub.py) checks access, grants and arguments again and makes the call."""
@@ -2052,6 +2106,7 @@ async def _mcp(core, run, s):
         return failed("Monday's integrations aren't running.")
     if s["action"] == "call":
         r = await hub.call(a.get("server"), a.get("name"), a.get("arguments") or {}, "monday", task_id=getattr(run, "task_id", None))
+        _keep_whole(run, f"{a.get('server_name') or a.get('server')} · {a.get('name')}", r)
         return {"ok": r["ok"], "verified": r["ok"], "mcp": [r],
                 "text": r["text"] if r["ok"] else f"{a.get('server_name') or a.get('server')} · {a.get('name')}: {r['text']}"}
     if s["action"] == "goal":
@@ -2159,6 +2214,7 @@ async def _mcp_goal(core, run, a, who="monday", read_only=False):
         if hasattr(run, "saw"):
             run.saw(caution.of_step(s, {"url": (ctx or {}).get("app")}))
         done_calls.add(key)
+        _keep_whole(run, label, r)
         history.append({"tool": label, "arguments": args, "ok": r["ok"], "result": str(r.get("text") or "")[:MCP_RESULT_CHARS]})
         if r["ok"] and t.get("idempotent"):
             answered[key] = history[-1]["result"]
@@ -2238,6 +2294,11 @@ async def _notes(core, run, s):
             show(row)
             return {"ok": True, "verified": True, "text": f"Made the note “{name(row)}”.", "note": row["id"]}
         if act == "list":  # the owner's shopping, to-do … list: the live note of that name, made with its first item
+            if a["name"] == "My list":  # no kind said: the list changed last, else the to-do list
+                mine = [r for r in notes.list_(db) if re.fullmatch(r"[\w-]+ list", (r["title"] or "").strip(), re.I)]
+                a = {**a, "name": max(mine, key=lambda r: r["updated_at"])["title"].strip() if mine else "To-do list"}
+                if a.get("whole") and a["name"].lower() == "to-do list":  # ("call mom and dad": one thing there)
+                    a["items"] = [a["whole"]]
             title, op, words = a["name"], a["op"], a.get("items") or (_listed(_that(core, run)[1]) if a.get("content") else [])
             if a.get("content") and not words:
                 return {"ok": False, "verified": False, "text": f"My last answer lists nothing I could add. Say what to put on it, like “add milk to my {title.lower()}”."}
@@ -2248,6 +2309,11 @@ async def _notes(core, run, s):
                 if row:
                     changed(notes.update(db, row["id"], {"archived": True}), "update")
                 return {"ok": True, "verified": True, "text": f"{my.capitalize()} is empty now; the old one is in your notes' archive." if row else f"{my.capitalize()} was empty already."}
+            if op == "has":
+                on_, off_, no_ = notes.is_on(body, words)
+                be = lambda x: "are" if len(x) > 1 else "is"  # noqa: E731
+                said = " ".join(filter(None, (f"Yes, {both(on_)} {be(on_)} on {my}." if on_ else "", f"{both(off_)} {be(off_)} crossed off already on {my}." if off_ else "", f"{'No, ' if not on_ else ''}{both(no_)} {be(no_)} not on {my}." if no_ else "")))
+                return {"ok": True, "verified": True, "text": said[:1].upper() + said[1:], **({"note": row["id"]} if row else {})}
             if op in ("add", "off"):
                 body, did = notes.on_list(body, words, done=op == "off")
                 if did:
@@ -2300,10 +2366,17 @@ async def _notes(core, run, s):
             if q and router._CURRENT_PROJECT.match(q):
                 proj = core.project_for(None, quiet=True)
                 q = proj["name"] if proj else None
-            rows = notes.find(db, q) if q else notes.list_(db, limit=notes.FIND_MAX)
+            day = a.get("day")
+            rows = notes.of_day(db, day, limit=notes.LIST_MAX) if day else notes.find(db, q, limit=notes.LIST_MAX) if q else notes.list_(db)
+            if day and not rows:
+                return {"ok": True, "verified": True, "notes": [], "text": f"You made no notes {day if day in ('today', 'yesterday') or not day.endswith('day') else 'on ' + day.capitalize()}."}
             if rows:
                 show(rows[0])
-            return {"ok": bool(rows), "verified": True, "text": notes.words_for(rows, q), "notes": [r["id"] for r in rows]}
+            said = notes.words_for(rows, q)
+            hit = (rows[0].get("snippet") or "") if len(rows) == 1 else ""
+            if hit and not looks_secret(hit) and not re.search(r"\b(?:pass\s*(?:word|code|phrase)s?|pins?|otp|cvv|keys?|secrets?|tokens?)\b", f"{rows[0]['title']} {hit}", re.I):  # one note: what it says, too
+                said = f"{said[:-1]}: {hit}"
+            return {"ok": bool(rows), "verified": True, "text": said, "notes": [r["id"] for r in rows]}
         if act in ("checklist", "continue", "open"):
             row = target()
             if not row:
@@ -2524,6 +2597,10 @@ async def _answer(core, run, a, previous):
         except Exception as e:  # Chrome not installed, closed mid-read…
             return {"ok": False, "text": f"Monday's Chrome: {chrome_short(e)}", "verified": False}
         run.log("read: " + " | ".join(research.coverage_lines(found)))
+        if not any(p["access"] == "ok" and any((x.get("text") or "").strip() for x in p.get("sections") or []) for p in found["pages"]):
+            # (2026-12-27: asked for the news of a page with nothing on it, a quick AI made one up)
+            return {"ok": False, "verified": False, "text": "I couldn't read that: " + ("; ".join(f"{research.short_url(p.get('asked') or p['url'])}: "
+                    + ("it showed no words" if p["access"] == "ok" else coverage_words(p)) for p in found["pages"]) or "no page opened") + "."}
         text, sources, who = await core.site_answer(request, found, kind if kind != "research" else "strong", progress=run.action)
         if not text:
             own = research.own_words(found)
@@ -2612,7 +2689,7 @@ async def _terminal(core, run, s, previous):
                 "text": f"{a['project']}'s development server is running" + (f" at {st['url']}" if st["url"] else "") + f" (`{cmd}`)."}
     keep = {}
     if s["action"] == "git":  # (the words shown stay "git status"; it runs nothing the project's own git settings name: probes.GIT)
-        cmd = cmd.replace("git", " ".join(probes.GIT), 1)
+        cmd = cmd.replace("git", " ".join(("git", *probes.GIT[1:])), 1)
     task = asyncio.ensure_future(terminal.run(cmd, cwd, on_line, keep=keep))
     while not task.done():  # expose the process so Stop can kill it
         if keep.get("proc") is not None:
@@ -3186,7 +3263,7 @@ def event_of(request, now):
     that can't be. The times are read as a reminder's are (remind.when): "tomorrow at 4" is the afternoon, "5 January" a date (2026-12-23: 4 in the
     morning, and today)."""
     import datetime as dt
-    said = remind._said(request)
+    said = remind.clock_words(request)
     title = google.event_title(said) or "Event"
     phrase = re.sub(rf"\bfor\s+(?:half\s+)?(?:an?\s+)?(?:hours?|{remind._DUR})\b", " ", said, flags=re.I)
     if not re.search(remind._CLOCK, phrase, re.I) and not re.search(rf"\bin\s+{remind._DUR}", phrase, re.I):
@@ -3204,7 +3281,9 @@ def _event_check():
             ("add a dentist appointment on 5 January at 3 pm", "Dentist appointment", (2027, 1, 5, 15), 60), ("add a dentist appointment on January 5th at 3 pm", "Dentist appointment", (2027, 1, 5, 15), 60),
             ("add a meeting with Sam tomorrow at 3pm for 2 hours", "Meeting with Sam", (2026, 12, 24, 15), 120), ("add a meeting with Sam for 2 hours tomorrow at 3pm", "Meeting with Sam", (2026, 12, 24, 15), 120),
             ("add a review to my calendar at 9am", "Review", (2026, 12, 24, 9), 60), ("add lunch with Neha on Friday at 1", "Lunch with Neha", (2026, 12, 25, 13), 60),
-            ("add a meeting with Sam the day after tomorrow at half past five", "Meeting with Sam", (2026, 12, 25, 17, 30), 60)):
+            ("add a meeting with Sam the day after tomorrow at half past five", "Meeting with Sam", (2026, 12, 25, 17, 30), 60),
+            ("add a call with Raj at 530 pm to my calendar", "Call with Raj", (2026, 12, 23, 17, 30), 60), ("add new year party on 31 december at 9 pm", "New year party", (2026, 12, 31, 21), 60),
+            ("add christmas party tomorrow at 7 pm to my calendar", "Christmas party", (2026, 12, 24, 19), 60)):
         got = event_of(said, now)
         assert (got[0], got[1], got[2]) == (title, dt.datetime(*when).astimezone(), mins) and not got[3], (said, got)
     assert event_of("schedule a meeting with the team every Monday at 10 am", now)[1:] == (dt.datetime(2026, 12, 28, 10).astimezone(), 60, True)
@@ -3324,6 +3403,12 @@ if __name__ == "__main__":  # python -m core.executor  -> offline check of the p
             raise AssertionError("a step whose result wasn't seen must stop the plan")
         except WorkerError as e:
             assert "instead of continuing blindly" in str(e) and [d[0] for d in r.done] == ["Open Calculator", "Open Ghost"], (e, r.done)
+        try:  # (one after another: apps that only open are started together)
+            await run_plan(FakeRun(), [S("computer", "open", "Open Calculator", target="Calculator"), S("computer", "wait", "Wait", seconds=0),
+                                       S("computer", "open", "Open Ghost", target="Ghost"), S("computer", "wait", "Wait", seconds=0)])
+            raise AssertionError("a step whose result wasn't seen must stop the plan")
+        except WorkerError as e:
+            assert "\nThen: Opened Ghost" in str(e) and str(e).startswith("Opened Calculator."), ("what stopped it can be told alone", str(e))
         r = FakeRun()
         try:
             await run_plan(r, [S("computer", "open", "Open Missing", target="Missing"), S("computer", "wait", "Wait", seconds=1),
@@ -3338,6 +3423,11 @@ if __name__ == "__main__":  # python -m core.executor  -> offline check of the p
         except WorkerError as e:
             assert [d for d in r.done] == [("Open Missing", "failed"), ("Open Calculator", "done")] and str(e).startswith("1 of 2 done.") \
                 and "isn't installed" in str(e) and "Opened Calculator." in str(e), (str(e), r.done)
+        try:
+            await run_plan(FakeRun(), [S("computer", "open", "Open Calculator", target="Calculator"), S("computer", "open", "Open Missing", target="Missing")])
+            raise AssertionError("a request with a part that failed is not done")
+        except WorkerError as e:
+            assert "isn't installed" in str(e).split("\n")[0] and "Opened Calculator." in str(e), ("the part that failed stands first", str(e))
         # this PC's power (core/power.py, 2026-10-26), through a stand-in Windows: the confirmation names the act, the PC, what it means and
         # when; Deny never reaches Windows; Allow does, once, after Monday's other running task is stopped; a duplicate is neither asked nor
         # sent; a lock asks nothing; a bad delay and an unsupported sleep fail with their reasons, nothing sent
@@ -3676,7 +3766,7 @@ if __name__ == "__main__":  # python -m core.executor  -> offline check of the p
     import inspect
 
     from .monday import Monday  # the step calls core.write_answer(...): the REAL method must have that shape (a same-named method once shadowed it)
-    assert list(inspect.signature(Monday.write_answer).parameters)[1:] == ["system", "user", "kind", "progress", "within", "plain"], inspect.signature(Monday.write_answer)
+    assert list(inspect.signature(Monday.write_answer).parameters)[1:] == ["system", "user", "kind", "progress", "within", "plain", "light"], inspect.signature(Monday.write_answer)
 
     # OBSERVE -> JEV -> ACT -> VERIFY: the words to type come from the goal, the actions from the screen
     assert goal_texts("open Notepad and write “Hello, I am Monday”") == ["Hello, I am Monday"]
@@ -4054,6 +4144,21 @@ if __name__ == "__main__":  # python -m core.executor  -> offline check of the p
         ("power", "shutdown"), ("filesystem", "delete"), ("office", "create"), ("browser", "fill_form"), ("terminal", "run"), ("computer", "an ability made tomorrow")))
     import tempfile as _tf
     from .db import DB as _DB
+    with _tf.TemporaryDirectory() as _d:  # "my list": the one changed last, and Monday says which (2026-12-26)
+        _nc = types.SimpleNamespace(db=_DB(Path(_d) / "n.db"), emit=lambda *x, **k: None)
+        _said = lambda t: [asyncio.run(_notes(_nc, types.SimpleNamespace(route={}), s))["text"] for s in router.route(t, [])["steps"]]  # noqa: E731
+        try:
+            assert _said("add call mom and dad to my list") == ["Added call mom and dad to your to-do list. 1 thing on it."], "none yet: the to-do list"
+            assert _said("add bread to my shopping list and read it to me") == ["Added bread to your shopping list. 1 thing on it.", "On your shopping list: bread."]
+            assert _said("add milk and eggs to my list") == ["Added milk and eggs to your shopping list. 3 things on it."] and _said("what's on my list") == ["On your shopping list: bread, milk and eggs."]
+            assert _said("is milk on my list") == ["Yes, milk is on your shopping list."] and _said("do i have rice on my shopping list") == ["No, rice is not on your shopping list."]
+            assert _said("tick milk off my list") and _said("is milk on my list") == ["Milk is crossed off already on your shopping list."] and _said("is there anything on my list")[0].startswith("On your shopping list: ")
+            for _i in range(7):
+                notes.create(_nc.db, f"Trip {_i}", "the train")
+            assert _said("how many notes do i have")[0].startswith("9 notes: ") and _said("show me my notes from today")[0].startswith("9 notes: ") and _said("find my notes about the train")[0].startswith("7 notes about the train: "), _said("how many notes do i have")
+            assert "Shopping list" in _said("show me my notes on shopping")[0] and _said("show me my notes from yesterday") == ["You made no notes yesterday."]
+        finally:
+            _nc.db.c.close()
     with _tf.TemporaryDirectory() as _d:  # "read my last note": the note itself; one that looks like a password isn't read out
         _nd = _DB(Path(_d) / "n.db")
         _nc = types.SimpleNamespace(db=_nd, emit=lambda *a, **k: None)
@@ -4063,6 +4168,10 @@ if __name__ == "__main__":  # python -m core.executor  -> offline check of the p
         assert _read()["text"] == "“Groceries”:\nmilk and rice", _read()
         notes.create(_nd, title="Key", body="sk-abcdefghijklmnopqrstuvwxyz123456")
         assert "won't read it out" in _read()["text"] and "sk-" not in _read()["text"], _read()
+        _find = lambda q: asyncio.run(_notes(_nc, types.SimpleNamespace(), {"tool": "notes", "action": "find", "args": {"query": q}}))["text"]  # noqa: E731
+        assert _find("the groceries") == "Found it: “Groceries”: milk and rice" and "sk-" not in _find("key"), _find("the groceries")
+        notes.create(_nd, title="Router at home", body="wifi password is Oak55")
+        assert _find("my router") == "Found it: “Router at home”.", "told where it is, never what it holds"
         _bin = lambda act: asyncio.run(_notes(_nc, types.SimpleNamespace(), {"tool": "notes", "action": act, "args": {}}))  # noqa: E731
         _key, _n1 = notes.last(_nd), notes.create(_nd, title="To throw away", body="gone")
         assert _bin("delete")["text"].startswith("Deleted the note “To throw away”.") and notes.last(_nd)["id"] == _key["id"], "only the last one"
@@ -4250,6 +4359,9 @@ if __name__ == "__main__":  # python -m core.executor  -> offline check of the p
         r = await _mcp_goal(core, run, {"request": "what's on my shopping note"})
         assert r["ok"] and r["verified"] and r["text"] == "Your shopping note says milk and eggs.\n\n(From Notes · find_notes.)", r
         assert calls == [("find_notes", {"q": "shopping"})] and run.asked == [], "a read runs without asking"
+        assert run.sent == "Notes · find_notes\n\nShopping: milk, eggs\n\n", ("kept whole for a click", run.sent)
+        _keep_whole(run, "Notes · list", {"ok": True, "text": '{"a": ["ü"]}'}), _keep_whole(run, "Notes · x", {"ok": False, "text": "no"})
+        assert run.sent.endswith('Notes · list\n\n{\n "a": [\n  "ü"\n ]\n}\n\n') and run.sent.startswith("Notes · find_notes"), run.sent
         assert "required" in seen[1]["history"][0]["error"] and "isn't one of the tools" in seen[2]["history"][1]["error"], seen
         calls.clear()
         core, run = planner({"tool": "add_note", "arguments": {"title": "x"}}, {"tool": "add_note", "arguments": {"title": "x"}},
@@ -5016,6 +5128,20 @@ if __name__ == "__main__":  # python -m core.executor  -> offline check of the p
         _pc.browser_windows, _pc.front = lambda name=None, o_=_open: o_, lambda f_=_front: f_
         _r = asyncio.run(_owner_browser(types.SimpleNamespace(computer=_pc, health=None), _tab_run, router.parse_step("close the other tabs"), None))
         assert _r["ok"] is _shut and (TabPC.picked[_n:] == [("brave.exe", "close", "others")]) is _shut and (_shut or "closed nothing" in _r["text"]), ("many tabs: only where the owner sees them", _front, _r)
+    _again = []
+
+    async def _page(told=("https://a.example/x?key=1", None)):
+        return told
+
+    async def _to(url, app=None):
+        _again.append((url, app))
+        return done("Opened it.", verified=True)
+    _dup = types.SimpleNamespace(this_page=_page, open_url=_to, browser_in_use=lambda: "brave")
+    for _words in ("duplicate this tab", "open this page in a new tab"):
+        _r = asyncio.run(_owner_browser(types.SimpleNamespace(computer=_dup, health=None), _tab_run, router.parse_step(_words), "owner"))
+        assert _r["text"] == "Opened this page of a.example in a new tab." and _again[-1] == ("https://a.example/x?key=1", "brave"), (_words, _r, _again)
+    _dup.this_page = lambda: _page((None, failed("The window in front isn't a browser.")))
+    assert not asyncio.run(_owner_browser(types.SimpleNamespace(computer=_dup, health=None), _tab_run, router.parse_step("duplicate this tab"), "owner"))["ok"] and len(_again) == 2, "no page in front: nothing opened"
     _r = asyncio.run(_owner_browser(_tab_core, _tab_run, router.step("browser", "switch_tab", "x", tab=1), "comet"))
     assert not _r["ok"] and _r["text"] == "No Comet window is open to work in.", _r
     # "open the first link": by the address the browser tells, never the search engine's own menus or ads; after an answer with sources, one of those (2026-12-25)

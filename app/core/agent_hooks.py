@@ -39,7 +39,7 @@ from pathlib import Path
 BASE = f"http://127.0.0.1:{os.environ.get('MONDAY_PORT', '8765')}"
 NOTES = Path(__file__).resolve().parent.parent / "data" / f"agent_notes-{os.environ.get('MONDAY_PORT', '8765')}.json"  # that Core's list of
 # logs with the owner's words waiting (Monday.say_to_agent)
-GATED = re.compile(r"\bgit\b(?:\s+-{1,2}[\w-]+(?:[= ]\S+)?)*\s+(?:commit|push)\b|\bgh\s+(?:pr|release)\s+create\b|\bnpm\s+publish\b")  # "git commit",
+GATED = re.compile(r"""\bgit(?:\.exe)?\b["']?(?:\s+--?\w[\w-]*(?:(?:=|\s+(?!-))(?:"[^"]*"|'[^']*'|\S)++)?)*\s+(?:commit|push)\b|\bgh(?:\.exe)?["']?\s+(?:pr|release)\s+create\b|\bnpm(?:\.cmd)?\s+publish\b""", re.I)  # "git commit",
 # "git -C repo push", a PR, a publish (2026-12-05), not "git log": Monday's gate decides the rest (evidence.ships)
 EDITS = ("Edit", "MultiEdit", "Write", "NotebookEdit")
 CHECK_S = 900  # check_my_work: a project's tests may take this long
@@ -766,7 +766,12 @@ if __name__ == "__main__":
         import time
         assert all(GATED.search(c) for c in ("git commit -m x", "git push origin main", "git -C repo push", "cd x && git commit --amend",
                                              "gh pr create --fill", "npm publish", "gh release create v1"))
-        assert not any(GATED.search(c) for c in ("git log --oneline", "git status", "echo commit", "git committed", "npm push"))
+        assert all(GATED.search(c) for c in ('git -C "E:/my project" push', "git -C 'E:/my project' commit -m x", "git.exe push", "GIT PUSH", "& 'C:/Program Files/Git/cmd/git.exe' push",
+                                             'git --git-dir="E:/a b/.git" push', "git --no-pager -c a=b push")), "a folder with a space, the program's own name, capitals"
+        t0 = time.monotonic()
+        assert not any(GATED.search("git" + x * 60 + " log") for x in (" -a", " --ab", " -c", " --ab c", ' -c "')) and time.monotonic() - t0 < 1, "many options: no time lost (18 took two minutes)"
+        assert all(GATED.search(c) for c in ('git -c user.name="A B" -c user.email=a@b.example commit -am x', 'git -C E:/"my project" push', "git -c user.name='A B' push")), "quotes inside a value"
+        assert not any(GATED.search(c) for c in ('git -c user.name="A B" log', "git stash push", "git log --grep push", "git log --oneline", "git status", "echo commit", "git committed", "npm push"))
         t0 = time.monotonic()
         nowhere = "http://127.0.0.1:9"
         assert stop({"transcript_path": "x"}, base=nowhere) is None, "Monday not there: it stops as it would"

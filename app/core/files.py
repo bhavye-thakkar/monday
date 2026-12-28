@@ -281,18 +281,15 @@ def filling_apart(root):
 _NOT_THE_OWNERS = re.compile(r"[\\/](?:AppData|node_modules|site-packages|\.git|\$Recycle\.Bin|Recent)[\\/]|\.lnk$", re.I)  # programs' own files and shortcuts
 
 
-def _index(words, exts):
-    """Paths from Windows' own file index whose name holds every word, last changed first (0.3 s; walking the disk takes minutes)."""
+def ask_index(sql):
+    """The first column of a question to Windows' own file index (OSError: it doesn't answer)."""
     import pythoncom
     import win32com.client
     pythoncom.CoInitialize()
     c = win32com.client.Dispatch("ADODB.Connection")
     try:
         c.Open("Provider=Search.CollatorDSO;Extended Properties='Application=Windows';")
-        where = [f"System.FileName LIKE '%{w}%'" for w in words]  # (words are letters and digits only: find() saw to it)
-        if exts:
-            where.append("System.ItemType = 'Directory'" if exts == ["folder"] else "(" + " OR ".join(f"System.FileExtension = '{e}'" for e in exts) + ")")
-        r = c.Execute(f"SELECT TOP 200 System.ItemPathDisplay FROM SystemIndex WHERE scope='file:' AND {' AND '.join(where)} ORDER BY System.DateModified DESC")
+        r = c.Execute(sql)
         r, out = r[0] if isinstance(r, tuple) else r, []
         while not r.EOF:
             out.append(r.Fields.Item(0).Value)
@@ -303,6 +300,14 @@ def _index(words, exts):
     finally:
         if c.State:
             c.Close()
+
+
+def _index(words, exts):
+    """Paths from Windows' own file index whose name holds every word, last changed first (0.3 s; walking the disk takes minutes)."""
+    where = [f"System.FileName LIKE '%{w}%'" for w in words]  # (words are letters and digits only: find() saw to it)
+    if exts:
+        where.append("System.ItemType = 'Directory'" if exts == ["folder"] else "(" + " OR ".join(f"System.FileExtension = '{e}'" for e in exts) + ")")
+    return ask_index(f"SELECT TOP 200 System.ItemPathDisplay FROM SystemIndex WHERE scope='file:' AND {' AND '.join(where)} ORDER BY System.DateModified DESC")
 
 
 def find(name, kind=None, n=8, index=_index, to_open=False):

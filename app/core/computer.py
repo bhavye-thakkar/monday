@@ -11,6 +11,7 @@ result; False means it looked and didn't; None means the result can't be checked
 Self-check: python -m core.computer   (offline parts only; add --live to open and close Notepad)
 """
 import asyncio
+import contextlib
 import difflib
 import functools
 import json
@@ -19,6 +20,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.parse
 from dataclasses import dataclass
@@ -27,7 +29,7 @@ from pathlib import Path
 
 import psutil
 
-from . import cua_proxy, places, probes
+from . import cua_proxy, fullscreen, places, probes
 from .clips import looks_secret  # noqa: E402  (one rule: what a clipboard history may keep, what is read out, pasted or recorded)
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -36,6 +38,7 @@ DRIVER_TIMEOUT_S = 20
 CURSOR_TIMEOUT_S = 5  # one move of Monday's cursor (Driver._cursor)
 LIST_APPS_TIMEOUT_S = 40
 START_APPS_TIMEOUT_S = 20
+APPS_HALF_S, APPS_HALF_TRIES = 60, 5       # ...read again this soon, so often at most, while one of its two sources gives no answer
 APPS_TTL_S = 900                           # installed apps change rarely; list_apps takes ~5 s, so it is cached
 WINDOW_WAIT_S = 30                         # how long a launched app may take to show a window (the wait ends when it shows: 2026-11-30, the
 #                                            owner's "open vs code" from the phone failed at 10 s while VS Code restored their workspace)
@@ -150,6 +153,9 @@ if WIN:
     kernel32.GlobalAlloc.restype, kernel32.GlobalAlloc.argtypes = ctypes.c_void_p, (wintypes.UINT, ctypes.c_size_t)
     kernel32.GlobalLock.restype, kernel32.GlobalLock.argtypes = ctypes.c_void_p, (ctypes.c_void_p,)
     kernel32.GlobalUnlock.argtypes = kernel32.GlobalFree.argtypes = (ctypes.c_void_p,)
+    kernel32.OpenProcess.restype, kernel32.OpenProcess.argtypes, kernel32.CloseHandle.argtypes = wintypes.HANDLE, (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD), (wintypes.HANDLE,)
+    kernel32.GetProcessTimes.argtypes = (wintypes.HANDLE, *[ctypes.c_void_p] * 4)
+    kernel32.GetProcessInformation.argtypes = kernel32.SetProcessInformation.argtypes = (wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD)
     user32.OpenClipboard.argtypes = (wintypes.HWND,)
     user32.GetClipboardData.restype, user32.GetClipboardData.argtypes = ctypes.c_void_p, (wintypes.UINT,)
     user32.SetClipboardData.restype, user32.SetClipboardData.argtypes = ctypes.c_void_p, (wintypes.UINT, ctypes.c_void_p)
@@ -176,21 +182,130 @@ PLACE_WORDS = {"left": "on the left half", "right": "on the right half", "center
 
 
 _LOAD_ASKED = re.compile(r"\b(?:usage|load|us(?:e|es|ing|ed)|busy|percent|doing|free|left)\b|%", re.I)
+_PC_STATE = re.compile(r"\b(?:status|busy|doing|load|slow\w*|ok(?:ay)?|alright|fine|perform\w*|wrong|everything|cpu|processor|ram|memory|gpu|graphics|"
+                       r"battery|charg(?:e|ed|ing)|plugged|space|storage|disk|phone)\b|\bdrive\b.*\b(?:full|free|left)\b|\b(?:full|free|left)\b.*\bdrive\b|^how(?:'s|\s+is|\s+are)\b", re.I)  # (what Core's system_text can say)
 _THE_PC = r"(?=.*\b(?:pc|laptop|computer|machine|system|windows)\b)"  # (named: "what's the temperature" is the weather, "when does it start" a meeting)
+_BT_THING = r"(?:mouse|keyboard|head\s?phones?|head\s?set|ear\s?phones?|ear\s?buds?|air\s?pods|speakers?|controller|gamepad)"
+_NET = r"(?:(?:my|the|our|this)\s+)?(?:internet|net|wi-?\s?fi|network|connection|download)(?:\s+connection)?"
 _PC_FACTS = [(k, re.compile(rx, re.I)) for k, rx in (
+    ("speed", rf"^(?:(?:(?:what(?:'s|\s+is)|check|test|measure|tell\s+me|how(?:'s|\s+is))\s+)?{_NET}(?:'s)?\s+speed(?:\s+test)?|(?:(?:run|do|start|make)\s+)?(?:an?\s+|the\s+)?(?:internet\s+|wi-?\s?fi\s+)?speed\s?test|"
+              rf"how\s+(?:fast|slow|good)\s+is\s+{_NET}|is\s+{_NET}\s+(?:so\s+|very\s+|really\s+)?(?:slow|fast))(?:\s+(?:right\s+)?now|\s+today)?$"),
+    ("paired", rf"^(?!.*\b(?:how\s+(?:do|can|to)|phone|wi-?\s?fi|network|router|disconnect|usb)\b)(?:(?:what|which|list|show|are\s+(?:there\s+)?any)\b.*\bdevices?\b.*\b(?:connected|paired)\b|(?:list|show)\s+(?:me\s+)?(?:my\s+)?bluetooth\s+devices|"
+               rf"(?:is|are)\s+(?:my|the)\s+(?:\w+\s+)?{_BT_THING}\s+(?:still\s+)?(?:connected|paired)|(?!.*\b(?:long|last|replace|change|buy|kind|type)\b)(?:what|how|is|show|check|tell)\b.*(?:\bbattery\b.*\b(?:my|the)\s+(?:\w+\s+)?{_BT_THING}\b|\b(?:my|the)\s+(?:\w+\s+)?{_BT_THING}\b.*\bbattery\b))"),
     ("startup", r"^(?!.*\b(?:stop|disable|enable|remove|turn|add|don'?t|open|make)\b.*\b(?:start-?\s?up|start(?:ing|s)?)\b)(?:.*\bstart-?\s?up\s+(?:apps?|programs?)\b|"
                 r"(?:what|which|show|list)\b.*\b(?:start|run|open|launch|load)s?\b.*\b(?:with\s+windows|at\s+(?:start-?\s?up|boot|log\s?in|sign-?\s?in)|on\s+(?:start-?\s?up|boot)|"
                 r"(?:when|once)\s+(?:i\s+(?:sign|log|turn|start|switch)|windows\s+starts|(?:my|the|this)\s+(?:pc|laptop|computer)\s+(?:starts|boots|turns))))"),
     ("age", r"^how\s+old\s+is\s+(?:my|this|the)\s+(?:pc|laptop|computer|machine)$|^when\s+(?:was\s+(?:my|this|the)\s+(?:pc|laptop|computer)\s+(?:made|built|bought)|did\s+i\s+(?:buy|get)\s+(?:my|this)\s+(?:pc|laptop|computer))$"),
     ("heat", r"^(?=.*\b(?:pc|laptop|computer|machine|cpu|gpu|processor|graphics)\b).*\b(?:temperature|temp|hot|overheat(?:ing|ed)?)\b"),
+    ("wear", r"^(?!.*\b(?:phone|remote|car|watch|mouse|keyboard|head\w+|ear\w+|how\s+(?:do|can|to))\b)(?:.*\bbattery\b.*\b(?:health\w*|worn|wear|condition|degraded|capacity|cycles)\b|.*\b(?:health\w*|worn|condition|capacity|wear|cycles|should\s+i\s+replace)\b.*\bbattery\b|"
+             r"is\s+(?:my|the)\s+battery\s+(?:still\s+)?(?:ok(?:ay)?|good|bad)$)"),
+    ("disk", r"^(?!.*\b(?:space|room|full|free|left|fail\w*|dying|healthy?|ok(?:ay)?|slow|fast|broken|buy|should)\b)(?:do|does|is|what|which|how\s+many)\b.*\b(?:ssd|hdd|nvme|hard\s+(?:disk|drive)s?)\b"),
+    ("touch", r"^(?:do|does|is|has)\b(?!.*\b(?:working|broken|on|off)\b).*\btouch\s?-?screen\b"), ("screens", r"\bhow\s+many\s+(?:\w+\s+)?(?:monitors|screens|displays)\b(?!.*\b(?:can|could|support)\b)"),
+    ("name", r"^(?!.*\b(?:rename|change|set|give)\b)(?:.*\b(?:pc|laptop|computer|machine)(?:'s)?\s+name\b|.*\bname\s+of\s+(?:my|this|the)\s+(?:pc|laptop|computer|machine)\b|.*\b(?:pc|laptop|computer)\s+called\b|.*\bhost\s?name\b)"),
     ("all", rf"^{_THE_PC}.*\bspec(?:s|ifications?)\b"),
     ("up", r"\buptime\b|\bhow\s+long\s+(?:has|have|is)\b.*\b(?:pc|laptop|computer|windows|system|machine)\b.*\b(?:on|up|running)\b|"
-           rf"^{_THE_PC}.*\b(?:when|last)\b.*\b(?:re)?(?:start|boot)(?:ed)?\b|^when\s+did\s+i\s+last\s+(?:restart|reboot)$"),
+           rf"^{_THE_PC}.*\b(?:when|last)\b.*\b(?:re)?(?:start|boot)(?:ed)?\b|^when\s+(?:did\s+i\s+last\s+(?:restart|reboot|shut\s+down|turn\s+(?:on|off))(?:\s+(?:my|this|the)\s+(?:pc|laptop|computer))?|was\s+(?:my|the)\s+last\s+(?:restart|reboot|shut\s?down))$"),
     ("windows", r"\bwindows\b.*\b(?:version|edition|build)\b|\b(?:version|edition|build)\b.*\bwindows\b|\boperating\s+system\b|\b(?:which|what)\s+os\b|"
-                r"\b(?:which|what)\s+windows\s+(?:do\s+i\s+have|am\s+i\s+(?:on|using)|is\s+this)$"),
-    ("cpu", r"\b(?:what|which|name|model)\b.*\b(?:processor|cpu)\b"), ("gpu", r"\b(?:what|which|name|model)\b.*\b(?:gpu|(?:graphics?|video)(?:\s+card)?)\b"),
+                r"\b(?:which|what)\s+windows\s+(?:do\s+i\s+have|am\s+i\s+(?:on|using)|is\s+this)$|^(?:is|do|does|am|what|which)\b.*\b(?:32|64)[\s-]*bit\b"),
+    ("cpu", r"\b(?:what|which|name|model)\b.*\b(?:processor|cpu)\b|\bhow\s+many\s+(?:\w+\s+)?cores\b.*\b(?:i|my|this|the)\b"), ("gpu", r"^do(?:es)?\s+(?:i|(?:my|this)\s+\w+)\s+have\b.*\b(?:gpu|graphics\s+card|nvidia|geforce|radeon)\b|\b(?:what|which|name|model)\b.*\b(?:gpu|(?:graphics?|video)(?:\s+card)?)\b"),
     ("screen", r"\bresolution\b|\brefresh\s+rate\b"),
     ("model", r"\b(?:which|what)\s+(?:laptop|pc|computer)\s+(?:do\s+i\s+have|is\s+this|am\s+i\s+using)\b|\bmodel\b.*\b(?:laptop|pc|computer)\b|\b(?:laptop|pc|computer)(?:'s)?\s+model\b"))]
+
+
+def pc_answers(asked):
+    """Does Monday know this from the PC itself (pc_fact, or Core's system_text)? Else it is no question for its status: "what is my serial number" got
+    the processor's load (2026-12-26)."""
+    return bool(_PC_STATE.search(asked) or any(rx.search(asked.strip(" ?.!")) for _, rx in _PC_FACTS))
+
+
+RADIO_GAP_S = 2  # off, this long, on again
+SLOW_OPEN_S = 3  # an app that takes longer to show its window: the log says where the time went
+PINGS = 10  # test packets each way (Computer.network_fault), one a second
+
+
+def net_speed(client=None, clock=time.monotonic, limit=25_000_000, long=4.0):
+    """(Mbit/s that come in, ms until an answer, MB used), measured now: a file of nothing from Cloudflare's own speed test, 25 MB or 4 s of it.
+    The first third of the time isn't counted: a connection starts slowly. None when nothing came."""
+    import httpx
+    at = "https://speed.cloudflare.com/__down?bytes="
+    try:
+        with client or httpx.Client(verify=probes.tls(), timeout=5) as c:
+            c.get(at + "0").raise_for_status()  # (the connection itself, before the clock runs)
+            t0 = clock()
+            c.get(at + "0")
+            ms, marks, n = (clock() - t0) * 1000, [], 0
+            with c.stream("GET", f"{at}{limit}") as r:
+                r.raise_for_status()
+                for part in r.iter_bytes():
+                    n += len(part)
+                    marks.append((clock(), n))
+                    if marks[-1][0] - marks[0][0] > long:
+                        break
+    except httpx.HTTPError:
+        return None
+    if len(marks) < 2:
+        return None
+    a = next(m for m in marks if m[0] >= marks[0][0] + (marks[-1][0] - marks[0][0]) / 3)
+    a = a if a[0] < marks[-1][0] else marks[0]
+    return (marks[-1][1] - a[1]) * 8 / 1e6 / max(1e-3, marks[-1][0] - a[0]), ms, n / 1e6
+
+
+def speed_words(got):
+    if not got:
+        return "I couldn't measure it: no answer came from the internet just now."
+    down, ms, mb = got
+    good = "That's slow: pages and videos will make you wait." if down < 5 else "That's fine for calls and HD video." if down < 25 else "That's enough for 4K video and big downloads."
+    return f"About {down:.0f} Mbit/s come in right now, and an answer takes {ms:.0f} ms. {good} (Measured with {mb:.0f} MB from Cloudflare.)" if down >= 1 else \
+        f"Only {down:.1f} Mbit/s come in right now, and an answer takes {ms:.0f} ms. {good} (Measured with {mb:.0f} MB from Cloudflare.)"
+
+
+def paired():
+    """[(name, connected, battery % or None)] of the Bluetooth devices this PC knows, as Windows says it (about 2.5 s), or None when it says nothing."""
+    ps = ("[Console]::OutputEncoding = [Text.Encoding]::UTF8; $d = @(Get-PnpDevice -Class Bluetooth -PresentOnly | Where-Object { $_.InstanceId -match '^BTH(ENUM|LE)\\\\DEV_' }); if ($d) { "
+          "$p = Get-PnpDeviceProperty -InstanceId $d.InstanceId -KeyName '{83DA6326-97A6-4088-9453-A1923F573B29} 15','{104EA319-6EE2-4701-BD47-8DDBF425BBE5} 2'; "
+          "foreach ($x in $d) { $v = @($p | Where-Object { $_.InstanceId -eq $x.InstanceId }); \"$($v[0].Data)|$($v[1].Data)|$($x.FriendlyName)\" } }")
+    try:
+        r = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps], capture_output=True, timeout=20, creationflags=0x08000000)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    got = [x.split("|", 2) for x in r.stdout.decode("utf-8", "replace").splitlines() if x.count("|") >= 2]
+    return None if r.returncode else [(n.strip(), on == "True", int(b) if b.isdigit() else None) for on, b, n in got if n.strip()]
+
+
+def fact_kind(asked):
+    """Which of the PC's facts the words ask for, or None."""
+    return next((k for k, rx in _PC_FACTS if rx.search(asked.strip(" ?.!"))), None)
+
+
+def paired_words(got):
+    if got is None:
+        return "Windows didn't tell me about the Bluetooth devices."
+    on, off = [f"{n} ({b}% battery)" if b is not None else n for n, c, b in got if c], [*dict.fromkeys(n for n, c, _ in got if not c)]
+    return (f"Connected over Bluetooth: {', '.join(on)}." if on else "Nothing is connected over Bluetooth now.") + (f" This PC also knows: {', '.join(off)}." if off else "")
+
+
+def battery_wear():
+    """(what the battery was made to hold, what a full charge holds now) in Wh, from Windows' own report (about 2 s; WMI took two minutes), or None."""
+    if sys.platform != "win32":
+        return None
+    try:
+        with tempfile.TemporaryDirectory() as d:
+            subprocess.run(["powercfg", "/batteryreport", "/xml", "/output", f"{d}\\b.xml"], capture_output=True, timeout=20, creationflags=0x08000000)
+            text = Path(d, "b.xml").read_text(encoding="utf-8", errors="replace")
+    except (OSError, subprocess.SubprocessError):
+        return None
+    new, now = (int(m[1]) / 1000 if (m := re.search(rf"<{k}>\s*(\d+)", text)) else 0 for k in ("DesignCapacity", "FullChargeCapacity"))
+    return (new, now) if new and now else None
+
+
+def wear_words(wear):
+    """“How healthy is my battery?” from battery_wear()."""
+    if not wear:
+        return "Windows doesn't say how healthy this PC's battery is." if psutil.sensors_battery() else "Windows reports no battery on this PC."
+    new, now = wear
+    share = min(100, round(now / new * 100))
+    return f"A full charge holds {share}% of what the battery was made for: {now:.0f} of {new:.0f} Wh. " + (
+        "That is healthy." if share >= 80 else "It is worn, so a charge lasts that much shorter" + ("." if share >= 60 else "; a new battery would bring that back."))
 
 
 def startup_list():
@@ -304,7 +419,7 @@ def startup_switch(name, on, rows=startup_list, write=_startup_write):
 def pc_fact(asked, gpu=None):
     """What this PC is, as Windows says it, for the words that ask for that ("what windows version do I have"), else None: until 2026-12-24
     each of these got the processor's load. gpu: the graphics card as core/probes.py read it (its name and temperature)."""
-    want = next((k for k, rx in _PC_FACTS if rx.search(asked.strip(" ?.!"))), None)
+    want = fact_kind(asked)
     if want is None or sys.platform != "win32" or (want in ("cpu", "gpu") and _LOAD_ASKED.search(re.sub(r"\bam\s+i\s+using\b", "", asked, flags=re.I))):
         return None
     import winreg
@@ -328,7 +443,7 @@ def pc_fact(asked, gpu=None):
         name, build = reg(key, "ProductName"), reg(key, "CurrentBuild")
         if build.isdigit() and int(build) >= 22000:  # (Windows 11 still calls itself 10 there)
             name = name.replace("Windows 10", "Windows 11")
-        return f"{name}, version {reg(key, 'DisplayVersion')} (build {build}.{reg(key, 'UBR')})."
+        return f"{name}, {'64' if os.environ.get('PROCESSOR_ARCHITEW6432') or sys.maxsize > 2**32 else '32'}-bit, version {reg(key, 'DisplayVersion')} (build {build}.{reg(key, 'UBR')})."
 
     def cpu():
         import psutil
@@ -344,6 +459,25 @@ def pc_fact(asked, gpu=None):
         w, h, hz = (ctypes.windll.gdi32.GetDeviceCaps(dc, i) for i in (118, 117, 116))  # DESKTOPHORZRES, DESKTOPVERTRES, VREFRESH: the real pixels
         ctypes.windll.user32.ReleaseDC(0, dc)
         return f"{w} × {h} at {hz} Hz (the main screen)."
+
+    def screens():
+        n = ctypes.windll.user32.GetSystemMetrics(80)
+        size = screen().removesuffix(" (the main screen).")
+        return f"One screen is on: {size}." if n == 1 else f"{n} screens are on; the main one is {size}."
+
+    def touch():
+        n = ctypes.windll.user32.GetSystemMetrics(95)
+        return f"Yes, Windows sees a touch screen, for {n} fingers at once." if n else "No, Windows sees no touch screen on this PC."
+
+    def disk():
+        got = []
+        for i in range(16):
+            if it := reg(r"SYSTEM\CurrentControlSet\Services\disk\Enum", str(i)):
+                got.append((reg("SYSTEM\\CurrentControlSet\\Enum\\" + it, "FriendlyName") or it.split("\\")[1]) + (" (an SSD)" if re.search("nvme|ssd", it, re.I) else ""))
+        return ("The disk is " if len(got) == 1 else f"{len(got)} disks are connected: ") + ", ".join(got) + "." if got else "Windows names no disk."
+
+    def name():
+        return f"In your network and in Bluetooth this PC is called {os.environ.get('COMPUTERNAME', '')}. It is a {model()}"
 
     def model():
         bios = r"HARDWARE\DESCRIPTION\System\BIOS"
@@ -370,7 +504,8 @@ def pc_fact(asked, gpu=None):
         import psutil
         return "\n".join([f"• {n}: {f()}" for n, f in (("Model", model), ("Windows", windows), ("Processor", cpu), ("Graphics", cards), ("Screen", screen))]
                          + [f"• Memory: {psutil.virtual_memory().total / 2**30:.0f} GB."])
-    return {"up": up, "windows": windows, "cpu": cpu, "gpu": cards, "screen": screen, "model": model, "heat": heat, "startup": startup, "age": age}[want]()
+    return {"up": up, "windows": windows, "cpu": cpu, "gpu": cards, "screen": screen, "model": model, "heat": heat, "startup": startup, "age": age,
+            "speed": lambda: speed_words(net_speed()), "paired": lambda: paired_words(paired()), "wear": lambda: wear_words(battery_wear()), "disk": disk, "touch": touch, "screens": screens, "name": name}[want]()
 
 
 def placed(op, rect, work):
@@ -404,8 +539,8 @@ def _frame(hwnd):
     return (r.left, r.top, r.right, r.bottom), (v.left, v.top, v.right, v.bottom)
 
 
-def _work(hwnd):
-    """The work area of the screen the window is on: that screen less its taskbar."""
+def _work(hwnd, whole=False):
+    """The work area of the screen the window is on: that screen less its taskbar; `whole`: with it."""
     class MONITORINFO(ctypes.Structure):
         _fields_ = [("cbSize", wintypes.DWORD), ("rcMonitor", wintypes.RECT), ("rcWork", wintypes.RECT), ("dwFlags", wintypes.DWORD)]
     near, info = user32.MonitorFromWindow, user32.GetMonitorInfoW
@@ -414,8 +549,16 @@ def _work(hwnd):
     mi = MONITORINFO()
     mi.cbSize = ctypes.sizeof(mi)
     info(near(hwnd, 2), ctypes.byref(mi))  # (MONITOR_DEFAULTTONEAREST)
-    w = mi.rcWork
+    w = mi.rcMonitor if whole else mi.rcWork
     return (w.left, w.top, w.right, w.bottom)
+
+
+def filled(hwnd):
+    """Is the window full screen: over its whole screen, without a title bar (a maximized one keeps its)?"""
+    return fullscreen.covers(_frame(hwnd)[0], _work(hwnd, True), user32.GetWindowLongW(hwnd, -16))
+
+
+FULL_TICK_S = 0.1  # how often full_screen looks whether the window has followed, 15 times at most a key
 
 
 VOLUME_STEP = 10  # "louder" / "quieter": this many points of Windows' volume (its keys moved 2 a press, five presses)
@@ -650,7 +793,7 @@ CF_UNICODETEXT, CF_DIB, GMEM_MOVEABLE = 13, 8, 0x0002
 FIND_BOX_S = 0.15  # a find box gets ten of these to open after Ctrl+F
 # Text that is a secret whoever copied it: card numbers, API keys and tokens, or one long password-like word.
 _SECRETISH = re.compile(r"\b(?:\d[ -]?){13,19}\b|\b(?:sk|pk|rk)-[A-Za-z0-9_-]{16,}|\bAKIA[0-9A-Z]{16}\b|\bgh[pousr]_[A-Za-z0-9]{30,}|"
-                        r"\bxox[bpas]-[A-Za-z0-9-]{10,}|\bAIza[0-9A-Za-z_-]{30,}|-----BEGIN [A-Z ]*PRIVATE KEY-----")
+                        r"\bxox[bpas]-[A-Za-z0-9-]{10,}|\bAIza[0-9A-Za-z_-]{30,}|\bAQ\.[0-9A-Za-z_-]{30,}|-----BEGIN [A-Z ]*PRIVATE KEY-----")
 
 
 def shows_secret(text):
@@ -867,6 +1010,20 @@ def charger_words(b, changes, takes=None, now=None):
             + ". If the charger is plugged in, try another socket and push both ends of the cable in firmly." + often)
 
 
+def loose_charger(b, changes, now=None):
+    """What to say when the charger has just let go again; "" while it may well be the owner's own doing (pulled out once, or a while after it was plugged in),
+    when it is back, or when that was a while ago (the laptop slept). Windows shows its battery sign and says no more. changes: power_changes(1), the newest first."""
+    if not changes or changes[0][1] or (now or time.time()) - changes[0][0] > 60:
+        return ""
+    gone = sum(not came for _, came in changes)
+    held = changes[0][0] - changes[1][0] if len(changes) > 1 and changes[1][1] else None
+    if held is None or gone < 2 or held > 180 and gone < 3:
+        return ""
+    lasted = f"{max(1, round(held))} second{'s' if held >= 1.5 else ''}" if held < 90 else f"{round(held / 60)} minutes"
+    return (f"The charger let go {'twice' if gone == 2 else f'{gone} times'} within the hour, this time after {lasted} (battery {b.percent:.0f}%). "
+            "If that wasn't you, push both ends of the cable in firmly or try another socket.")  # (a notification holds 200 characters)
+
+
 def charger_text():
     return charger_words(psutil.sensors_battery(), power_changes(), charging())
 
@@ -878,13 +1035,16 @@ def uptime_text(started=None, now=None):
     return f"Windows last started fresh on {t:%A}, {t.day} {t:%B} at {t:%H:%M}: {' and '.join(long)} ago."
 
 
-def battery_words(busy, groups, b):
-    """“What's draining my battery?”, “why is the fan so loud?”: who works the hardest right now. Windows tells no app's share of the battery, so none is claimed. b: psutil's battery, or None."""
+def battery_words(busy, groups, b, wear=None):
+    """“What's draining my battery?”, “why is the fan so loud?”: who works the hardest right now. Windows tells no app's share of the battery, so none is claimed. b: psutil's battery, or None.
+    wear: battery_wear(), for a question about the battery."""
     load = [g for g in sorted(groups, key=lambda g: -g["cpu"])[:4] if g["cpu"] >= 1]
     said = (f"{_known_as(load[0])} works the hardest right now" + (", then " + ", ".join(_known_as(g) for g in load[1:]) if load[1:] else "") + ". Of the whole processor: "
             + ", ".join(f"{_known_as(g)} {g['cpu']:.0f}%" for g in load) + f"; {busy:.0f}% is in use in all." if load else f"No app works hard right now: {busy:.0f}% of the processor is in use.")
     if not b:
         return said
+    if wear and wear[1] < wear[0] * 0.8:  # (no app's doing: said first)
+        said = f"The battery is worn: a full charge holds {wear[1] / wear[0] * 100:.0f}% of what it was made for. {said}"
     return said + (f" It is plugged in, at {b.percent:.0f}%." if b.power_plugged else f" The battery is at {b.percent:.0f}%. Closing what you don't need of that saves the most, and a darker screen does too: say “brightness down”.")
 
 
@@ -1026,6 +1186,42 @@ def windows():
 
     user32.EnumWindows(_ENUM(cb), 0)
     return out
+
+
+def _speed(h, to=None):
+    """How Windows runs a program: (whose wish counts, 1 = the slow economy cores), None when it won't say; or `to` as its new wish (1 the fast cores, 0 Windows decides)."""
+    s = (ctypes.c_ulong * 3)(1, to or 0, 0)  # (ProcessPowerThrottling, version 1)
+    if to is not None:
+        return bool(kernel32.SetProcessInformation(h, 4, s, 12))
+    return (s[1], s[2]) if kernel32.GetProcessInformation(h, 4, s, 12) else None
+
+
+def hurry(since, held, its=None):
+    """Windows runs a program that shows no window yet on its slow economy cores, just while the owner waits for that window: 1.46 s to it, 0.61 with the fast ones asked
+    for (2026-12-27, ten starts; Notepad, asked for from the phone, took over 5). So the owner's programs that began after `since` (time.time()) are asked fast, but for one with
+    a wish of its own (Chrome's hidden tabs) and those `its`(pid) says no to. held: pid -> its handle, None once looked at and left as it is; calm() ends it. (All 435 looked at: 15 ms, once.)"""
+    for pid in psutil.pids() if WIN else ():
+        if pid in held:
+            continue
+        held[pid] = None
+        h = kernel32.OpenProcess(0x1200, False, pid)  # (PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION)
+        if not h:
+            continue
+        t = (ctypes.c_ulonglong * 4)()
+        began = t[0] / 1e7 - 11644473600 if kernel32.GetProcessTimes(h, *[ctypes.byref(t, 8 * i) for i in range(4)]) else 0
+        if began >= since and (its is None or its(pid)) and _speed(h) == (0, 0) and _speed(h, 1):
+            held[pid] = h
+        else:
+            kernel32.CloseHandle(h)
+
+
+def calm(held):
+    """Windows decides again about the programs hurry() asked fast (one that has set a wish of its own since keeps it)."""
+    for h in filter(None, list(held.values())):
+        if _speed(h) == (1, 0):
+            _speed(h, 0)
+        kernel32.CloseHandle(h)
+    held.clear()
 
 
 POPUP_MIN = 60  # a pop-up's least size each way, in px (Office's tooltips and transient frames are smaller)
@@ -1216,18 +1412,79 @@ def _focused():
     return _UIA[0].FocusedElement
 
 
-def page_address(w):
-    """The web address of the page a browser's window shows, as the page itself tells Windows (no keys, nothing brought to the front: 2026-12-25; 0.1 to 0.3 s). None: it tells none
-    (a page of the browser's own, another program). A page can hold others (a frame, the side panel): the one the window's title names, else the first. Blocking."""
+def _page(w):
+    """The page a browser's window shows -> (its address, the page as UI Automation has it), (None, None): none. A page can hold others (a frame, the side panel):
+    the one the window's title names, else the first."""
     try:
         _focused()
         from System import IntPtr
         from System.Windows.Automation import ControlType, PropertyCondition, TreeScope
         found = _UIA[0].FromHandle(IntPtr(w.hwnd)).FindAll(TreeScope.Descendants, PropertyCondition(_UIA[0].ControlTypeProperty, ControlType.Document))
-        pages = [(found[i].Current.Name or "", found[i].GetCurrentPattern(_UIA[1].Pattern).Current.Value or "") for i in range(found.Count)]
+        pages = [(found[i].Current.Name or "", found[i].GetCurrentPattern(_UIA[1].Pattern).Current.Value or "", found[i]) for i in range(found.Count)]
+    except Exception:
+        return None, None
+    return next(((u, el) for name, u, el in pages if name and _title_starts(w.title, name)), pages[0][1:] if pages else (None, None))
+
+
+def page_rows(w):
+    """The rows of a page's list, as a screen reader hears them -> (the page's address, [{"name", "cells", "el"}]). Nothing is clicked or typed (2026-12-28: the owner's mail
+    in their own browser, core/mail.py Web). Blocking, 0.1 to 1 s."""
+    at, page = _page(w)
+    if page is None:
+        return None, []
+    from System.Windows.Automation import CacheRequest, ControlType, PropertyCondition, TreeScope
+    A, rows = _UIA[0], []
+    want = CacheRequest()  # (every name in one question, not one each)
+    for p in (A.NameProperty, A.IsGridItemPatternAvailableProperty):
+        want.Add(p)
+    want.Push()
+    try:
+        found = page.FindAll(TreeScope.Descendants, PropertyCondition(A.ControlTypeProperty, ControlType.DataItem))
+    except Exception:  # (the page went away meanwhile)
+        return at, []
+    finally:
+        want.Pop()
+    for i in range(found.Count):
+        name = " ".join(str(found[i].Cached.Name or "").split())
+        if not found[i].GetCachedPropertyValue(A.IsGridItemPatternAvailableProperty):
+            rows.append({"name": name, "cells": [], "el": found[i]})
+        elif rows:
+            rows[-1]["cells"].append(name)
+    return at, rows
+
+
+def page_words(w, most=60000):
+    """What a page says -> (its address, the words of each of its list's items, all its words). Blocking."""
+    at, page = _page(w)
+    if page is None:
+        return None, [], ""
+    from System.Windows.Automation import ControlType, PropertyCondition, TextPattern, TreeScope
+    try:
+        text = page.GetCurrentPattern(TextPattern.Pattern)
+        found = page.FindAll(TreeScope.Descendants, PropertyCondition(_UIA[0].ControlTypeProperty, ControlType.ListItem))
+        return at, [str(text.RangeFromChild(found[i]).GetText(most)) for i in range(min(found.Count, 60))], str(text.DocumentRange.GetText(most))
+    except Exception:
+        return at, [], ""
+
+
+def row_place(row):
+    """Where a row of page_rows is on the screen now, brought into view first -> (x, y), None: it is gone. Blocking."""
+    from System.Windows.Automation import ScrollItemPattern
+    try:
+        try:
+            row["el"].GetCurrentPattern(ScrollItemPattern.Pattern).ScrollIntoView()
+        except Exception:
+            pass
+        r = row["el"].Current.BoundingRectangle
+        return (int(r.X + r.Width * 0.45), int(r.Y + r.Height / 2)) if r.Width > 0 and r.Height > 0 else None  # (its subject: a row starts with boxes to tick)
     except Exception:
         return None
-    u = next((u for name, u in pages if name and _title_starts(w.title, name)), pages[0][1] if pages else "")
+
+
+def page_address(w):
+    """The web address of the page a browser's window shows, as the page itself tells Windows (no keys, nothing brought to the front: 2026-12-25; 0.1 to 0.3 s). None: it tells none
+    (a page of the browser's own, another program). Blocking."""
+    u = _page(w)[0] or ""
     return u if re.match(r"https?://\S+$", u, re.I) else None
 
 
@@ -1302,6 +1559,18 @@ def focus_editable():
             return True
     except Exception:
         return None
+
+
+def pin(hwnd, on):
+    """The window over every other one, or no longer -> done, as Windows' own style says it. A program that started while somebody was typing or clicking ignores the first "on top" and every one
+    after it, though SetWindowPos says yes; let go once in between, it holds (2026-12-26: 12 of 12 such windows)."""
+    def put(on):
+        return bool(user32.SetWindowPos(hwnd, wintypes.HWND(-1 if on else -2), 0, 0, 0, 0, 0x0013)) and bool(user32.GetWindowLongW(hwnd, -20) & 0x8) == on  # no size, move or focus; WS_EX_TOPMOST
+    ok = put(on)
+    if on and not ok:
+        put(False)
+        ok = put(on)
+    return ok
 
 
 def activate(hwnd):
@@ -1589,12 +1858,14 @@ class Apps:
         self.driver = driver
         self.items = None
         self.at = 0.0
+        self.half = 0  # how often in a row one of the two sources gave no answer
         self._loading = None
 
     async def _load(self):
         data, start = await asyncio.gather(self.driver.call("list_apps", {}, timeout=LIST_APPS_TIMEOUT_S), start_apps(), return_exceptions=True)
         data, start = (data if isinstance(data, dict) else {}), (start if isinstance(start, dict) else {})  # (the driver down: Start's alone)
         items = [a for a in data.get("apps") or [] if a.get("name") and (a.get("launch_path") or a.get("bundle_id"))]
+        self.half = 0 if items and start else self.half + 1
         if not items and not start:  # (nothing read: the last good list stays, and no app is said to be missing)
             raise ComputerError("Neither the screen driver nor Windows' Start list named the installed apps.")
         said = {k.lower(): v for k, v in start.items()}
@@ -1605,13 +1876,21 @@ class Apps:
                 if short and _norm(a["name"]).startswith(_norm(short) + " "):  # the Store's "Spotify - Music and Podcasts" is "Spotify" in the Start menu
                     a["name"] = short
         found = merge_start(items, start)
-        return found + windows_tools(found)
+        found += windows_tools(found)
+        if self.half and self.items:  # what is known stays, as it was (2026-12-25: the Start list timed out, and ChatGPT was "not installed")
+            ids = lambda a: {_norm(a["name"]), (a.get("bundle_id") or "").lower()} - {""}  # noqa: E731  (a Store app by its package too: without Start its name is the Store's)
+            have = set().union(*map(ids, self.items))
+            found = self.items + [a for a in found if not have & ids(a)]
+        return found
+
+    def _read(self):
+        if self._loading is None or self._loading.done():
+            self._loading = asyncio.ensure_future(self._load())
+            self._loading.add_done_callback(self._loaded)
 
     async def all(self, refresh=False):
         if refresh or self.items is None or time.monotonic() - self.at > APPS_TTL_S:
-            if self._loading is None or self._loading.done():
-                self._loading = asyncio.ensure_future(self._load())
-                self._loading.add_done_callback(self._loaded)
+            self._read()
             if self.items is not None and not refresh:  # an old list answers now; the new one arrives in the background (it takes 1-5 s,
                 return self.items                        # and every "open X" after a quiet quarter hour waited for it)
             self.items = await asyncio.shield(self._loading)
@@ -1624,6 +1903,8 @@ class Apps:
         if f.exception() is None:
             self.items = f.result()
         self.at = time.monotonic()  # a failed refresh keeps the old list and is tried again after APPS_TTL_S
+        if 0 < self.half <= APPS_HALF_TRIES:  # half a list: read again before the owner asks for what is missing
+            asyncio.get_running_loop().call_later(APPS_HALF_S, self._read)
 
     async def near(self, query):
         """The installed app closest to a name that matched none, when it is NEAR_MIN close by its whole name (spaces ignored: "what sap"
@@ -2255,13 +2536,17 @@ class Computer:
         return next((w for w in windows() if w.hwnd == seen.get("hwnd") and w.pid == seen.get("pid")), None)
 
     async def wait_window(self, pred, timeout=WINDOW_WAIT_S):
-        end = time.monotonic() + timeout
-        while time.monotonic() < end:
-            w = next((w for w in windows() if pred(w)), None)
-            if w:
-                return w
-            await asyncio.sleep(0.03)  # (one look at the windows takes 1 ms)
-        return None
+        end, since, held = time.monotonic() + timeout, time.time() - 2, {}  # (what was started for this wait began a moment ago)
+        try:
+            while time.monotonic() < end:
+                w = next((w for w in windows() if pred(w)), None)
+                if w:
+                    return w
+                hurry(since, held)
+                await asyncio.sleep(0.03)  # (one look at the windows takes 1 ms)
+            return None
+        finally:
+            calm(held)
 
     # -- open --------------------------------------------------------------------------------------------------------
     async def open(self, target, app=None, cwd=None):
@@ -2330,8 +2615,13 @@ class Computer:
             return done(f"{app['name']} was already open; {'brought it to the front' if ok else 'Windows kept another window in front'}.",
                         verified=ok, app=app["name"], window=existing[0].view())
         before = {w.hwnd for w in windows()}
+        asked, t0 = time.time(), time.monotonic()
         launch(app, args)
+        started = time.monotonic() - t0
         new = await self.wait_window(lambda w: w.hwnd not in before and not self.is_own(w) and w in self.windows_for(app["name"], app))
+        if new and time.monotonic() - t0 > SLOW_OPEN_S:  # (2026-12-27: Notepad took 1 to 9 s; Windows' start, or Monday's wait?)
+            with contextlib.suppress(psutil.Error):
+                print(f"{app['name']} was slow to open: {time.monotonic() - t0:.1f} s (Windows took the order in {started:.1f} s, its program began {max(0, psutil.Process(new.pid).create_time() - asked):.1f} s after it)", flush=True)
         if not new and args:  # e.g. VS Code reused a window and retitled it instead of opening a new one
             new = next(iter(self.windows_for(app["name"], app)), None)
         if not new:
@@ -2466,7 +2756,29 @@ class Computer:
             return done(f"{name} is still open: it may be asking you to save something. I left it for you.", verified=False, app=name)
         return done(f"Closed {name}.", verified=True, app=name)
 
+    async def this_page(self):
+        """The address of the page in front -> (address, None) or (None, a failed result)."""
+        w = self.front()
+        b = w and browser_of_process(w.process)
+        if not b:
+            return None, failed("The window in front isn't a browser, so I don't know which page you mean. Bring the page to the front and say it again.")
+        u = await asyncio.to_thread(page_address, w)
+        return (u, None) if u else (None, failed(f"{b['name']} doesn't tell me this page's address. Click the address bar and press Ctrl+C to copy it yourself."))
+
+    def window_before(self):
+        """The window the owner had in front before this one, as Alt+Tab orders them; None: no other is open (a minimized one doesn't count)."""
+        f = self.front()
+        rest = [w for w in windows() if not self.is_own(w) and not (self.mine and self.mine(w)) and not user32.IsIconic(w.hwnd) and user32.MonitorFromWindow(w.hwnd, 0)]
+        at = next((i for i, w in enumerate(rest) if f and w.hwnd == f.hwnd), -1)
+        return next((w for w in rest[at + 1:] if not user32.GetWindowLongW(w.hwnd, -20) & 0x8), None)  # WS_EX_TOPMOST
+
     async def focus(self, target):
+        if target == "previous":
+            w = self.window_before()
+            if not w:
+                return failed("No other window is open to switch to.")
+            ok = activate(w.hwnd)
+            return done(f"Switched to {w.title}." if ok else f"Windows didn't let me bring {w.title} to the front.", verified=ok, window=w.view())
         w, app = await self.target_window(target)
         if not w:
             return failed(f"{(app or {}).get('name') or target} isn't open.")
@@ -2477,6 +2789,11 @@ class Computer:
         w, app = await self.target_window(target)
         if not w:
             return failed(f"{target or 'That window'} isn't open.")
+        if op in ("top", "not_top"):  # over every other window until it is let go or closed
+            ok = await asyncio.to_thread(pin, w.hwnd, op == "top")  # (a program that hangs would hold this up)
+            if not ok:
+                return failed(f"Windows didn't let me change that for {w.title}. It may be running as administrator.")
+            return done(f"{w.title} stays on top now. Say “unpin this window” to end that." if op == "top" else f"{w.title} no longer stays on top.", verified=True, window=w.view())
         if op in PLACES:  # (2026-12-12) a half of the screen, the middle, smaller or bigger, a nudge: read back from Windows
             if user32.IsZoomed(w.hwnd) or user32.IsIconic(w.hwnd):
                 user32.ShowWindow(w.hwnd, SW_RESTORE)
@@ -2538,6 +2855,14 @@ class Computer:
         lines = [f"{w.title} ({w.process})" for w in wins[:15]]
         return done(f"{len(wins)} window{'s' if len(wins) != 1 else ''} open, front first:\n" + "\n".join(f"• {l}" for l in lines),
                     verified=True, windows=[w.view() for w in wins[:30]])
+
+    def front_window(self):
+        """Which window the owner is using (`front`: never one of Monday's own), told with its app's name."""
+        w = self.front()
+        if not w or user32.IsIconic(w.hwnd):
+            return done("No app window is in front.", verified=True)
+        name = (browser_of_process(w.process) or {}).get("name") or re.sub(r"\.exe$", "", w.process or "", flags=re.I)
+        return done(f"{name[:1].upper() + name[1:] or 'A window'} is in front: “{w.title[:120]}”.", verified=True, window=w.view())
 
     async def list_tabs(self, app=None):
         """The tabs open in `app` ("chrome", "notepad"), or in every browser when none is named. Only read: no window comes forward."""
@@ -2873,17 +3198,18 @@ class Computer:
             return None, failed(f"{name}'s open document already holds text and no new one appeared, so I didn't type into it.")
         return w, None
 
-    async def new_browser_window(self, name):
+    async def new_browser_window(self, name, private=False, url=None):
         """A new window of the owner's browser with the cursor in its address bar -> (window, None) or (None, a failed result): where "open Chrome and write …" writes. Never
         the page they have open; in the profile they used last, so Chrome's "Who's using Chrome?" page doesn't come (cua_proxy.new_window, 2026-12-22)."""
-        from .cua_proxy import last_profile
+        from .cua_proxy import last_profile, web_address
         b = browser_named(name) or browser_named(self.browser_in_use() or default_browser_name() or "")
         app = await self.apps.find(b["name"]) if b else None
         if not app:
             return None, failed(f"{name} isn't installed or couldn't be located.")
         exe, before = Path(b["exe"]).name, {w.hwnd for w in windows()}
         last = last_profile(exe)
-        launch(app, ([f"--profile-directory={last}"] if last else []) + ["--new-window"])
+        how = [{"msedge.exe": "--inprivate", "firefox.exe": "-private-window", "opera.exe": "--private"}.get(exe.lower(), "--incognito")] if private else []
+        launch(app, ([f"--profile-directory={last}"] if last else []) + how + ([] if how == ["-private-window"] else ["--new-window"]) + ([web_address(url_for(url) or url)] if url else []))
         w = await self.wait_window(lambda w: w.hwnd not in before and (w.process or "").lower() == exe.lower() and not self.is_own(w) and not (self.mine and self.mine(w)), timeout=URL_WAIT_S)
         title, since = w and w.title, time.monotonic()
         while w and time.monotonic() - since < READY_STABLE_S:  # (its title settled: the page is there, and keys arrive)
@@ -2895,7 +3221,8 @@ class Computer:
             return None, failed(f"No new {b['name']} window came, so I didn't type anything.")
         if not activate(w.hwnd):
             return None, failed(f"Windows didn't let me focus the new {b['name']} window, so I didn't type anything.")
-        press(["ctrl", "l"])
+        if not url:
+            press(["ctrl", "l"])
         return w, None
 
     @staticmethod
@@ -3080,6 +3407,22 @@ class Computer:
         wheel(sign * amount, horizontal=direction in ("left", "right"))
         return done(f"Scrolled {direction} in {w.title}.", verified=None, window=w.view())
 
+    async def full_screen(self, w, on):
+        """`w` full screen, or no longer, read back (2026-12-27). F11 is a browser's own and only takes its bars away: a YouTube video in front goes full screen by the page's own key, never while
+        the keyboard is in a text box (there it would be typed). Off: Esc, which ends a video's and a slide show's, then F11."""
+        if not activate(w.hwnd):
+            return failed(f"Windows didn't let me focus {w.title}, so I didn't press anything.")
+        if filled(w.hwnd) == on:
+            return done(f"{w.title} is {'full screen already' if on else 'not full screen'}.", verified=True, window=w.view())
+        video = on and re.search(r"\S - YouTube(?! Music)\b", w.title) and await asyncio.to_thread(focus_editable) is False
+        for key in (["f"] if video else [] if on else ["esc"]) + ["f11"]:
+            press([key])
+            for _ in range(15):
+                await asyncio.sleep(FULL_TICK_S)
+                if filled(w.hwnd) == on:
+                    return done(("The video is full screen. “Exit full screen” or Esc ends it." if key == "f" else f"{w.title} is full screen." if on else "Left full screen."), verified=True, window=w.view())
+        return done(f"I pressed F11 in {w.title}, but it is {'not' if on else 'still'} full screen.", verified=False, window=w.view())
+
     async def zoom(self, clicks, w):
         """Ctrl and the wheel over the middle of `w`: a bit nearer (1) or further (-1)."""
         l, t, r, b = w.rect
@@ -3095,6 +3438,15 @@ class Computer:
         """Bluetooth or Wi-Fi, by the switches Windows' own Settings use (2026-12-23: the screen agent clicked through Settings for it), read back. `on` None: only
         told. `run`: a stand-in for the self-check."""
         name, want = {"bluetooth": "Bluetooth", "wifi": "Wi-Fi"}[kind], "" if on is None else "On" if on else "Off"
+        if on == "again":  # off, and on again
+            r = await self.radio(kind, False, run)
+            if not r["ok"]:
+                return r
+            was = r["text"].endswith("already.")  # (off before: said as that)
+            await asyncio.sleep(0 if was else RADIO_GAP_S)
+            r = await self.radio(kind, True, run)
+            return done((f"{name} was off; it's on now." if was else f"{name} was switched off and is on again.") + (" Give it a few seconds to connect." if kind == "wifi" else ""), verified=True) if r["ok"] else \
+                failed(f"I switched {name} off, and it didn't come on again: {r['text']} The switch is in Windows' quick settings (Windows key + A).")
         code, said, err = await (run or probes.run)("powershell", "-NoProfile", "-NonInteractive", "-Command",
                                                     RADIO_PS.replace("KIND", {"bluetooth": "Bluetooth", "wifi": "WiFi"}[kind]).replace("WANT", want), timeout=25)
         was, how, now = (said.strip().split("|") + ["", "", ""])[:3]
@@ -3109,15 +3461,58 @@ class Computer:
         return done(f"{name} is {want.lower()}.", verified=True) if now == want else \
             failed(f"Windows left {name} {now.lower()}" + (" and didn't allow me to switch it." if how != "Allowed" else "."))
 
-    async def network(self, run=None):
-        """The network this PC is on, by Windows' own name for it, whether it reaches the internet, and this PC's address there (chat couldn't know: 2026-12-23)."""
+    async def wifi_strength(self, run=None):
+        """How strong the Wi-Fi is, as the bars Windows draws (2026-12-27). Not from netsh: that needs Windows' location permission, which these bars don't."""
+        code, said, _ = await (run or probes.run)("powershell", "-NoProfile", "-NonInteractive", "-Command",
+                                                  "$p = [Windows.Networking.Connectivity.NetworkInformation,Windows.Networking.Connectivity,ContentType=WindowsRuntime]::GetInternetConnectionProfile(); "
+                                                  "if ($p -and $p.IsWlanConnectionProfile) { 'wifi|' + $p.GetSignalBars() } elseif ($p) { 'cable|' } else { 'none|' }", timeout=25)
+        via, _, n = said.strip().partition("|")
+        if code != 0 or via not in ("wifi", "cable", "none") or via == "wifi" and not n.isdigit():
+            return failed("Windows didn't tell me how strong the Wi-Fi is.")
+        if via != "wifi":
+            return done("This PC isn't on Wi-Fi now: " + ("it's online another way, like a cable." if via == "cable" else "it isn't on any network."), verified=True)
+        n = min(int(n), 5)
+        how = "strong" if n >= 4 else "all right" if n == 3 else "weak" if n == 2 else "very weak"
+        return done(f"Your Wi-Fi signal is {how}: {n} of 5 bars." + ("" if n > 2 else " Nearer to the router it should get better."), verified=True, bars=n)
+
+    async def network_fault(self, run=None, online=None):
+        """Which part of a slow or dropping connection is at fault (2026-12-27): PINGS test packets to the router and as many to the internet at once, and the Wi-Fi's
+        bars. Read from Windows' own `ping`: only answers have a "TTL=", in every language. online: Monday's own look (HTTPS) just now: some networks answer no ping."""
+        run = run or probes.run
+        said = (await run("route", "print", "-4", "0.0.0.0", timeout=10))[1]
+        gate = re.search(r"^\s*0\.0\.0\.0\s+0\.0\.0\.0\s+(\d+(?:\.\d+){3})\s", said, re.M)
+        ping = lambda at: run("ping", "-n", str(PINGS), "-w", "2000", at, timeout=PINGS * 3 + 5)  # noqa: E731
+        near, far, wifi = await asyncio.gather(ping(gate[1]) if gate else asyncio.sleep(0, (1, "", "")), ping("1.1.1.1"), self.wifi_strength(run=run))
+        tally = lambda r: (lambda ms: (len(ms), sum(ms) / max(1, len(ms))))([int(x) for x in re.findall(r"[=<](\d+)\s?ms\s+TTL=", r[1])])  # noqa: E731
+        (n1, ms1), (n2, ms2) = tally(near), tally(far)
+        bad = lambda n, ms, most: n <= PINGS * 0.8 or ms > most  # noqa: E731
+        words = lambda n, ms: f"{PINGS - n} of {PINGS} test packets got lost" + (f" and an answer took {ms:,.0f} ms on average" if n else "")  # noqa: E731
+        bars = wifi.get("bars")
+        if not n1 and not n2 and not online:
+            return done("Nothing gets through: " + ("neither your router nor the internet answers this PC. Look whether the router is on, then turn this PC's Wi-Fi off and on." if gate else
+                        "this PC isn't connected to a router, by Wi-Fi or cable."), verified=True)
+        if n1 and bad(n1, ms1, 100):
+            why = "" if bars is None else (f" The signal itself is strong ({bars} of 5 bars), so something disturbs it: a router with too much to do, or other networks and devices nearby. Restart the router, or use its 5 GHz "
+                                           "network or a cable." if bars >= 4 else f" The signal is only {bars} of 5 bars: nearer to the router, or with a cable, it gets better.")
+            return done(f"The weak spot is between this PC and your router: {words(n1, ms1)} (a few ms is normal).{why}", verified=True)
+        if not n2 and online:
+            return done(("The way to your router is fine" if n1 else "The internet answers") + ", but the network you're on lets no test packets out to the internet, so I can't measure where it is slow. “how fast is my internet” measures what comes in.", verified=True)
+        if bad(n2, ms2, 250):
+            return done(("Your own network is fine; the trouble is beyond your router" if n1 else "The connection to the internet is bad") + f": on the way to the internet {words(n2, ms2)}. That is the router's line or your internet "
+                        "provider: restart the router, and if it stays, ask them.", verified=True)
+        return done(f"The connection looks fine right now: {'nothing' if n2 == PINGS else f'only {PINGS - n2} of {PINGS} test packets'} got lost on the way to the internet, and an answer took {ms2:,.0f} ms. If pages are still slow, it's the "
+                    "site, or something here is loading a lot: “how fast is my internet” measures what comes in.", verified=True)
+
+    async def network(self, run=None, online=None):
+        """The network this PC is on, by Windows' own name for it, whether it reaches the internet (online: Monday's own look just now; None: as Windows last
+        saw it), and this PC's address there (chat couldn't know: 2026-12-23)."""
         code, said, _ = await (run or probes.run)("powershell", "-NoProfile", "-NonInteractive", "-Command",
                                                   "[Console]::OutputEncoding = [Text.Encoding]::UTF8; Get-NetIPConfiguration | Where-Object { $_.IPv4DefaultGateway } | ForEach-Object { "
                                                   "$_.InterfaceAlias + '|' + $_.NetProfile.IPv4Connectivity + '|' + @($_.IPv4Address)[0].IPAddress + '|' + $_.NetProfile.Name }", timeout=25)
         nets = [x for x in (ln.strip().split("|", 3) for ln in said.splitlines()) if len(x) == 4]
         if code != 0:
             return failed("Windows didn't tell me about the network.")
-        return done("\n".join(f"You're on “{name}” over {via}, {'with' if net == 'Internet' else 'without'} internet. This PC's address there is {ip}." for via, net, ip, name in nets)
+        return done("\n".join(f"You're on “{name}” over {via}, {'with' if (net == 'Internet' if online is None or online and len(nets) > 1 else online) else 'without'} internet. This PC's address there is {ip}." for via, net, ip, name in nets)
                     or "This PC isn't on any network now.", verified=True)
 
     async def theme(self, mode, winreg=None):
@@ -3138,6 +3533,9 @@ class Computer:
                         except FileNotFoundError:
                             got.append(True)  # (never set: light, as Windows ships)
                 return got
+            if mode == "get":
+                apps, bars = now()
+                return done(f"{'Light' if apps else 'Dark'} mode is on in Windows." if apps == bars else f"Half and half: apps are {'light' if apps else 'dark'}, the taskbar and Start are {'light' if bars else 'dark'}.", verified=True)
             was, want = now(), mode == "light"
             if was == [want, want]:
                 return done(f"It was already in {mode} mode.", verified=True)
@@ -3235,6 +3633,23 @@ class Computer:
         tap(VK[vk], max(1, round((level or VOLUME_STEP) / 2)) if op in ("up", "down") else 1)
         return done({"up": "Volume up.", "down": "Volume down.", "mute": "Toggled mute.", "unmute": "Toggled mute."}[op], verified=None)
 
+    async def mic(self, op, mixer=None):
+        """The microphone muted or on again in Windows, for every app, read back (2026-12-27). mixer: a stand-in for the self-check."""
+        if mixer is None:
+            from . import mixer
+        want = op == "mute"
+        try:
+            was = await asyncio.to_thread(mixer.mic_muted)
+            if was is None:
+                return failed("Windows shows no microphone on this PC.")
+            now = was if was == want else await asyncio.to_thread(mixer.mic_mute, want)
+        except (mixer.AudioError, OSError) as e:
+            return failed(f"Windows didn't let me {op} the microphone: {short(e)}")
+        if now != want:
+            return failed(f"I asked Windows to {op} the microphone, and it left it {'muted' if now else 'on'}.")
+        already = " already" if was == want else ""
+        return done(f"The microphone is muted in Windows{already}: no app hears you, and I don't either. Type “unmute my microphone” to turn it on again." if want else f"The microphone is on in Windows{already}.", verified=True)
+
     async def media(self, op):
         tap(VK[{"next": "next_track", "previous": "prev_track"}.get(op, "play_pause")])
         return done({"next": "Skipped to the next track.", "previous": "Went back a track."}.get(op, "Toggled play/pause."), verified=None)
@@ -3294,13 +3709,9 @@ class Computer:
             set_clipboard(text)
             return done(f"Copied “{text[:80]}” to the clipboard.", verified=clipboard_text() == text)
         if op == "link":  # the address of the page in front: an address asked for by name is copied as it is
-            w = self.front()
-            b = w and browser_of_process(w.process)
-            if not b:
-                return failed("The window in front isn't a browser, so there is no page whose link I could copy. Bring the page to the front and say it again.")
-            u = await asyncio.to_thread(page_address, w)
-            if not u:
-                return failed(f"{b['name']} doesn't tell me this page's address, so nothing was copied. Click the address bar and press Ctrl+C.")
+            u, bad = await self.this_page()
+            if bad:
+                return bad
             set_clipboard(u)
             from urllib.parse import urlsplit
             return done(f"Copied the link of this page on {urlsplit(u).hostname}.", verified=clipboard_text() == u)  # (the address only on the clipboard: one can hold a sign-in, and an answer is said and kept)
@@ -3397,8 +3808,8 @@ class Computer:
             # window titles in a sentence of their own: the spoken line (its first sentence) never reads out "Inbox - me@…"
             return done(f"Yes, {query} is running: {len(hits)} process{'es' if len(hits) != 1 else ''} using {mb:.0f} MB."
                         + (f" Windows: {', '.join(wins)}." if wins else ""), verified=True, running=True, processes=hits[:20])
-        if sort in ("slow", "battery"):  # (the processor and who keeps it busy over the same second; three for the battery: one alone is chance)
-            over = 3.0 if sort == "battery" else 1.0
+        if sort in ("slow", "battery", "heat"):  # (the processor and who keeps it busy over the same second; three for the battery: one alone is chance)
+            over = 1.0 if sort == "slow" else 3.0
             busy, procs = await asyncio.gather(asyncio.to_thread(psutil.cpu_percent, over), asyncio.to_thread(process_table, True, True, over))
         else:
             procs = await asyncio.to_thread(process_table, sort == "cpu")  # every process's memory: off the event loop
@@ -3410,8 +3821,9 @@ class Computer:
             g["count"] += 1
             g["mb"] += x["mb"]
             g["cpu"] += x.get("cpu", 0.0)
-        if sort == "battery":
-            return done(battery_words(busy, by_app(procs).values(), psutil.sensors_battery()), verified=True)
+        if sort in ("battery", "heat"):
+            wear = await asyncio.to_thread(battery_wear) if sort == "battery" else None
+            return done(battery_words(busy, by_app(procs).values(), psutil.sensors_battery(), wear), verified=True)
         if sort == "full":
             m = psutil.virtual_memory()
             return done(memory_words(m.available / 2**30, m.total / 2**30, by_app(procs).values()), verified=True)
@@ -3632,13 +4044,42 @@ if __name__ == "__main__":  # python -m core.computer [--live]
     for _said, _rx in (("what windows version do i have?", r"^Windows \d+ .*build \d+"), ("what processor do I have", r"\d+ cores\.$"), ("what's my graphics card", r"\w+\.$"),
                        ("what's my screen resolution", r"^\d{3,} × \d{3,} at"), ("how long has my laptop been on", r"^Windows last started on "), ("which laptop do I have", r"\w+\.$"),
                        ("when did I last restart my pc", r"^Windows last started on "), ("when did I last restart?", r"^Windows last started on "), ("what are my laptop's specs", r"(?s)^• Model: .*Memory: \d+ GB\.$"),
-                       ("which apps start with windows", r"^(?:\d+ start|Nothing starts) with Windows"), ("what are my startup apps?", r"^(?:\d+ start|Nothing starts) with Windows"),
+                       ("is my windows 64 bit", r"^Windows \d+ .*(?:64|32)-bit"), ("how many cores do I have", r"\d+ cores\.$"), ("how many monitors do i have", r"^(?:One screen is on:|\d screens are on; the main one is) \d+ × \d+ at \d+ Hz\.$"),
+                       ("do i have a touch screen", r"^(?:Yes|No), Windows sees"), ("do i have an ssd", r"^(?:The disk is |\d+ disks are connected: |Windows names)"), ("what is my computer name", r"^In your network .* is called .+\. It is a .+\.$"),
+                       ("when was my last restart", r"^Windows last started on "), ("when did i last shut down my laptop", r"^Windows last started on "), ("do i have a graphics card", r"\w+\.$"), ("which apps start with windows", r"^(?:\d+ start|Nothing starts) with Windows"), ("what are my startup apps?", r"^(?:\d+ start|Nothing starts) with Windows"),
                        ("show me the programs that run when I turn my laptop on", r"^(?:\d+ start|Nothing starts) with Windows"), ("how old is this laptop", r"^Windows doesn't know when .* on \d+ \w+ \d{4}\.$")):
         assert sys.platform != "win32" or re.search(_rx, pc_fact(_said) or ""), (_said, pc_fact(_said))
     assert sys.platform != "win32" or all(pc_fact(x, {"temp": 47.0}).startswith("The graphics card is at 47 °C.") for x in ("how hot is my laptop", "what is my cpu temperature"))
     for _said in ("stop whatsapp from starting with windows", "add chrome to my startup apps", "turn off startup apps", "how old is the universe", "how much ram do I have", "system status", "cpu usage", "what's my cpu usage", "what is using my cpu", "which windows are open", "how much battery is left", "what gpu load do I have", "",
                   "what's the temperature", "how hot is it outside", "when does the meeting start", "amount specification"):
         assert pc_fact(_said) is None, (_said, pc_fact(_said))
+    for _k, _xs in (("speed", ("how fast is my internet", "run a speed test", "speed test", "check my internet speed", "is my wifi slow", "what's the internet speed", "is my internet slow?")),
+                    ("paired", ("which devices are connected", "what bluetooth devices are connected", "are my headphones connected", "is my bluetooth mouse connected?", "what's my mouse battery", "how much battery is left in my headphones", "how much battery does my mouse have", "is my mouse's battery low")),
+                    (None, ("why is my laptop slow", "why is my wifi so slow", "how do i do a speed test", "is this page slow", "which devices are connected to my wifi", "is my phone connected", "how do i connect my headphones", "how long does a mouse battery last", "how much battery is left", "what battery does my keyboard need to buy", "what battery does a mouse use", "what is a good internet speed", "test the speed of my code",
+                            "is my internet working"))):
+        assert all(fact_kind(x) == _k for x in _xs), [(x, fact_kind(x)) for x in _xs if fact_kind(x) != _k]
+
+    class _Net:  # 25 MB in 25 parts, 0.1 s each: 80 Mbit/s
+        t = 0.0
+        __enter__ = lambda s: s  # noqa: E731
+        __exit__ = lambda s, *a: False  # noqa: E731
+        raise_for_status = lambda s: None  # noqa: E731
+
+        def get(self, u):
+            _Net.t += 0.02
+            return self
+
+        def stream(self, how, u):
+            return self
+
+        def iter_bytes(self):
+            for _ in range(25):
+                _Net.t += 0.1
+                yield b"x" * 1_000_000
+    _sp = net_speed(_Net(), lambda: _Net.t)
+    assert abs(_sp[0] - 80) < 0.5 and round(_sp[1]) == 20 and speed_words(_sp) == "About 80 Mbit/s come in right now, and an answer takes 20 ms. That's enough for 4K video and big downloads. (Measured with 25 MB from Cloudflare.)", (_sp, speed_words(_sp))
+    assert speed_words((0.4, 300, 1)).startswith("Only 0.4 Mbit/s") and "slow" in speed_words((3, 90, 2)) and "couldn't" in speed_words(None)
+    assert paired_words([("Ear one", True, 80), ("Mouse two", False, 94), ("Mouse two", False, None)]) == "Connected over Bluetooth: Ear one (80% battery). This PC also knows: Mouse two." and "Nothing" in paired_words([]) and "didn't" in paired_words(None)
     if sys.platform == "win32":  # the phone's screen view (2026-11-13): absolute over the virtual desktop; captured, never sent here
         _sent, _real_send = [], _send
         _send = lambda seq: _sent.append([(i.u.mi.dx, i.u.mi.dy, i.u.mi.dwFlags, i.u.mi.mouseData) for i in seq])  # noqa: E731
@@ -3700,6 +4141,21 @@ if __name__ == "__main__":  # python -m core.computer [--live]
     _wt.items += windows_tools(_wt.items)
     for _q, _n in (("task manager", "Task Manager"), ("the task manager", "Task Manager"), ("device manager", "Device Manager"), ("recycle bin", "Recycle Bin"), ("my computer", "This PC"), ("ms word", "Word"), ("ms paint", "Paint"), ("voice recorder", "Sound Recorder"), ("on screen keyboard", "On-Screen Keyboard")):
         assert (asyncio.run(_wt.find(_q)) or {}).get("name") == _n, (_q, asyncio.run(_wt.find(_q)))
+    # (2026-12-27) a program started for a wait gets the fast cores until the wait ends; one with a wish of its own, and one that ran before, are left alone
+    _eco = [subprocess.Popen([sys.executable, "-c", "import time; time.sleep(20)"], creationflags=0x08000000) for _ in range(2)]
+    try:
+        _hs = [kernel32.OpenProcess(0x1200, False, p.pid) for p in _eco]
+        assert kernel32.SetProcessInformation(_hs[1], 4, (ctypes.c_ulong * 3)(1, 1, 1), 12) and [_speed(h) for h in _hs] == [(0, 0), (1, 1)]
+        _seen, _held = [], {}
+        hurry(time.time() + 5, _held)
+        assert _eco[0].pid in _held and not any(_held.values()), "it ran before the wait"
+        assert asyncio.run(Computer.wait_window(None, lambda w: _seen.append([_speed(h) for h in _hs]), timeout=0.3)) is None and _seen[-1] == [(1, 0), (1, 1)], _seen
+        assert [_speed(h) for h in _hs] == [(0, 0), (1, 1)], "Windows decides again"
+        for h in _hs:
+            kernel32.CloseHandle(h)
+    finally:
+        for p in _eco:
+            p.kill()
     _started, _os_start = [], os.startfile
     try:
         os.startfile = lambda p, *a, **k: _started.append(os.path.basename(p).lower())
@@ -3760,6 +4216,17 @@ if __name__ == "__main__":  # python -m core.computer [--live]
         activate = lambda h: True  # noqa: E731
         _tc = Computer()
         _tc.driver.call = _tcall
+        # a real window, never shown, of another program, as in real use
+        _wp = subprocess.Popen([sys.executable, "-c", "import ctypes, ctypes.wintypes as w\nu = ctypes.WinDLL('user32'); u.CreateWindowExW.restype = w.HWND; m = w.MSG()\n"
+                                "print(u.CreateWindowExW(0, 'STATIC', 't', 0x80000000, 0, 0, 10, 10, None, None, None, None), flush=True)\nwhile u.GetMessageW(ctypes.byref(m), None, 0, 0) > 0: u.DispatchMessageW(ctypes.byref(m))"],
+                               stdout=subprocess.PIPE, text=True, creationflags=subprocess.CREATE_NO_WINDOW)
+        _h = int(_wp.stdout.readline())
+        _tc.target_window = lambda t: asyncio.sleep(0, (_types.SimpleNamespace(hwnd=_h, title="Notes", view=dict), None))
+        _up, _off = asyncio.run(_tc.window("top")), (bool(user32.GetWindowLongW(_h, -20) & 0x8), asyncio.run(_tc.window("not_top")), bool(user32.GetWindowLongW(_h, -20) & 0x8))
+        _wp.kill(), _wp.wait(10)
+        assert _up["verified"] and _up["text"].startswith("Notes stays on top now.") and _off[0] and _off[1]["text"] == "Notes no longer stays on top." and not _off[2], (_up, _off)
+        assert not asyncio.run(_tc.window("top"))["ok"] and not asyncio.run(_tc.window("not_top"))["ok"], "a window that is gone is not called pinned, nor let go"
+        del _tc.target_window
         # (2026-12-12, Phase 5) a window moved by voice: halves meet in the middle, nothing leaves the work area, smaller keeps its middle
         _wk = (0, 0, 1920, 1040)
         assert placed("left", (100, 100, 900, 700), _wk) == (0, 0, 960, 1040) and placed("right", (100, 100, 900, 700), _wk) == (960, 0, 1920, 1040)
@@ -3793,11 +4260,63 @@ if __name__ == "__main__":  # python -m core.computer [--live]
         _nt = lambda said, code=0: asyncio.run(_tc.network(run=lambda *a, **k: asyncio.sleep(0, (code, said, ""))))  # noqa: E731
         assert _nt("Wi-Fi|Internet|192.168.1.7|Home | 5G\r\n")["text"] == "You're on “Home | 5G” over Wi-Fi, with internet. This PC's address there is 192.168.1.7." and \
             "isn't on any network" in _nt("")["text"] and not _nt("", 1)["ok"], _nt("Wi-Fi|Internet|192.168.1.7|Home | 5G\r\n")
+        _ws = lambda said, code=0: (lambda r: (r["ok"], r["text"]))(asyncio.run(_tc.wifi_strength(run=lambda *a, **k: asyncio.sleep(0, (code, said, "")))))  # noqa: E731
+        assert [_ws(x)[1][21:].split(".")[0] for x in ("wifi|5\r\n", "wifi|3", "wifi|2", "wifi|0")] == ["strong: 5 of 5 bars", "all right: 3 of 5 bars", "weak: 2 of 5 bars", "very weak: 0 of 5 bars"] and _ws("cable|")[1].endswith("like a cable.") and "isn't on any network" in _ws("none|")[1], [_ws(x) for x in ("wifi|5\r\n", "wifi|3")]
+        _pg = lambda *ms: "".join(f"Reply from 192.0.2.1: bytes=32 time{'<1' if not x else f'={x}'}ms TTL=64\r\n" for x in ms) + "Request timed out.\r\nReply from 192.0.2.9: Destination host unreachable.\r\n"  # noqa: E731
+        def _nf(near, far, bars=4, gate="192.0.2.1", online=None):
+            async def go(exe, *a, **k):
+                return 0, {"route": f"          0.0.0.0          0.0.0.0      {gate}    192.0.2.7     55\r\n" if gate else "none\r\n", "ping": _pg(*(far if a[-1] == "1.1.1.1" else near)), "powershell": f"wifi|{bars}" if bars is not None else "cable|"}[exe], ""
+            return asyncio.run(_tc.network_fault(run=go, online=online))["text"]
+        assert _nf([900] * 6, [950] * 6).startswith("The weak spot is between this PC and your router: 4 of 10 test packets got lost and an answer took 900 ms") and "strong (4 of 5 bars)" in _nf([900] * 6, []) and "only 2 of 5 bars" in _nf([5] * 7, [20] * 7, 2)
+        assert "bars" not in _nf([300] * 10, [20] * 10, None) and _nf([300] * 10, [310] * 10).startswith("The weak spot"), "slow alone is a fault too; by cable no word on bars"
+        assert _nf([4] * 10, [30] * 5).startswith("Your own network is fine; the trouble is beyond your router: on the way to the internet 5 of 10") and _nf([4] * 10, []).startswith("Your own network is fine") and "10 of 10 test packets got lost. That" in _nf([0] * 10, [])
+        assert _nf([0] * 10, [20] * 10).startswith("The connection looks fine right now: nothing got lost on the way to the internet, and an answer took 20 ms.") and "only 1 of 10 test packets got lost" in _nf([4] * 10, [30] * 9)
+        assert _nf([], [20] * 10).startswith("The connection looks fine") and _nf([], [20] * 5).startswith("The connection to the internet is bad"), "a router that answers no ping is no fault"
+        class _Mic:
+            AudioError = OSError
+
+            def __init__(self, muted, stuck=False):
+                self.muted, self.stuck, self.set = muted, stuck, []
+
+            def mic_muted(self):
+                return self.muted
+
+            def mic_mute(self, on):
+                self.set.append(on)
+                self.muted = self.muted if self.stuck else on
+                return self.muted
+        for _op, _m, _ok, _says, _set in (("unmute", _Mic(True), True, "The microphone is on in Windows.", [False]), ("unmute", _Mic(False), True, "on in Windows already", []), ("mute", _Mic(False), True, "unmute my microphone", [True]),
+                                          ("unmute", _Mic(True, stuck=True), False, "left it muted", [False]), ("mute", _Mic(None), False, "no microphone", [])):
+            _r = asyncio.run(_tc.mic(_op, _m))
+            assert _r["ok"] is _ok and _says in _r["text"] and _m.set == _set, (_op, _r, _m.set)
+        assert _nf([4] * 10, [], online=True).startswith("The way to your router is fine, but") and _nf([], [], online=True).startswith("The internet answers, but"), "pages load: no ping gets out here, nobody's fault"
+        assert _nf([4] * 10, [], online=False).startswith("Your own network is fine; the trouble is beyond") and _nf([900] * 6, [], online=True).startswith("The weak spot")
+        assert "neither your router nor the internet" in _nf([], []) and "isn't connected to a router" in _nf([], [], gate=None)
+        assert not any(_ws(*x)[0] for x in (("",), ("wifi|",), ("wifi|4", 1), ("Unable to find type",))), "nothing told: said so, never a number"
+        _on = lambda online: asyncio.run(_tc.network(run=lambda *a, **k: asyncio.sleep(0, (0, "Wi-Fi|Internet|192.168.1.7|Home", "")), online=online))["text"]  # noqa: E731
+        assert "without internet" in _on(False) and "with internet" in _on(True) and "with internet" in _on(None), "Monday's own look goes before Windows' last verdict"
+        _two = asyncio.run(_tc.network(run=lambda *a, **k: asyncio.sleep(0, (0, "Wi-Fi|Internet|192.168.1.7|Home\nEthernet|LocalNetwork|10.0.0.2|Lab", "")), online=True))["text"].splitlines()
+        assert "with internet" in _two[0] and "without internet" in _two[1], ("two networks: which one works is Windows' to say", _two)
         _rd = lambda said, on=True: (lambda r: (r["ok"], r["text"]))(asyncio.run(_tc.radio("bluetooth", on, run=lambda *a, **k: asyncio.sleep(0, (0 if said else 1, said, "")))))  # noqa: E731
         assert [_rd(x) for x in ("Off|Allowed|On", "On|Allowed|On", "Off|DeniedByUser|Off", "none|none|none", "")] == [
             (True, "Bluetooth is on."), (True, "Bluetooth was on already."), (False, "Windows left Bluetooth off and didn't allow me to switch it."), (False, "Windows shows no Bluetooth on this PC."),
             (False, "I couldn't reach Windows' Bluetooth switch.")] and _rd("Off|Allowed|Off", None) == (True, "Bluetooth is off."), "what Windows says it did is what is told"
+        def _again(*said):
+            global RADIO_GAP_S
+            left, RADIO_GAP_S = list(said), 0
+
+            async def go(*a, **k):
+                return 0, left.pop(0), ""
+            r = asyncio.run(_tc.radio("wifi", "again", run=go))
+            return r["ok"], r["text"], len(left)
+        assert _again("On|Allowed|Off", "Off|Allowed|On") == (True, "Wi-Fi was switched off and is on again. Give it a few seconds to connect.", 0) and _again("On|DeniedByUser|On", "x")[::2] == (False, 1), "refused off: left alone"
+        assert _again("Off|Allowed|Off", "Off|Allowed|On")[1].startswith("Wi-Fi was off; it's on now."), "never said to have been switched off"
+        _r = _again("On|Allowed|Off", "Off|DeniedByUser|Off")
+        assert not _r[0] and "didn't come on again" in _r[1] and "Windows key + A" in _r[1], _r
         assert "part light" in asyncio.run(_tc.theme("dark", _Themes(AppsUseLightTheme=1, SystemUsesLightTheme=0)))["text"]
+        _tq = _Themes(AppsUseLightTheme=0, SystemUsesLightTheme=0)
+        assert asyncio.run(_tc.theme("get", _tq))["text"] == "Dark mode is on in Windows." and dict(_tq) == {"AppsUseLightTheme": 0, "SystemUsesLightTheme": 0}, "a question changes nothing"
+        assert asyncio.run(_tc.theme("get", _Themes(AppsUseLightTheme=1, SystemUsesLightTheme=0)))["text"].startswith("Half and half: apps are light")
         _th.deaf = True
         assert not asyncio.run(_tc.theme("dark", _th))["ok"], "what Windows didn't take is not said as done"
         # (2026-12-12, Phase 5) the volume as Windows has it, exactly: set, louder / quieter, mute and unmute as said, read back
@@ -3946,6 +4465,7 @@ if __name__ == "__main__":  # python -m core.computer [--live]
                 assert _got == _want and _pressed == _end, ("typing into a box that holds text", _by, _el, _got, _pressed)
     finally:
         activate, press, type_unicode = _real_type
+    assert shows_secret("the key is " + "AQ." + "Kite7Lamp3-Moss9_" * 3), "Google's new kind of key on the screen: the picture stays on this PC"
     assert not looks_secret("https://www.youtube.com/watch?v=dQw4w9WgXcQ") and looks_secret("Xy9#kLm2pQ7vR4tW"), "one rule for what a password looks like (core/clips.py)"
     # another window comes to the front while Monday types (2026-12-23): it stops there, and no Enter lands in it; a held Ctrl is waited for
     if sys.platform == "win32":
@@ -4054,8 +4574,30 @@ if __name__ == "__main__":  # python -m core.computer [--live]
             _c.wait_window = (lambda f: lambda pred, timeout=0: f(pred, 0.1))(_c.wait_window)
             _w, _bad = asyncio.run(_c.new_browser_window("chrome"))
             assert (_w and _w.hwnd, _keys) == _want and bool(_bad) == (not _w) and _ran == [["--profile-directory=Profile 1", "--new-window"]], (_w, _bad, _keys, _ran)
+        for _exe, _how in (("chrome.exe", ["--incognito", "--new-window"]), ("msedge.exe", ["--inprivate", "--new-window"]), ("firefox.exe", ["-private-window"])):  # a private window is asked for as one, with its page
+            _ran, _keys = [], []
+            launch = lambda app, args=None: _ran.append(args)  # noqa: E731
+            browser_named = lambda n, _exe=_exe: {"name": "X", "exe": "C:\\x\\" + _exe}  # noqa: E731
+            _w, _bad = asyncio.run(_c.new_browser_window("x", True, "youtube"))
+            assert _bad and not _keys and _ran == [["--profile-directory=Profile 1", *_how, "https://www.youtube.com"]], (_w, _bad, _ran)
     finally:
         (windows, activate, press, launch, browser_named), _cp.last_profile = _real_new, _real_last
+    # the window before, as Alt+Tab orders them (2026-12-26): never a minimized one, Monday's own, or one kept on top
+    _real_two = user32, windows, activate
+    try:
+        import types as _t2
+        _z = [Win(1, 1, "Report - Word", "winword.exe"), Win(2, 2, "Corner video", "vlc.exe"), Win(3, 3, "Hidden", "notepad.exe"), Win(4, 4, "Inbox", "chrome.exe")]
+        user32 = _t2.SimpleNamespace(IsIconic=lambda h: h == 3, MonitorFromWindow=lambda h, f: 1, GetWindowLongW=lambda h, i: 8 if h == 2 else 0, GetAncestor=lambda h, f: h, GetForegroundWindow=lambda: 1)
+        windows, _went = (lambda: list(_z)), []
+        activate = lambda h: _went.append(h) or True  # noqa: E731
+        _c = Computer()
+        _c.is_own = lambda w: False
+        assert asyncio.run(_c.focus("previous"))["ok"] and _went == [4], _went
+        _z[1:] = _z[1:3]
+        assert not asyncio.run(_c.focus("previous"))["ok"] and _went == [4], "nothing else is open: said so"
+        assert "isn't a browser" in asyncio.run(_c.this_page())[1]["text"]
+    finally:
+        user32, windows, activate = _real_two
     assert sound_key("chatgpt") == sound_key("chatgbd") == sound_key("jetgbt") == "23213", sound_key("chatgpt")
     # copy from one app into another (2026-10-24, stand-ins for the screen and the clipboard): the selection, else the app's own Copy
     # button under its newest answer (the bottom-most), pasted where asked; nothing guessed, the owner's clipboard back when nothing came
@@ -4128,6 +4670,21 @@ if __name__ == "__main__":  # python -m core.computer [--live]
         finally:
             _g.update(_was)
             del _xc.front
+        _was = {k: _g[k] for k in ("press", "activate", "filled", "focus_editable", "FULL_TICK_S")}  # full screen (2026-12-27): the video's own key, never typed into a box, and never the wrong way round
+        try:
+            _pressed, _fs = [], {"on": False, "box": False, "does": {"f": True, "f11": True, "esc": False}}
+            _g.update(press=lambda k: (_pressed.append(k[0]), _fs.update(on=_fs["does"].get(k[0], _fs["on"]))), activate=lambda h: True, filled=lambda h: _fs["on"], focus_editable=lambda: _fs["box"], FULL_TICK_S=0)
+            _yt, _n = (_ty.SimpleNamespace(hwnd=5, title=t, process="brave.exe", view=lambda: {}) for t in ("(3) Lake tour - YouTube - Brave", "News - Brave"))
+            for w_, on_, was_, box_, does_, keys_, ok_, says_ in (
+                    (_yt, True, False, False, {"f": True}, ["f"], True, "The video is full screen"), (_yt, True, False, True, {"f11": True}, ["f11"], True, "is full screen"), (_yt, True, False, None, {"f11": True}, ["f11"], True, "is full screen"),
+                    (_yt, True, False, False, {"f11": True}, ["f", "f11"], True, "is full screen"), (_n, True, False, False, {"f11": True}, ["f11"], True, "is full screen"), (_n, True, True, False, {}, [], True, "already"),
+                    (_yt, False, True, False, {"esc": False}, ["esc"], True, "Left full screen"), (_n, False, True, False, {"f11": False}, ["esc", "f11"], True, "Left full screen"), (_n, False, False, False, {"f11": True}, [], True, "not full screen"),
+                    (_n, True, False, False, {}, ["f11"], False, "but it is not full screen")):
+                _pressed.clear(), _fs.update(on=was_, box=box_, does=does_)
+                _r = asyncio.run(_xc.full_screen(w_, on_))
+                assert _pressed == keys_ and _r["verified"] is ok_ and says_ in _r["text"], (w_.title, on_, was_, box_, _pressed, _r)
+        finally:
+            _g.update(_was)
         _xc.open = lambda t: asyncio.sleep(0, done("Opened Notepad.", verified=True))
         _xc.typing_target = lambda t: asyncio.sleep(0, (_ty.SimpleNamespace(hwnd=3, pid=4, title="Untitled - Notepad"), None))
         _xc.type = lambda text, w=None: (_typed.append(text), asyncio.sleep(0, done(f"Pasted {len(text)} characters into Untitled - Notepad.",
@@ -4195,6 +4752,52 @@ if __name__ == "__main__":  # python -m core.computer [--live]
     assert _a.run(_apps.find("for")) is None and _a.run(_apps.find("me")) is None and _a.run(_apps.find("the app")) is None, "filler words open nothing"
     assert _a.run(_apps.find("spotify"))["name"] == "Spotify" and _a.run(_apps.find("norton"))["name"] == "Norton 360 for Gamers"
     assert _a.run(_apps.near("spotfy")) == "Spotify" and _a.run(_apps.near("note where")) is None, "a near name is asked about; nonsense isn't"
+    # one of the two sources gives no answer: what is known stays, and the list is read again soon; both back: whole again
+    async def _half():
+        global start_apps, APPS_HALF_S
+        keep, starts, reads = (start_apps, APPS_HALF_S), {}, []
+
+        async def list_apps(*a, **k):
+            reads.append(1)
+            if not drives:
+                raise ComputerError("no answer")
+            return {"apps": drives}
+
+        async def start_apps():
+            return starts
+        app = lambda n, **k: {"name": n, "launch_path": f"{n}.exe", "kind": "desktop", **k}  # noqa: E731
+        h, APPS_HALF_S = Apps(types.SimpleNamespace(call=list_apps)), 0.05
+        drives, whole = [app("Paint"), app("VLC")], {"OpenAI.ChatGPT_x!ChatGPT": "ChatGPT", "Spot.Music_x!Spotify": "Spotify", "x.lnk": "Paint"}
+        names = lambda: sorted(a["name"] for a in h.items if a["name"] not in WINDOWS_TOOLS)  # noqa: E731
+
+        async def until(ok):
+            for _ in range(200):
+                if ok():
+                    return
+                await asyncio.sleep(0.05)
+            raise AssertionError((names(), h.half, len(reads)))
+        try:
+            await h.all()
+            assert names() == ["Paint", "VLC"] and h.half == 1, ("the first list after a start, without Windows' Start list", h.items)
+            starts = whole
+            await until(lambda: h.half == 0)
+            assert names() == ["ChatGPT", "Paint", "Spotify", "VLC"], ("whole by itself, nobody asked in between", h.items)
+            before, starts, drives = h.items, {}, [app("Paint"), app("VLC"), app("Blender"), app("Spotify - Music and Podcasts", kind="uwp", bundle_id="Spot.Music_x")]
+            await h.all(refresh=True)
+            assert names() == ["Blender", "ChatGPT", "Paint", "Spotify", "VLC"] and h.items[:len(before)] == before, ("the known stays, each app once", h.items)
+            starts, drives = {**whole, "y.lnk": "Krita"}, []
+            await until(lambda: "Krita" in names())
+            assert "VLC" in names() and h.half, ("the driver silent", h.items)
+            await until(lambda: h.half == APPS_HALF_TRIES + 1)
+            n = len(reads)
+            await asyncio.sleep(0.3)
+            assert len(reads) == n, "a source that is gone for good isn't asked for ever"
+            drives = [app("Paint")]
+            await h.all(refresh=True)
+            assert names() == ["ChatGPT", "Krita", "Paint", "Spotify"] and h.half == 0, ("both back: an app taken off is gone", h.items)
+        finally:
+            start_apps, APPS_HALF_S = keep
+    asyncio.run(_half())
     _apps.items = [{"name": "Windows Notepad", "launch_path": "n.exe"}, {"name": "Microsoft Photos", "launch_path": "p.exe"}]  # (the driver's names)
     assert _a.run(_apps.find("notpad"))["name"] == "Windows Notepad", "a typo of a well-known name opens it (2026-10-20: it failed)"
     assert _a.run(_apps.near("photo shop")) == "Microsoft Photos" and _a.run(_apps.find("photo shop")) is None, "asked about by its own word, not opened"
@@ -4376,6 +4979,17 @@ if __name__ == "__main__":  # python -m core.computer [--live]
     # the charger: what arrives and since when; one that comes and goes is told
     _day = datetime(2026, 12, 25, 21, 43).timestamp()
     _went = [(_day - 3 * 3600, False), (_day - 4 * 3600, True), (_day - 5 * 3600, False), (_day - 6 * 3600, True), (_day - 24 * 3600, False)]
+    _b70, _at = types.SimpleNamespace(percent=70, power_plugged=False), 1_000_000.0
+    _lets = [(_at, False), (_at - 60, True), (_at - 280, False)]  # gone, back for a minute, gone again
+    assert loose_charger(_b70, _lets, _at) == ("The charger let go twice within the hour, this time after 60 seconds (battery 70%). If that wasn't you, "
+                                               "push both ends of the cable in firmly or try another socket."), loose_charger(_b70, _lets, _at)
+    assert len(loose_charger(_b70, _lets, _at)) < 200, "a notification holds it whole"
+    assert "after 1 second (" in loose_charger(_b70, [(_at, False), (_at - 1, True), (_at - 280, False)], _at)
+    assert "3 times" in loose_charger(_b70, [(_at, False), (_at - 900, True), (_at - 960, False), (_at - 1000, True), (_at - 1100, False)], _at) and "after 15 minutes" in \
+        loose_charger(_b70, [(_at, False), (_at - 900, True), (_at - 960, False), (_at - 1000, True), (_at - 1100, False)], _at)
+    for _own in ([], [(_at, False)], [(_at, False), (_at - 100, True)], [(_at, False), (_at - 1500, True), (_at - 1800, False)],  # Windows says nothing; pulled out; moved to another room
+                 _lets[1:], [(_at - 2, True), (_at - 5, False)], [(t - 2400, came) for t, came in _lets]):  # back again; out and right back in; 40 minutes ago, the laptop slept since
+        assert loose_charger(_b70, _own, _at) == "", _own
     _cw = charger_words(types.SimpleNamespace(percent=38, power_plugged=False, secsleft=600), _went, False, _day)
     assert _cw.startswith("No power has reached this laptop since 18:43. The battery is at 38%, about 10 minutes left. If the charger is plugged in,") and "went away 3 times" in _cw, _cw
     assert charger_words(_bat(54, True), [(_day - 600, True), (_day - 900, False)], True, _day) == "Power has been arriving since 21:33. The battery is at 54% and charging."
@@ -4388,6 +5002,15 @@ if __name__ == "__main__":  # python -m core.computer [--live]
         assert isinstance(_pchg, list) and _pchg == sorted(_pchg, reverse=True) and charging() in (True, False, None), _pchg
     _busy = [{"name": "chrome.exe", "own": 1.0, "cpu": 5.2}, {"name": "CrossDeviceService.exe", "own": 1.0, "cpu": 3.6}, {"name": "Monday.exe", "own": 1.0, "cpu": 4.0}, {"name": "idle.exe", "own": 1.0, "cpu": 0.4}]
     assert battery_words(17, _busy, _bat(46.4, False)).startswith("Chrome works the hardest right now, then Monday, Windows' link to your phone. Of the whole processor: Chrome 5%, Monday 4%, Windows' link to your phone 4%; 17% is in use in all. The battery is at 46%.")
+    assert battery_words(2, _busy[3:], _bat(80, True), (50, 45)) == battery_words(2, _busy[3:], _bat(80, True)) and battery_words(2, [], _bat(80, True), (51.3, 29.7)).startswith("The battery is worn: a full charge holds 58% of")
+    assert wear_words((50, 45)) == "A full charge holds 90% of what the battery was made for: 45 of 50 Wh. That is healthy." and wear_words((50, 35)).endswith("lasts that much shorter.") and "a new battery" in wear_words((51.3, 29.7))
+    for _said, _want in (("how healthy is my battery", True), ("should i replace my battery", True), ("how much ram do i have", True), ("how busy is my pc", True), ("is my laptop ok", True), ("is my disk full", True), ("is the battery charging", True),
+                         ("is my phone connected", True), ("what is my serial number", False), ("is my windows activated", False), ("who made this app", False), ("what is using my internet", False), ("is my webcam working", False),
+                         ("how much is left on my d drive", True), ("is my hard drive full", True), ("what's wrong with my laptop", True), ("is my hard drive failing", False)):
+        assert pc_answers(_said) is _want, _said
+    assert not any(rx.search(x) for k, rx in _PC_FACTS for x in ("how full is my ssd", "is my battery charging", "how much battery is left", "which screen is chrome on", "eject my hard drive", "how fast is my ssd", "how many monitors can my laptop support",
+                                                                 "change my computer name", "which touch screen laptop should i buy", "is my phone battery healthy", "replace the battery in my remote", "is my touch screen working", "how many cores does an i7 have", "which hard drive should i buy")
+                   if k in ("disk", "wear", "screens", "touch", "name", "cpu"))
     assert battery_words(2, _busy[3:], _bat(80, True)) == "No app works hard right now: 2% of the processor is in use. It is plugged in, at 80%." and "battery" not in battery_words(9, _busy, None)
     assert slow_words(90, 8, 15.7, _G[:1] + [{"name": "System", "own": 1.0, "cpu": 5.0}], 100, 1, False) == "The processor is 90% busy.", "mostly only when it is most of it"
     assert memory_words(0.8, 15.7, _G) == "Memory is nearly full: 0.8 of 16 GB is free. The most is held by Chrome (3.0 GB), Windows' virus scanner (0.3 GB). Closing what you don't need of that helps most."

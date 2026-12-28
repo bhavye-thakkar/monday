@@ -44,8 +44,10 @@ class Apps:
         if not force and self.read_at and time.time() - self.read_at < KEEP_S:
             return
         import httpx
+
+        from .probes import tls
         try:
-            async with httpx.AsyncClient(timeout=httpx.Timeout(20, connect=10), transport=self.transport, follow_redirects=False) as h, h.stream("GET", SOURCE) as r:
+            async with httpx.AsyncClient(verify=tls(), timeout=httpx.Timeout(20, connect=10), transport=self.transport, follow_redirects=False) as h, h.stream("GET", SOURCE) as r:
                 if r.status_code != 200:
                     raise ValueError(f"it answered {r.status_code}")
                 got = b""

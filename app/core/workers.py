@@ -20,6 +20,7 @@ from pathlib import Path
 
 from . import caution, evidence, probes, watch
 from .agents import EDITORS, HANDOFF, HEADLESS
+from .terminal import kill_tree
 
 STREAM_LIMIT = 1 << 24  # tool results can be large single JSON lines
 NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
@@ -260,16 +261,6 @@ def contain(pid):
     if h:
         k32.CloseHandle(wintypes.HANDLE(h))
     return held
-
-
-def kill_tree(proc):
-    """Agents spawn shells and node processes; stop the whole tree, not just the parent."""
-    if proc is None or proc.returncode is not None:
-        return
-    if sys.platform == "win32":
-        subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True, creationflags=NO_WINDOW)
-    else:
-        proc.kill()
 
 
 async def _drain(stream, sink, limit=4000):
@@ -1919,9 +1910,10 @@ class EditorAgent(Worker):
     key = name = cmd = ""
 
     async def run(self, run):
-        from . import repair
-        from .agents import editor_chat
-        entry = await editor_chat(self.cmd)
+        from . import agents, repair
+        entry = await agents.editor_chat(self.cmd)
+        if not entry and self.cmd not in agents._chat and agents.editor_cli(self.cmd):  # (it is there and said nothing: no "it can't")
+            raise WorkerError(f"{self.name} gave no answer in time, so it doesn't have your prompt. This PC may be busy: ask again in a minute.")
         if not entry:
             raise WorkerError(f"{self.name} can't be handed a prompt from the command line on this PC.")
         root = Path(run.cwd)
@@ -1996,7 +1988,7 @@ if __name__ == "__main__":  # python -m core.workers  -> JSON-lines adapters aga
         from . import agents
         global HANDOFF_POLL_S, HANDOFF_QUIET_S, HANDOFF_START_S, HANDOFF_TAKE_S
         HANDOFF_POLL_S, HANDOFF_QUIET_S, HANDOFF_START_S, HANDOFF_TAKE_S = 0.1, 2.0, 15, 20
-        with tempfile.TemporaryDirectory() as d:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
             project, cli, got = Path(d) / "proj", Path(d) / "fake_editor.py", Path(d) / "prompt.txt"
             project.mkdir()
             (project / "a.py").write_text("A = 1\n", encoding="utf-8")
@@ -2055,6 +2047,14 @@ if __name__ == "__main__":  # python -m core.workers  -> JSON-lines adapters aga
                     raise AssertionError("an editor without the command can't take a prompt")
                 except WorkerError as e:
                     assert str(e) == "No IDE can't be handed a prompt from the command line on this PC.", e
+                real_cli, agents.editor_cli = agents.editor_cli, lambda cmd: ["ide.exe", "cli.js"]
+                try:
+                    await type("SlowAgent", (EditorAgent,), {"key": "slow", "name": "Slow IDE", "cmd": "slow-ide"})().run(a_run())
+                    raise AssertionError("an editor that gave no answer can't have the prompt")
+                except WorkerError as e:
+                    assert str(e).startswith("Slow IDE gave no answer in time"), e
+                finally:
+                    agents.editor_cli = real_cli
             finally:
                 agents.editor_chat = real
                 os.environ.pop("FAKE_EDITOR", None)
@@ -2071,7 +2071,7 @@ if __name__ == "__main__":  # python -m core.workers  -> JSON-lines adapters aga
     # Kilo refusing the owner's sign-in (2026-12-01): remembered against the sign-in file's time; Monday's own Kilo runs signed out meanwhile
     import tempfile as _tf
     _real_auth, _real_home = KILO_AUTH, KILO_FREE_HOME
-    with _tf.TemporaryDirectory() as _kd:
+    with _tf.TemporaryDirectory(ignore_cleanup_errors=True) as _kd:
         KILO_AUTH, KILO_FREE_HOME = Path(_kd) / "auth.json", Path(_kd) / "kilo-free"
         KILO_AUTH.write_text("{}")
         assert not kilo_refused() and "XDG_DATA_HOME" not in kilo_env({"A": "1"}) and not kilo_said_refused("rate-limited, try again")
@@ -2083,7 +2083,7 @@ if __name__ == "__main__":  # python -m core.workers  -> JSON-lines adapters aga
     screen = ScreenAgent({"key": probes.SCREEN_ENGINE, "name": "DeepSeek Harness", "argv": None, "cwd": None})
     assert "new document or tab" in screen.note(["computer"]) and not screen.note([]), \
         "2026-10-20: Hermes typed into the open Notepad document ('here therehello im hello'), not a new one"
-    with tempfile.TemporaryDirectory() as d:  # its own settings after the engine's, for the screen alone, and only when they are there
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:  # its own settings after the engine's, for the screen alone, and only when they are there
         both = ["node", "dsh", "--patch", str(Path(d) / "monday-acp.patch.yml")]
         own = ScreenAgent({"key": probes.SCREEN_ENGINE, "name": "DeepSeek Harness", "argv": both})
         assert own.argv() == both
@@ -2234,7 +2234,7 @@ sys.stdin.readline()  # (an app-server never ends by itself: Monday ends it)
     async def streams():
         global spawn
         real_spawn, real_claude, real_codex = spawn, probes.claude_exe, probes.codex_exe
-        with tempfile.TemporaryDirectory() as d:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
             for name, script, worker, want_tools, want_dones in (
                     ("claude", FAKE_CLAUDE, ClaudeCode, [("t1", "edit"), ("t2", "run")], [("t1", True, "edited", None), ("t2", False, "Tests: 1 failed, 1 total", None)]),
                     ("codex", FAKE_CODEX, Codex, [("c1", "run"), ("f1:src/a.py", "edit")], [("c1", False, "1 failed, 2 passed in 0.1s", 1)])):
@@ -2490,10 +2490,11 @@ for line in sys.stdin:
               "content": {"type": "text", "text": m["params"]["prompt"][0]["text"][:40]}}}})
         send({"jsonrpc": "2.0", "id": m["id"], "result": {"stopReason": "end_turn"}})
 '''
-    ACP_IDLE_S, ACP_TICK_S = 0.5, 0.1  # the watchdog, quickly: silence is stopped; an approval waiting on the owner is not silence
+    ACP_IDLE_S, ACP_TICK_S = 2.0, 0.1  # the watchdog, quickly: silence is stopped; an approval waiting on the owner is not silence
 
     async def acp_engine():
-        with tempfile.TemporaryDirectory() as d:
+        global ACP_IDLE_S
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
             script = Path(d) / "fake_acp.py"
             script.write_text(FAKE_ACP, encoding="utf-8")
             for approve, want in ((True, "ran dir"), (False, "was told no")):
@@ -2510,6 +2511,7 @@ for line in sys.stdin:
                 out = await asyncio.wait_for(w.run(r), 30)
                 assert out == want and asked == [("RUN_COMMAND", "Stand-in wants to run a command", "dir")], (out, asked)
                 assert thought == ["Is that safe?"] and "".join(heard) == want, ("an ACP agent's thinking and words, as they come, for the notch's AI view", thought, heard)
+            ACP_IDLE_S = 20.0  # (a stand-in's Python alone takes seconds on a full PC: silence is tested above and at "stuck", nowhere else)
             # an engine with a folder and variables of its own (config.cwd / config.env), whose ask names only the call (DeepSeek Harness)
             dsh, own = Path(d) / "dsh_acp.py", str(Path(d) / "own-workspace")
             dsh.write_text(DSH_ACP, encoding="utf-8")
@@ -2643,6 +2645,7 @@ for line in sys.stdin:
             assert out.startswith("planned: [Monday: think before") and len(plans) == 1, ("without think: one turn, the note first", out)
             stuck = Path(d) / "stuck_acp.py"
             stuck.write_text(STUCK_ACP, encoding="utf-8")
+            ACP_IDLE_S = 3.0
             w = worker_for("stuck", {"stuck": {"key": "stuck", "name": "Stuck", "argv": [sys.executable, str(stuck)], "mcp": False}})
             r = types.SimpleNamespace(cwd=d, prompt="find photos", say=lambda t: None, action=lambda t: None, log=lambda t: None,
                                       file=lambda p: None, started=lambda **k: None, usage=lambda **k: None)
@@ -2652,6 +2655,7 @@ for line in sys.stdin:
             except WorkerError as e:
                 assert "went quiet" in str(e) and "browser_exec: search" in str(e), e
             assert w.proc.returncode is not None, "and its process is gone"
+            ACP_IDLE_S = 20.0
 
             class StandInHermes(ScreenAgent):  # Hermes with a stand-in process: its own browser tool ends the task at once (HERMES_OWN_BROWSER, 2026-10-20)
                 def argv(self):
@@ -2673,7 +2677,7 @@ for line in sys.stdin:
             busy = Path(d) / "busy_acp.py"  # the whole-turn cap, quickly: an agent that never stops acting still ends, and says why
             busy.write_text(BUSY_ACP, encoding="utf-8")
             global ACP_MAX_S
-            keep_max, ACP_MAX_S = ACP_MAX_S, 0.8
+            keep_max, ACP_MAX_S = ACP_MAX_S, 3.0
             w = worker_for("busy", {"busy": {"key": "busy", "name": "Busy", "argv": [sys.executable, str(busy)], "mcp": False}})
             acts = []
             r = types.SimpleNamespace(cwd=d, prompt="click forever", say=lambda t: None, action=acts.append, log=lambda t: None,
@@ -2832,4 +2836,16 @@ for line in sys.stdin:
         finally:
             for p in pids:
                 subprocess.run(["taskkill", "/PID", str(p), "/F"], capture_output=True, creationflags=NO_WINDOW)
+
+        async def stopped():  # a Stop ends the agent and what it opened, and starts no program for it (Core's loop would wait for that one)
+            p = await spawn([sys.executable, "-c", agent], ".")
+            kids = [psutil.Process(p.pid), psutil.Process(int(await p.stdout.readline()))]
+            real, subprocess.run = subprocess.run, None
+            try:
+                kill_tree(p)
+            finally:
+                subprocess.run = real
+            await asyncio.wait_for(p.wait(), 20)
+            return psutil.wait_procs(kids, 10)[1]
+        assert asyncio.run(stopped()) == [], "an agent stopped takes what it started along"
     print("workers self-check: OK")

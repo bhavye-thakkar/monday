@@ -54,11 +54,13 @@ def _clean(raw):
 
 
 def kill_tree(proc):
+    """Stop a program and all it started (agents spawn shells and node processes), the parent first: it starts no other meanwhile. On Core's own loop, so nothing
+    is started for it (2026-12-26: taskkill, waited for with no limit, held everything for 0.5 to 2.2 s; this is 0.05 to 0.1)."""
     if proc is None or proc.returncode is not None:
         return
     try:
         parent = psutil.Process(proc.pid)
-        for p in parent.children(recursive=True) + [parent]:
+        for p in [parent, *parent.children(recursive=True)]:
             try:
                 p.kill()
             except psutil.Error:

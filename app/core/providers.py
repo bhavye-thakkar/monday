@@ -84,7 +84,9 @@ PROVIDERS = {
     "cerebras": {"label": "Cerebras", "key": "CEREBRAS_API_KEY", "base": "https://api.cerebras.ai/v1", "style": "openai",
                  "pick": r"^(?:llama|gpt-oss|qwen|zai-glm)", "prefer": "llama-3.3-70b"},
     "gemini_api": {"label": "Gemini API", "key": "GEMINI_API_KEY", "base": "https://generativelanguage.googleapis.com/v1beta/openai",
-                   "style": "openai", "pick": r"^(?:models/)?gemini-[\d.]+-flash$"},  # (a stable Flash: no preview, lite or image model)
+                   "style": "openai", "pick": r"^(?:models/)?gemini-[\d.]+-flash(?:-lite)?$", "prefer": "gemini-3.1-flash-lite"},
+    # (a stable Flash, no preview or image model, and the light one: 2026-12-26 with the owner's free key the full ones, 3.5 to 3.8, answered 0 of 17 questions, busy or
+    # silent for 9 s, and this one 12 of 13, half of them within 0.7 s; when Google retires it, the newest there is)
     # The owner's FreeLLMAPI router on this PC (2026-11-21, the owner: "set this up in Monday too"): one OpenAI-style address over many free tiers.
     # Its model `auto` picks and fails over by itself, so nothing here chooses among them. The key is its dashboard's unified key; a pinned
     # FREELLMAPI_MODEL wins (pick_model). The router must be running (E:\freellmapi\start-freellmapi.cmd): probes.freellmapi says when it isn't.
@@ -136,18 +138,27 @@ def key_for(provider):
     return (setting(c["key"]) or c.get("open_key")) if "key" in c else None  # (open_key: a service's own public key for its free models, kilo_free's)
 
 
+_found = {}  # {provider: its entry}: a search of the PATH takes 10-15 ms and 600-1,400 file operations with this PC's 68 folders on it, and every answer and every
+# look at the PC asked for four of them, on Core's one loop (2026-12-27)
+
+
 def cli_entry(provider):
-    """How to start a CLI provider: a global npm package as [node, script], or an installed executable."""
-    c = PROVIDERS[provider]
+    """How to start a CLI provider: a global npm package as [node, script], or an installed executable; None when it isn't here. One that was found is
+    kept while its files are there; one that wasn't is looked for each time (just installed, it is there at once)."""
+    c, got = PROVIDERS[provider], _found.get(provider)
+    if got and all(Path(x).exists() for x in got):
+        return got
+    if provider == "codex":  # (installed in its own versioned folder, not always on PATH: probes.codex_exe finds it as the coding agent's does, quickly; never kept: an
+        from .probes import codex_exe  # update leaves the old version's folder)
+        exe = codex_exe()
+        return [exe] if exe else None
     if "npm" in c:
         from .agents import npm_entry
-        return npm_entry(c["npm"])
-    if provider == "codex":  # (installed in its own versioned folder, not always on PATH: probes.codex_exe finds it as the coding agent's does)
-        from .probes import codex_exe
-        exe = codex_exe()
+        got = npm_entry(c["npm"])
     else:
-        exe = shutil.which(c["exe"])
-    return [exe] if exe else None
+        got = [exe] if (exe := shutil.which(c["exe"])) else None
+    _found[provider] = got
+    return got
 
 
 def ready(provider):
@@ -673,6 +684,22 @@ if __name__ == "__main__":  # python -m core.providers  -> offline self-check
     assert json_parameters("anthropic")["output_config"]["format"]["schema"]["additionalProperties"] is False
     assert json_parameters("deepseek") == {"response_format": {"type": "json_object"}}
     assert ALIASES["x"] == ("xai", None) and ALIASES["claude"][0] == "anthropic"
+    import tempfile  # where a CLI is: searched once while it is there, and each time when it isn't
+    _asked, _real, _kept = [], shutil.which, dict(_found)
+    with tempfile.TemporaryDirectory() as _d:
+        (_exe := Path(_d) / "grok.exe").write_bytes(b"MZ")
+        shutil.which = lambda n, *a, **k: _asked.append(n) or (str(_exe) if _exe.exists() else None)
+        try:
+            _found.clear()
+            assert [cli_entry("xai") for _ in range(3)] == [[str(_exe)]] * 3 and _asked == ["grok"], _asked
+            _exe.unlink()
+            assert cli_entry("xai") is None and not ready("xai")[0] and len(_asked) == 3, "uninstalled: noticed at once"
+            _exe.write_bytes(b"MZ")
+            assert cli_entry("xai") == [str(_exe)] and len(_asked) == 4, "installed again: there at once"
+        finally:
+            shutil.which = _real
+            _found.clear()
+            _found.update(_kept)
     assert not _NOT_CHAT.search("claude-sonnet-5") and _NOT_CHAT.search("text-embedding-3-large")
     # (2026-12-22) a service's raw JSON is told by its own message; cut short, twice in one line, or with none
     _far = ('turn failed: 502: {"message":"All 2 routed attempt(s) failed with upstream provider errors (error x1) (stopped early: retry time budget 45s '
@@ -811,7 +838,9 @@ if __name__ == "__main__":  # python -m core.providers  -> offline self-check
     assert choose("cerebras", [{"id": "llama3.1-8b", "created": 5}, {"id": "llama-3.3-70b", "created": 1}, {"id": "qwen-3-32b", "created": 9}])["id"] == "llama-3.3-70b"
     gem = [{"id": "models/gemini-2.5-flash"}, {"id": "models/gemini-2.5-flash-lite"}, {"id": "models/gemini-3.0-flash"}, {"id": "models/gemini-2.5-pro"},
            {"id": "models/gemini-3.0-flash-preview-11-2026"}, {"id": "models/gemini-2.5-flash-image"}, {"id": "models/text-embedding-004"}]
-    assert choose("gemini_api", gem)["id"] == "models/gemini-3.0-flash", "the newest stable Flash"
+    assert choose("gemini_api", gem)["id"] == "models/gemini-3.0-flash", "the light one isn't there: the newest stable Flash"
+    assert choose("gemini_api", gem + [{"id": "models/gemini-3.1-flash-lite"}, {"id": "models/gemini-3.1-flash-lite-preview"}, {"id": "models/gemini-3.8-flash"}])["id"] \
+        == "models/gemini-3.1-flash-lite", "the one that answers on a free key"
     assert {ALIASES[w][0] for w in ("groq", "cerebras", "gemini api")} == {"groq", "cerebras", "gemini_api"}
     real_key = key_for
     for keys, want in (({"OPENROUTER_API_KEY"}, ("openrouter", "mistralai/mistral-")), ({"MISTRAL_API_KEY", "OPENROUTER_API_KEY"}, ("mistral", None)),

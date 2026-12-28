@@ -405,7 +405,7 @@ def http_get(url, headers):
     """(status, JSON body or None): the readers' one way out (httpx, Monday's TLS)."""
     import httpx
     from .probes import tls
-    r = httpx.get(url, headers=headers, timeout=TIMEOUT_S, verify=tls() if url.startswith("https") else True)
+    r = httpx.get(url, headers=headers, timeout=TIMEOUT_S, verify=tls())
     try:
         return r.status_code, r.json()
     except ValueError:

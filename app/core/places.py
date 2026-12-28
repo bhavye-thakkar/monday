@@ -12,10 +12,10 @@ PAGES = {"home": "Home", "chat": "Chat", "tasks": "Tasks", "browser": "Browser",
          "stats": "Statistics", "settings": "Settings", "library": "Library", "bots": "Bots", "routines": "Routines", "tests": "Tests",
          "camera": "Camera", "general": "General", "pills": "Active pills", "agents": "Agents", "integrations": "Integrations",
          "shortcuts": "Shortcuts", "pets": "Mini & Pets", "mcp": "Connectors", "phone": "Phone settings", "minutes": "MOM",
-         "whiteboard": "Whiteboard", "aichats": "AI chats"}  # ("Phone settings": "open your phone" isn't Monday's page; "your pet" is the pet itself)
+         "whiteboard": "Whiteboard", "aichats": "AI chats", "mail": "Mail"}  # ("Phone settings": "open your phone" isn't Monday's page; "your pet" is the pet itself)
 WORDS = {**{v.lower(): k for k, v in PAGES.items()}, "stats": "stats", "pills": "pills", "pets": "pets", "mini and pets": "pets", "agent history": "history", "office": "history", "agent office": "history"}
 # names that are something else too (a browser, Windows' camera, a site's activity page): Monday's only with "your" / "Monday's"
-SHARED = {"office", "home", "chat", "browser", "camera", "phone", "general", "activity", "tests", "whiteboard", "shortcuts"}
+SHARED = {"mail", "office", "home", "chat", "browser", "camera", "phone", "general", "activity", "tests", "whiteboard", "shortcuts"}
 _GO = r"(?:open(?:\s+up)?|show|go\s+to|switch\s+to|take\s+me\s+to|bring\s+up|where(?:'s|\s+is|\s+are))"
 _PAGE = re.compile(rf"^(?:{_GO}\s+(?:me\s+)?)(?:(?P<own>your|monday'?s?)\s+|(?P<my>my)\s+|(?P<the>the)\s+)?(?P<page>"
                    + "|".join(re.escape(w).replace(r"\ ", r"\s+") for w in sorted(WORDS, key=len, reverse=True))
@@ -31,7 +31,7 @@ ALSO = {"mute": "sound", "theme": "appearance", "look": "appearance", "skin": "a
         "hotkey": "shortcuts", "keybinding": "shortcuts", "login": "startup", "boot": "startup", "autostart": "startup", "permission": "approvals",
         "permissions": "approvals", "password": "keys", "token": "keys", "upgrade": "updates", "accent": "speak", "language": "speak",
         "mascot": "pet", "character": "pet", "meeting": "mom", "meetings": "mom", "schedule": "routines", "mobile": "phone", "qr": "phone",
-        "subtitles": "captions", "galaxy": "ai chats", "conversations": "ai chats", "notification": "notifications", "alerts": "notifications", "plugins": "connectors", "memory": "library"}
+        "subtitles": "captions", "galaxy": "ai chats", "email": "mail", "inbox": "mail", "gmail": "mail", "conversations": "ai chats", "notification": "notifications", "alerts": "notifications", "plugins": "connectors", "memory": "library"}
 
 
 def flat(text):
@@ -113,10 +113,10 @@ def _check():
                        "go to settings": "settings", "show my bots": "bots", "Show me my bots.": "bots", "open the bots page": "bots", "open bots": "bots", "where are my routines?": "routines",
                        "show my tasks": "tasks", "go to agent history": "history", "open your agent history": "history", "open your office": "history", "show the agents office": "history", "open office": None, "show my office": None, "open my library": "library", "open your chat": "chat",
                        "open your statistics page": "stats", "Monday's active pills": None, "show Monday's active pills": "pills", "show me your mini and pets": "pets",
-                       "open Monday's MOM page": "minutes", "open mom": "minutes", "open your phone settings": "phone", "take me to your agents tab": "agents"}.items():
+                       "open Monday's MOM page": "minutes", "open mom": "minutes", "open your phone settings": "phone", "take me to your agents tab": "agents", "open your mail page": "mail"}.items():
         assert page(said) == want, (said, page(said), want)
     for said in ("open windows settings", "open the settings app", "open the settings", "open wifi settings", "open display settings", "open the camera", "open my browser", "go to the home page",
-                 "open the browser tab", "open your phone", "open my phone", "open activity", "open settings and turn on bluetooth", "run the tests", "open the chat tab", "open notepad",
+                 "open the browser tab", "open your phone", "open my phone", "open mail", "open the mail app", "open my mail", "open activity", "open settings and turn on bluetooth", "run the tests", "open the chat tab", "open notepad",
                  "tasks", "open the activity page", "show my notes", "open your pet", "open shortcuts", "open the voice settings", "where is the bluetooth setting", ""):
         assert asked(said) is None, (said, asked(said))
     for said, want in {"open your voice settings": "voice", "show me Monday's microphone settings": "microphone", "show me captions in your settings": "captions",

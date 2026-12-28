@@ -770,8 +770,9 @@ _TASK = (r"(?:send|write|call|email|mail|prepare|finish|complete|handle|take\s+c
          r"present|plan|order|pay|buy|sign|approve|circulate|forward|reach\s+out|get\s+back|work\s+on|lead|do|make|run|add|remove|migrate|launch|publish|ship|release|close|"
          r"raise|file|track|estimate|negotiate|hire|train|provide|collect|gather|compile|summari[sz]e|analy[sz]e|verify|validate|clean|merge|integrate|configure|install|"
          r"monitor|report|notify|inform|remind|invite|meet\s+with|sync\s+with|coordinate|finali[sz]e|put\s+together|go\s+through|reply|respond|bring|pick\s+up|start|wrap\s+up)")
-_LEAD = (r"^(?i:(?:(?:sure|okay|ok|yes|yeah|yep|right|great|good|fine|agreed|alright|so|and|then|well|also|no\s+problem|of\s+course|thanks(?:\s+\w+)?|thank\s+you(?:\s+\w+)?)"
-         r"[,.!]?\s+)*)")
+_LEADS = r"sure|okay|ok|yes|yeah|yep|right|great|good|fine|agreed|alright|so|and|then|well|also|no\s+problem|of\s+course"
+# (the word after "thanks" is no lead itself: with two readings each, forty "thanks" in a row, a recogniser's silence, froze all of Monday, 2026-12-26)
+_LEAD = rf"^(?i:(?:(?:{_LEADS}|(?:thanks|thank\s+you)(?:\s+(?!(?:{_LEADS}|thanks?)\b)\w+)?)[,.!]?\s+)*)"
 _NOT_A_NAME = set("we they he she it i you someone somebody everyone everybody nobody anybody anyone people this that the there what who when where why how okay ok yes no so and but then "
                   "thanks thank great good sure well now today tomorrow agreed also maybe please let if "
                   # (the review of 2026-11-16: "Sorry, could you share…", "Everything should work…": pronouns, interjections, adverbs, quantifiers, determiners)
@@ -2016,6 +2017,11 @@ if __name__ == "__main__":
                        ("मैं कल सुबह बैंक को फोन करूंगा", "hi"), ("ઓટીપી", None), ("launch Friday", None)):
         assert gu_or_hi(said) == want, (said, gu_or_hi(said), want)
     delete(db, S)
+    _t = time.process_time()  # one word over and over (a recogniser's silence): read at once, and a real sentence after it still is (2026-12-26)
+    assert not any(p.match(f"{w} " * 300 + "x") for w in ("thanks", "thank you", "thanks a lot", "ok thanks") for p in (_I_WILL, _X_WILL, _X_PLEASE, _WE_DECIDED, _WE_MUST, _LATER)) and time.process_time() - _t < 2
+    for s, want in (("thanks we decided to launch on Friday", "launch on Friday"), ("thanks Rahul, we decided to launch on Friday", "launch on Friday"), ("Thank you all. Great, thanks we agreed on the blue logo", "the blue logo"),
+                    ("ok thanks thanks so we have decided to move the date", "move the date")):
+        assert (_WE_DECIDED.match(s) or {"what": None})["what"] == want, (s, _WE_DECIDED.match(s))
     # what code itself proposes from the plainest sentences, through the same grounding: the owner's own example needs no model
     said12 = ("We need to finish the website redesign by Friday.", "Rahul will handle the frontend and I'll take care of the backend.",
               "I can call the vendor tomorrow morning and find out what is blocking them.", "Agreed, we decided to launch on the 15th of December, with a budget of $12,000.",

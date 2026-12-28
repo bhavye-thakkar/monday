@@ -29,6 +29,7 @@ from concurrent.futures import ThreadPoolExecutor
 from . import qtkit as K  # noqa: F401  (puts PySide6 on the path first)
 from . import places, qr
 from . import voice as voices
+from .chat import why_first
 from .native import MIC_SETTINGS, Core, Ear, Unsure, deaf, mic_help, mic_line, mic_page, not_sent
 from .qtkit import (DIVIDER, EDGE, GREEN_TEXT, ORANGE, PANEL, PANEL_EDGE, RADIUS_PANEL, RAIL, RAIL_W, TEXT, TEXT_2, TEXT_3,
                     Button, Card, Dot, Empty, GlowCard, Hero, NavItem, Notice, Page, Pet, PetArt, Segmented, _section, dropdown, field,
@@ -262,9 +263,13 @@ class Bridge(QObject):
         for item in held:
             self._pool.submit(self._run, *item[:6])
 
-    def stop(self):
+    def stop(self, wait=0.0):
+        """No more calls; the ones already on their way get `wait` seconds in all to arrive."""
         self._stop = True
         self._pool.shutdown(wait=False, cancel_futures=True)
+        end = time.monotonic() + wait
+        for t in list(self._pool._threads):
+            t.join(max(0.0, end - time.monotonic()))
 
     def settle(self, timeout=10.0):
         """Until every call has come back (the checks and the pictures wait for Core's answers, never a fixed time)."""
@@ -759,7 +764,7 @@ class Rail(QWidget):
 
 
 GROUPS = ("Monday", "Notch", "Agents")  # the settings pages' groups behind the one Settings button (one_settings)
-EVERYDAY = ("chat", "home", "tasks", "minutes", "bots", "library")  # the side bar's own rows, in this order; every other page stands under More, the settings pages behind Settings
+EVERYDAY = ("chat", "home", "tasks", "mail", "minutes", "bots", "library")  # the side bar's own rows, in this order; every other page stands under More, the settings pages behind Settings
 
 
 class Screen(QScrollArea):
@@ -1375,7 +1380,7 @@ class Window(QMainWindow):
         if self.bridge.state in ("OFFLINE",) and not st:
             return self.rail.pill.set(*(("wait", self._starting()) if self._starting() else ("bad", "Monday Core is offline")))
         if st.get("asleep"):
-            return self.rail.pill.set("off", "Asleep: two claps, a snap or a whistle wake it")
+            return self.rail.pill.set("off", "Asleep: clap twice to wake it")
         waiting = len(st.get("pending_permissions") or [])
         if waiting:
             return self.rail.pill.set("wait", f"{waiting} approval{'s' if waiting != 1 else ''} waiting for you")
@@ -1391,7 +1396,7 @@ class Window(QMainWindow):
         if s != "ONLINE":
             self._down = True
             self.rail.pill.set(*(("wait", self._starting()) if self._starting() else
-                                 ("wait" if s == "RECONNECTING" else "bad", "Reconnecting to Monday Core…" if s == "RECONNECTING"
+                                 ("wait" if s == "RECONNECTING" else "bad", "Reconnecting to Monday…" if s == "RECONNECTING"
                                   else "Monday Core is offline")))
         else:
             self.poll()
@@ -1457,6 +1462,9 @@ class Window(QMainWindow):
             self._explain(d)
         elif t == "VOICE_PANEL" and d.get("open") and self.isVisible():  # "change your voice": the choices, where this window is open anyway
             self.show_page("voice")
+        elif t == "VOICE_CONTROL" and d.get("op") == "mic":  # "turn off your microphone" (Monday.cmd_voice): the same as Ctrl+M
+            if self.ear and self.call is None and self.ear.on != bool(d.get("on")):
+                self.toggle_mic()
         elif t == "VOICE_CONTROL" and d.get("op") == "again":  # "say that again" (Monday.cmd_voice): the owner asked to hear it, so in every mode; never over a call or a MOM
             if d.get("text") and self.speaker and self.speaker.enabled() and self.call is None and not self.mom_on:
                 self.speaker.say(d["text"])
@@ -1602,7 +1610,7 @@ class Window(QMainWindow):
         self._routines_badge()
         if run.get("status") != "completed" and self.notch is not None and self.notch.tell_once(run.get("task_id")):
             self.notch._toast(f"{'Missed' if run['status'] == 'missed' else 'Failed'}: {run.get('name') or 'a routine'}",
-                              " ".join(str(run.get("error") or "").split())[:200])
+                              " ".join(why_first(run.get("error")).split())[:200])
 
     def _got_bots(self, rows):
         if isinstance(rows, list):
@@ -1626,7 +1634,9 @@ class Window(QMainWindow):
     def _ring(self, m):
         """A reminder, timer or alarm of the owner's came due (core/remind.py): a tone (a timer's and an alarm's five times; asked for, so not one of the
         notch's sounds, which are off until switched on: 2026-12-23, an alarm made none) and a notification, whatever is in front; its words out loud are _maybe_say's. Once, and never for one from before (the stream read again after an outage)."""
-        kind = (m.get("meta") or {}).get("rings")
+        kind, seen = (m.get("meta") or {}).get("rings"), (m.get("meta") or {}).get("toast")
+        if seen and self.notch is not None and time.time() - (m.get("created_at") or 0) <= 60:  # something Monday noticed by itself (the charger lets go): seen, not heard
+            self.notch._toast(seen, str(m.get("text") or "")[:200])
         if not kind or self.notch is None or ("rang", m.get("id")) in self.asked or time.time() - (m.get("created_at") or 0) > 60:
             return
         self.notch._toast(kind.capitalize(), str(m.get("text") or "")[:200])
@@ -2217,11 +2227,9 @@ class HomeScreen(Screen):
         talk.lay.addWidget(more, 0, Qt.AlignmentFlag.AlignLeft)
         side.addWidget(talk)
         brief = GlowCard("warm", pad=20)
-        brief.lay.addWidget(label("Since yesterday", 15, 700))
+        brief.lay.addWidget(label("Your agents since yesterday", 15, 700))
         self.brief = label("Reading your agents' logs…", 13, 400, "#b7bbc2", wrap=True)
         brief.lay.addWidget(self.brief)
-        self.to_agents = label("", 12.5, 600, ORANGE)
-        brief.lay.addWidget(self.to_agents)
         side.addWidget(brief)
         side.addStretch(1)
         below.addWidget(self.side)
@@ -2418,7 +2426,6 @@ class HomeScreen(Screen):
         line = re.sub(r"^\s*since yesterday\s*:\s*", "", (d or {}).get("line") or "", flags=re.I)  # (the card's title says it already)
         self.brief.setText(f"Couldn't be read: {err}" if err else (line[:1].upper() + line[1:]) if line else
                            "Nothing from your agents' logs since yesterday began.")
-        self.to_agents.setText("")
 
 
 class DayBars(QWidget):
@@ -2573,7 +2580,8 @@ class StatsScreen(Screen):
             self.learn_rows.add(label("N/A", 12.5, 400, TEXT_3), label(f"The evidence couldn't be read: {err}", 12.5, 400, TEXT_3, wrap=True), span_last=True)
             return self.learn_note.setText("")
         f = d.get("feedback") or {}
-        rows = [(name, f"{a['completed']} of {a['tasks']} done · {a['checked']} checked · {a['failed']} failed")
+        from .native import AGENT_NAMES
+        rows = [(AGENT_NAMES.get(name, name), f"{a['completed']} of {a['tasks']} done · {a['checked']} checked · {a['failed']} failed")
                 for name, a in sorted((f.get("agents") or {}).items(), key=lambda kv: -kv[1]["tasks"])]
         n = f.get("counts") or {}
         latest = (f.get("corrections") or [{}])[0].get("words")
@@ -3175,7 +3183,7 @@ class AgentsScreen(Screen):
                   ("statusline", "Limits from its status line", "Its 5-hour and weekly use, and how much its context holds, for the notch"))
     CONNECTABLE = ("approvals", "stop", "pre", "wake", "post", "context", "statusline")  # (check_my_work is Claude Code's own `claude mcp add`)
     GUARD_MINUTES = (5, 10, 15, 30, 60)
-    narrow_at = 860  # (above it, each hook's words have room beside its name)
+    narrow_at = 880  # (above it, each hook's words have room beside its name)
 
     def build(self):
         self.hero = Hero("Agents", "Claude Code, Codex and the other agents Monday can hand work to.", "steel", ("blue", "red", "green"))
@@ -3327,7 +3335,7 @@ class AgentsScreen(Screen):
                 v.addWidget(words)
                 nd, words = None, both
             self.hook_rows.add(nd, words,
-                               label("Installed" if on else "Not installed", 12, 600, GREEN_TEXT if on else K.RED_TEXT), act)
+                               label("Connected" if on else "Not connected", 12, 600, GREEN_TEXT if on else K.RED_TEXT), act)
 
     def _got_codex(self, state):
         """Codex asking in the notch first, through its own hooks.json (agent_hooks.codex_approvals); no card without Codex here."""
@@ -3629,6 +3637,17 @@ class SettingsScreen(Screen):
         self.hidden_tests.toggled.connect(lambda on: self._set("hidden_tests", on, self.hidden_tests))
         c.row("Hidden tests first", self.hidden_tests, "Before an agent writes code, another AI writes the tests. The agent never sees them, and Monday "
               "runs them when it has finished.")
+        self.work_review = dropdown([("ask", "Ask me"), ("always", "Always"), ("never", "Never")], None, "Finished work checked by another AI")
+        self.work_review.activated.connect(lambda _i: self._set("work_review", self.work_review.currentData(), None))
+        c.row("Another AI checks the work", self.work_review, "When code, detailed research, a document or a whiteboard is finished, up to two AIs of other makers read it. "
+              "You decide what gets fixed.")
+        self.work_split = dropdown([("ask", "Ask me"), ("never", "Never")], None, "Big coding jobs split between several AIs")
+        self.work_split.activated.connect(lambda _i: self._set("work_split", self.work_split.currentData(), None))
+        c.row("Split big jobs", self.work_split, "A big coding job can be shared by several AIs, one part each. You see the plan before anything starts.")
+        self.recall_share = dropdown([("ask", "Ask me"), ("always", "Always"), ("never", "Never")], None, "Answers from your own things")
+        self.recall_share.activated.connect(lambda _i: self._set("recall_share", self.recall_share.currentData(), None))
+        c.row("Answers from your own things", self.recall_share, "Monday searches your notes, meetings, chats and documents on this PC. The passages it finds then go to the AI that answers, "
+              "usually on the internet. Passwords and keys are left out. Never: it only shows you what it found.")
         self.keep = dropdown([("0", "For good"), ("30", "30 days"), ("90", "90 days"), ("365", "A year")], None, "How long the files you attach are kept")
         self.keep.activated.connect(lambda _i: self._set("keep_files", int(self.keep.currentData()), None))
         c.row("Files you attach", self.keep, "Monday keeps its own copy of each file you give it. Older copies than this are deleted; your own files never are.")
@@ -3811,6 +3830,8 @@ class SettingsScreen(Screen):
         self.keep.setCurrentIndex(self.keep.findData(str(d.get("keep_files", 0))))
         self.double.set_quiet(d.get("tests_double_check") is not False)
         self.hidden_tests.set_quiet(d.get("hidden_tests") is not False)
+        for box, now in ((self.work_review, d.get("work_review")), (self.work_split, d.get("work_split")), (self.recall_share, d.get("recall_share"))):
+            box.setCurrentIndex(max(0, box.findData(now or "ask")))
         self.bridge.get("/api/agents/checks", self._got_checks)
         choice = d.get("default_stt") or "browser"
         i = self.reader.findData(choice if choice in ("local", "flow") else "google")
@@ -5120,7 +5141,7 @@ class MinutesScreen(Screen):
         self.find_lay.setSpacing(8)
         find = QHBoxLayout()
         find.setSpacing(8)
-        self.find_box = field("Find in your meetings: the mobile app", "Find the meetings that speak of something")
+        self.find_box = field("Find in your meetings", "Find the meetings that speak of something")
         self.find_box.returnPressed.connect(self._find)
         self.find_btn = Button("Find", "secondary", height=28, name="Find in your meetings", size=12.5)
         self.find_btn.clicked.connect(self._find)
@@ -5554,15 +5575,20 @@ class MinutesScreen(Screen):
     # -- the list, and what is found across it ---------------------------------------------------------------------------------------------
     def _load_past(self):
         def got_notes(meetings, d, err):
+            from .minutes import when_title
             linked, rows = {m.get("note_id") for m in meetings}, []
             for m in meetings:
                 title = m.get("title") or m.get("id")
                 up = m.get("upload")
                 words = self._job_words(up) if up and up.get("status") in ("queued", "processing") else self.STATUS.get(m.get("status"), m.get("status") or "")
-                acts = f" · {m['open_actions']} open action{'' if m['open_actions'] == 1 else 's'}" if m.get("open_actions") else ""
-                gaps = f" · {m['gaps']} part{'' if m['gaps'] == 1 else 's'} not transcribed" if m.get("gaps") else ""
-                kind = "a recording · " if m.get("origin") == "upload" else ""
-                rows.append((m.get("id"), title, kind + ((words + " · ") if words else "") + (ago(m["started_at"]) if m.get("started_at") else "") + acts + gaps, self._open))
+                acts = f"{m['open_actions']} open action{'' if m['open_actions'] == 1 else 's'}" if m.get("open_actions") else ""
+                gaps = f"{m['gaps']} part{'' if m['gaps'] == 1 else 's'} not transcribed" if m.get("gaps") else ""
+                kind = "a recording" if m.get("origin") == "upload" else ""
+                long = duration(m["seconds"]) if m.get("ended_at") and m.get("seconds") else ""
+                when = ago(m["started_at"]) if m.get("started_at") and not (long and title == when_title(m["started_at"])) else ""  # (Monday's own title is the date)
+                when += " ago" if long and when.endswith((" min", " h")) else ""
+                heard = "no words heard" if long and m.get("status") == "complete" and m.get("lines") == 0 else ""
+                rows.append((m.get("id"), title, " · ".join(x for x in (kind, words, when, long, heard, acts, gaps) if x), self._open))
             rows += [(r.get("id"), r.get("title") or "MOM", ago(r["updated_at"]) if r.get("updated_at") else "", self._read)  # (MOMs from before 2026-11-07 are notes only)
                      for r in (d or {}).get("notes") or [] if r.get("id") not in linked]
             if rows != self.listed:  # (an event that changes nothing here leaves the rows alone, and the keyboard on them)
@@ -6404,7 +6430,7 @@ class PhoneScreen(Screen):
 
     def _got_state(self, d, err):
         if err:
-            return self.note.say(f"The phone's state couldn't be read: {err}")
+            return self.note.say(f"The phone's state couldn't be read: {err}", "red")
         d = d or {}
         on = bool(d.get("on"))
         self.switch.set_quiet(on)
@@ -6413,7 +6439,8 @@ class PhoneScreen(Screen):
         self.why.setText(d.get("why") or "N/A")
         fp = d.get("fingerprint") or ""
         self.fp.setText(" ".join(fp[i:i + 4] for i in range(0, len(fp), 4)) if fp else "N/A")
-        self.note.say("\n".join(w for w in (d.get("error"), d.get("firewall")) if w))  # (firewall: what keeps a phone out, 2026-10-31)
+        self.note.say("\n".join(w for w in (d.get("error"), d.get("firewall")) if w),  # (firewall: what keeps a phone out, 2026-10-31)
+                      "amber" if not d.get("error") and "keeps your phone out on one" in str(d.get("firewall")) else "red")  # (the other network lets it in: no failure)
         self.pair.setEnabled(on)
         self.off_line.setVisible(not on)
         if not on:
@@ -6423,7 +6450,7 @@ class PhoneScreen(Screen):
         def done(_d, err):
             if err:
                 self.switch.set_quiet(not on)
-                return self.note.say(f"Not changed: {err}")
+                return self.note.say(f"Not changed: {err}", "red")
             self.refresh()
         self.bridge.post("/api/settings", {"remote_access": on}, done)
 
@@ -6475,8 +6502,8 @@ class PhoneScreen(Screen):
                 when = time.strftime("%d %b %H:%M", time.localtime(gone)).lstrip("0")
                 self.devices.add(label(name, 13.5, 600, TEXT_3), label(f"{what} · Revoked {when}", 12.5, 400, TEXT_3, wrap=True), span_last=True)
                 continue
-            seen = "last seen " + (ago(dev["last_seen"]) + (f" from {dev['last_address']}" if dev.get("last_address") else "")
-                                   if dev.get("last_seen") else "never")
+            when = ago(dev["last_seen"]) if dev.get("last_seen") else "never"
+            seen = f"last seen {when}{' ago' if when.endswith((' min', ' h')) else ''}" + (f", from {dev['last_address']}" if dev.get("last_seen") and dev.get("last_address") else "")
             rm = Button("Revoke", "danger", name=f"Revoke {name}")
             rm.clicked.connect(lambda _=False, i=dev.get("id"), n=name: self._revoke(i, n))
             self.devices.add(label(name, 13.5, 600), label(f"{what} · {seen}", 12.5, 400, TEXT_2, wrap=True), None, rm)
@@ -7288,7 +7315,7 @@ class PillsScreen(Screen):
     ("pet" → "pills"; None: Monday's pick, notch.auto_pills); the notch takes a change at once."""
     key, icon, name, section = "pills", "grid", "Active pills", "Notch"
     group, also = "Notch", "agents beside the pet"
-    GROUPS = (("Your editors", ("editor",)), ("Computer agent and models", ("computer agent", "models", "agent")),
+    GROUPS = (("Your editors", ("editor",)), ("Agents and models", ("models", "agent")),
               ("Apps", ("app",)))  # (no command-line coding agents: the owner, 2026-10-20, "don't use the CLIs" in the pills; notch.PILL_KINDS)
 
     def build(self):
@@ -7328,9 +7355,9 @@ class PillsScreen(Screen):
 
     def chosen(self):
         """The pills shown now: the owner's, else Monday's pick from what Core found."""
-        from .notch import auto_pills, prefs
+        from .notch import auto_pills, pill_ok, prefs
         mine = prefs(self.win.store.get("pet"))["pills"]
-        return (mine, True) if mine is not None else (auto_pills(self.tools), False)
+        return ([k for k in mine if k not in self.tools or pill_ok(self.tools[k])], True) if mine is not None else (auto_pills(self.tools), False)
 
     def _got_tools(self, d, err):
         if err:
@@ -7348,8 +7375,8 @@ class PillsScreen(Screen):
                 w.hide()
                 w.deleteLater()
         keys, own = self.chosen()
-        self.slots.setText(f"{len(keys)}/{PILLS_MAX} in use" + ("" if own else ": Monday's pick (the agents it found, ready ones first) "
-                                                                                "until you choose"))
+        self.slots.setText(f"{len(keys)}/{PILLS_MAX} in use" + ((": turn one off to add another" if len(keys) >= PILLS_MAX else "") if own else
+                                                                ": Monday's pick (the agents it found, ready ones first) until you choose"))
         self.auto.setEnabled(own)
         for title, kinds in self.GROUPS:
             group = [t for t in self.tools.values() if t.get("kind") in kinds]
@@ -7773,7 +7800,7 @@ class ChatScreen(Screen):
             w = self.note_line(m.get("text") or "")
             self._belongs(m, w)  # ("Stopped." goes with the version it was the answer to)
             return w
-        if m.get("kind") == "options" and meta.get("options"):
+        if meta.get("options") and m.get("kind") in ("options", "text"):  # (a bot's question, or Monday's own "detailed, or regular?")
             return self._options(m)
         w = self._reply(m)
         self._belongs(m, w)
@@ -8052,6 +8079,10 @@ class ChatScreen(Screen):
                                            whole.setText("Less" if prose.text == text else "Whole answer")))
             for b in (opener, folder, whole):
                 foot.addWidget(b)
+        if meta.get("whole"):  # a connector's answer: these are a model's few lines of what it sent
+            sent = Button("Everything it sent", "quiet", height=22, name="Show everything the connector sent for this reply")
+            sent.clicked.connect(lambda: show_text(self.win, "Everything it sent", meta["whole"]))
+            foot.addWidget(sent)
         copy = Button("Copy", "quiet", height=22, name="Copy this reply")
         copy.clicked.connect(lambda: QGuiApplication.clipboard().setText(plain(text) or text))
         foot.addWidget(copy)
@@ -9057,8 +9088,8 @@ def browser_line(view):
     """GET /api/browser (or BROWSER_STATE) -> the state line under the address bar."""
     if not view or view.get("running") is False:
         return "Not open"  # (the whole sentence stands in the picture's place, NOT_OPEN)
-    who = "you have control" if view.get("control") == "owner" else "Monday has control"
-    return f"{view.get('title') or view.get('url') or 'Open'} · {who}" + (" · loading…" if view.get("loading") else "")
+    who = "You have control" if view.get("control") == "owner" else "Monday has control"
+    return who + (" · loading…" if view.get("loading") else "") + f" · {view.get('title') or view.get('url') or 'Open'}"  # (a page's title can be long)
 
 
 def read_frames(core, path, alive, frame):
@@ -10091,6 +10122,27 @@ class AiChatsScreen(Screen):
         self.chats.ask(q, ai, view)
 
 
+class MailScreen(Screen):
+    """Mail (2026-12-27, docs/adr/0065): the owner's mail accounts in one list; a click opens the whole mail (core/qtmail.py)."""
+    key, icon, name, section = "mail", "inbox", "Mail", "Monday"
+    also = "email e-mail gmail inbox outlook yahoo accounts unread sent attachments"
+
+    def build(self):
+        from .qtmail import MailPage
+        self.page.add(Hero("Mail", "All your mail accounts in one place. Click a mail to read the whole of it.", "indigo", ("blue", "indigo")))
+        self.box = MailPage(self.bridge)
+        self.page.add(self.box)
+
+    def load(self):
+        super().load()
+        self.box.load()
+
+    def ask(self, d):
+        """“Show my mail”, “open the last mail from …”: the page on it (qtnotch.navigate)."""
+        self.ensure()
+        self.box.ask(d)
+
+
 class LibraryScreen(Screen):
     """Library (the old window's): what Monday remembers (the vault's dated lines: correct one, or forget it into Forgotten.md),
     the owner's projects (add one, update its Graphify map), and what Monday learned by itself (only what it saw work)."""
@@ -10101,7 +10153,7 @@ class LibraryScreen(Screen):
         self.memory, self.projects, self.learned = [], [], []
         go = Button("Your AI chats", "ghost", height=30, name="Search your chats with your AIs")
         go.clicked.connect(lambda: self.win.show_page("aichats"))
-        self.hero = Hero("Library", "What Monday remembers, your projects, and what it learned by doing.", "lilac", ("purple", "pink"), action=go)
+        self.hero = Hero("Library", "What Monday remembers, your projects, and what it learned by itself.", "lilac", ("purple", "pink"), action=go)
         self.page.add(self.hero)
         bar = QHBoxLayout()
         self.tabs = Segmented([("memory", "Remembered"), ("projects", "Projects"), ("learned", "Learned by itself")], "memory",
@@ -10164,7 +10216,7 @@ class LibraryScreen(Screen):
 
     def _counts(self):
         self.hero.words_label.setText(f"{len(self.memory)} remembered · {len(self.projects)} project{'' if len(self.projects) == 1 else 's'}"
-                                      f" · {len(self.learned)} learned by doing")
+                                      f" · {len(self.learned)} learned")
 
     def _got_memory(self, d, err):
         from .native import memory_rows
@@ -10823,8 +10875,10 @@ class RoutinesScreen(Screen):
         ed.field("On", self.r_on, width=150)
         acts = QHBoxLayout()
         acts.setSpacing(8)
+        self.r_acts = {}
         for text, kind, what in (("Save routine", "primary", "save"), ("Run now", "secondary", "run"), ("Delete…", "ghost", "delete")):
-            b = Button(text, kind)
+            b = self.r_acts[what] = Button(text, kind)
+            b.setEnabled(what == "save")  # (the other two once a routine is picked or saved: _kind)
             b.clicked.connect(lambda _=False, w=what: self.apply(w))
             acts.addWidget(b)
         acts.addStretch(1)
@@ -11033,7 +11087,9 @@ class RoutinesScreen(Screen):
         self._kind()
 
     def _kind(self):
-        """Every day takes a time and its days; once takes a date and time."""
+        """Every day takes a time and its days; once takes a date and time. A routine that is there can run or go."""
+        for what in ("run", "delete"):
+            self.r_acts[what].setEnabled(self.chosen is not None)
         once = self.r_kind.value == "once"
         self.r_at.setEnabled(once)
         self.r_time.setEnabled(not once)
@@ -11069,6 +11125,7 @@ class RoutinesScreen(Screen):
                 return self.note.say(err)
             if what == "save" and isinstance(d, dict) and d.get("id"):
                 self.chosen = d["id"]
+                self._kind()
             self.note.say({"save": "Saved.", "run": "Queued: it starts when its bot is free.", "delete": "Deleted; its receipts stay."}[what],
                           "green")
             if what == "delete":
@@ -13042,6 +13099,8 @@ def check_words(e):
         return f"The MCP Registry checked that its publisher controls {e.get('publisher')}."
     if e.get("check") == "github":
         return f"The MCP Registry checked its publisher's GitHub account, {e.get('publisher')}."
+    if e.get("check") == "preset":
+        return "One of the connectors Claude offers; its address is the service's own."
     return "Nothing about its publisher was checked."
 
 
@@ -13839,7 +13898,7 @@ class McpScreen(Screen):
         mid.setSpacing(3)
         line = QHBoxLayout()
         line.setSpacing(5)
-        line.addWidget(plain(e.get("title") or e["name"], 13.5, 600))
+        line.addWidget(K.Elided(e.get("title") or e["name"], 13.5, 600))  # (a long name is shortened: it pushed the cards past the smallest window's edge)
         if e.get("check"):
             mark = K.QLabel()
             mark.setPixmap(K.icon("check", K.BLUE, 14).pixmap(14, 14))
@@ -13852,7 +13911,7 @@ class McpScreen(Screen):
         mid.addWidget(plain(about[:130] + ("…" if len(about) > 130 else ""), 12.5, 400, TEXT_2, wrap=True))
         foot = QHBoxLayout()
         foot.setSpacing(8)
-        foot.addWidget(plain(f"by {e.get('publisher')}", 12, 400, TEXT_3))
+        foot.addWidget(K.Elided(f"by {e.get('publisher')}", 12, 400, TEXT_3))
         if e.get("source") == "official":
             foot.addWidget(K.Chip("Community", small=True))
         elif e.get("stars"):
@@ -13862,16 +13921,34 @@ class McpScreen(Screen):
         t.lay.addLayout(mid, 1)
         if e.get("added"):
             t.lay.addWidget(K.Chip("Added", "lit", small=True), 0, Qt.AlignmentFlag.AlignTop)
+            if e.get("remotes") and not e.get("via"):
+                more = K.IconButton("plus", f"Add another account of {e.get('title')}", 30, square=True)
+                more.setToolTip(f"Add another account of {e.get('title')}. Its page signs in whoever is signed in there in your browser: switch to the other account there first.")
+                more.clicked.connect(lambda _=False, entry=e: self._plus(entry))
+                t.lay.addWidget(more, 0, Qt.AlignmentFlag.AlignTop)
             t.clicked.connect(lambda sid=e["added"]: self._open(sid))
         else:
             plus = K.IconButton("plus", f"Add {e.get('title')}", 30, square=True)
             plus.clicked.connect(lambda _=False, entry=e: self._plus(entry))
             t.lay.addWidget(plus, 0, Qt.AlignmentFlag.AlignTop)
-            t.clicked.connect(lambda entry=e: self._entry_dialog(entry))
+            t.clicked.connect(lambda entry=e: self._elsewhere(entry) or self._entry_dialog(entry))
         return t
+
+    def _elsewhere(self, e):
+        """A service with no sign-in of its own for Monday: where it is connected instead, opened (True), or None."""
+        if e.get("via") == "mail":
+            self.win.show_page("mail")
+        elif e.get("via") == "apps":
+            self._view("apps")
+            self.search.setText(e.get("title"))
+        else:
+            return None
+        return True
 
     def _plus(self, e):
         """+: a remote endpoint that asks for nothing is added at once (its sign-in starts if the service wants one); anything else asks first."""
+        if self._elsewhere(e):
+            return
         quick = next((i for i, r in enumerate(e.get("remotes") or []) if not any(f.get("required") for f in asks(e, "remote", i))), None)
         if quick is None:
             return self._entry_dialog(e)
@@ -14702,7 +14779,8 @@ class WhiteboardScreen(Screen):
         self.ask.returnPressed.connect(self._ask)
         self.draw_btn = Button("Draw", "primary", icon_name="sparkles", name="Ask Monday to draw it")
         self.draw_btn.clicked.connect(self._ask)
-        halves((self.picker, self.more_btn, self.new_btn), (self.ask, self.draw_btn), self.ask)
+        self.depth = Segmented([("regular", "Regular"), ("detailed", "Detailed")], "regular", "How much Monday draws: a regular board, or one that looks into every side of it first")
+        halves((self.picker, self.more_btn, self.new_btn), (self.ask, self.depth, self.draw_btn), self.ask)
         self.tools = Segmented(self.TOOLS, "move", "Whiteboard tool")
         self.tools.changed.connect(self.set_tool)
         self.colors = dropdown([(k, k.capitalize()) for k in BD.COLORS], "yellow", "A note's colour", width=120)
@@ -15122,7 +15200,7 @@ class WhiteboardScreen(Screen):
         def send(*_a):
             nid = self.nid if self.data() else None
             self.asked_new = nid is None
-            self.bridge.post("/api/board/draw", {"what": what, "id": nid},
+            self.bridge.post("/api/board/draw", {"what": what, "id": nid, "depth": "detailed" if self.depth.value == "detailed" else None},
                              lambda _d, err: (setattr(self, "asked_new", False), self.state.setText(f"Couldn't ask Monday: {err}")) if err else self.ask.clear())
         if self.data():
             self._save.stop()
@@ -15130,7 +15208,7 @@ class WhiteboardScreen(Screen):
         else:
             send()
 
-SCREENS = (HomeScreen, ChatScreen, TasksScreen, MinutesScreen, WhiteboardScreen, BrowserScreen, ActivityScreen, AgentHistoryScreen, StatsScreen, SettingsScreen, LibraryScreen, AiChatsScreen, BotsScreen,
+SCREENS = (HomeScreen, ChatScreen, TasksScreen, MailScreen, MinutesScreen, WhiteboardScreen, BrowserScreen, ActivityScreen, AgentHistoryScreen, StatsScreen, SettingsScreen, LibraryScreen, AiChatsScreen, BotsScreen,
            RoutinesScreen, TestsScreen, CameraScreen, GeneralScreen, PetsScreen, PillsScreen, AgentsScreen, IntegrationsScreen, McpScreen, PhoneScreen, ShortcutsScreen)
 # -- running it -----------------------------------------------------------------------------------------------------------------
 def shots(folder, base=None, size=QSize(1534, 794)):
@@ -15324,6 +15402,7 @@ def _check():
           and wb.core.n == 1, f"{wgot}")
     wb.stop()
     check("home: the brief is the agents' line", home.brief.text().startswith("Claude Code"))
+    check("home: the card says whose requests it counts (2026-12-26: 14 beside “2 requests today”)", any(w.text() == "Your agents since yesterday" for w in home.findChildren(K.QLabel)))
     home.search.setText("spot")
     home._search()
     bridge.settle()
@@ -15528,6 +15607,14 @@ def _check():
     doc_btns["Open"].click()
     check("…and Open says so when the file has gone", doc_prose.text.startswith("Artemis III launches") and "Crew" not in doc_prose.text
           and doc_btns["Open"].text() == "Moved or deleted", doc_btns["Open"].text())
+    shown_, real_ = [], globals()["show_text"]
+    globals()["show_text"] = lambda *a: shown_.append(a[2])
+    try:
+        for whole_ in ("Notes · find\n\nMilk, eggs and tea", None):
+            [b.click() for b in ch._reply({"role": "monday", "text": "Milk.", "meta": {"whole": whole_}}).findChildren(Button) if b.text() == "Everything it sent"]
+    finally:
+        globals()["show_text"] = real_
+    check("chat: a connector's answer opens everything it sent; other replies have no such button", shown_ == ["Notes · find\n\nMilk, eggs and tea"], shown_)
     t = {"id": "t1", "title": "Open Chrome", "status": "RUNNING", "current_action": "Opening Chrome"}
     ch.message({"id": 5, "role": "monday", "kind": "task", "task": t})
     ch.on_event({"type": "TASK_STEP", "task_id": "t1", "data": {"step": {"label": "Open Chrome", "status": "running"}}})
@@ -15669,7 +15756,7 @@ def _check():
         bridge.settle()
     ids_ = [c[2]["client_id"] for c in core.calls if c[1] == "/api/command" and (c[2] or {}).get("text") == "play the news"]
     check("a message Core may already have isn't told as not sent, and sent again it keeps its id: never done twice (2026-12-23)",
-          len(ids_) == 3 and ids_[0] == ids_[1] != ids_[2] and told_[0].startswith("Monday may still have it") and told_[1:] == [None, None], f"{ids_} {told_}")
+          len(ids_) == 3 and ids_[0] == ids_[1] != ids_[2] and told_[0].startswith("Look in the chat") and "Monday may still have it" in told_[0] and told_[1:] == [None, None], f"{ids_} {told_}")
     check("one that never reached Core is not sent", not_sent(native.Unsent("Monday Core is unreachable.")) == "Not sent: Monday Core is unreachable.")
     core.answers["/api/command"] = {"message": None, "gesture": True, "ignored": "Heard after you clapped twice, but not said to me (Jev: 32%), "
                                                                                  "so I left it: “I wouldn't let you know.”."}
@@ -15791,14 +15878,14 @@ def _check():
     check("stats: apps and agents by the names they go by (2026-12-24: “Chatgpt”, “Deepseek Harness”)", names_ == ["ChatGPT", "YouTube", "Notepad", "DeepSeek Harness"], names_)
     core.answers["/api/learning"] = {"feedback": {"days": 30, "counts": {"outcome": 4, "correction": 1, "false_completion": 1, "clarification": 2, "verdict": 0},
                                                   "agents": {"hermes": {"tasks": 3, "completed": 1, "checked": 1, "failed": 2, "cancelled": 0}},
-                                                  "corrections": [{"words": "No you haven't closed all the apps yet", "task_id": "T1"}],
+                                                  "corrections": [{"words": "No, two windows are still open", "task_id": "T1"}],
                                                   "repeated": [["not seen on screen", 3]], "method": "feedback-driven adaptation … not reinforcement learning."},
                                      "learned": {}, "waiting_for_owner": {"folder": "data/repairs/x", "fault": "a crash in open"}}
     st.load()
     bridge.settle()
     words = [w.text() for w in st.learn_rows.findChildren(K.QLabel)]
     check("stats: what Monday learns from, as Core reports it: per agent, corrections, false claims, repeats, a fix waiting for the owner (2026-11-12)",
-          "1 of 3 done · 1 checked · 2 failed" in words and any("newest: “No you haven't closed all the apps yet”" in w for w in words)
+          "1 of 3 done · 1 checked · 2 failed" in words and "Monday's agent" in words and "hermes" not in words and any("newest: “No, two windows are still open”" in w for w in words)
           and "not seen on screen ×3" in words and any("apply the fix" in w for w in words) and "not reinforcement learning" in st.learn_note.text(), " | ".join(words))
     core.answers["/api/stats"] = (None, "Monday Core is unreachable.")
     core.answers["/api/learning"] = (None, "Monday Core is unreachable.")
@@ -15854,6 +15941,8 @@ def _check():
     check("integrations: in a small window the key's box keeps its room, and its technical name steps aside", room_ == [(True, False), (True, True)], room_)
     check("browser: the line says shortly that Chrome isn't open; the picture's place says when it opens (2026-12-24: cut off mid-sentence)",
           browser_line({}) == "Not open" and "first browser step" in NOT_OPEN, browser_line({}))
+    check("browser: who has control stands before a page's title, however long it is", browser_line({"title": "T" * 90, "control": "owner", "loading": True}).startswith(
+        "You have control · loading… · TTT"), browser_line({"title": "T", "control": "owner"}))
     ig._got_tools(None, "Monday Core is away")
     left_ = len(ig.key_names)
     ig._got_tools(core.answers["/api/ai-tools"], None)
@@ -15909,6 +15998,8 @@ def _check():
     ag = win.screens["agents"]
     check("agents: the hooks as Claude Code's settings say (3 of 8; 2026-12-05: Told when tests fail, Share with your agents, the status line)",
           ag.cc.title_dot.state == "wait" and ag.hook_rows.n == 8)
+    states_ = [w.text() for w in ag.hook_rows.findChildren(K.QLabel) if w.text() in ("Connected", "Not connected", "Installed", "Not installed")]
+    check("agents: a hook's state goes by the words of its button: Connected, Not connected", sorted(set(states_)) == ["Connected", "Not connected"] and len(states_) == 8, states_)
     said_ = [t_ for t_ in (w.text() for w in ag.cc.findChildren(K.QLabel)) if re.search(r"~/|\w_\w|\.json|guard", t_)]
     check("agents: what Monday adds to Claude Code is said in plain words: no path, file or function name (2026-12-24)", not said_, said_)
     size, tall = ag.size(), {}
@@ -16493,6 +16584,25 @@ def _check():
     mo._narrow()
     app.processEvents()
     held_.append(mo.list_card.minimumSizeHint().width() <= 602 and mo.tabs.minimumWidth() < mo.tabs.maximumWidth())
+    from .minutes import when_title
+    day = now - 3 * 86400
+    core.answers["/api/meetings"] = {**meets, "meetings": [
+        {"id": "MOM-7", "title": when_title(day), "status": "complete", "started_at": day, "ended_at": day + 21, "seconds": 20.7, "lines": 0, "open_actions": 0, "gaps": 0},
+        {"id": "MOM-8", "title": when_title(day), "status": "complete", "started_at": day, "ended_at": day + 400, "seconds": 404.5, "lines": 42, "open_actions": 1, "gaps": 0},
+        {"id": "MOM-9", "title": "Budget", "status": "complete", "started_at": day, "ended_at": day + 400, "seconds": 404.5, "lines": 42, "open_actions": 0, "gaps": 0},
+        {"id": "MOM-10", "title": when_title(day), "status": "recording", "started_at": day, "ended_at": None, "seconds": 9.0, "lines": 0, "open_actions": 0, "gaps": 0},
+        {"id": "MOM-11", "title": "Asha", "status": "complete", "started_at": time.time() - 3 * 3600 - 60, "ended_at": time.time() - 2 * 3600, "seconds": 2700.0, "lines": 9, "open_actions": 0, "gaps": 0}]}
+    mo._load_past()
+    bridge.settle()
+    says_ = [r_[2] for r_ in mo.listed if str(r_[0]).startswith("MOM-")]
+    check("MOM: a row under Monday's own title says how long it was and that nothing was heard, not the date a second time; one with a name of its own keeps its date",
+          says_ == ["21 s · no words heard", "7 min · 1 open action", f"{ago(day)} · 7 min", f"recording · {ago(day)}", "3 h ago · 45 min"], str(says_))
+    from . import native as N_
+    fm_, room_ = K.QFontMetricsF(K.font(12)), win.rail.pill.width() - 37
+    cut_ = [t_ for t_ in (*N_.STAGE_WORDS.values(), "Reconnecting to Monday…", "Asleep: clap twice to wake it", "Mic is off: Ctrl+M turns it on", "12 approvals waiting for you",
+                          N_.deaf(type("E", (), {"on": True}), {"engine": {"running": True}}), N_.deaf(type("E", (), {"lost": True}), {})) if fm_.horizontalAdvance(t_) > room_]
+    check("the rail's state line: every text it says fits, none ends in dots of its own", room_ > 150 and not cut_, f"{room_} {cut_}")
+    check("MOM: the search hint fits its field beside the page", K.QFontMetricsF(mo.find_box.font()).horizontalAdvance(mo.find_box.placeholderText()) < 190, mo.find_box.placeholderText())
     core.answers["/api/meetings"], core.answers["/api/notes?tag=minutes"] = {"meetings": []}, {"notes": []}
     mo._load_past()
     bridge.settle()
@@ -16587,7 +16697,7 @@ def _check():
     check("phone: the paired phone's row, its approvals switch and Revoke named after it; the revoked one greyed with no controls",
           [(w.accessibleName(), w.isChecked()) for w in sws] == [("Bhavy's Pixel may answer approvals: on or off", True), ("Bhavy's Pixel may control this PC: on or off", True),
                                                                  ("Bhavy's Pixel may see your clipboard and notes: on or off", False)]
-          and [b.accessibleName() for b in rms] == ["Revoke Bhavy's Pixel"] and "android 0.1.0 · last seen 2 min from 192.168.29.40" in rows
+          and [b.accessibleName() for b in rms] == ["Revoke Bhavy's Pixel"] and "android 0.1.0 · last seen 2 min ago, from 192.168.29.40" in rows
           and any(r.startswith("ios 0.1.0 · Revoked ") for r in rows), " | ".join(rows))
     sws[0].setChecked(False)  # the owner's click
     bridge.settle()
@@ -16635,7 +16745,13 @@ def _check():
     ph.refresh()
     bridge.settle()
     check("phone: what Windows Firewall keeps out is said beside the switch (2026-10-31: a real phone never got in)",
-          not ph.note.isHidden() and ph.note.text_label.text().startswith("Windows Firewall keeps your phone out"), ph.note.text_label.text())
+          not ph.note.isHidden() and ph.note.text_label.text().startswith("Windows Firewall keeps your phone out") and ph.note.tone == "red", ph.note.text_label.text())
+    core.answers["/api/remote"] = {**core.answers["/api/remote"], "firewall": "Windows Firewall keeps your phone out on one of this PC’s networks: a rule."}
+    ph.refresh()
+    bridge.settle()
+    check("phone: kept out on one network of two is amber, no failure (2026-12-26)", ph.note.tone == "amber" and not ph.note.isHidden(), ph.note.tone)
+    ph._got_state(None, "Monday Core is unreachable.")
+    check("phone: …and an error after it is red again", ph.note.tone == "red" and "couldn't be read" in ph.note.text_label.text(), ph.note.tone)
     # Connectors (docs/adr/0016, docs/adr/0017): Yours as Core's hub reports it, a connector's details, access, a tool's Run, sign-in or a
     # token, adding by command; Discover (sections, logos, +, an entry's dialog, Show all, search), Add custom connector, the builder
     import base64
@@ -16828,7 +16944,7 @@ def _check():
           and [b.accessibleName() for b in mp.x_body.findChildren(Button) if b.accessibleName().startswith("Show all")]
           == ["Show all Popular connectors", "Show all New connectors"] and "read" in mp.x_from.text() and mp.x_back.isHidden(), str(cards))
     check("connectors: + on each entry not added yet; the added one says Added; the official registry's say Community",
-          [b.accessibleName() for b in mp.x_body.findChildren(K.IconButton)] == ["Add Context7", "Add Notion"]
+          [b.accessibleName() for b in mp.x_body.findChildren(K.IconButton)] == ["Add Context7", "Add Notion", "Add another account of Linear"]
           and [c.text() for c in mp.x_body.findChildren(K.Chip)] == ["Community", "Added"])
     check("connectors: the check beside a name says only what its registry verified",
           sorted({w.toolTip() for w in mp.x_body.findChildren(K.QLabel) if w.toolTip()}) == [
@@ -16919,6 +17035,20 @@ def _check():
     mp._view("discover")
     bridge.settle()
     check("connectors: back to Discover: its own sections again", len(mp.x_body.findChildren(Tile)) == 3 and not mp.x_again.isHidden())
+    posts_ = len(core.calls)
+    [b for b in mp.x_body.findChildren(K.IconButton) if b.accessibleName() == "Add another account of Linear"][0].click()
+    bridge.settle()
+    check("connectors: a service that is added already: + adds it once more, for another account", any(c[:2] == ("POST", "/api/mcp/catalog/add") and c[2]["name"] == "app.linear/linear" for c in core.calls[posts_:]), core.calls[posts_:])
+    mp._close_detail()
+    mp._view("discover")
+    posts_ = len(core.calls)
+    mp._plus({"title": "Slack", "name": "com.slack/mcp", "source": "preset", "via": "apps", "remotes": [{"url": "https://connect.composio.dev/mcp"}]})
+    check("connectors: a service with no sign-in of its own for Monday opens Apps on its name; nothing is added", mp.mode == "apps" and mp.search.text() == "Slack" and not any(c[0] == "POST" for c in core.calls[posts_:]))
+    mp._plus({"title": "Gmail", "name": "com.google/gmail", "source": "preset", "via": "mail", "remotes": []})
+    check("connectors: Gmail opens the Mail page", win.current == "mail", win.current)
+    win.show_page("mcp")
+    mp._view("discover")
+    bridge.settle()
     check("connectors: Add custom connector: Continue connects first; one that can't be reached isn't added, and says why",
           ("POST", "/api/mcp/custom", {"name": "My server", "url": "https://mcp.nowhere.example/mcp"}) in core.calls and d.isVisible()
           and "Couldn't reach it" in d.note.text_label.text())
@@ -16994,7 +17124,15 @@ def _check():
     se.keep.activated.emit(se.keep.currentIndex())
     bridge.settle()
     check("settings: how long the files you attach are kept", kept_ == "90" and ("POST", "/api/settings", {"keep_files": 30}) in core.calls, str(kept_))
-    se._got_settings({"test_repairs": 3, "tests_double_check": False, "hidden_tests": False}, None)
+    se._got_settings({"test_repairs": 3, "tests_double_check": False, "hidden_tests": False, "work_review": "always"}, None)
+    shown_look = (se.work_review.currentData(), se.work_split.currentData())
+    se.work_review.setCurrentIndex(se.work_review.findData("never")), se.work_review.activated.emit(se.work_review.currentIndex())
+    bridge.settle()
+    check("Settings: another AI checks the work, and big jobs are split, as the owner has it", shown_look == ("always", "ask")
+          and ("POST", "/api/settings", {"work_review": "never"}) in core.calls, str((shown_look, core.calls[-2:])))
+    se.recall_share.setCurrentIndex(se.recall_share.findData("always")), se.recall_share.activated.emit(se.recall_share.currentIndex())
+    bridge.settle()
+    check("Settings: may the owner's own things go to the AI that answers from them", ("POST", "/api/settings", {"recall_share": "always"}) in core.calls, str(core.calls[-2:]))
     shown_tests = (se.repairs.currentData(), se.double.isChecked())
     hidden_off = se.hidden_tests.isChecked()
     se.hidden_tests.click()
@@ -17235,16 +17373,17 @@ def _check():
     bridge.settle()
     _posts = [c for c in core.calls if c[1] == "/api/board/draw"]
     check("whiteboard: with things on the board, Draw changes this board (its own route, its id), what is on it saved first",
-          _posts and _posts[-1][2] == {"what": "in detail", "id": "wb1"} and core.calls.index(_posts[-1]) > max(
+          _posts and _posts[-1][2] == {"what": "in detail", "id": "wb1", "depth": None} and core.calls.index(_posts[-1]) > max(
               k for k, c in enumerate(core.calls) if c[0] == "PATCH" and c[1] == "/api/notes/wb1"), str(_posts[-1:]))
     wb.new_board()
     wb.ask.setText("the login flow")
+    wb.depth.set_value("detailed")
     wb._ask()
     bridge.settle()
     win.on_event({"type": "BOARD", "data": {"id": "wb2", "live": True, "status": "Searching the web for “the login flow”…"}})
     bridge.settle()
     check("whiteboard: on a new board, Draw asks for a new one, which opens here as Monday begins it (notch or not)",
-          [c for c in core.calls if c[1] == "/api/board/draw"][-1][2] == {"what": "the login flow", "id": None} and wb.nid == "wb2"
+          [c for c in core.calls if c[1] == "/api/board/draw"][-1][2] == {"what": "the login flow", "id": None, "depth": "detailed"} and wb.nid == "wb2"
           and wb.drawing == "wb2" and wb.state.text().startswith("Searching the web"), f"{wb.nid} {wb.drawing} {wb.state.text()}")
     win.on_event({"type": "BOARD", "data": {"id": "wb2", "live": False, "board": _live(["x", "y"]), "title": "The login flow"}})
     run_for(0.5)
@@ -17342,6 +17481,15 @@ def _check():
     check("active pills: no command-line agents offered or picked (the owner: \"don't use the CLIs\"), Monday's pick said as such",
           pi.chosen() == ([], False) and "Monday's pick" in pi.slots.text() and not any(w.text() in ("Codex", "Kilo Code")
                                                                                        for w in pi.findChildren(K.QLabel)), pi.slots.text())
+    from .notch import PILL_KINDS
+    check("active pills: every kind offered can be a pill (2026-12-26: a switch for Monday's agent that took a place and showed nothing)",
+          {k for _t, kinds in pi.GROUPS for k in kinds} <= set(PILL_KINDS), pi.GROUPS)
+    was_ = pi.tools, dict(win.store["pet"])
+    pi.tools, win.store["pet"]["pills"] = {"hermes": {"key": "hermes", "kind": "computer agent"}, "kiro": {"key": "kiro", "kind": "editor"}}, ["hermes", "kiro", "cursor"]
+    check("active pills: one kept from when its kind was offered takes no place", pi.chosen() == (["kiro", "cursor"], True), pi.chosen())
+    pi.tools = was_[0]
+    win.store["pet"].clear()
+    win.store["pet"].update(was_[1])
     pi._flip("kiro", True, K.Toggle("kiro"))
     check("active pills: a pill turned on is kept", win.store["pet"]["pills"] == ["kiro"])
     from .notch import PILLS_MAX
@@ -17824,7 +17972,7 @@ def _check():
         _QN.play_tone = real_play
     check("general: the 28 sounds, each heard by a press, Sound on or off", len(ge.plays) == 28 and [k for k, _v in played] == list(ge.plays)
           and all(v == ge.p["volume"] for _k, v in played) and not named(ge), f"{len(played)}")
-    # the short side bar, as it starts (2026-12-23): six everyday pages, More, and every settings page behind one Settings button
+    # the short side bar, as it starts (2026-12-23): the everyday pages, More, and every settings page behind one Settings button
     core2 = Stub({})
     two_ = Window(Bridge(core2), store={}, ear=False)
     two_.bridge.settle()
@@ -17974,6 +18122,14 @@ def _check():
     two_.hide()
     two_.bridge.settle()
     two_.bridge.stop()
+    ends_, came_, hold_ = Bridge(core), [], threading.Event()
+    ends_._pool.submit(lambda: (time.sleep(0.2), came_.append(1)))
+    ends_._pool.submit(hold_.wait, 30)
+    at_ = time.monotonic()
+    ends_.stop(1.0)
+    took_ = time.monotonic() - at_
+    hold_.set()
+    check("the window's end: a call on its way still arrives, and one that hangs holds it up no longer than it is given", came_ == [1] and 0.9 <= took_ < 10, f"{came_} {took_:.1f} s")
     was_ = two_.bridge.pending
     try:
         two_.bridge.get("/api/tasks", None)
@@ -18190,7 +18346,9 @@ def _check():
           == "Paused (1)" and ro.list_rows.count() == 3)
     ro.list_rows.itemAt(2).widget().click()
     was_title = ro.ed.title_label.text()
+    can_ = [ro.r_acts[w].isEnabled() for w in ("save", "run", "delete")]
     ro.new()
+    check("routines: Run now and Delete only for a routine that is there", can_ == [True] * 3 and [ro.r_acts[w].isEnabled() for w in ("save", "run", "delete")] == [True, False, False], can_)
     check("routines: New clears the editor and the row picked, a paused one's too", was_title == "Routine: Old one" and ro.ed.title_label.text() == "A new routine"
           and not ro.list_rows.itemAt(2).widget().isChecked())
     ro.open_run("x0")
@@ -18371,6 +18529,11 @@ def _check():
     app.processEvents()
     check("a reminder that comes due: a notification, the notch and a tone, not for one from before nor for any other message",
           _told == [("Reminder", "Reminder: call the bank."), "reminder", "remind"], _told)
+    _told.clear()
+    for _m in ({**_rang, "id": 95, "text": "The charger let go twice.", "kind": "system", "meta": {"quiet": True, "toast": "Charger"}}, {**_rang, "id": 94, "created_at": time.time() - 300, "meta": {"toast": "Charger"}}):
+        win._ring(_m)
+    app.processEvents()
+    check("something Monday noticed by itself: one notification, no tone, none for an old one", _told == [("Charger", "The charger let go twice.")], _told)
     _QT.play_tone = lambda tone, volume: _tones.append((tone, volume > 0))
     try:
         win.notch.p = {"sounds": False, "volume": 0.0}
@@ -18804,10 +18967,16 @@ def _check():
     bridge.settle()
     check("call: a sentence that ended with nothing opens the next; an older one's end changes nothing", stale_ == 2 and win.ear.did.count("turn") == 3, (stale_, win.ear.did))
     win.toggle_mic()
+    win.on_event({"type": "VOICE_CONTROL", "data": {"op": "mic", "on": True}})
     check("call: Ctrl+M leaves the call's microphone alone", "start" not in win.ear.did)
     cw.end.click()
     check("call: Hang up ends it, and the open microphone comes back", win.call is None and not cw.isVisible() and win.ear.did[-1] == "start" and win.ear.on
           and win.ear.calling is None, win.ear.did)
+    n_, seen_ = len(win.ear.did), []
+    for on_ in (True, False, False, True):  # on already; off; off already; on
+        win.on_event({"type": "VOICE_CONTROL", "data": {"op": "mic", "on": on_}})
+        seen_.append((win.ear.on, [x for x in win.ear.did[n_:] if x in ("start", "stop")]))
+    check("voice: “turn off your microphone” is the window's own switch, and nothing when it stands that way already", seen_ == [(True, []), (False, ["stop"]), (False, ["stop"]), (True, ["stop", "start"])], seen_)
     bo._ring({"id": "r1", "name": "Launch", "members": ["Scout", "Pixel"], "responder": "lead"})
     cw = win.call
     core.answers["/api/rooms/r1/say"] = {"message": {"id": 710}, "targets": ["Pixel"]}

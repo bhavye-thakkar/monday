@@ -77,7 +77,7 @@ def ask(event, wait_s=WAIT_S, base=None, agent="Claude Code", place=""):
                                                "cwd": event.get("cwd") or "", "session_id": event.get("session_id") or "",
                                                "agent": agent, "place": place, "transcript_path": event.get("transcript_path") or "",
                                                "wait_s": wait_s},  # the notch counts it down (Dotpals' "29s")
-                   timeout=2.0, base=base)["id"]
+                   timeout=9.0, base=base)["id"]  # (a commit or push: Monday looks for a password in it first, watch.LEAK_S at most)
     except (OSError, ValueError, KeyError, TypeError):
         return None, None, ""
     deadline = time.monotonic() + wait_s

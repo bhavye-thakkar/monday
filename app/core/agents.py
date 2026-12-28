@@ -25,6 +25,7 @@ import os
 import re
 import shutil
 import time
+import types
 from pathlib import Path
 
 import psutil
@@ -44,7 +45,7 @@ PREFERENCE = ("claude_code", "codex", "gemini_cli", "kilo", "grok_build")  # tie
 EDITORS = (("antigravity", "Antigravity IDE", "antigravity-ide"), ("cursor", "Cursor", "cursor"), ("kiro", "Kiro", "kiro"), ("vscode", "VS Code", "code"))
 HANDOFF = tuple(k for k, _, _ in EDITORS)
 CUSTOM = {}  # engines from data/engines.json (core/engines.py register): key -> entry; drivable over ACP when their command is here
-_versions, _chat = {}, {}
+_versions, _chat = {}, {}  # (_chat: an editor's command -> [its build, whether it takes a prompt], editor_chat)
 # The authentication registry's words (2026-10-27): where a tool's sign-in lives, and its status in seven words. "expired" is in the
 # vocabulary for a probe that can tell a lapsed sign-in from a missing one; none does yet, so no row says it.
 CONTEXTS = ("cli", "desktop_app", "api_key", "cloud", "local_runtime", "editor")
@@ -171,15 +172,28 @@ def editor_cli(cmd):
     return [str(p) for p in paths] if len(paths) == 2 and paths[1].suffix == ".js" and all(p.is_file() for p in paths) else None
 
 
-async def editor_chat(cmd):
+async def editor_chat(cmd, store=None):
     """[exe, cli.js] when this editor's command line has the `chat` subcommand that takes a prompt, else None. Asked of its own
     `chat --help`, which only prints. Never by trying a command: one this build doesn't know is taken for a path to open, and the
-    editor starts (measured 2026-10-05 with `cursor desktop ls`)."""
-    if cmd not in _chat:
-        entry = editor_cli(cmd)
-        out = (await probes.run(*entry, "chat", "--help", timeout=VERSION_TIMEOUT_S, env={**probes.worker_env(), "ELECTRON_RUN_AS_NODE": "1"}))[1] if entry else ""
-        _chat[cmd] = entry if "chat [options] [prompt]" in (out or "") else None
-    return _chat[cmd]
+    editor starts (measured 2026-10-05 with `cursor desktop ls`).
+    Its answer is kept with the build that gave it (store: Core's settings), so a start asks only an editor that changed since. No answer in
+    time is no "no": asked again at the next look (2026-12-26: in 26 of 110 starts these 200 MB programs took over 15 s each, then "no" all day)."""
+    entry = editor_cli(cmd)
+    if not entry:
+        return None
+    build = [n for f in map(os.stat, entry) for n in (f.st_size, round(f.st_mtime))]
+    kept = (store.setting("editor_chat") or {}) if store else {}
+    said = _chat.get(cmd) or kept.get(cmd) or [None, False]
+    if said[0] != build:
+        code, out, _ = await probes.run(*entry, "chat", "--help", timeout=VERSION_TIMEOUT_S, env={**probes.worker_env(), "ELECTRON_RUN_AS_NODE": "1"})
+        if code != 0:
+            _chat.pop(cmd, None)  # (what the build before it said counts no more)
+            return None
+        said = [build, "chat [options] [prompt]" in out]
+    _chat[cmd] = said
+    if store and kept.get(cmd) != said:
+        store.set_setting("editor_chat", {**(store.setting("editor_chat") or {}), cmd: said})
+    return entry if said[1] else None
 
 
 _MONTHS = {m: i for i, m in enumerate("jan feb mar apr may jun jul aug sep oct nov dec".split(), 1)}
@@ -411,7 +425,7 @@ async def discover(core):
                                   ("vscode", "VS Code", ("Visual Studio Code",), None)):
         a = app_named(*names)
         agent_cli = shutil.which(cli) if cli else None
-        chat = await editor_chat(commands[key]) if a else None
+        chat = await editor_chat(commands[key], getattr(core, "db", None)) if a else None
         note = ("its agent CLI is installed, but Monday has no adapter for it yet" if agent_cli else
                 f"{NO_INTERFACE} Its agent works inside the editor; Monday can open projects in it" + (f" ({cli} not found)" if cli else ""))
         if key == "vscode":
@@ -467,6 +481,13 @@ def usable(t):
 def handoff(t):
     """An installed editor whose own agent can be handed a prompt: usable when no command-line agent is."""
     return bool(t["installed"]) and t["integration"] == "handoff"
+
+
+def coders(tools, default="deepseek_harness"):
+    """The coding agents that can run now, the owner's usual one first (a job split between several, core/orchestra.py)."""
+    by = {t["key"]: t for t in tools}
+    ok = [k for k in (*PREFERENCE, *(k for k, e in CUSTOM.items() if e.get("coding", True))) if k in by and usable(by[k])]
+    return sorted(ok, key=lambda k: k != default)
 
 
 def pick_coder(tools, wanted=None, default="deepseek_harness", durations=None):
@@ -577,7 +598,7 @@ if __name__ == "__main__":  # python -m core.agents
     assert pick_coder(E, "kiro")[0] == "kiro" and pick_coder(E, "cursor") == (None, "Cursor can't run (unknown)"), "an editor that takes no prompt can't be asked for"
     assert status_of(E[-2]) == AVAILABLE and status_of(E[-1]) == UNSUPPORTED and handoff(E[-2]) and not handoff(E[-1]) and not usable(E[-2])
     import tempfile
-    with tempfile.TemporaryDirectory() as d:  # an editor's shim -> what it really runs
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:  # an editor's shim -> what it really runs
         (Path(d) / "app" / "resources" / "app" / "out").mkdir(parents=True)
         (Path(d) / "app" / "bin").mkdir()
         (Path(d) / "app" / "Some IDE.exe").write_bytes(b"")
@@ -587,8 +608,28 @@ if __name__ == "__main__":  # python -m core.agents
         try:
             assert editor_cli("some-ide") == [str((Path(d) / "app" / "Some IDE.exe").resolve()), str((Path(d) / "app" / "resources" / "app" / "out" / "cli.js").resolve())]
             assert editor_cli("no-such-ide") is None
+            # whether it takes a prompt: silence is no "no", an answer holds for its build, over a restart too
+            settings, asked, answer, real_run = {}, [], (None, "", "timed out after 15s"), probes.run
+            store = types.SimpleNamespace(setting=settings.get, set_setting=settings.__setitem__)
+
+            async def run_(*a, **k):
+                asked.append(a[2:])
+                return answer
+            probes.run = run_
+            takes = lambda: asyncio.run(editor_chat("some-ide", store))  # noqa: E731
+            assert takes() is None and not settings and not _chat, "no answer in time: nothing kept"
+            answer = (0, "Usage: some-ide.exe chat [options] [prompt]", "")
+            assert takes() == editor_cli("some-ide") == takes() and asked == [("chat", "--help")] * 2, ("asked again, then kept", asked)
+            _chat.clear()
+            settings.update(json.loads(json.dumps(settings)))
+            assert takes() == editor_cli("some-ide") and len(asked) == 2, "the next start doesn't ask"
+            (Path(d) / "app" / "Some IDE.exe").write_bytes(b"a newer one")
+            answer = (0, "Usage: some-ide.exe [options][paths...]", "")
+            assert takes() is None and takes() is None and len(asked) == 3 and settings["editor_chat"]["some-ide"][1] is False, "another build: asked once more, its no is kept too"
+            assert asyncio.run(editor_chat("no-such-ide", store)) is None and len(asked) == 3
         finally:
-            shutil.which = real
+            shutil.which, probes.run = real, real_run
+            _chat.clear()
     assert pick_coder(T, default="fastest", durations={"kilo": 40, "gemini_cli": 90})[0] == "kilo"
     assert pick_coder(T, wanted="codex")[0] is None and "usage limit" in pick_coder(T, wanted="codex")[1]
     assert pick_coder([{**t, "auth": "not_logged_in"} for t in T])[0] is None
@@ -636,7 +677,7 @@ if __name__ == "__main__":  # python -m core.agents
     assert limit_until("try again at Oct 7th, 2099 11:02 PM.") == time.mktime((2099, 10, 7, 23, 2, 0, 0, 0, -1))
     assert limit_until("try again at Oct 7th, 2020 11:02 PM.") is None, "a past date blocks nothing"
     import tempfile
-    with tempfile.TemporaryDirectory() as d:  # Codex's session log: only the newest finished turn counts
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:  # Codex's session log: only the newest finished turn counts
         day = Path(d) / "sessions" / "2099" / "01" / "01"
         day.mkdir(parents=True)
         msg = "You've hit your usage limit. Try again at Oct 7th, 2099 11:02 PM."
@@ -675,7 +716,7 @@ if __name__ == "__main__":  # python -m core.agents
     finally:
         for p in held:
             p.kill()
-    with tempfile.TemporaryDirectory() as d:  # npm's .cmd shims: the script handed to node, with or without an extension
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:  # npm's .cmd shims: the script handed to node, with or without an extension
         tail = 'endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\\node_modules\\{}" %*\r\n'
         head = '@ECHO off\r\nIF EXIST "%dp0%\\node.exe" (\r\n  SET "_prog=%dp0%\\node.exe"\r\n)\r\n'
         for name, script, want in (("kilo", r"@kilocode\cli\bin\kilo", True), ("gem", r"@google\gemini-cli\dist\index.js", True),

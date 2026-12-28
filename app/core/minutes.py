@@ -1469,7 +1469,7 @@ class Minutes:
         self.ended_ev, self.last_voice, self.seconds, self.wavs = None, {}, 0.0, None
         self.respawns, self.notes_fails, self.notes_state, self.cancel_start = 0, 0, None, False
         self.silent_since, self.silent_said = 0.0, False  # the recording's second when something was last said; its silence told already (_silence)
-        self.devices = {}
+        self.devices, self.mic_said = {}, False  # (mic_said: its microphone muted in Windows, told already)
         self.clock_at, self.flow_pending, self.flow_open, self.flow_closed = None, [], False, None  # Wispr Flow reading the microphone (docs/adr/0043)
         self.wanted, self.opened, self.drops = [], set(), 0  # this recording's sources, the ones that opened, the turns that weren't words: why a MOM came out empty
 
@@ -1491,11 +1491,13 @@ class Minutes:
                 notes[k] = {"count": len(rows), "shown": [{"id": r["id"], "text": r["text"], "owner": r.get("owner"), "due": r.get("due"), "done": bool(r.get("done_at"))} for r in rows[-NOTES_SHOWN:]]}
             who = [{"id": s["id"], "name": s.get("name") or s["label"], "source": s.get("source"), "turns": s.get("turns")} for s in M.speakers(db, mid)]
         shown = [{k: r.get(k) for k in ("t0", "text", "speaker", "source", "lang", "confidence")} for r in self.rows[-SHOWN:]] if self.state != "idle" or self.rows else []
-        lv = self.tick.get("levels") or {}
+        lv, srcs = self.tick.get("levels") or {}, dict(self.sources)
+        if srcs.get("mic") and self.mic_off():
+            srcs["mic"] = {**srcs["mic"], "state": "silent", "words": "muted in Windows, so it hears nothing"}
         return {"on": self.on, "state": self.state, "paused": self.state == "paused", "meeting": mid if m else None, "status": (m or {}).get("status"), "note": self.note["id"] if self.note else (m or {}).get("note_id"),
                 "title": (m or {}).get("title") or (self.note or {}).get("title"), "seconds": self.seconds if self.on or self.state != "idle" else ((m or {}).get("seconds") or 0),
                 "lines": lines, "shown": shown, "partial": dict(self.partial) if self.on else {}, "level_db": max(lv.values()) if lv else None, "levels": lv,
-                "reading": bool(self.tick.get("reading")), "behind_s": self.tick.get("behind_s") or 0, "queue": self.tick.get("queue") or 0, "sources": dict(self.sources),
+                "reading": bool(self.tick.get("reading")), "behind_s": self.tick.get("behind_s") or 0, "queue": self.tick.get("queue") or 0, "sources": srcs,
                 "speakers": self.speaker_model, "who": who, "notes": notes, "notes_by": (m or {}).get("notes_by"), "notes_state": self.notes_state, "model": self.model, "error": self.error,
                 "record_from": self.setting("minutes_sources") or "both", "reader": self.setting("minutes_reader") or "flow", "waiting": [{k: r[k] for k in ("id", "title", "status", "error")} for r in db.all(
                     "SELECT id, title, status, error FROM meetings WHERE status IN ('interrupted','incomplete') AND origin='live' ORDER BY started_at DESC LIMIT 3")],
@@ -1600,7 +1602,7 @@ class Minutes:
             self.seconds = 0.0
         self.meeting, self.started, self.last_voice, self.respawns, self.notes_fails = mid, time.time(), {}, 0, 0
         self.clock_at, self.flow_pending, self.flow_open, self.flow_closed = None, [], False, asyncio.Event()
-        self.wanted = list(wanted)
+        self.wanted, self.mic_said = list(wanted), False
         self.silent_since, self.silent_said = self.seconds, False
         self._protect(mid)
         self._clear_stored(mid)
@@ -1708,7 +1710,7 @@ class Minutes:
                 self._emit()
                 return
         M.touch(self.core.db, mid, status="interrupted", seconds=self.seconds, error="MOM's engine kept stopping.")
-        self.state, self.last_done, self.meeting, self.error = "idle", mid, None, "MOM's engine kept stopping, so the recording ended. Everything written so far is kept: Resume or Finish it."
+        self.state, self.last_done, self.meeting, self.error = "idle", mid, None, "The recording ended: press Resume or Finish. MOM's engine kept stopping; everything written so far is kept."
         if self.notes_task:
             self.notes_task.cancel()
         self._emit(done=False, interrupted=True)
@@ -1933,17 +1935,28 @@ class Minutes:
             except Exception as e:
                 print(time.strftime("%H:%M:%S"), f"minutes: the notes failed: {e!r}"[:200], flush=True)
 
+    def mic_off(self):
+        """Why this recording can't hear the room, or "": muted in Windows the microphone still gives one bit of noise, so its source says "on" (Core's own look: Monday._mic_look)."""
+        muted = getattr(getattr(self.core, "ear", None), "muted", False)  # (the default microphone's: one chosen for the MOM isn't looked at)
+        return ("Your microphone is muted in Windows, so I can't hear the room until you turn it on again (the keyboard's microphone key)."
+                if muted and "mic" in (self.wanted or ()) and not (self.devices or {}).get("mic") else "")
+
     async def _silence(self):
         """A recording nobody speaks in (2026-12-23: one the owner forgot to stop heard the room for hours, and Monday stayed deaf to its name): said after
         SILENT_SAY_S, stopped and written up after SILENT_STOP_S. A paused one doesn't count on, and turns still being read are no silence."""
+        off = self.mic_off() if self.state == "recording" else ""
+        if off and not self.mic_said:  # (said once a recording: a microphone muted on purpose isn't nagged about)
+            self.mic_said = True
+            self.core.reply(f"The MOM is recording, but: {off}", meta={"followup": True})
         if self.tick.get("queue"):
             self.silent_since = self.seconds
         quiet = self.seconds - self.silent_since
         if quiet < SILENT_SAY_S or self.state != "recording" or (self.silent_said and quiet < SILENT_STOP_S):
             return
         stop, self.silent_said = quiet >= SILENT_STOP_S, True
-        self.core.reply(f"Nobody has spoken for {int(SILENT_STOP_S // 60)} minutes, so I stopped the MOM and I'm writing it up. Record more of it from its page if it wasn't over."
-                        if stop else f"The MOM is still recording, and nobody has spoken for {int(SILENT_SAY_S // 60)} minutes. Stop it if the meeting is over; "
+        nobody = "the microphone is muted in Windows and I've heard nothing" if off else "nobody has spoken"
+        self.core.reply(f"{nobody[0].upper()}{nobody[1:]} for {int(SILENT_STOP_S // 60)} minutes, so I stopped the MOM and I'm writing it up. Record more of it from its page if it wasn't over."
+                        if stop else f"The MOM is still recording, and {nobody} for {int(SILENT_SAY_S // 60)} minutes. Stop it if the meeting is over; "
                                      f"after {int(SILENT_STOP_S // 60)} minutes of silence I stop it myself.", meta={"followup": True})
         if stop:
             await self.stop("silence")
@@ -2003,7 +2016,7 @@ class Minutes:
         except Exception as e:
             print(time.strftime("%H:%M:%S"), f"minutes: the document wasn't written: {e!r}"[:300], flush=True)
             M.touch(db, mid, status="incomplete", seconds=self.seconds, error=f"The document wasn't written: {str(e)[:200]}")
-            self.error = "The document wasn't written; the transcript is kept. Press Finish to try again."
+            self.error = "Press Finish to try again: the document wasn't written. The transcript is kept."
         self.last_done, self.meeting, self.state = mid, None, "idle"
         self._emit(done=True, summary=(M.get(db, mid) or {}).get("status") == "complete", meeting=mid)
         self.core.meeting_done(mid)
@@ -2050,7 +2063,7 @@ class Minutes:
         if never and len(never) == len(self.wanted):
             return f"{' and '.join(never)} never opened, so nothing was recorded."
         n = self.drops
-        heard = "No words were heard." if not n else f"No words were heard: {n} sound{'s weren’t' if n != 1 else ' wasn’t'} clear enough to write down."
+        heard = ("No words were heard, and the microphone is muted in Windows." if self.mic_off() else "No words were heard.") if not n else f"No words were heard: {n} sound{'s weren’t' if n != 1 else ' wasn’t'} clear enough to write down."
         return f"{' and '.join(never)} never opened. {heard}" if never else heard
 
     def _note_mine(self, mid):
@@ -2378,6 +2391,33 @@ for line in sys.stdin:
             m.seconds, m.tick = m.seconds + SILENT_STOP_S, {}
             await m._silence()
             assert ends == ["silence"] and len(told) == 2 and "30 minutes" in told[1], (ends, told)
+            # muted in Windows (2026-12-26): one bit of noise is no meeting: said once, shown as silent, and never "nobody has spoken"
+            told.clear()
+            ends.clear()
+            core.ear, was_, m.sources = types.SimpleNamespace(muted=True), (m.wanted, m.devices, m.sources), {"mic": {"state": "on", "words": "mic device", "label": "Microphone"}}
+            m.wanted, m.devices, m.mic_said, m.silent_since, m.silent_said = ["mic", "system"], {}, False, m.seconds, False
+            await m._silence()
+            await m._silence()
+            assert len(told) == 1 and "muted in Windows" in told[0] and not ends, told
+            assert m.status()["sources"]["mic"]["state"] == "silent" and "muted" in m.status()["sources"]["mic"]["words"] and m.sources["mic"]["state"] == "on", m.status()["sources"]
+            m.seconds += SILENT_SAY_S
+            await m._silence()
+            m.seconds += SILENT_STOP_S
+            await m._silence()
+            assert ends == ["silence"] and len(told) == 3 and all("muted in Windows" in x and "obody has spoken" not in x for x in told), told
+            m.opened, m.drops, was_said = {"mic", "system"}, 0, (m.opened, m.drops)
+            assert "muted in Windows" in m._nothing_heard(), m._nothing_heard()
+            core.ear.muted = False
+            assert m._nothing_heard() == "No words were heard.", "turned on again since: the mute isn't blamed"
+            core.ear.muted = True
+            m.opened, m.drops = was_said
+            m.wanted = ["system"]
+            assert not m.mic_off(), "only the PC's sound is recorded: the microphone doesn't matter"
+            m.wanted, m.devices = ["mic"], {"mic": "another one"}
+            assert not m.mic_off(), "a microphone chosen for the MOM isn't the one Core looks at"
+            m.wanted, m.devices, core.ear.muted = ["mic"], {}, False
+            assert not m.mic_off() and m.status()["sources"]["mic"]["state"] == "on"
+            m.wanted, m.devices, m.sources = was_
             m.partial, (m.stop, m.seconds, m.tick) = {}, keep
             assert await m._extract(mid), "the notes read the new lines"
             assert not await m._extract(mid), "only the new ones: nothing left, no model asked"

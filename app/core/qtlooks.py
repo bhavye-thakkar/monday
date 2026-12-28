@@ -1642,7 +1642,7 @@ class _Minutes(QWidget):
     def __init__(self, parent):
         super().__init__(parent)
         self.minutes = 25
-        self.setFixedHeight(56)
+        self.setFixedHeight(58)
         self.setMinimumWidth(180)
 
     def paintEvent(self, _e):

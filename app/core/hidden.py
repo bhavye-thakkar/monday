@@ -364,7 +364,7 @@ def _state(copy):
     """What stands in a copy now: a test that changed nothing in it leaves it to the next one."""
     out = {}
     for folder, dirs, names in os.walk(copy):
-        dirs[:] = [d for d in dirs if d != "node_modules"]
+        dirs[:] = [d for d in dirs if d not in ("node_modules", "__pycache__")]  # (what Python compiled is no change of the code's)
         out.update(dict.fromkeys((os.path.join(folder, d) for d in dirs)))
         for n in names:
             with contextlib.suppress(OSError):
@@ -457,13 +457,15 @@ def _one(cmd, root, env, steps, left, procs, stop):
     finally:
         late.cancel()
         terminal.kill_tree(p)  # (with what it started: a helper that lives on would keep the pipe open)
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            p.wait(10)  # (Windows keeps its folder until it is gone: deleted a moment too early, an empty copy stayed in TEMP)
 
 
 async def run(h, root, timeout=RUN_S):
     """The tests on the code as it is now -> {"total", "passed", "failed": [what each says], "unrun": [the ones that say nothing], "ran": how many got an answer}."""
     cmd = [_python(root), "-c", _PY] if h["lang"] == "python" else [shutil.which("node") or "node", "--input-type=module", "-e", _JS]
-    own, procs, stop = tempfile.mkdtemp(prefix="monday-pyc-"), [], threading.Event()  # (a bytecode cache of its own: see Monday._run_tests)
-    env = {**{k: v for k, v in probes.worker_env().items() if not k.upper().startswith(("PYTHON", "NODE_"))}, "PYTHONPYCACHEPREFIX": own, "PYTHONIOENCODING": "utf-8",
+    own, procs, stop = tempfile.mkdtemp(prefix="monday-pyc-"), [], threading.Event()
+    env = {**{k: v for k, v in probes.worker_env().items() if not k.upper().startswith(("PYTHON", "NODE_"))}, "PYTHONIOENCODING": "utf-8",  # (no bytecode cache of its own, as Monday._run_tests has: the copy leaves __pycache__ out)
            "MONDAY_DB": os.path.join(own, "t.db"), "MONDAY_VAULT": os.path.join(own, "vault")}  # (Monday's own code under test: never the owner's data)
     try:
         got = await asyncio.to_thread(_each, h, root, own, cmd, env, timeout, stop, procs)
@@ -722,6 +724,12 @@ if __name__ == "__main__":  # python -m core.hidden
             _copy = slow
             r, _, _ = await shop(GOOD)
             assert r["passed"] == 3 and len(made) == 1 and not on_loop, (r, made, on_loop, "copying is not the tests' time, one copy is enough for code that writes nothing, and Core's loop deletes none")
+            kill, terminal.kill_tree = terminal.kill_tree, lambda p: threading.Timer(0.5, kill, (p,)).start()  # (a process that takes half a second to go)
+            try:
+                await shop(GOOD, tests=TESTS[:1])
+            finally:
+                terminal.kill_tree = kill
+            assert len(made) == 2 and not Path(made[1]).parent.exists(), (made, "deleted while its process still lived there: an empty copy stayed in TEMP")
             made.clear()
             r, _, _ = await shop(GOOD.replace("    if price", "    open('out.txt', 'a').write('x')\n    if price"))
             assert r["passed"] == 3 and len(made) == 3, (r, made, "a test that wrote something leaves the next one a fresh copy")
@@ -742,6 +750,19 @@ if __name__ == "__main__":  # python -m core.hidden
                 _python = python
                 assert (r["failed"], len(r["unrun"]), r["ran"]) == ([], 3, 0), r
             with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
+                # what Python compiled of the code before (same size, same time) stands in the project: the code as it is now is judged, and Python's own compiled files are used
+                at, quick = Path(d, "parts", "vat.py"), "from parts.vat import vat\nimport json, os\ndef quick():\n    return [vat.__globals__['__spec__'].cached.startswith(os.getcwd()), json.__spec__.cached.startswith(os.path.dirname(json.__file__))]\n"
+                at.parent.mkdir()
+                at.write_text(GOOD.replace("rate / 100", "rate / 200"), encoding="utf-8")
+                py = lambda *a: subprocess.run([python(d), *a], cwd=d, capture_output=True, text=True, creationflags=0x08000000 if os.name == "nt" else 0)  # noqa: E731
+                py("-c", "from py_compile import compile as c; c('parts/vat.py'); c('parts/vat.py', 'parts/vat.pyc')")  # (in its folder's __pycache__, and beside it)
+                then = at.stat()
+                at.write_text(GOOD, encoding="utf-8")
+                os.utime(at, ns=(then.st_atime_ns, then.st_mtime_ns))
+                Path(d, "shop.py").write_text(quick, encoding="utf-8")
+                plain = py("-c", "import parts.vat; print(parts.vat.vat(100, 18))")
+                r = await run(parse({**ASKED, "tests": [*TESTS, test("quick", call("quick", gives=[True, True]))]}), d)
+                assert plain.stdout.strip() == "109.0" and r["failed"] == [] and r["passed"] == 4, (plain, r, "Python alone takes the old code here")
                 Path(d, "shop.py").write_text("from rates import R\n" + GOOD, encoding="utf-8")
                 Path(d, "rates.py").write_text("R = 18\n", encoding="utf-8")
                 if os.name == "nt":  # a file another program holds: what fails for want of it says nothing about the code

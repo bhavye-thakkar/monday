@@ -57,7 +57,7 @@ WRITE = rf"(?:likh(?:o|na|{AUX[3:-1]})|lakho|lakhjo|lakhi\s+(?:do|aapo|nakho)|ty
 FIND = rf"(?:(?:search|google)\s+{DO}|dh?(?:oo|u|oon)n?dh?o|dhoond{AUX}|dhund{AUX}|khojo|shodho|shodhi\s+(?:do|aapo))"
 UP = rf"(?:badha(?:o|na|{AUX[3:-1]})|vadhar(?:o|jo|i\s+(?:do|aapo))|(?:zyada|jyada|jada|tez|upar|up|vadhu|vadhare)\s+{DO})"
 DOWN = rf"(?:ghata(?:o|na|do|{AUX[3:-1]})|ghatado|(?:kam|dheem[aie]|dheere|dhimo|dhimi|ochh?[oui]|neeche|niche|down)\s+{DO})"
-REMIND = r"(?:yaad\s+(?:dila(?:na|o|ye|iye|iyega|\s*do|\s*de|\s*dena)|dilwa(?:na|o|\s*do|\s*dena)|kara(?:na|o|vjo|vo|\s*do)|karwa(?:na|o|\s*do)|apavjo|apavo|devdavjo|devdavo)|remind\s+" + DO + ")"
+REMIND = r"(?:yaad\s+(?:dila(?:na|o|ye|iye|iyega|\s*do|\s*de|\s*dena)|dilwa(?:na|o|\s*do|\s*dena)|kara(?:na|o|vj[oe]|vo|\s*do)|karwa(?:na|o|\s*do)|apavj[oe]|apavo|devdavjo|devdavo)|remind\s+" + DO + ")"
 IN = r"(?:pe|par|per|pr|upar|mein|me|main|ma)"  # on / in
 MUSIC = r"(?:(?:koi|kuch|kuchh|kai|kaik|thod[aeiou])\s+(?:s[aei]\s+)?)?(?:(?:achha|accha|acha|sara|saru|ek)\s+)?(?:gaana|gana|gaane|gane|songs?|music|geet|gito|sangeet)"
 BIT = r"(?:(?:thod[aeiou]|zara|jara|halk[aei])(?:\s+s[aei])?)"  # a bit: one step, as "turn it down a bit" is
@@ -84,17 +84,18 @@ _NUM.update({"pandrah": 15, "pandra": 15, "bees": 20, "vis": 20, "pachees": 25, 
 _N = r"(?:\d{1,3}|" + "|".join(sorted(_NUM, key=len, reverse=True)) + ")"
 _UNIT = r"(?P<unit>minute?s?|minat|min|ghante|ghanta|ghanto|kalak|hours?|seconds?|sekand)(?:_ma)?"
 _LATER = r"(?:ke\s+baad|baad|bad|mein|me|ma|pachh?i|_ma)"
-DUR = re.compile(rf"\b(?:(?P<half>aadh[ae]|adadh[aoi]|half)|(?P<x>dedh|dodh|dhai|adhi)|(?P<h>saadhe|sadhe|sada)\s+(?P<hn>{_N})|(?P<n>{_N}))\s+{_UNIT}\b", re.I)
+DUR = re.compile(rf"\b(?:(?P<half>aadh[ae]|adadh[aoi]|half)|(?P<x>dedh|dodh|dhai|adhi)|(?P<h>saa?dh?[ea])\s+(?P<hn>{_N})|(?P<n>{_N}))\s+{_UNIT}\b", re.I)
 _DAYS = {"somvar": "Monday", "mangalvar": "Tuesday", "budhvar": "Wednesday", "guruvar": "Thursday", "shukravar": "Friday", "shanivar": "Saturday", "ravivar": "Sunday",
-         "somwar": "Monday", "mangalwar": "Tuesday", "budhwar": "Wednesday", "guruwar": "Thursday", "shukrawar": "Friday", "shaniwar": "Saturday", "raviwar": "Sunday", "itwar": "Sunday", "weekend": "Saturday"}
+         "somwar": "Monday", "mangalwar": "Tuesday", "budhwar": "Wednesday", "guruwar": "Thursday", "shukrawar": "Friday", "shaniwar": "Saturday", "raviwar": "Sunday", "itwar": "Sunday", "weekend": "Saturday",
+         **{x.lower(): x for x in ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")}}  # ("mujhe friday ko shaam 5 baje yaad dilana" was set for tomorrow, 2026-12-26)
 _PART = {"subah": "am", "subha": "am", "savere": "am", "savare": "am", "sawere": "am", "dopahar": "noon", "dopehar": "noon", "bapore": "noon", "shaam": "pm", "sham": "pm", "saanje": "pm", "sanje": "pm",
          "raat": "night", "rat": "night", "ratre": "night", "rate": "night"}
 _PART_ALONE = {"am": "morning", "noon": "afternoon", "pm": "evening", "night": "night"}
 _KO = r"(?:\s+(?:ko|ke|ka|ki|mein|me|ne|na|pe|par)\b)?"
 WHEN = re.compile(rf"\b(?:(?P<every>(?:har|dar)\s+(?:haft[ea]\s+(?:k[aei]\s+)?)?(?:roz|din|weekday|working\s+day|{'|'.join(_DAYS)})|som[vw]ar\s+se\s+shukra[vw]ar(?:\s+tak)?|har\s?roz|roz(?:ana)?|daily|dar\s?roj|roj)\b{_KO}\s*)?"
-                  rf"(?:(?P<day>agle\s+hafte|kal|kale|aaj|aaje|parso|parson|parmdivse|{'|'.join(_DAYS)})\b{_KO}\s*)?"
+                  rf"(?:(?:(?P<nx>agl[ae]|aavt[aei]|next)\s+(?=(?:{'|'.join(_DAYS)})\b))?(?P<day>agle\s+hafte|kal|kale|aaj|aaje|parso|parson|parmdivse|{'|'.join(_DAYS)})\b{_KO}\s*)?"
                   rf"(?:(?P<part>{'|'.join(_PART)})\b{_KO}\s*)?"
-                  rf"(?:(?:(?P<frac>saadhe|sadhe|sada|sawa|sava|paune|pona|pone)\s+)?(?P<clock>\d{{1,2}}(?:[:.]\d{{2}})?|dedh|dhai|{_N})\s*(?:baje|bje|vagye|vage|vagya|vaage){_KO})?", re.I)
+                  rf"(?:(?:(?P<frac>saa?dh?[ea]|sawa|sava|paune|pona|pone)\s+)?(?P<clock>\d{{1,2}}(?:[:.]\d{{2}})?|dedh|dhai|{_N})\s*(?:baje|bje|vagye|vage|vagya|vaage){_KO})?", re.I)
 
 
 SHOW = rf"(?:{OPEN}|dikha(?:o|iye|na|{AUX[3:-1]})|bata(?:o|iye|vo|vjo|{AUX[3:-1]})|batavi\s+(?:do|aapo))"
@@ -181,11 +182,13 @@ def when(text, now=None):
         d += timedelta(days=2)
         said = [f"on {d.day} {d.strftime('%B')}"]
     else:
-        said = [{"kal": "tomorrow", "kale": "tomorrow", "aaj": "today", "aaje": "today"}.get(day) or ("next week" if day.startswith("agle") else "") or (f"on {_DAYS[day]}" if day in _DAYS else "")]
+        said = [{"kal": "tomorrow", "kale": "tomorrow", "aaj": "today", "aaje": "today"}.get(day) or ("next week" if day.startswith("agle") else "") or (f"{'next' if best['nx'] else 'on'} {_DAYS[day]}" if day in _DAYS else "")]
     if every:
         d = "weekend" if "weekend" in every else "weekday" if re.search(r"weekday|working| se ", every) else next((v for k, v in _DAYS.items() if k in every), None)
         said = [f"every {d or 'day'}"]
     if clock:
+        if part == "night" and said[0] == "today" and clock.endswith("am"):  # ("aaj raat 12 baje": the midnight to come)
+            said[0] = "tonight"
         said.append(clock)
     elif part:
         said = ["tonight" if part == "night" else f"this {_PART_ALONE[part]}"] if said[0] in ("today", "") else [said[0], _PART_ALONE[part]]
@@ -301,9 +304,11 @@ def _one(words, said, now):
         return f"what's the {x['a'].lower()} rate today"
     if m(r"(?:(?:mera|mara|maru)\s+)?(?:internet|net)\s+(?:chal\s+raha\s+(?:hai|he)|chalu\s+(?:hai|he|chhe|che)|chale\s+(?:chhe|che))(?:\s+(?:kya|ke\s+nahi|ya\s+nahi))?"):
         return "is my internet working"
-    if x := m(r"(?P<d>\d{1,2}\s+[a-z]+(?:\s+\d{4})?|christmas|new\s+year|independence\s+day|republic\s+day)\s+(?:ko\s+|ka\s+|na\s+|ne\s+)?(?:kaun\s?sa|konsa|kayo|kyo)\s+(?:din|vaar|var|divas)\s+(?:hai|he|hoga|chhe|che|hase)"):
+    if x := m(r"(?P<d>\d{1,2}\s+[a-z]+(?:\s+\d{4})?|christmas|new\s+year|independence\s+day|republic\s+day|diwali|holi|uttarayan)\s+(?:ko\s+|ka\s+|na\s+|ne\s+)?(?:kaun\s?sa|konsa|kayo|kyo)\s+(?:din|vaar|var|divas)\s+(?:hai|he|hoga|chhe|che|hase)"):
         return f"what day is {x['d'].lower()}"
-    if x := m(r"(?P<d>\d{1,2}\s+[a-z]+(?:\s+\d{4})?|christmas|new\s+year|independence\s+day|republic\s+day)\s+(?:mein|me|ko|ma|ke\s+liye|tak)\s+(?:kitne|ketla)\s+(?:din|divas)\s+(?:baaki|baki|bache|bacha)(?:\s+(?:hai|hain|he|chhe|che))?"):
+    if x := m(r"(?P<d>christmas|new\s+year|independence\s+day|republic\s+day|diwali|holi|uttarayan)\s+(?:kab|kyare)\s+(?:hai|he|chhe|che|aa\s*(?:rahi|raha)\s+hai|aaye?gi|aaye?ga|aavshe|padti\s+hai)"):
+        return f"when is {x['d'].lower()}"
+    if x := m(r"(?P<d>\d{1,2}\s+[a-z]+(?:\s+\d{4})?|christmas|new\s+year|independence\s+day|republic\s+day|diwali|holi|uttarayan)\s+(?:mein|me|ko|ma|ke\s+liye|tak)\s+(?:kitne|ketla)\s+(?:din|divas)\s+(?:baaki|baki|bache|bacha)(?:\s+(?:hai|hain|he|chhe|che))?"):
         return f"how many days until {x['d'].lower()}"
     if (x := m(rf"{MY}(?:windows\s+(?:ki|ke|ni)\s+)?(?P<x>[a-z][a-z -]{{1,18}}?)\s+(?:(?:ki|ke|ka|ni|nu|na)\s+)?settings?\s+{SHOW}")) and places.win_page(f"{x['x']} settings"):
         return f"open {x['x'].lower()} settings"
@@ -421,6 +426,9 @@ def _one(words, said, now):
     if m(r"(?:(?:mer[aie]|mar[aiu]|ye|yeh|aa|apna)\s+)?(?:laptop|computer|pc|system)\s+(?:(?:itn[aie]|aatl[aiu]|bahut|bohot|bahu|kyu|kyun|kyon|kem)\s+)*(?:slow|dheem[aiou]|hang)(?:\s+(?:kyu|kyun|kyon|kem))?"
          r"(?:\s+(?:chal\s+rah[aie]|chale|ho\s+(?:raha|gaya|gayi)|thai\s+gay[ou]|thay))?(?:\s+(?:hai|he|chhe|che))?"):
         return "why is my laptop so slow"
+    if m(r"(?:(?:mer[aie]|mar[aiu]|ye|yeh|aa|apna)\s+)?(?:internet|wi-?\s?fi|net)\s+(?:(?:itn[aie]|aatl[aiu]|bahut|bohot|bahu|kyu|kyun|kyon|kem|aaj)\s+)*(?:slow|dheem[aiou]|(?:nahi|nahin|nai|nathi)\s+(?:chal\w*|kaam\s+kar\w*|aa\s+rah[aei]|aav\w*)|chal\w*\s+(?:nahi|nahin|nai|nathi))"
+         r"(?:\s+(?:kyu|kyun|kyon|kem|chal|chale|rah[aei]|ho|gaya|thai|gay[ou]))*(?:\s+(?:hai|he|chhe|che))?"):
+        return "why is my internet so slow"
     if m(r"(?:(?:mer[aie]|mar[aiu])\s+)?(?:(?:laptop|pc|computer)\s+(?:k[aei]|n[aiou])\s+)?battery\s+(?:(?:itn[aie]|aatl[aiu]|bahut|bohot|bahu|jaldi|kyu|kyun|kyon|kem)\s+)+(?:khatam|khatm|khali|down|utar|utri|puri)(?:\s+(?:ho|thai|kyu|kyun|kyon|kem))*"
          r"(?:\s+(?:rah[aie]|jaat?[aie]|jay|jaay|jati|hoti|thay|gayi|gai))*(?:\s+(?:hai|he|chhe|che))?"):
         return "why is my battery draining so fast"
@@ -484,8 +492,8 @@ def _one(words, said, now):
             return None
         day, _, at = w[0].rpartition("at ")
         return None if not at else f"{'wake me up' if x['up'] else 'set an alarm' + ' for' * (not w[0].startswith('in '))} {('at ' if x['up'] else '') + at} {day.strip()}".strip()
-    if x := m(rf"(?:mer[ae]\s+)?(?:sab\s+)?(?P<k>timer|alarm|reminder)s?\s+(?:{CLOSE}|{STOP}|cancel\s+{DO})"):
-        return f"cancel the {x['k'].lower()}"
+    if x := m(rf"(?:mer[ae]\s+)?(?P<all>sab(?:hi|h)?\s+)?(?P<k>timer|alarm|reminder)s?\s+(?:{CLOSE}|{STOP}|(?P<gone>cancel\s+{DO}))"):
+        return f"cancel all {x['k'].lower()}s" if x["all"] else f"{'cancel' if x['gone'] else 'stop'} the {x['k'].lower()}"  # ("alarm band karo" as it rings: remind.answer)
     # the screen
     if m(rf"(?:meri\s+|mera\s+|ek\s+)?(?:photo|photu|foto|selfie)\s+(?:{TAKE})"):
         return "take a photo"
@@ -668,7 +676,7 @@ if __name__ == "__main__":  # python -m core.hinglish
      ("shopping list se doodh hatao", "remove doodh from my shopping list"), ("to-do list mein bank ka kaam likho", "add bank ka kaam to my to-do list"),
      ("शॉपिंग लिस्ट में दूध डालो", "add दूध to my shopping list"), ("મારી શોપિંગ લિસ્ટ બતાવો", "what's on my shopping list"), ("શોપિંગ લિસ્ટમાં દૂધ ઉમેરો", "add દૂધ to my shopping list"),
      ("5 baje wala reminder 6 baje kar do", "move my 5 reminder to 6"), ("dawai wala reminder subah 10 baje kar do", "move my dawai reminder to 10 am"), ("mera alarm 7 baje kar do", "move my alarm to 7"),
-     ("alarm 10 minute aage badha do", "move my alarm by 10 minutes"), ("reminder ko kal shaam 6 baje shift karo", "move my reminder to tomorrow at 6 pm"), ("5 વાગ્યાનું રિમાઇન્ડર 6 વાગ્યે કરી દો", "move my 5 reminder to 6"), ("5 बजे वाला रिमाइंडर 6 बजे कर दो", "move my 5 reminder to 6"), ("timer band karo", "cancel the timer"), ("alarm band karo", "cancel the alarm"), ("mere reminders dikhao", "show my reminders"),
+     ("alarm 10 minute aage badha do", "move my alarm by 10 minutes"), ("reminder ko kal shaam 6 baje shift karo", "move my reminder to tomorrow at 6 pm"), ("5 વાગ્યાનું રિમાઇન્ડર 6 વાગ્યે કરી દો", "move my 5 reminder to 6"), ("5 बजे वाला रिमाइंडर 6 बजे कर दो", "move my 5 reminder to 6"), ("timer band karo", "stop the timer"), ("alarm band karo", "stop the alarm"), ("sab alarm band karo", "cancel all alarms"), ("alarm cancel karo", "cancel the alarm"), ("mere reminders dikhao", "show my reminders"),
      ("Google pe weather search karo", "search Google for weather"), ("mausam search karo", "search for mausam"), ("youtube pe python tutorial dhoondo", "search youtube for python tutorial"),
      ("Notepad mein hello likho", "type hello in Notepad"), ("hello type karo", "type hello"), ("neeche scroll karo", "scroll down"), ("upar jao", "scroll up"), ("wapas jao", "go back"),
      ("Chrome dobara kholo", "open Chrome"), ("Notepad phir se kholo", "open Notepad"), ("ક્રોમ ફરીથી ખોલો", "open Chrome"),
@@ -683,10 +691,11 @@ if __name__ == "__main__":  # python -m core.hinglish
      ("5 plus 7 kitna hota hai", "what is 5 plus 7"),
      ("is window ka screenshot lo", "take a screenshot of this window"), ("C drive kyun bhari hai", "why is my c drive full"), ("c drive mein kya bhara hai", "why is my c drive full"),
      ("disk kyun full hai", "why is my disk full"), ("laptop itna slow kyun chal raha hai", "why is my laptop so slow"), ("mera laptop slow kyun hai", "why is my laptop so slow"),
-     ("maru laptop kem slow chale chhe", "why is my laptop so slow"), ("battery kitni hai", "how much battery is left"), ("battery itni jaldi kyun khatam ho rahi hai", "why is my battery draining so fast"), ("mari battery kem jaldi utri jay chhe", "why is my battery draining so fast"),
+     ("maru laptop kem slow chale chhe", "why is my laptop so slow"), ("mera internet slow kyu hai", "why is my internet so slow"), ("wifi kyu nahi chal raha", "why is my internet so slow"), ("internet kem slow chhe", "why is my internet so slow"), ("net chaltu nathi", "why is my internet so slow"), ("wifi band karo", "turn off wifi"),
+     ("battery kitni hai", "how much battery is left"), ("battery itni jaldi kyun khatam ho rahi hai", "why is my battery draining so fast"), ("mari battery kem jaldi utri jay chhe", "why is my battery draining so fast"),
      ("laptop itna garam kyun ho raha hai", "why is my laptop so hot"), ("phone ki battery jaldi khatam ho rahi hai", None), ("laptop ki battery kitni bachi hai", "how much battery is left"), ("battery ketli chhe", "how much battery is left"), ("kitni battery baki hai", "how much battery is left"),
      ("phone ki battery kitni hai", None), ("battery kitne ki hai", None), ("battery kitni badi hai", None), ("battery kitni der chalegi", "how long will the battery last"), ("battery ketlo time chalshe", "how long will the battery last"), ("chrome aur notepad side by side rakho", "put chrome and notepad side by side"), ("aakhri pdf kholo", "open the last pdf"), ("mera agla alarm kab hai", "what's my next alarm"),
-     ("mera internet chal raha hai kya", "is my internet working"), ("15 august 2027 ko kaunsa din hai", "what day is 15 august 2027"), ("christmas mein kitne din baaki hai", "how many days until christmas"),
+     ("mera internet chal raha hai kya", "is my internet working"), ("15 august 2027 ko kaunsa din hai", "what day is 15 august 2027"), ("diwali kab hai", "when is diwali"), ("holi kyare chhe", "when is holi"), ("diwali mein kitne din baaki hai", "how many days until diwali"), ("diwali ki party kab hai", None), ("christmas mein kitne din baaki hai", "how many days until christmas"),
      ("har mahine 5 tareekh ko rent bharna yaad dilana", "remind me every month on the 5th to rent bharna"), ("har mahine ki 1 tareekh ko subah 9 baje EMI yaad dilana", "remind me every month on the 1st at 9 am to EMI"),
      ("15 tareekh ko bill bharna yaad dilana", "remind me on the 15th to bill bharna"), ("हर महीने 5 तारीख को किराया याद दिलाना", "remind me every month on the 5th to किराया"), ("દર મહિને 5 તારીખે ભાડું યાદ કરાવજો", "remind me every month on the 5th to ભાડું"),
      ("દરરોજ રાત્રે 9 વાગ્યે દવા યાદ કરાવજો", "remind me every day at 9 pm to દવા"), ("સોમવારે 9 વાગ્યે મીટિંગ યાદ કરાવજો", "remind me on Monday at 9 to મીટિંગ"), ("દર સોમવારે 9 વાગ્યે મીટિંગ યાદ કરાવજો", "remind me every Monday at 9 to મીટિંગ"),
@@ -717,9 +726,9 @@ if __name__ == "__main__":  # python -m core.hinglish
      "Paanch baje meeting hai", "kya haal hai", "kaise ho", "mujhe Chrome pasand hai", "maine Chrome kholo bola tha", "usne gaana band kar diya", "Chrome kyun nahi khul raha", "gaana kisne gaya", "translate kholo to English",
      "what does band karo mean", "type \"Chrome kholo\"", "mat kholo", "Chrome mat kholo", "Chrome band mat karo", "Chrome na kholo", "kal main bank gaya tha", "write kal subah in Notepad", "tell me about Diwali", "accha theek hai",
      "ek chutkula sunao", "wifi close karo", "wifi hatao", "bhai kya chal raha hai", "ek email likho", "essay likho", "kal yaad hai", "mujhe yaad hai kal ka match", "7 baje", "Rahul ko phone karo",
-     "are Koi kam karne Tu hun aur tere phone Kaun Hai Sara photo", "next stage per manager normal Bhi Koi Manas internship Apple is K2 Install kar do negative standard deduction",
-     "thoda problem hai", "Tumhare friend log Tumhara per thodi hai student Upar hai", "Sunny Shukrawar Shaniwar hai", "Aaj line match karo na", "Hai To Maine band kar rahi thi done hello", "aap batao",
-     "क्या हाल है", "Ultra plan, अब 24,000. हाँ ये Ultra plan है", "Bye bye, મોકલી દેવાની છે. એ રીતે ફાઇનલ કરી દેજે", "download karo", "delete karo",
+     "are koi baat nahi tu chal aur tere chacha kaun hai sara khana", "agla bus stop par normal bhi koi kela orange hai B7 install kar do zero simple table",
+     "thoda problem hai", "Tumhare padosi log tumhare ghar thodi hai bacche upar hai", "Raju Somwar Mangalwar hai", "Aaj rang match karo na", "Haan to kal main gaana band kar rahi thi chalo", "aap batao",
+     "क्या हाल है", "Gold pass, अब 500. हाँ ये Gold pass है", "Bye bye, આપી દેવાની છે. એ રીતે નક્કી કરી દેજે", "download karo", "delete karo",
            "download band karo", "meeting band karo", "ye file hata do", "photo hatao", "order band karo", "wifi kholo"]
     for said in ("mere boss ko email likho ki main aaj bimar hu", "ek poem likho barish par", "barish par ek kavita likho", "मेरे बॉस को ईमेल लिखो कि मैं आज बीमार हूँ", "leave application likho"):
         assert a_text(said), said
@@ -735,6 +744,8 @@ if __name__ == "__main__":  # python -m core.hinglish
         assert english(said) is None, (said, english(said))
     now = datetime(2026, 12, 23, 15, 0).timestamp()
     assert english("parso shaam 6 baje bank yaad dilana", now) == "remind me on 25 December at 6 pm to bank"
+    assert [english(f"{x} panch vagye doodh yaad karavje", now) for x in ("sadha", "saada", "sadhe", "saadhe")] == ["remind me at 5:30 to doodh"] * 4
+    assert english("agle friday ko yaad dilana bill bharna hai", now) == "remind me next Friday to bill bharna hai" and english("mane 10 minute pachhi yaad karavje", now) == english("mane 10 minute pachhi yaad karavjo", now)
     assert english("har somvar 9 baje office yaad dilana") == "remind me every Monday at 9 to office" and english("dhai ghante baad yaad dilana x") == "remind me in 150 minutes to x"
     assert english("Chrome aur Spotify band karo") == "close Chrome and Spotify" and english("tera aur mera bajao") == "play tera aur mera"
     assert asks("mausam kaisa hai") and asks("ये क्या है") and not asks("Chrome kholo") and not asks("open Chrome")

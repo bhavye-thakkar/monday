@@ -30,7 +30,8 @@ import time
 
 WIN = sys.platform == "win32"
 MAX_DELAY_S = 24 * 3600     # "shut down in N minutes": at most a day ahead
-UNDER_WAY_S = 120           # a shutdown Monday started still counts as under way this long after its time (an app may hold it up to save)
+UNDER_WAY_S = 20            # a shutdown Monday started counts as under way this long after its time; asked again later, Windows says itself whether it
+#                             still stands (1115). 120 until 2026-12-26: called off on Windows' screen and asked for again, it was "already under way"
 LOCK_SEEN_S = 3.0           # how long the lock screen may take to show before Monday says it didn't see it
 SLEPT_MIN_S = 5.0           # a suspend that came back sooner than this didn't happen
 LOG_LOOK_S = 120            # how far back Windows' System log is read for the shutdown Monday just started
@@ -424,6 +425,8 @@ async def run(action, args=None, api=None, now=None):
     if action == "cancel_shutdown":
         ok, code = api.abort()
         if not ok:
+            if code == 1116:
+                _PENDING.clear()  # called off outside Monday: nothing stands any more
             return _refused(action, code)
         was = _PENDING.pop("p", None)
         return _out(action, "done", f"Cancelled the {was['action']} that was set for {clock(was['at'])}." if was else
@@ -432,7 +435,7 @@ async def run(action, args=None, api=None, now=None):
         s = a["delay"] or AWAKE_S
         ok, _ = await asyncio.to_thread(api.stay_awake, s)
         return _out(action, "done", f"{pc} and its screen stay on until {clock(now + s)}. Say “let my laptop sleep” to end that sooner; closing the lid still does what Windows is set to.",
-                    verified=True, pc=pc) if ok else _out(action, "failed", "Windows didn't take it: this PC sleeps as usual.", ok=False)
+                    verified=True, pc=pc, until=now + s) if ok else _out(action, "failed", "Windows didn't take it: this PC sleeps as usual.", ok=False)
     if action == "awake_off":
         _, was = await asyncio.to_thread(api.stay_awake, 0)
         return _out(action, "done", f"{pc} sleeps as usual again." if was else f"I wasn't keeping {pc} awake: it sleeps as Windows is set to.", verified=True, pc=pc)
@@ -585,6 +588,11 @@ def _check():
     assert r["text"] == "Windows is shutting down MSI now.", r["text"]
     r = go("shutdown", {}, w, t + 5)
     same((r["ok"], r["state"], len(w.calls)), (True, "already", 2), "a duplicate is said, never sent")
+    r = go("shutdown", {}, w, t + 30)
+    same((r["state"], len(w.calls)), ("initiated", 4), "called off on Windows' own screen and asked for again: sent again, not “already under way” (2026-12-26)")
+    go("restart", {"delay": 600}, Stand(), t + 100)
+    go("cancel_shutdown", {}, Stand(answers={"abort": 1116}), t + 110)
+    same(pending(t + 111), None, "Windows has nothing to cancel: nothing stands in Monday's memory either")
     _PENDING.clear()
     lw = Stand()  # a locked PC: the apps are closed at once, and the card says what that costs
     go("restart", {"force": True}, lw, t)
@@ -667,7 +675,7 @@ def _check():
     same(b.split("\n")[1], "Done first, and seen on screen: save my document.", "…and then shut down: what was done first is named")
     w = Stand()
     r = go("awake", {"delay": 3600}, w, t)
-    same((r["ok"], w.calls[-1], clock(t + 3600) in r["text"]), (True, ("stay_awake", 3600), True), "kept awake for the hour asked for")
+    same((r["ok"], w.calls[-1], clock(t + 3600) in r["text"], r["until"]), (True, ("stay_awake", 3600), True, t + 3600), "kept awake for the hour asked for")
     same((go("awake", {}, w, t)["ok"], w.calls[-1]), (True, ("stay_awake", AWAKE_S)), "no time said: not for good")
     same([go("awake_off", {}, w, t)["text"] for _ in range(2)], ["MSI sleeps as usual again.", "I wasn't keeping MSI awake: it sleeps as Windows is set to."], "ended, and not claimed twice")
     same(go("awake", {"delay": 60}, Stand(answers={"stay_awake": 5}), t)["ok"], False, "Windows didn't take it: said")

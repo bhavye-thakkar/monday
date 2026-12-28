@@ -14,6 +14,13 @@ models): its results come with their pages' text. Measured that day: five search
 DuckDuckGo refused the third search in a row (HTTP 202, "anomaly") and Bing listed gift shops for "GIFT City AI data centre policy".
 The engines below are what's left when it can't answer (Ollama down or signed out).
 
+Since 2026-12-27 a search goes to Exa and Parallel first, both at once (the owner: "add them in Exa and Parallel, in monday too", "rn if im using the
+research its taking time"): their open services answer one plain request with the pages' own words, no account, in 0.4-0.8 s measured that day,
+where three pages read in Monday's Chrome one after another, with a model asked after each, took a minute and the free engines refused this
+connection. They get the search's words and nothing else.
+
+- `look(queries)`: every question to both at once, as one numbered list; what a regular and a detailed answer are written from.
+
 - `ollama_search(client, query)`: Ollama's web search, each result with its page's text.
 - `results(client, query)`: DuckDuckGo's HTML search (real addresses behind its /l/?uddg= links), else Bing's results page.
 - `headlines(client, query)`: Google News' RSS for the query, with each source and date ("the latest" needs dates).
@@ -36,6 +43,7 @@ import base64
 import contextlib
 import email.utils
 import html
+import itertools
 import json
 import math
 import re
@@ -53,6 +61,7 @@ from . import probes
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36"
 SEARCH_S = 8.0          # one search engine's answer
 FETCH_S = 8.0           # one source page
+PAGE_GRACE_S = 1.5      # enough pages are in: this long for the better placed ones still on their way
 PAGE_MAX = 2_000_000    # bytes of a page that are read
 SOURCES = 3             # pages read, from the top results
 TRY = 6                 # results tried to find them (a video, a login wall, a PDF is skipped)
@@ -62,6 +71,12 @@ HEADLINES = 4
 OLLAMA_SEARCH = "/api/experimental/web_search"  # on the Ollama here (0.40); it searches as the account it is signed in to
 OLLAMA_SEARCH_S = 20.0  # one search there, its pages' text included
 QUERIES_MAX = 5         # searches planned for one request (gather_many)
+EXA, PARALLEL = "https://mcp.exa.ai/mcp", "https://search.parallel.ai/mcp"  # (open to everyone: no account, no key)
+OPEN_SEARCH_S = 8.0     # one search there, its pages' words included
+LOOK_PAGES = 5          # results asked of each of the two for one question
+LOOK_KEEP = 6           # pages kept for one question alone; LOOK_KEEP_EACH when there are several
+LOOK_KEEP_EACH = 4
+DIG_QUERIES = 7         # questions a detailed answer looks into at most, before what is still missing
 PLAN_SOURCES = 2        # pages kept from each of them
 NEWS_MANY = 8           # headlines kept across them
 SKIP_HOSTS = ("youtube.com", "youtu.be", "tiktok.com", "instagram.com", "facebook.com", "x.com", "twitter.com")  # no text to read
@@ -439,6 +454,72 @@ async def ollama_search(c, query, n=TRY):
     return [{"title": x.get("title") or x["url"], "url": x["url"], "text": (x.get("content") or "").strip()} for x in rows if x.get("url")]
 
 
+async def open_tool(c, url, name, args):
+    """One tool of an open MCP server, over one plain request -> its result, {} when it can't answer (down, refused, over its limit)."""
+    try:
+        r = await c.post(url, headers={"Accept": "application/json, text/event-stream"}, timeout=OPEN_SEARCH_S,
+                         json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": args}})
+        t = r.text if r.status_code == 200 else "{}"
+        if "event-stream" in r.headers.get("content-type", ""):  # (split at "\n" alone: a page's words may hold the other line ends)
+            t = next((ln[5:] for ln in reversed(t.split("\n")) if ln.startswith("data:")), "{}")
+        got = json.loads(t).get("result")
+    except (httpx.HTTPError, ValueError, AttributeError):
+        return {}
+    return got if isinstance(got, dict) and not got.get("isError") else {}
+
+
+_EXA_ONE = re.compile(r"Title: (?P<title>[^\n]*)\nURL: (?P<url>https?://\S+)\n(?:Published: (?P<date>[^\n]*)\n)?(?:Author: [^\n]*\n)?(?:(?:Highlights|Text|Summary):\s*)?(?P<text>.*)", re.S)
+
+
+def _row(title, url, date, text):
+    day = re.match(r"\d{4}-\d\d-\d\d", str(date or ""))
+    text = re.sub(r"\n{3,}", "\n\n", html.unescape(str(text or ""))).strip().removesuffix("---").strip()
+    return {"title": " ".join(str(title or url).split())[:200], "url": str(url), "date": day[0] if day else None, "text": text[:PAGE_MAX]}
+
+
+def parse_exa(got):
+    """Exa's answer (its text: a Title, a URL, a date and the page's words, one after another) -> [{title, url, date, text}]."""
+    said = "\n".join(str(p.get("text") or "") for p in got.get("content") or [] if isinstance(p, dict))
+    ones = (_EXA_ONE.match(b) for b in re.split(r"(?m)^(?=Title: [^\n]*\nURL: )", said))
+    return [_row(m["title"], m["url"], m["date"], m["text"]) for m in ones if m]
+
+
+def parse_parallel(got):
+    """Parallel's answer -> [{title, url, date, text}]."""
+    rows = (got.get("structuredContent") or {}).get("results")
+    return [_row(r.get("title"), r["url"], r.get("publish_date"), "\n\n".join(str(x) for x in r.get("excerpts") or []))
+            for r in rows or [] if isinstance(r, dict) and str(r.get("url") or "").startswith(("https://", "http://"))]
+
+
+async def open_search(c, query, n=LOOK_PAGES):
+    """Exa and Parallel asked at once -> (which answered, [{title, url, date, text}]): their pages in turn, each once, those with words to read. The slower
+    one is waited for PAGE_GRACE_S after the first has answered."""
+    async def one(url, name, args, read):
+        return read(await open_tool(c, url, name, args))
+    both = await enough([one(EXA, "web_search_exa", {"query": query, "numResults": n}, parse_exa),
+                         one(PARALLEL, "web_search", {"objective": query, "search_queries": [query[:200]]}, parse_parallel)], 1, lambda rows: len(rows) > 1)
+    out, seen = [], set()
+    for pair in itertools.zip_longest(*((rows or [])[:2 * n] for rows in both)):
+        for r in pair:
+            if r and len(r["text"]) >= SOURCE_MIN_CHARS and norm_url(r["url"]) not in seen and not any(s in site_of(r["url"]) for s in SKIP_HOSTS):
+                seen.add(norm_url(r["url"]))
+                out.append(r)
+    return " and ".join(name for name, rows in zip(("Exa", "Parallel"), both) if rows), out
+
+
+async def look(queries, recent=None, chars=SOURCE_CHARS):
+    """Every question of `queries` put to the open search services at once, with the dated headlines for anything current -> gather_many's shape. `sources` is
+    empty when neither service answered: the caller goes the older ways then."""
+    recent = bool(RECENT.search(queries[0])) if recent is None else recent
+    keep = LOOK_KEEP if len(queries) == 1 else LOOK_KEEP_EACH
+    async with client() as c:
+        *got, news = await asyncio.gather(*(open_search(c, q) for q in queries), headlines(c, queries[0]) if recent else asyncio.sleep(0, []))
+    founds = [{"query": q, "engine": who, "browsers": who, "news": [], "results": [], "why": None if rows else "Exa and Parallel found nothing to read",
+               "sources": [{"n": i, "title": r["title"][:120], "url": r["url"], "date": r["date"], "text": r["text"][:chars]} for i, r in enumerate(rows[:keep], 1)]}
+              for q, (who, rows) in zip(queries, got)]
+    return merge([*founds, {**founds[0], "sources": [], "news": news}])
+
+
 async def headlines(c, query):
     try:
         r = await c.get(f"https://news.google.com/rss/search?q={urllib.parse.quote_plus(query)}&hl=en-IN&gl=IN&ceid=IN:en")
@@ -507,6 +588,25 @@ async def fetch_text(c, url, cloud=None):
         return "", url
 
 
+async def enough(asks, n, good):
+    """The answers of `asks`, in their order: all of them, or, once n are good, those that come within PAGE_GRACE_S more; one that isn't there by then is None. Of six
+    pages two or three are used, and the slowest was waited for each time: 8 s, through Cloudflare's browsers up to 48 (2026-12-27)."""
+    asks = [asyncio.ensure_future(a) for a in asks]
+    waiting, end = set(asks), None
+    try:
+        while waiting:
+            if end is None and sum(a.done() and bool(good(a.result())) for a in asks) >= n:
+                end = time.monotonic() + PAGE_GRACE_S
+            done, waiting = await asyncio.wait(waiting, timeout=None if end is None else max(0, end - time.monotonic()), return_when=asyncio.FIRST_COMPLETED)
+            if not done:
+                break
+        return [a.result() if a.done() else None for a in asks]
+    finally:
+        for a in waiting:
+            a.cancel()
+        await asyncio.gather(*waiting, return_exceptions=True)
+
+
 async def gather(query, recent=None, n=SOURCES, gate=None):
     """The search for `query`, its top results' pages read together, and for anything current the dated headlines. Ollama's web search
     first (its results come read); else an engine's results page, then those pages. gate: one engine search at a time (gather_many).
@@ -525,15 +625,15 @@ async def gather(query, recent=None, n=SOURCES, gate=None):
             if thin:  # (the owner, 2026-11-01: "use it from now on for research"): Cloudflare's browsers read the pages Ollama's search gave too
                 # little text for, all at once. Not the others: re-reading them all took a search from 1.9 s to 15.5 s, measured that day,
                 # for the same SOURCE_CHARS a page
-                read = await asyncio.gather(*(cf_markdown(c, picks[i]["url"], cloud) for i in thin))
+                read = await enough([cf_markdown(c, picks[i]["url"], cloud) for i in thin], n - len(picks) + len(thin), lambda md: len(md) >= SOURCE_MIN_CHARS)
                 for i, md in zip(thin, read):
-                    if len(md) >= SOURCE_MIN_CHARS:
+                    if md and len(md) >= SOURCE_MIN_CHARS:
                         texts[i], how = (md[:PAGE_MAX], None), "Ollama's web search and Cloudflare's browsers"
         else:
             async with gate or contextlib.nullcontext():
                 engine, found, why = await results(c, query)
             picks, how = [r for r in found if not skip(r["url"])][:TRY], "Cloudflare's browsers" if cloud else "plain HTTP"
-            texts = await asyncio.gather(*(fetch_text(c, r["url"], cloud) for r in picks))
+            texts = [t or ("", None) for t in await enough([fetch_text(c, r["url"], cloud) for r in picks], n, lambda t: len(t[0]) >= SOURCE_MIN_CHARS)]
     sources = []
     for r, (text, landed) in zip(picks, texts):
         if len(text) >= SOURCE_MIN_CHARS and len(sources) < n:
@@ -586,7 +686,7 @@ def evidence(found):
     parts = [f"Web search for “{found['query']}” ({found['engine'] or 'no engine answered'}; pages read over {found.get('browsers') or 'plain HTTP'}), "
              f"read {time.strftime('%Y-%m-%d')}."]
     for s in found["sources"]:
-        parts.append(f"[{s['n']}] {s['title']}\n{s['url']}\n{s['text']}")
+        parts.append(f"[{s['n']}] {s['title']}\n{s['url']}" + (f" (published {s['date']})" if s.get("date") else "") + f"\n{s['text']}")
     if found["news"]:
         parts.append("Latest headlines (Google News):\n" + "\n".join(
             f"[{h['n']}] {h['date'] or 'undated'} · {h['source'] or 'unknown source'}: {h['title']}" for h in found["news"]))
@@ -791,7 +891,7 @@ def own_words(found, most=12, chars=1500):
     return "\n\n".join(f"{s.get('heading') or ''}\n{s.get('text') or ''}".strip() for p in read for s in p.get("sections") or [])[:chars].strip()
 
 
-_ANY_LINK = re.compile(r"\[([^\]]*)\]\((https?://[^)\s]+|L\d+)\)|\[(L\d+)\]|<?(https?://[^\s<>()\]]+[^\s<>()\].,;:!?'\"])>?")
+_ANY_LINK = re.compile(r"\[([^\]]*)\]\((https?://[^)\s]+(?=\))|https?://[^)\]\s]+(?=\])|L\d+)[)\]]|\[(L\d+)\]|<?(https?://[^\s<>()\]]+[^\s<>()\].,;:!?'\"])>?")
 
 
 def known_links(text, links):
@@ -1095,6 +1195,9 @@ def _check_links():
                                             "- [A lion seen near Mount Datar](https://ex.test/3)"], own_words(news)
     assert own_words({**news, "by": "jev"}) == "Top\nRain in Surat" and own_words({"pages": [{"access": "failed", "url": "https://ex.test/"}]}) == "", "a study of a site: its text"
     said = "1. Fire in Surat ([source](https://ex.test/a)). 2. Made up: https://fake.test/x, and [a story](https://fake.test/y). 3. Bare https://ex.test/a."
+    assert known_links("[Acme](https://a.test/x] and [B](https://b.test/y]", {"L1": "https://a.test/x"}) == "[Acme](https://a.test/x) and B", "closed with the wrong bracket"
+    assert known_links("Fire [source](L1] and [source](L9]. See [a](https://ex.test/a).", {"L1": "https://ex.test/a"}) == \
+        "Fire [source](https://ex.test/a) and source. See [a](https://ex.test/a).", "a link closed with the wrong bracket never reaches the owner raw"
     assert known_links("Fire [source](L1), flood [L2] and [source](L9).", {"L1": "https://ex.test/a", "L2": "https://ex.test/b"}) == \
         "Fire [source](https://ex.test/a), flood [source](https://ex.test/b) and source."
     assert known_links(said, {"L1": "https://ex.test/a"}) == "1. Fire in Surat ([source](https://ex.test/a)). 2. Made up: , and a story. 3. Bare https://ex.test/a.", known_links(said, {"https://ex.test/a"})
@@ -1233,6 +1336,56 @@ if __name__ == "__main__":
         assert f["browsers"] == "Ollama's web search" and not _asked and [s["url"] for s in f["sources"]] == ["https://b.test/"], f
     finally:
         globals().update(ollama_search=_real[0], cf_markdown=_real[1], cloud_browser=_real[2], headlines=_real[3])
+    # Exa and Parallel (2026-12-27): what each answers, read; both at once, a page both list kept once; a service that fails, refuses or never answers costs no search
+    _long = "Heat pumps move heat. " * 20
+    _exa = {"content": [{"type": "text", "text": f"Title: How it works\nURL: https://a.test/pump\nPublished: 2024-02-02T12:00:00.000Z\nAuthor: N/A\nHighlights:\n{_long}\n\nTitle: not a page\n\n---\n\n"
+             f"Title: Cold places\nURL: https://b.test/cold/\nPublished: N/A\nAuthor: T. M.\nHighlights:\n{_long}\n\n---\n\nTitle: Thin\nURL: https://thin.test/\nHighlights:\nfew words"}]}
+    _par = {"structuredContent": {"results": [{"url": "https://b.test/cold", "title": "Cold places", "publish_date": "2026-12-17", "excerpts": [_long]},
+             {"url": "https://www.youtube.com/watch?v=1", "title": "A video", "excerpts": [_long]}, {"url": "javascript:1", "title": "no"}, {"url": "https://c.test/", "title": None, "excerpts": [_long, "More."]}]}}
+    _pe = parse_exa(_exa)
+    assert [(r["title"], r["url"], r["date"]) for r in _pe] == [("How it works", "https://a.test/pump", "2024-02-02"), ("Cold places", "https://b.test/cold/", None), ("Thin", "https://thin.test/", None)] \
+        and _pe[0]["text"].endswith("Title: not a page") and "---" not in _pe[1]["text"], _pe
+    assert parse_exa({}) == [] and parse_parallel({}) == [] and [r["title"] for r in parse_parallel(_par)] == ["Cold places", "A video", "https://c.test/"]
+    _sent = []
+
+    def _services(exa=200, par=200):
+        def answer(q):
+            _sent.append(json.loads(q.content)["params"])
+            if "exa" in str(q.url):
+                return httpx.Response(exa, headers={"content-type": "text/event-stream"}, text="event: message\ndata: " + json.dumps({"result": _exa}, ensure_ascii=False) + "\n\n") if exa == 200 else httpx.Response(exa, text="busy")
+            return httpx.Response(par, json={"result": _par}) if par == 200 else httpx.Response(200, json={"result": {"isError": True, "content": []}}) if par else httpx.Response(200, text="not json")
+        return lambda: httpx.AsyncClient(verify=False, transport=httpx.MockTransport(answer))
+    _real_client = client
+    try:
+        globals()["client"] = _services()
+        _lk = asyncio.run(look(["how do heat pumps work"], recent=False))
+        assert [s["url"] for s in _lk["sources"]] == ["https://a.test/pump", "https://b.test/cold", "https://c.test/"] and _lk["engine"] == "Exa and Parallel" and _lk["why"] is None, _lk
+        assert "(published 2026-12-17)" in evidence(_lk) and [x["name"] for x in _sent] == ["web_search_exa", "web_search"] and _sent[0]["arguments"]["query"] == "how do heat pumps work"
+        _lk = asyncio.run(look(["one", "two"], recent=False))
+        assert [s["n"] for s in _lk["sources"]] == [1, 2, 3] and _lk["query"] == "one · two · one", "two questions, each page once"
+        globals()["client"] = _services(exa=429)
+        assert asyncio.run(look(["x"], recent=False))["engine"] == "Parallel"
+        for _bad in (500, 0):
+            globals()["client"] = _services(exa=429, par=_bad)
+            _lk = asyncio.run(look(["x"], recent=False))
+            assert _lk["sources"] == [] and _lk["why"], "neither answered: nothing, and why"
+    finally:
+        globals()["client"] = _real_client
+    # enough pages are in: the better placed one a moment later still counts, one that never comes isn't waited for (2026-12-27); too few good ones: all are
+    async def _page(after, text):
+        await asyncio.sleep(after)
+        return text
+    _grace, _t = PAGE_GRACE_S, time.monotonic()
+    globals()["PAGE_GRACE_S"] = 0.3
+    try:
+        async def _wait(*pages, n=2):
+            return await enough([_page(*p) for p in pages], n, lambda t: len(t) > 3)
+        assert asyncio.run(_wait((3600, "never"), (0.1, "later"), (0, "first"), (0, "no"), (0, "second"))) == [None, "later", "first", "no", "second"]
+        assert time.monotonic() - _t < 2, "the page that never comes isn't waited for"
+        assert asyncio.run(_wait((0.5, "late one"), (0, "first"), (0, "no"))) == ["late one", "first", "no"], "not enough yet: waited for"
+        assert asyncio.run(enough([], 2, len)) == [], "no results, no wait"
+    finally:
+        globals()["PAGE_GRACE_S"] = _grace
     # a long request's searches, as a model planned them, and their finds as one numbered list
     assert search_plan("<think>hmm</think>\n1. BharatGen Param-1 launch\n- IndiaAI Mission GPUs 2026\n\n\"GIFT City AI data centre\"\n"
                        "2) bharatgen param-1 launch\n* " + "x" * 200) == ["BharatGen Param-1 launch", "IndiaAI Mission GPUs 2026", "GIFT City AI data centre"]

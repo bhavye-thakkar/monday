@@ -96,9 +96,9 @@ def listed():
 
 if __name__ == "__main__":
     import time
-    t0 = time.perf_counter()
+    t0 = time.process_time()  # (its own computing: beside other checks the clock said 2.76 s, 2026-12-26)
     made = {k: wav(k, 1.0) for k in SOUNDS}
-    took = time.perf_counter() - t0
+    took = time.process_time() - t0
     pcm = {k: array("h", w[44:]) for k, w in made.items()}
     loud = lambda key, vol: max(map(abs, array("h", wav(key, vol)[44:])))  # noqa: E731
     assert len(SOUNDS) == 28 and [len(x) for _, x in listed()] == [13, 8, 7], [len(x) for _, x in listed()]
