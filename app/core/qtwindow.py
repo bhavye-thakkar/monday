@@ -1431,6 +1431,10 @@ class Window(QMainWindow):
                 self.asked.setdefault(m["id"], {"spoken": spoken_, "said": None, "held": held_, "at": m.get("created_at") or time.time()})
                 if self.notch is not None:  # (the notch's closed bar shows its answer too; 2026-10-27: a spoken question's never did)
                     self.notch.state.asked.add(m["id"])
+            elif m.get("role") == "user" and (m.get("meta") or {}).get("part_of") in self.asked:  # the second half of a sentence said here: its answer is said too (Monday._in_turn)
+                self.asked.setdefault(m["id"], {**self.asked[m["meta"]["part_of"]], "said": None})
+                if self.notch is not None:
+                    self.notch.state.asked.add(m["id"])
             else:
                 self._ring(m)
                 self._maybe_say(m)
@@ -1696,7 +1700,7 @@ class Window(QMainWindow):
             if on and self.call is None and self.voice.get("after_answer") is True and time.monotonic() - self.speaker.stopped_at > 1.0:
                 self.bridge.post("/api/voice/answered", None)
 
-    def command(self, text, attachments=(), timing=None, utterance=None, spoken=False, done=None, answered=None, edit_of=None):
+    def command(self, text, attachments=(), timing=None, utterance=None, spoken=False, done=None, answered=None, edit_of=None, answers=None):
         """Something said or typed to Monday (POST /api/command: Jev, then the work; one pipeline for the window, the notch and the
         ear). What it was is kept, so its answer can be said out loud. done(message, err); answered(Core's whole answer, err)."""
         again, self.unsure = getattr(self, "unsure", None), None  # (the last one's words and id, when Core may have it already)
@@ -1720,7 +1724,7 @@ class Window(QMainWindow):
             if answered:
                 answered(d or {}, err)
         self.bridge.post("/api/command", {"text": text, "client_id": cid, "attachments": list(attachments), "timing": timing,
-                                          "utterance": utterance, **({"edit_of": edit_of} if edit_of is not None else {})}, got)
+                                          "utterance": utterance, **({"edit_of": edit_of} if edit_of is not None else {}), **({"answers": answers} if answers is not None else {})}, got)
 
     # the ear (native.Ear: Core's microphone, driven from here)
     def toggle_mic(self):
@@ -7756,7 +7760,7 @@ class ChatScreen(Screen):
             if m["id"] in self.shown:
                 return None
             self.shown.add(m["id"])
-            self.held.append(m)
+            self.held = [*self.held, m]  # (none loaded yet: the class's own empty tuple, and a message that came in the first seconds raised here, 2026-12-27)
         if getattr(self, "greeting", None) is not None:
             self._ungreet()
         day = time.strftime("%Y-%m-%d", time.localtime(m.get("created_at") or time.time()))
@@ -8064,6 +8068,11 @@ class ChatScreen(Screen):
         v.addWidget(prose)
         foot = QHBoxLayout()
         foot.setSpacing(10)
+        for words in meta.get("next") or ():  # what can be said next about this answer ("Put it in"), a click away
+            nxt = Button(words, "secondary", height=22, name=f"Say: {words}")
+            nxt.clicked.connect(lambda _=False, b=nxt, words=words: (b.setEnabled(False), self.win.command(  # (about this answer; what is being typed or attached stays where it is)
+                words, answers=m.get("id"), done=lambda _d, err: self._say(not_sent(err)) if err else None)))
+            foot.addWidget(nxt)
         if meta.get("review"):  # a GitHub helper's draft (core/reviews.py)
             read = Button("Read the draft", "quiet", height=22, name="Read the draft on the Bots page")
             read.clicked.connect(lambda: (self.win.show_page("bots"), self.win.screens["bots"].open_review(meta["review"])))
@@ -8133,6 +8142,7 @@ class ChatScreen(Screen):
     def _options(self, m):
         meta = m.get("meta") or {}
         bot, opts = meta.get("bot"), [str(o) for o in meta.get("options") or []][:6]
+        its = m.get("id") if str(meta.get("question")).startswith(("work:", "depth")) else None  # (an older card's “Answer from it” is about its own question)
         card = Card(m.get("text") or "", meta.get("note"), up=True, pad=16)
         if bot:
             card.lay.insertWidget(0, self._who(bot))
@@ -8146,7 +8156,7 @@ class ChatScreen(Screen):
                 b.kind = "light" if k == i else "ghost"
                 b.setAccessibleName(f"{'Chosen' if k == i else 'Not chosen'}: {opts[k]}")
                 b.update()
-            self.send(f"{bot}, {opts[i]}" if bot else opts[i])
+            self.send(f"{bot}, {opts[i]}" if bot else opts[i], answers=its)
         buttons = []
         for i, o in enumerate(opts):
             b = Button(f"{chr(65 + i)}   {o}", "secondary", height=30, name=f"Answer {chr(65 + i)}: {o}")
@@ -8161,7 +8171,7 @@ class ChatScreen(Screen):
                 own.setEnabled(False)
                 for b in buttons:
                     b.setEnabled(False)
-                self.send(f"{bot}, {own.text().strip()}" if bot else own.text().strip())
+                self.send(f"{bot}, {own.text().strip()}" if bot else own.text().strip(), answers=its)
         own.returnPressed.connect(mine)
         low = QHBoxLayout()
         low.setSpacing(8)
@@ -8482,7 +8492,7 @@ class ChatScreen(Screen):
         else:
             self.send()
 
-    def send(self, text=None):
+    def send(self, text=None, answers=None):
         typed = text is None or not isinstance(text, str)
         text = (text if isinstance(text, str) else self.box.toPlainText()).strip()
         if typed and self.pasted:  # (the long pastes held as chips go after what is typed)
@@ -8507,7 +8517,7 @@ class ChatScreen(Screen):
                     self.box.setPlainText(text)
             else:
                 self._say("")
-        self.win.command(text, atts, done=done, edit_of=edit_of)
+        self.win.command(text, atts, done=done, edit_of=edit_of, answers=answers)
 
     def _say(self, words):
         self.note.setText(words)
@@ -13420,6 +13430,14 @@ class McpScreen(Screen):
         else:
             self._show_list()
 
+    def ask(self, mode, q=None):
+        """“Connect Notion”: the page on that service (qtnotch.navigate)."""
+        self.ensure()
+        self.search.blockSignals(True)
+        self.search.setText(q or "")
+        self.search.blockSignals(False)
+        self._view(mode)
+
     def _searching(self, _t):
         if self.mode == "yours":
             self._show_list()
@@ -17044,6 +17062,9 @@ def _check():
     posts_ = len(core.calls)
     mp._plus({"title": "Slack", "name": "com.slack/mcp", "source": "preset", "via": "apps", "remotes": [{"url": "https://connect.composio.dev/mcp"}]})
     check("connectors: a service with no sign-in of its own for Monday opens Apps on its name; nothing is added", mp.mode == "apps" and mp.search.text() == "Slack" and not any(c[0] == "POST" for c in core.calls[posts_:]))
+    mp.ask("discover", "Notion")
+    check("connectors: asked for by name: the page on that service", mp.mode == "discover" and mp.search.text() == "Notion")
+    mp.ask("yours")
     mp._plus({"title": "Gmail", "name": "com.google/gmail", "source": "preset", "via": "mail", "remotes": []})
     check("connectors: Gmail opens the Mail page", win.current == "mail", win.current)
     win.show_page("mcp")
@@ -18076,6 +18097,12 @@ def _check():
           ends == [True] * 3, f"{ends} {bar_.value()} {bar_.maximum()}")
     # (2026-12-23) a finished reply never moves an owner who reads further up; their own words do
     say_c2 = lambda i, role: c2.on_event({"type": "MESSAGE_CREATED", "data": {"message": {"id": i, "role": role, "kind": "text", "text": "And this. " * 40, "meta": {}}}})  # noqa: E731
+    kept_ = c2.held
+    del c2.held  # as before the first page of messages is there
+    say_c2(549, "monday")
+    check("chat: a message that comes before the first ones are loaded is shown", [m_["id"] for m_ in c2.held] == [549] and type(c2).held == (), f"{c2.held}")
+    c2.held = kept_
+    calm()
     bar_.setValue(bar_.maximum() // 2)
     held_ = bar_.value()
     say_c2(550, "monday")
@@ -18688,6 +18715,14 @@ def _check():
     card9.shut.click()
     check("chat: a question is answered in its own card, or put away", any(c[1] == "/api/command" and c[2]["text"] == "Scout, medium" for c in core.calls) and off9 and card9.isHidden(),
           (off9, core.calls[-2:]))
+    nxt9 = next(b for b in ch9._reply({"id": 4711, "text": "We should meet tomorrow.", "meta": {"next": ["Put it in"]}}).findChildren(Button) if b.accessibleName() == "Say: Put it in")
+    ch9.attachments.append(("f9", "photo.png"))
+    nxt9.click()
+    kept9 = ch9.attachments == [("f9", "photo.png")]
+    ch9.attachments.clear()
+    off9 = not nxt9.isEnabled()
+    bridge.settle()
+    check("chat: what can be said next about an answer is a button on it, once", any(c[1] == "/api/command" and c[2]["text"] == "Put it in" and c[2].get("answers") == 4711 and not c[2].get("attachments") for c in core.calls) and off9 and kept9, (off9, kept9, core.calls[-2:]))
     took9, real9 = [], ch9._attach_path
     ch9._attach_path = took9.append
     win.show_page("home")

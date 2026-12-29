@@ -26,9 +26,14 @@ class _Pc extends RemoteApi {
 }
 
 Approval _ask(String id) => Approval.fromJson({'id': id, 'what': 'Run a command: command: npm test $id', 'risk': 'LOW', 'asked_at': 0});
-Future<void> _real(WidgetTester t, int ms) => t.runAsync(() => Future.delayed(Duration(milliseconds: ms)));
+int _now = 0; // the guard's clock
+Future<void> _later(WidgetTester t, int ms) {
+  _now += ms;
+  return t.runAsync(() => Future.delayed(Duration.zero));
+}
 
 void main() {
+  setUp(() => AnswerGuard.now = () => _now);
   testWidgets('a tap in the first 600 ms sends nothing, the next press sends once', (tester) async {
     final pc = _Pc();
     final s = Session()
@@ -43,10 +48,10 @@ void main() {
     await tester.tap(find.text('Allow'));
     await tester.tap(find.text('Deny'));
     final slow = await tester.startGesture(tester.getCenter(find.text('Allow'))); // begun too soon, let go late
-    await _real(tester, 300);
+    await _later(tester, 300);
     s.apply(RemoteEvent.fromJson({'type': 'MCP_CHANGED', 'data': <String, dynamic>{}}));
     await tester.pump(); // the same request drawn again: its time goes on
-    await _real(tester, guardMs - 250);
+    await _later(tester, guardMs - 250);
     await slow.up();
     await tester.pump();
     expect(pc.sent, isEmpty, reason: 'a press that began too soon stays nothing');
@@ -61,7 +66,7 @@ void main() {
     expect(find.textContaining('npm test 8'), findsOneWidget, reason: 'the next one shows at once');
     await tester.tap(find.text('Allow'));
     expect(pc.sent, hasLength(1), reason: 'and has a guard of its own');
-    await _real(tester, guardMs + 50);
+    await _later(tester, guardMs + 50);
     await tester.tap(find.text('Deny'));
     await tester.pump();
     expect(pc.sent, [('7', true), ('8', false)]);
@@ -91,7 +96,7 @@ void main() {
     await gone.up(); // (its card went under the finger: it blocks nothing after it)
     await tester.pump();
     final soon = await tester.startGesture(tester.getCenter(find.text('Allow')), pointer: 1);
-    await _real(tester, guardMs + 50);
+    await _later(tester, guardMs + 50);
     final other = await tester.startGesture(tester.getCenter(find.text('Deny')), pointer: 2);
     await other.cancel();
     await soon.up();
@@ -111,14 +116,14 @@ void main() {
     await tester.pumpAndSettle();
     s.apply(RemoteEvent.fromJson({'type': 'PERMISSION_REQUIRED', 'data': {'id': '7', 'what': 'Run a command: command: rm x', 'risk': 'HIGH'}}));
     await tester.pump();
-    await _real(tester, guardMs + 50);
+    await _later(tester, guardMs + 50);
     nav.pop();
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 400));
     await tester.tap(find.text('Allow'));
     await tester.pump();
     expect(pc.sent, isEmpty, reason: 'nobody saw it before');
-    await _real(tester, guardMs + 50);
+    await _later(tester, guardMs + 50);
     await tester.tap(find.text('Allow'));
     await tester.pump();
     expect(pc.sent, [('7', true)]);
@@ -149,7 +154,7 @@ void main() {
       child: MaterialApp(home: Scaffold(body: Consumer<Session>(builder: (_, s, __) => ApprovalBanner(session: s)))),
     ));
     Future<void> press(String what) async {
-      await _real(tester, guardMs + 50);
+      await _later(tester, guardMs + 50);
       await tester.tap(find.text(what));
       await tester.pump();
       await tester.pump();

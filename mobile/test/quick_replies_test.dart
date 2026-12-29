@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monday_companion/core/credentials.dart';
+import 'package:monday_companion/core/models.dart';
 import 'package:monday_companion/core/prefs.dart';
 import 'package:monday_companion/theme.dart';
 import 'package:monday_companion/ui/quick_replies.dart';
@@ -17,6 +18,17 @@ class _Slow implements FlutterSecureStorage {
 }
 
 void main() {
+  testWidgets('the answers to a question are buttons, and a tap sends that one', (tester) async {
+    final m = Message.fromJson({'id': 1, 'role': 'assistant', 'text': 'Which one?', 'ts': 1.0, 'options': ['Detailed', 3, 'Regular']});
+    expect(m.options, ['Detailed', 'Regular']);
+    expect(Message.fromJson({'id': 2}).options, isEmpty);
+    final sent = <String>[];
+    await tester.pumpWidget(MaterialApp(theme: mondayTheme(), home: Scaffold(body: AnswerChips(options: m.options, onPick: sent.add))));
+    await tester.tap(find.text('Regular'));
+    expect(sent, ['Regular']);
+    expect(tester.getSize(find.ancestor(of: find.text('Regular'), matching: find.byType(GestureDetector)).first).height, greaterThanOrEqualTo(48));
+  });
+
   testWidgets('a tap fills; Keep, remove, Undo; twelve at most', (tester) async {
     FlutterSecureStorage.setMockInitialValues({});
     final box = TextEditingController(), focus = FocusNode();

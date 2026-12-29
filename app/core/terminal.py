@@ -33,7 +33,9 @@ _URL = re.compile(r"https?://(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1?\])(?::\
 
 
 def shell(cmd):
-    """argv for a command line: PowerShell for PowerShell syntax (sent encoded, so quoting survives), else cmd.exe."""
+    """argv for a command line: PowerShell for PowerShell syntax (sent encoded, so quoting survives), else cmd.exe. A list is a program and its arguments: no shell reads them (a file's name can hold anything)."""
+    if isinstance(cmd, (list, tuple)):
+        return list(cmd), False
     if _POWERSHELL.search(cmd):
         # No progress records: redirected, PowerShell would print them as CLIXML noise.
         script = "$ProgressPreference='SilentlyContinue'; " + cmd
@@ -45,7 +47,7 @@ async def _spawn(cmd, cwd, extra=None):
     argv, use_shell = shell(cmd)
     env = {**probes.worker_env(), "PYTHONIOENCODING": "utf-8", "PYTHONUNBUFFERED": "1", "FORCE_COLOR": "0", "NO_COLOR": "1", "CI": "1", **(extra or {})}
     kw = dict(cwd=cwd, env=env, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
-              limit=1 << 20, creationflags=NO_WINDOW)
+              limit=1 << 20, creationflags=NO_WINDOW | (0x4000 if NO_WINDOW and isinstance(cmd, (list, tuple)) else 0))  # (below normal: a video being made never slows what the owner does)
     return await (asyncio.create_subprocess_shell(argv, **kw) if use_shell else asyncio.create_subprocess_exec(*argv, **kw))
 
 

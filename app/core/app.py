@@ -2542,6 +2542,7 @@ class CommandIn(BaseModel):
     timing: dict[str, float] | None = None  # the HUD's speech marks (epoch ms) for latency traces
     utterance: str | None = None            # the spoken sentence this is the end of: its first clause may have run early
     edit_of: int | None = None              # a new version of the owner's last message: an edit, or Regenerate (2026-12-18, Monday.supersede)
+    answers: int | None = None              # the message whose button was pressed: two questions may have the same one ("Answer from it")
 
 
 class ReactIn(BaseModel):
@@ -2578,7 +2579,7 @@ async def command(body: CommandIn, request: Request):
     dry = source == TEST and request.headers.get("x-monday-dry") == "route"  # (the routing benchmark, tests/bench/route.py: Jev and every rule decide, nothing runs)
     try:
         return await core.command(body.text, source, body.client_id, body.attachments, body.timing, (body.utterance or "")[:64] or None, dry=dry,
-                                  edit_of=body.edit_of)
+                                  edit_of=body.edit_of, answers=body.answers)
     except ValueError as e:
         raise HTTPException(400, str(e))
 
@@ -3449,7 +3450,7 @@ async def board_draw(body: BoardDrawIn):
             notes.get(core.db, body.id)
         except KeyError as e:
             raise HTTPException(404, e.args[0])
-    core.spawn(core.draw_board(what[:2000], body.id, body.depth or router.depth_said(what)))
+    core.spawn(core.talk(core.draw_board(what[:2000], body.id, body.depth or router.depth_said(what))))  # (talk: Stop reaches it)
     return {"ok": True, "id": body.id}
 
 

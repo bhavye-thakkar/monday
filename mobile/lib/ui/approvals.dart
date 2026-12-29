@@ -22,18 +22,18 @@ const guardMs = 600;
 /// buttons look and stay as they are, and the next press counts). Kept by the request's id: the same request drawn again keeps its time
 /// (Coucou 0.9.1, MIT: NotchViews.swift).
 class AnswerGuard {
+  static final _clock = Stopwatch()..start();
+  static int Function() now = () => _clock.elapsedMilliseconds; // (a test sets its own: on a busy PC its taps came after the 600 ms)
   String? _id;
-  final _shown = Stopwatch();
+  int? _shown;
   void show(String id) {
     if (id == _id) return;
     _id = id;
     restart();
   }
 
-  void restart() => _shown
-    ..reset()
-    ..start();
-  bool get early => _shown.elapsedMilliseconds < guardMs;
+  void restart() => _shown = now();
+  bool get early => _shown == null || now() - _shown! < guardMs;
 }
 
 class ApprovalBanner extends StatefulWidget {

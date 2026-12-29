@@ -268,12 +268,12 @@ OLLAMA_PATIENT_S = 30  # how long its answer may take where nobody waits for a r
 OLLAMA_SLOW_S = 120  # a late answer this soon after a real one is a busy PC; silent for longer, it is offline
 
 
-def ollama_listening():
-    """Something holds Ollama's port: a server that may still be starting (its first start after a reboot spends ~55 s
+def ollama_listening(base=None):
+    """Something holds Ollama's port (or the one of `base`, another server on this PC): a server that may still be starting (its first start after a reboot spends ~55 s
     discovering GPUs before it answers) or is busy. Starting a second one then would only fail to bind."""
     import socket
     from urllib.parse import urlsplit
-    u = urlsplit(OLLAMA)
+    u = urlsplit(base or OLLAMA)
     try:
         socket.create_connection((u.hostname, u.port or 11434), timeout=0.5).close()
         return True
@@ -596,6 +596,8 @@ class Health:
                 async with httpx.AsyncClient(timeout=3, verify=tls()) as c:
                     r = await c.get(f"{providers.PROVIDERS['freellmapi']['base']}/models", headers=providers._headers("freellmapi", key))
             except httpx.HTTPError:
+                if await asyncio.to_thread(ollama_listening, providers.PROVIDERS["freellmapi"]["base"]):  # (2026-12-28: "offline" while it had run for a day, so Monday started a second one beside it on a PC short of memory)
+                    return {"status": "error", "detail": "FreeLLMAPI's router is running, but didn't answer within 3 seconds: this PC is busy."}
                 return {"status": "offline", "detail": "FreeLLMAPI's router isn't answering: start E:\\freellmapi\\start-freellmapi.cmd."}
             if r.status_code != 200:
                 return {"status": "error", "detail": f"FreeLLMAPI answered HTTP {r.status_code}: check the unified key in Monday\\.env."}
@@ -791,6 +793,7 @@ async def git_diff(root: Path, files=None, max_bytes=200_000):
 NEEDED = (("fastapi", "fastapi", "Core's API"), ("uvicorn", "uvicorn", "Core's server"), ("pydantic", "pydantic", "Core's API"),
           ("httpx", "httpx", "every call Monday makes"), ("typesafe_sdk", "typesafe-sdk", "Jev"), ("psutil", "psutil", "the health checks"),
           ("requests", "requests", "reading the web"), ("yaml", "PyYAML", "settings files"), ("pypdf", "pypdf", "reading PDFs"),
+          ("pypdfium2", "pypdfium2", "drawing a PDF's pages: PDF to pictures, and the words of a scan"),
           ("PIL", "pillow", "pictures and the icon"),
           ("cryptography", "cryptography", "the phone companion's certificate and the update signatures"),
           ("playwright", "playwright", "Monday's own Chrome: the web, read whole (2026-10-30)"),
@@ -979,6 +982,18 @@ if __name__ == "__main__":  # python -m core.probes: the checks that need no ser
             r = asyncio.run(Health().internet())
             assert r["status"] == "online" and urlsplit(INTERNET_URLS[1]).hostname in r["detail"] and time.monotonic() - _t < 1, \
                 ("one address that answers is enough, at once", answer_.__name__, r)
+        # the free AIs' router too slow to answer (2026-12-28): busy while something listens there, offline (and started) only when nothing does
+        from . import providers as _pv
+        _kept = _pv.key_for, _pv._headers, ollama_listening
+        _pv.key_for, _pv._headers = lambda *a, **k: "test", lambda *a, **k: {}
+        httpx.AsyncClient = _net(httpx.ReadTimeout)
+        try:
+            for _on, _is in ((True, "error"), (False, "offline")):
+                globals()["ollama_listening"] = lambda base=None: _on and base == _pv.PROVIDERS["freellmapi"]["base"]
+                r = asyncio.run(Health().freellmapi())
+                assert r["status"] == _is, (_on, r)
+        finally:
+            _pv.key_for, _pv._headers, globals()["ollama_listening"] = _kept
     finally:
         httpx.AsyncClient = _real_client
     # the sign-in probes (2026-10-27): the CLIs' own answers through the parsers, what Health.meta remembers of each check, and never a

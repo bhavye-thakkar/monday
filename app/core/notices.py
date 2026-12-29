@@ -47,7 +47,7 @@ class Notices:
         """While the owner wants no disturbance (remind.quiet_until), besides what waits for their OK: a reminder they set, and an answer to the phone itself."""
         meta = (d.get("message") or {}).get("meta") or {}
         asked = self.db.one("SELECT source, created_at FROM messages WHERE id=?", meta["reply_to"]) if meta.get("reply_to") else None
-        return bool(meta.get("rings")) or str((asked or {}).get("source") or "").startswith("phone")
+        return bool(meta.get("rings") or meta.get("to_phone")) or str((asked or {}).get("source") or "").startswith("phone")
 
     def woke(self, gap, now=None):
         """A tick, every 3 s: `gap` s after the last one (the laptop was asleep that long); a session that has stayed done is told now."""
@@ -116,7 +116,7 @@ class Notices:
                 or meta.get("chatroom") or m.get("task_id") and not meta.get("followup")):
             return None
         asked = self.db.one("SELECT source, created_at FROM messages WHERE id=?", meta["reply_to"]) if meta.get("reply_to") else None
-        if asked and not str(asked.get("source") or "").startswith("phone") and not meta.get("followup") and not worth_notifying(
+        if asked and not str(asked.get("source") or "").startswith("phone") and not meta.get("followup") and not meta.get("to_phone") and not worth_notifying(
                 kind, True, False, (m.get("created_at") or 0) - (asked.get("created_at") or 0)):
             return None
         return f"m{m.get('id')}", "message", meta.get("bot") or "Monday", text, m.get("task_id")
@@ -193,6 +193,7 @@ def _selfcheck():
     rows["quiet_until"] = 500.0  # no disturbance until then (2026-12-24)
     done_, ok_ = ("TASK_COMPLETED", {"task": {"id": "T1", "title": "Make it", "result": "Saved."}}), ("PERMISSION_REQUIRED", {"permission": {"id": 4, "action": "x"}})
     assert say(*done_, 400.0) is None and say(*done_, 501.0) and say(*ok_, 400.0)[1] == "ask", "held back, over by itself, and an OK still asked for"
+    assert say("MESSAGE_CREATED", msg(meta={"to_phone": True}), 400.0), "sent to the phone on purpose"
     assert say("MESSAGE_CREATED", msg(meta={"reply_to": 1}), 400.0) and say("MESSAGE_CREATED", msg(meta={"rings": True}), 400.0) and not say("MESSAGE_CREATED", msg(meta={}), 400.0)
     del rows["quiet_until"]
     print("notices self-check: OK")

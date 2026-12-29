@@ -1249,7 +1249,7 @@ def own_secrets(texts, env=None):
     """What must never be published: password-like words in the owner's own messages (after "password", or letters, digits and a sign in one word: not
     a path, a web or mail address or code) and the secrets in .env. Only compared, on this PC."""
     found = {(m.group(1) or m.group(2)).strip(" .,;!?\"'") for t in texts for m in _OWN_SECRET.finditer(t or "")}
-    return {v for v in found if len(v) >= 6} | {v for k, v in (env or {}).items() if len(v) >= 12 and (evidence._SECRET_NAME.search(k) or "ngrok" in v)}
+    return {v for v in found if len(v) >= 6} | {v for k, v in (env or {}).items() if len(v) >= (6 if "PASSWORD" in k else 12) and (evidence._SECRET_NAME.search(k) or "ngrok" in v)}
 
 
 def leak_reason(cmd, cwd, secrets, only=None):

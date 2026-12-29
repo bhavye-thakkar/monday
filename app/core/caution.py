@@ -176,7 +176,7 @@ def gated(s, ctx):
         return None if theirs(words, a.get("command"), True) else "runs a command"
     if tool == "coding_agents":
         return None if theirs(words, a.get("prompt"), True) else "gives work to a coding agent"
-    if tool == "filesystem" and act in ("create", "write", "move", "rename", "delete", "copy", "zip", "unzip"):
+    if tool == "filesystem" and act in ("create", "write", "move", "rename", "delete", "copy", "zip", "unzip", "remake"):
         return "changes files"
     url = a.get("url") if tool == "browser" and a.get("url") else a.get("target") if (tool, act) in (("computer", "open"), ("browser", "open_url")) else None
     if url and ADDRESS.match(str(url)):

@@ -7,6 +7,7 @@ python -m core.media           -> offline self-check
 python -m core.media --live    -> prints the media sessions (plays and pauses nothing)
 """
 import asyncio
+import contextlib
 import os
 import re
 import sys
@@ -203,10 +204,37 @@ async def play_in_app(c, app, url, title, name="YouTube", say=lambda _t: None):
                 f"can't confirm it.", verified=None, app=name, url=url)
 
 
-async def _press_skip(c, name, this):
-    """The player's Skip (an ad) pressed in the video's own window, the one whose title is the video's: its name, else None."""
+async def skip_ad(c, wait=6.0):
+    """“Skip this ad”: the ad's own Skip button pressed, in the window of what plays, else the one in front (2026-12-29: it had asked the player for the next video, which skips the video itself).
+    A skippable ad shows its button 5 s in, so it is looked for `wait` seconds."""
     from .chrome import AD_DISMISS
-    w = next((w for w in c.windows_for(name) if this(w.title)), None)  # (its window shows the video's title: not another tab's)
+    try:
+        x = pick(await sessions(), None)
+    except (ImportError, OSError):
+        x = None
+    w = x and (_page_window(x) or next(iter(c.windows_for(x["name"])), None)) or c.front()
+    if not w:
+        return failed("I see no window where an ad could be playing.")
+    end = time.monotonic() + wait
+    while True:
+        got = await _press_skip(c, None, None, w)
+        if not got and time.monotonic() >= end:  # (a page that shows its buttons only as pixels: read off the window, and only a Skip that stands alone)
+            with contextlib.suppress(Exception):
+                hit = await c.find("Skip", w)
+                if hit and hit.get("via") != "jev" and AD_DISMISS.match(str(hit.get("text") or (hit.get("element") or {}).get("name") or "")):
+                    await c.act_on(hit, w, "click")
+                    got = "Skip"
+        if got:
+            return done(f"Pressed “{got}” on the ad.", verified=None)
+        if time.monotonic() >= end:
+            return failed("I see no Skip button on it. Some ads can't be skipped. Say “next video” if you want the next one instead.")
+        await asyncio.sleep(APP_POLL_S)
+
+
+async def _press_skip(c, name, this, w=None):
+    """The player's Skip (an ad) pressed in the video's own window, the one whose title is the video's (or in `w`): its name, else None."""
+    from .chrome import AD_DISMISS
+    w = w or next((w for w in c.windows_for(name) if this(w.title)), None)  # (its window shows the video's title: not another tab's)
     if w is None:
         return None
     try:
@@ -459,7 +487,9 @@ async def now_playing(app=None):
         return failed("I can't read Windows' media sessions on this PC.")
     if not x:
         return done(f"{app_name(app)} has nothing loaded." if app else "Nothing is playing or paused right now.", verified=True)
-    return done(f"{x['name']} is {'playing' if x['status'] == 'playing' else x['status'] + ' on'} {describe(x)}.", verified=True, media=view(x))
+    at, long = _at(x) if "s" in x else (0, 0)
+    mmss = lambda t: (f"{int(t) // 3600}:{int(t) % 3600 // 60:02d}" if t >= 3600 else f"{int(t) // 60}") + f":{int(t) % 60:02d}"  # noqa: E731
+    return done(f"{x['name']} is {'playing' if x['status'] == 'playing' else x['status'] + ' on'} {describe(x)}." + (f" It's {mmss(long)} long, and at {mmss(at)} now." if long >= 1 and 0 <= at <= long else ""), verified=True, media=view(x))
 
 
 # -- Spotify: its search results, read from its own window ---------------------------------------------------------------
@@ -908,6 +938,24 @@ if __name__ == "__main__":
         finally:
             globals().update(sessions=keep[0], APP_POLL_S=keep[2], NUDGE_AFTER_S=keep[3], SKIP_AFTER_S=keep[4])
             cmp.open_web_app = keep[1]
+        # “skip this ad”: its own button, never the next video (2026-12-29)
+        keep_ = globals()["sessions"], APP_POLL_S
+        globals().update(sessions=found, APP_POLL_S=0.01)
+        try:
+            n = len(clicks)
+            r_ = await skip_ad(NS(windows_for=lambda _n: [app_w], front=lambda: app_w, elements=elements, act_on=act_on), 0.0)
+            assert r_["ok"] and r_["text"] == "Pressed “Skip Ad” on the ad." and len(clicks) == n + 1, r_
+
+            async def none_(*a, **k):
+                return []
+
+            async def nav_(*a):
+                return {"element": {"name": "Skip navigation", "role": "Button"}}
+            r_ = await skip_ad(NS(windows_for=lambda _n: [app_w], front=lambda: app_w, elements=none_, act_on=act_on, find=nav_), 0.0)
+            assert not r_["ok"] and "no Skip button" in r_["text"] and len(clicks) == n + 1, "never the page's own “Skip navigation”"
+        finally:
+            globals().update(sessions=keep_[0], APP_POLL_S=keep_[1])
+        del clicks[n:]
         assert opened == ["https://www.youtube.com/watch?v=1"] and r["ok"] and r["verified"] is True, r
         assert asked == ["Arijit Singh: Tum Hi Ho | Aashiqui 2"], f"Play asked of the video's own paused session only, once: {asked}"
         assert clicks and set(clicks) == {app_w.title}, f"Skip pressed in the app's window only, not the owner's other one: {clicks}"

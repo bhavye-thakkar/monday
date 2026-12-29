@@ -2,6 +2,8 @@
 // panel hanging from the top of the phone (its first line, the connection, is the Shell's) with who is working and what they do now, in the
 // light of the real state; the others; a new task and the way to the Agents and Services pages; then the numbers the PC holds: the plan
 // limits, this week, the last decisions (GET /remote/home). Only what the PC said, with its time; a part it didn't give isn't there.
+import 'dart:async';
+
 import 'package:flutter/material.dart' hide Step;
 import 'package:provider/provider.dart';
 
@@ -91,6 +93,10 @@ class _HomePageState extends State<HomePage> {
           _in(Card(
             clipBehavior: Clip.antiAlias,
             child: Column(children: [
+              if (s.online && can && (h?.canUnlock ?? false)) ...[
+                _go('Unlock my PC', 'It is locked now', Icons.lock_open_rounded, _unlock),
+                const Divider(),
+              ],
               if (s.online && can)
                 _go('New task', 'Say what, in which project, and who', Icons.add_rounded, () async {
                   final sent = await newTask(context);
@@ -138,6 +144,25 @@ class _HomePageState extends State<HomePage> {
         ],
       ),
     );
+  }
+
+  /// The PC opened from here (docs/adr/0072): asked once more, as a pocket can tap too; the words go the way of any other, and the answer stands in the chat.
+  Future<void> _unlock() async {
+    final s = context.read<Session>();
+    final yes = await showDialog<bool>(
+      context: context,
+      builder: (c) => AlertDialog(
+        title: const Text('Unlock your PC?'),
+        content: const Text('Its screen opens for whoever is in front of it.'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(c, false), child: const Text('Cancel')),
+          FilledButton(onPressed: () => Navigator.pop(c, true), child: const Text('Unlock')),
+        ],
+      ),
+    );
+    if (yes != true || !mounted) return;
+    unawaited(s.send('unlock my PC'));
+    widget.open('Chat');
   }
 
   /// Everything under the panel keeps the page's gutter.

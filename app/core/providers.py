@@ -626,7 +626,7 @@ async def stream(provider, model, messages, timeout=180, info=None, research=Fal
         raise RuntimeError(f"no {c['key']} configured")
     if c["style"] == "anthropic":
         system = "\n\n".join(m["content"] for m in messages if m["role"] == "system")
-        body = {"model": model, "max_tokens": 2048, "stream": True, "system": system,
+        body = {"model": model, "max_tokens": 8192, "stream": True, "system": system,  # (2048 cut a detailed research answer off in the middle)
                 "messages": [m for m in messages if m["role"] in ("user", "assistant")]}
         if json_mode:
             body.update(json_parameters(provider))

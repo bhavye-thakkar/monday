@@ -19,6 +19,8 @@ import zipfile
 import zlib
 from pathlib import Path
 
+from . import remind
+
 PART_MAX, CHAT_MAX, FILE_MAX = 12_000, 3_000_000, 400 * 2 ** 20  # characters of a message and of a chat; bytes of the copy
 LINE_MAX = WHOLE_MAX = 8 * 2 ** 20  # a longer line, a bigger one-piece log: left out
 LOOK_S, IDLE_S, STALE_S = 900, 120, 600
@@ -74,6 +76,13 @@ def parse(c):
     return None
 
 
+_WEEKDAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
+_MONTH = r"(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sept?(?:ember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)"
+# days gone by, as `since` reads them: "last week", "sunday", "3 days ago", "december", "diwali", "2024"
+SOON = rf"(?:today|yesterday|(?:the\s+)?day\s+before\s+yesterday|(?:this|last|past|the)\s+(?:week(?:end)?|month|year)|(?:the\s+)?(?:last|past)\s+\d+\s+(?:day|week|month)s?|\d+\s+(?:day|week|month)s?\s+ago|(?:last\s+|this\s+)?(?:{'|'.join(_WEEKDAYS)}))"
+GONE = rf"(?:{SOON}|{remind.SOME_DAY}|(?:last\s+|this\s+)?{_MONTH}(?:\s+(?:of\s+)?20\d\d)?|20\d\d)"
+
+
 def since(when, now=None):
     """(from, to) of "last week", "the last 3 days"… in this PC's days; (None, None) for no time."""
     if not when:
@@ -82,12 +91,36 @@ def since(when, now=None):
     t = time.localtime(now)
     day = lambda y, m, d: time.mktime((y, m, d, 0, 0, 0, 0, 0, -1))  # noqa: E731
     today = day(t.tm_year, t.tm_mon, t.tm_mday)
+    when = " ".join(when.lower().split()).removeprefix("the ")
+    if when.endswith(" ago") or when == "day before yesterday":
+        d = remind.near_day(when, now)
+        return d.timestamp(), day(d.year, d.month, d.day + 1)
     if m := re.search(r"(\d+)\s+(day|week|month)", when):
         return now - int(m[1]) * {"day": 1, "week": 7, "month": 30}[m[2]] * 86400, None
     monday = day(t.tm_year, t.tm_mon, t.tm_mday - t.tm_wday)
     return {"today": (today, None), "yesterday": (day(t.tm_year, t.tm_mon, t.tm_mday - 1), today), "this week": (monday, None),
             "last week": (day(t.tm_year, t.tm_mon, t.tm_mday - t.tm_wday - 7), monday), "this month": (day(t.tm_year, t.tm_mon, 1), None),
-            "last month": (day(t.tm_year, t.tm_mon - 1, 1), day(t.tm_year, t.tm_mon, 1))}.get(when, (None, None))
+            "last month": (day(t.tm_year, t.tm_mon - 1, 1), day(t.tm_year, t.tm_mon, 1)), "this year": (day(t.tm_year, 1, 1), None), "last year": (day(t.tm_year - 1, 1, 1), day(t.tm_year, 1, 1))}.get(when) or _once(when, t, day, today)
+
+
+def _once(when, t, day, today):
+    """`since` for a day or a month by its name: the last one there was."""
+    last, w = when.startswith("last "), re.sub(r"^(?:last|this|past)\s+", "", when)
+    if w in _WEEKDAYS or w == "weekend":
+        back = (t.tm_wday - (5 if w == "weekend" else _WEEKDAYS.index(w))) % 7
+        back += 7 * (last and back < (2 if w == "weekend" else 1))  # ("last sunday" on a Sunday, "last weekend" on one)
+        return day(t.tm_year, t.tm_mon, t.tm_mday - back), day(t.tm_year, t.tm_mon, t.tm_mday - back + (2 if w == "weekend" else 1))
+    if re.fullmatch(r"20\d\d", w):
+        return day(int(w), 1, 1), day(int(w) + 1, 1, 1)
+    if m := re.fullmatch(rf"({_MONTH})(?:\s+(?:of\s+)?(20\d\d))?", w):
+        mo = next(i for i, x in enumerate(("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"), 1) if m[1].startswith(x))
+        y = int(m[2]) if m[2] else t.tm_year - (mo > t.tm_mon or last and mo == t.tm_mon)  # ("last december" in December: last year's)
+        return day(y, mo, 1), day(y, mo + 1, 1)
+    for y in ("",) if re.search(r"20\d\d", w) else (f" {t.tm_year}", f" {t.tm_year - 1}"):  # (a date, a feast: this year's, else last year's)
+        d = remind.day_of(w + y, time.mktime(t))
+        if d and d.timestamp() <= today:
+            return d.timestamp(), day(d.year, d.month, d.day + 1)
+    return None, None
 
 
 # ---- the copy
@@ -997,6 +1030,8 @@ def _selfcheck():
         assert parse(s) is None, (s, parse(s))
     now = time.mktime((2026, 12, 23, 21, 0, 0, 0, 0, -1))  # a Wednesday
     d = lambda t: time.strftime("%Y-%m-%d", time.localtime(t))  # noqa: E731
+    assert [[x and d(x) for x in since(w, _t)] for _t in (time.mktime((2026, 12, 29, 18, 0, 0, 0, 0, -1)),) for w in ("sunday", "last tuesday", "last weekend", "day before yesterday", "december", "last december", "may", "2024", "christmas", "31 june")] == [
+        ["2026-12-27", "2026-12-28"], ["2026-12-22", "2026-12-23"], ["2026-12-26", "2026-12-28"], ["2026-12-27", "2026-12-28"], ["2026-12-01", "2027-01-01"], ["2025-12-01", "2026-01-01"], ["2026-05-01", "2026-06-01"], ["2024-01-01", "2025-01-01"], ["2026-12-25", "2026-12-26"], [None, None]]
     assert [d(x) for x in since("last week", now)] == ["2026-12-14", "2026-12-21"] and d(since("last month", now)[0]) == "2026-11-01" and since("the last 3 days", now)[0] == now - 3 * 86400
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
         t, db = Path(td), str(Path(td) / "chats.db")

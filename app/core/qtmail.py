@@ -458,11 +458,12 @@ class MailPage(QWidget):
             return
         subject = m["subject"] if re.match(r"re:", m["subject"], re.I) else f"Re: {m['subject']}"
         put = lambda **k: urllib.parse.urlencode(k, quote_via=urllib.parse.quote)  # noqa: E731
+        who = (m.get("reply") or m["from"])["address"]
         gmail = next((a for a in self.accounts if a["address"] == m["account"] and a["service"] == "Gmail"), None)
         if m["id"].startswith("web:"):  # (their browser: the account that is signed in there)
-            return self._open(f"https://mail.google.com/mail/?{put(view='cm', fs='1', to=m['from']['address'], su=subject)}")
-        self._open(f"https://mail.google.com/mail/?{put(authuser=m['account'], view='cm', fs='1', to=m['from']['address'], su=subject)}" if gmail else
-                   f"mailto:{urllib.parse.quote(m['from']['address'])}?{put(subject=subject)}")
+            return self._open(f"https://mail.google.com/mail/?{put(**({'authuser': m['account']} if '@' in m['account'] else {}), view='cm', fs='1', to=who, su=subject)}")
+        self._open(f"https://mail.google.com/mail/?{put(authuser=m['account'], view='cm', fs='1', to=who, su=subject)}" if gmail else
+                   f"mailto:{urllib.parse.quote(who, safe='@')}?{put(subject=subject)}")
 
     @staticmethod
     def _open(url):
@@ -598,6 +599,9 @@ def _selfcheck():
     pg.reply_btn.click()
     pg.paper.anchorClicked.emit(QUrl("https://shop.example/"))
     check("an answer is begun in the owner's Gmail; a link opens in their browser", "view=cm" in opened[-2] and "to=s1%40x.example" in opened[-2] and "su=Re%3A%20Subject" in opened[-2] and opened[-1] == "https://shop.example/", opened[-2:])
+    pg.mail = {"id": "web:1:0", "subject": "Keys", "from": {"name": "", "address": "a@x.example"}, "reply": {"name": "", "address": "help@x.example"}, "account": "asha@work.example"}
+    pg._reply()
+    check("… from the address the mail came to, and to the one it asks for", "authuser=asha%40work.example" in opened[-1] and "to=help%40x.example" in opened[-1], opened[-1])
     pg.back.setFocus()
     QTest.keyClick(pg, Qt.Key.Key_Escape)
     check("Esc: back to the list, at that mail", pg.list_.isVisible() and not pg.reader.isVisible() and pg.paper.toPlainText() == "")

@@ -188,6 +188,11 @@ _THE_PC = r"(?=.*\b(?:pc|laptop|computer|machine|system|windows)\b)"  # (named: 
 _BT_THING = r"(?:mouse|keyboard|head\s?phones?|head\s?set|ear\s?phones?|ear\s?buds?|air\s?pods|speakers?|controller|gamepad)"
 _NET = r"(?:(?:my|the|our|this)\s+)?(?:internet|net|wi-?\s?fi|network|connection|download)(?:\s+connection)?"
 _PC_FACTS = [(k, re.compile(rx, re.I)) for k, rx in (
+    ("users", r"^(?:(?:which|what)\s+(?:apps?|programs?)\s+(?:is|are)|(?:is\s+)?(?:any(?:thing|one|body)|some(?:thing|one|body)|(?:any|some)\s+(?:apps?|programs?))(?:\s+is)?|who(?:'s|\s+is)|what(?:'s|\s+is))\s+(?:currently\s+|still\s+|now\s+)?"
+              r"(?:using|accessing|recording\s+(?:with|through)|listening\s+(?:to|through)|watching\s+(?:me\s+)?through)\s+(?:my\s+|the\s+)?(?:web\s?cam(?:era)?|camera|mic(?:rophone)?)(?:\s+(?:right\s+)?now)?$|"
+              r"^is\s+(?:my|the)\s+(?:web\s?cam(?:era)?|camera|mic(?:rophone)?)\s+(?:being\s+used|in\s+use)(?:\s+(?:by\s+\w+(?:\s+\w+)?|(?:right\s+)?now))?$|^(?:which|what)\s+(?:app|program)\s+(?:last\s+used|used)\s+(?:my|the)\s+(?:web\s?cam(?:era)?|camera|mic(?:rophone)?)(?:\s+last)?$"),
+    ("loud", r"^(?:(?:which|what)\s+(?:app|program|window|tab)s?\s+(?:is|are)\s+(?:making|playing|causing)\s+(?:(?:the|this|that|all|any|some)\s+)*(?:sounds?|noises?|audio)|where(?:'s|\s+is)\s+(?:this|that|the)\s+(?:sound|noise|music|audio)\s+coming\s+from|"
+             r"what(?:'s|\s+is)\s+(?:making|playing)\s+(?:(?:the|this|that|all)\s+)*(?:sounds?|noises?|audio))(?:\s+(?:right\s+)?now)?$"),
     ("speed", rf"^(?:(?:(?:what(?:'s|\s+is)|check|test|measure|tell\s+me|how(?:'s|\s+is))\s+)?{_NET}(?:'s)?\s+speed(?:\s+test)?|(?:(?:run|do|start|make)\s+)?(?:an?\s+|the\s+)?(?:internet\s+|wi-?\s?fi\s+)?speed\s?test|"
               rf"how\s+(?:fast|slow|good)\s+is\s+{_NET}|is\s+{_NET}\s+(?:so\s+|very\s+|really\s+)?(?:slow|fast))(?:\s+(?:right\s+)?now|\s+today)?$"),
     ("paired", rf"^(?!.*\b(?:how\s+(?:do|can|to)|phone|wi-?\s?fi|network|router|disconnect|usb)\b)(?:(?:what|which|list|show|are\s+(?:there\s+)?any)\b.*\bdevices?\b.*\b(?:connected|paired)\b|(?:list|show)\s+(?:me\s+)?(?:my\s+)?bluetooth\s+devices|"
@@ -195,6 +200,8 @@ _PC_FACTS = [(k, re.compile(rx, re.I)) for k, rx in (
     ("startup", r"^(?!.*\b(?:stop|disable|enable|remove|turn|add|don'?t|open|make)\b.*\b(?:start-?\s?up|start(?:ing|s)?)\b)(?:.*\bstart-?\s?up\s+(?:apps?|programs?)\b|"
                 r"(?:what|which|show|list)\b.*\b(?:start|run|open|launch|load)s?\b.*\b(?:with\s+windows|at\s+(?:start-?\s?up|boot|log\s?in|sign-?\s?in)|on\s+(?:start-?\s?up|boot)|"
                 r"(?:when|once)\s+(?:i\s+(?:sign|log|turn|start|switch)|windows\s+starts|(?:my|the|this)\s+(?:pc|laptop|computer)\s+(?:starts|boots|turns))))"),
+    ("guard", r"^(?:is|are)\s+(?:my\s+|the\s+|this\s+)?(?:(?:pc|laptop|computer)(?:'s)?\s+)?(?:windows(?:'s?)?\s+)?(?:anti-?\s?virus|virus\s+protection|fire\s?wall|defender)(?:\s+(?:and|or)\s+(?:my\s+|the\s+)?(?:fire\s?wall|anti-?\s?virus))?\s+"
+              r"(?:(?:still|turned|switched)\s+)*(?:on|off|running|active|enabled|disabled|working)(?:\s+(?:right\s+)?now)?$|^(?:is\s+(?:my|this)\s+(?:pc|laptop|computer)|am\s+i)\s+protected(?:\s+(?:from|against)\s+viruses)?$"),
     ("age", r"^how\s+old\s+is\s+(?:my|this|the)\s+(?:pc|laptop|computer|machine)$|^when\s+(?:was\s+(?:my|this|the)\s+(?:pc|laptop|computer)\s+(?:made|built|bought)|did\s+i\s+(?:buy|get)\s+(?:my|this)\s+(?:pc|laptop|computer))$"),
     ("heat", r"^(?=.*\b(?:pc|laptop|computer|machine|cpu|gpu|processor|graphics)\b).*\b(?:temperature|temp|hot|overheat(?:ing|ed)?)\b"),
     ("wear", r"^(?!.*\b(?:phone|remote|car|watch|mouse|keyboard|head\w+|ear\w+|how\s+(?:do|can|to))\b)(?:.*\bbattery\b.*\b(?:health\w*|worn|wear|condition|degraded|capacity|cycles)\b|.*\b(?:health\w*|worn|condition|capacity|wear|cycles|should\s+i\s+replace)\b.*\bbattery\b|"
@@ -272,9 +279,74 @@ def paired():
     return None if r.returncode else [(n.strip(), on == "True", int(b) if b.isdigit() else None) for on, b, n in got if n.strip()]
 
 
+def used_words(asked, got=None):
+    """Who has the microphone open, by Windows' own list of its programs. The camera has no such list: since Windows 11 24H2 its record is a file only administrators may read, and the old
+    one in the registry stopped (2026-12-29: here it says October), so that is said instead of a "nobody" that can't be known."""
+    from . import mixer
+    if not re.search(r"\bmic", asked, re.I):
+        return "Windows keeps who uses the camera in a file that programs like me can't read. Windows' own Settings show it: Privacy & security, Camera, “Recent activity”."
+    try:
+        got = mixer.recording() if got is None else got
+    except Exception as e:  # (no microphone, or Windows doesn't say)
+        return f"I couldn't ask Windows who uses the microphone: {e}."
+    names = list(dict.fromkeys(program_name(exe, pid) for exe, pid in got.items()))
+    others, me = [n for n in names if n != "Monday"], "Monday" in names
+    return (f"{' and '.join(others)} {'have' if len(others) > 1 else 'has'} your microphone open right now." + (" So do I, to hear my name." if me else "") if others else
+            "Only I have your microphone open right now, to hear my name." if me else "No app has your microphone open right now.") + " (Windows' own list for the default microphone.)"
+
+
+def program_name(exe, pid):
+    try:
+        return exe_name(exe, f'"{psutil.Process(pid).exe()}"') if pid else exe.removesuffix(".exe").title()
+    except psutil.Error:
+        return exe.removesuffix(".exe").title()
+
+
+def loud_now(sessions=None, reads=8, wait=0.1):
+    """The programs that make sound now ("chrome.exe"), by Windows' own meters over most of a second."""
+    from . import mixer
+    out = {}
+    for i in range(reads):
+        for s in (sessions or mixer._sessions)():
+            if s.peak() > 0.002:
+                out[s.exe or "Windows"] = getattr(s, "pid", 0)
+        time.sleep(wait if i < reads - 1 else 0)
+    return out
+
+
+def loud_words(got=None):
+    got = loud_now() if got is None else got
+    names = [program_name(exe, pid) for exe, pid in got.items()]
+    if not names:
+        return "No program is making a sound right now, by Windows' own meters."
+    tab = " In a browser, the tab with a small speaker on it is the one." if any(x in got for x in ("chrome.exe", "brave.exe", "msedge.exe", "firefox.exe", "opera.exe")) else ""
+    return f"{' and '.join(dict.fromkeys(names))} {'are' if len(set(names)) > 1 else 'is'} making the sound.{tab} Say “mute {names[0]}” to silence it."
+
+
 def fact_kind(asked):
     """Which of the PC's facts the words ask for, or None."""
     return next((k for k, rx in _PC_FACTS if rx.search(asked.strip(" ?.!"))), None)
+
+
+def guard():
+    """(antivirus, firewall) as Windows' own Security Center rates them: 0 good, 1 not watched, 2 off or out of date, 3 paused; None: it doesn't say."""
+    def ask(what):
+        got = ctypes.c_int(-1)
+        return got.value if ctypes.WinDLL("wscapi").WscGetSecurityProviderHealth(what, ctypes.byref(got)) == 0 else None
+    try:
+        return ask(4), ask(1)
+    except (OSError, AttributeError):
+        return None, None
+
+
+def guard_words(asked, got):
+    says = {0: "is on", 1: "isn't watched by Windows, so I can't tell whether it's on", 2: "is off or out of date", 3: "is paused", None: "is something Windows doesn't tell me about"}
+    both = [("antivirus", got[0]), ("firewall", got[1])]
+    named = [x for x in both if re.search({"antivirus": r"virus|defender", "firewall": r"fire\s?wall"}[x[0]], asked, re.I)]
+    rows = both if not named or re.search(r"\bprotected\b", asked, re.I) else named
+    own = re.search(r"\bdefender\b", asked, re.I)  # (which program it is, Windows' rating doesn't say)
+    return "By Windows' own Security Center, " + " and ".join(f"your {n} {says.get(v, says[None])}" for n, v in rows) + "." + (
+        " That's the one that guards this PC now, Defender or another." if own else "") + (" Open Windows Security to see why." if any(v in (2, 3) for _, v in rows) else "")
 
 
 def paired_words(got):
@@ -308,51 +380,59 @@ def wear_words(wear):
         "That is healthy." if share >= 80 else "It is worn, so a charge lasts that much shorter" + ("." if share >= 60 else "; a new battery would bring that back."))
 
 
+def _reg_values(root, key, view=0):
+    import winreg
+    try:
+        with winreg.OpenKey(root, key, 0, winreg.KEY_READ | view) as h:
+            return [winreg.EnumValue(h, i)[:2] for i in range(winreg.QueryInfoKey(h)[1])]
+    except OSError:
+        return []
+
+
+def exe_name(entry, command):
+    # the program's own name ("Realtek HD Audio Universal Service"), else the entry's
+    import win32api
+    exe = re.search(r'"([^"]+\.exe)"|(\S.*?\.exe)\b', os.path.expandvars(str(command)), re.I)
+    try:
+        exe = exe[1] or exe[2]
+        lang = "%04x%04x" % win32api.GetFileVersionInfo(exe, r"\VarFileInfo\Translation")[0]
+        told = (win32api.GetFileVersionInfo(exe, rf"\StringFileInfo\{lang}\FileDescription") or "").strip()
+    except Exception:  # (no such file, or it says nothing of itself)
+        told = ""
+    return told or re.sub(r"AutoLaunch_\w+$|^electron\.app\.|\.(?:exe|lnk)$", "", entry)
+
+
+def store_name(family):
+    # a Store app's name as the Start menu has it ("WhatsApp"), else its package's
+    import winreg
+    name, _, publisher = family.partition("_")
+    packages = r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages"
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, packages) as h:
+            full = next(k for k in (winreg.EnumKey(h, i) for i in range(winreg.QueryInfoKey(h)[0])) if k.startswith(name + "_") and k.endswith("_" + publisher))
+        said = dict(_reg_values(winreg.HKEY_CURRENT_USER, rf"{packages}\{full}")).get("DisplayName") or ""
+        if said.startswith("ms-resource:"):  # ("ms-resource:AppName": Windows looks it up in the package itself)
+            key, out = said[12:].lstrip("/"), ctypes.create_unicode_buffer(256)
+            said = next((out.value for at in (f"//{key}", f"//{name}/Resources/{key}", f"//{name}/{key}")
+                         if ctypes.windll.shlwapi.SHLoadIndirectString(f"@{{{full}?ms-resource:{at}}}", out, 256, None) == 0 and out.value), "")
+    except (OSError, StopIteration):
+        said = ""
+    return said or re.sub(r"(?<=[a-z])(?=[A-Z])", " ", name.split(".")[-1])
+
+
 def startup_list():
     """What starts when the owner signs in, as Windows' own list has it (Run keys, the Startup folders, Store apps) -> [(its name, switched on, where Windows keeps
     that switch: ("user" | "all" | "store", the key, the value))]. "all": for everyone on this PC, an administrator's to switch."""
     import winreg
-    import win32api
     base, rows = r"Software\Microsoft\Windows\CurrentVersion", []
 
-    def values(root, key, view=0):
-        try:
-            with winreg.OpenKey(root, key, 0, winreg.KEY_READ | view) as h:
-                return [winreg.EnumValue(h, i)[:2] for i in range(winreg.QueryInfoKey(h)[1])]
-        except OSError:
-            return []
-
-    def name(entry, command):  # the program's own name ("Realtek HD Audio Universal Service"), else the entry's
-        exe = re.search(r'"([^"]+\.exe)"|(\S.*?\.exe)\b', os.path.expandvars(str(command)), re.I)
-        try:
-            exe = exe[1] or exe[2]
-            lang = "%04x%04x" % win32api.GetFileVersionInfo(exe, r"\VarFileInfo\Translation")[0]
-            told = (win32api.GetFileVersionInfo(exe, rf"\StringFileInfo\{lang}\FileDescription") or "").strip()
-        except Exception:  # (no such file, or it says nothing of itself)
-            told = ""
-        return told or re.sub(r"AutoLaunch_\w+$|^electron\.app\.|\.(?:exe|lnk)$", "", entry)
-
-    def shown(family):  # a Store app's name as the Start menu has it ("WhatsApp"), else its package's
-        name, _, publisher = family.partition("_")
-        packages = r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages"
-        try:
-            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, packages) as h:
-                full = next(k for k in (winreg.EnumKey(h, i) for i in range(winreg.QueryInfoKey(h)[0])) if k.startswith(name + "_") and k.endswith("_" + publisher))
-            said = dict(values(winreg.HKEY_CURRENT_USER, rf"{packages}\{full}")).get("DisplayName") or ""
-            if said.startswith("ms-resource:"):  # ("ms-resource:AppName": Windows looks it up in the package itself)
-                key, out = said[12:].lstrip("/"), ctypes.create_unicode_buffer(256)
-                said = next((out.value for at in (f"//{key}", f"//{name}/Resources/{key}", f"//{name}/{key}")
-                             if ctypes.windll.shlwapi.SHLoadIndirectString(f"@{{{full}?ms-resource:{at}}}", out, 256, None) == 0 and out.value), "")
-        except (OSError, StopIteration):
-            said = ""
-        return said or re.sub(r"(?<=[a-z])(?=[A-Z])", " ", name.split(".")[-1])
     for root, folder, whose in ((winreg.HKEY_CURRENT_USER, "APPDATA", "user"), (winreg.HKEY_LOCAL_MACHINE, "PROGRAMDATA", "all")):
         for key, flags, view in ((rf"{base}\Run", "Run", 0), (r"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Run", "Run32", 0)):
             switches = rf"{base}\Explorer\StartupApproved\{flags}"
-            said = dict(values(root, switches))
-            rows += [(name(entry, command), not (said.get(entry) or b"\0")[0] & 1, (whose, switches, entry)) for entry, command in values(root, key)]
+            said = dict(_reg_values(root, switches))
+            rows += [(exe_name(entry, command), not (said.get(entry) or b"\0")[0] & 1, (whose, switches, entry)) for entry, command in _reg_values(root, key)]
         switches = rf"{base}\Explorer\StartupApproved\StartupFolder"
-        said = dict(values(root, switches))
+        said = dict(_reg_values(root, switches))
         for f in sorted(Path(os.environ.get(folder, "")).glob(r"Microsoft\Windows\Start Menu\Programs\Startup\*.*")):
             if f.name.lower() != "desktop.ini":
                 rows.append((f.stem, not (said.get(f.name) or b"\0")[0] & 1, (whose, switches, f.name)))
@@ -362,9 +442,9 @@ def startup_list():
             for package in (winreg.EnumKey(h, i) for i in range(winreg.QueryInfoKey(h)[0])):
                 with winreg.OpenKey(h, package) as p:
                     for task in (winreg.EnumKey(p, i) for i in range(winreg.QueryInfoKey(p)[0])):
-                        state = dict(values(winreg.HKEY_CURRENT_USER, rf"{store}\{package}\{task}")).get("State")
+                        state = dict(_reg_values(winreg.HKEY_CURRENT_USER, rf"{store}\{package}\{task}")).get("State")
                         if state is not None:  # (2 and 4: switched on, by the owner or by a policy)
-                            rows.append((shown(package), state in (2, 4), ("store", rf"{store}\{package}\{task}", "State")))
+                            rows.append((store_name(package), state in (2, 4), ("store", rf"{store}\{package}\{task}", "State")))
     except OSError:
         pass
     return rows
@@ -504,8 +584,8 @@ def pc_fact(asked, gpu=None):
         import psutil
         return "\n".join([f"• {n}: {f()}" for n, f in (("Model", model), ("Windows", windows), ("Processor", cpu), ("Graphics", cards), ("Screen", screen))]
                          + [f"• Memory: {psutil.virtual_memory().total / 2**30:.0f} GB."])
-    return {"up": up, "windows": windows, "cpu": cpu, "gpu": cards, "screen": screen, "model": model, "heat": heat, "startup": startup, "age": age,
-            "speed": lambda: speed_words(net_speed()), "paired": lambda: paired_words(paired()), "wear": lambda: wear_words(battery_wear()), "disk": disk, "touch": touch, "screens": screens, "name": name}[want]()
+    return {"up": up, "windows": windows, "cpu": cpu, "gpu": cards, "screen": screen, "model": model, "heat": heat, "startup": startup, "age": age, "users": lambda: used_words(asked), "loud": loud_words,
+            "speed": lambda: speed_words(net_speed()), "paired": lambda: paired_words(paired()), "guard": lambda: guard_words(asked, guard()), "wear": lambda: wear_words(battery_wear()), "disk": disk, "touch": touch, "screens": screens, "name": name}[want]()
 
 
 def placed(op, rect, work):
@@ -566,7 +646,7 @@ VK = {"backspace": 0x08, "tab": 0x09, "enter": 0x0D, "return": 0x0D, "shift": 0x
       "capslock": 0x14, "esc": 0x1B, "escape": 0x1B, "space": 0x20, "pageup": 0x21, "pagedown": 0x22, "end": 0x23, "home": 0x24,
       "left": 0x25, "up": 0x26, "right": 0x27, "down": 0x28, "insert": 0x2D, "delete": 0x2E, "del": 0x2E, "win": 0x5B,
       "windows": 0x5B, "cmd": 0x5B, "volume_mute": 0xAD, "volume_down": 0xAE, "volume_up": 0xAF, "next_track": 0xB0,
-      "prev_track": 0xB1, "play_pause": 0xB3, "=": 0xBB, "-": 0xBD, **{f"f{i}": 0x6F + i for i in range(1, 25)}}
+      "prev_track": 0xB1, "play_pause": 0xB3, "=": 0xBB, "-": 0xBD, ",": 0xBC, ".": 0xBE, **{f"f{i}": 0x6F + i for i in range(1, 25)}}
 EXTENDED = {0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x2D, 0x2E, 0x5B, 0xAD, 0xAE, 0xAF, 0xB0, 0xB1, 0xB3}
 
 
@@ -670,10 +750,24 @@ def notepad_text(hwnd):
     return None if h is None else -1 if n is None else n
 
 
-def notepad_put(hwnd, text, whole=False):
+def _box_text(h):
+    """All the text a text box holds, its lines ended by \\n, asked of the box itself."""
+    n = _ask(h, WM_GETTEXTLENGTH, ms=2000)
+    held = ctypes.create_unicode_buffer((n or 0) + 2)
+    _ask(h, WM_GETTEXT, len(held), ctypes.cast(held, ctypes.c_void_p), 5000)
+    return held.value.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def notepad_says(hwnd):
+    """The text of the tab showing in a Notepad window; None: not a Notepad, or its box doesn't show yet."""
+    h = _notepad_box(hwnd)
+    return _box_text(h) if h else None
+
+
+def notepad_put(hwnd, text, whole=False, end=False):
     """`text` put where the cursor is in a Notepad window, handed to its text box in one go (Ctrl+Z takes it back): keystrokes sent to a Notepad
     that had just opened came out as "ssst" for "test" (2026-12-22), and its autocorrect changes them. -> True: read back, exactly there. False:
-    it isn't. None: not a Notepad, or its box doesn't show; nothing was sent. `whole`: in place of all the text in that tab."""
+    it isn't. None: not a Notepad, or its box doesn't show; nothing was sent. `whole`: in place of all the text in that tab. `end`: on a line of its own after all of it."""
     h = _notepad_box(hwnd)
     if not h:
         return None
@@ -682,11 +776,14 @@ def notepad_put(hwnd, text, whole=False):
         return t.replace("\r\n", "\n").replace("\r", "\n")
     if whole and _ask(h, EM_SETSEL, 0, ctypes.c_void_p(-1), 5000) is None:
         return None
+    if end:
+        held = _box_text(h)
+        if _ask(h, EM_SETSEL, 0x7FFFFFFF, ctypes.c_void_p(0x7FFFFFFF), 5000) is None:  # (past the end: the end)
+            return None
+        text = ("" if not held or held.endswith("\n") else "\n") + text
     _ask(h, EM_REPLACESEL, 1, ctypes.cast(ctypes.c_wchar_p(lines(text).replace("\n", "\r\n")), ctypes.c_void_p), 5000)
-    n = _ask(h, WM_GETTEXTLENGTH, ms=2000)
-    held = ctypes.create_unicode_buffer((n or 0) + 2)
-    _ask(h, WM_GETTEXT, len(held), ctypes.cast(held, ctypes.c_void_p), 5000)
-    return lines(text) == lines(held.value) if whole else lines(text) in lines(held.value)
+    now = _box_text(h)
+    return now == held + lines(text) if end else lines(text) == now if whole else lines(text) in now
 
 
 def fill_save_box(dlg, path):
@@ -912,7 +1009,7 @@ def _snapshot():
 def process_table(cpu=False, memory=True, over=0.4):
     """Every process: pid, name, memory (MB), CPU % (sampled over `over` s when asked), its window title if it has one. The idle time is no process.
     Names alone, memory=False, go through psutil (~10 ms; mb None; see rss_mb), as everything does where there is no _snapshot."""
-    was, t0 = (_snapshot(), time.monotonic()) if memory else (None, 0)
+    t0, was = time.monotonic(), _snapshot() if memory else None  # (the clock first: held up between the two on a busy PC, the shares added up to more than all of it)
     if was:
         now, share = was, 0
         if cpu:
@@ -1026,6 +1123,41 @@ def loose_charger(b, changes, now=None):
 
 def charger_text():
     return charger_words(psutil.sensors_battery(), power_changes(), charging())
+
+
+def battery_percent():
+    b = psutil.sensors_battery()
+    return round(b.percent) if b else None
+
+
+def happened(of, since=0.0, folder=None):
+    """Has what the owner waits for happened (remind.condition: the battery, the charger, a download) -> (True | False | None: this PC can't tell, how it stands). `since`: when they asked. Read only."""
+    if of["of"] == "download":
+        from . import files
+        folder, busy, came = folder or files.known_folder("Downloads"), [], []
+        try:
+            for name in os.listdir(folder):
+                with contextlib.suppress(OSError):
+                    at = os.stat(os.path.join(folder, name)).st_mtime  # (of the file: the folder's own list tells the time of a file being written late)
+                    if files._UNFINISHED.search(name):
+                        busy += [name] if at > since - 600 and not name.startswith("~$") and name != "desktop.ini" else []  # (an old one, given up long ago, isn't waited for)
+                    elif at >= since - 5:
+                        came.append((at, name))
+        except (OSError, TypeError):
+            return None, "I can't read your Downloads folder."
+        if busy:
+            return False, "It is still downloading."
+        return True, f"The download is done: {', '.join(n for _, n in sorted(came, reverse=True)[:3])}." if came else "Nothing is downloading any more, and no new file is in your Downloads folder: it was called off, or went to another folder."
+    b = psutil.sensors_battery()
+    if not b:
+        return None, "This PC has no battery."
+    n, plugged = round(b.percent), bool(b.power_plugged)
+    if of["of"] == "mains":
+        return plugged is of["is"], f"The charger is {'plugged in' if plugged else 'out'}, the battery is at {n}%."
+    if of["of"] == "full":
+        full = plugged and (n >= 99 or charging() is False)
+        return full, f"The battery is at {n}%" + (" and doesn't charge any further." if full and n < 99 else ".")
+    return n >= of["n"] if of.get("side") == "above" else n <= of["n"], f"The battery is at {n}%{'' if plugged else ', and the charger is out'}."
 
 
 def uptime_text(started=None, now=None):
@@ -1390,6 +1522,12 @@ def locked():
 LOCKED = "Your PC is locked, so I can't see or use its apps right now. Unlock it and ask again."
 
 
+def locked_words():
+    """LOCKED; once its owner set up that Monday may open it (docs/adr/0072), with the words that do."""
+    from . import unlock
+    return LOCKED if unlock.set_up() is None else LOCKED.replace("Unlock it and ask", "Say “unlock my PC”, then ask")
+
+
 # Where typing writes (2026-11-29, the owner: "when I click on something … from which we can write … I'll have the physical keyboard in the phone"):
 # a tap from the phone that lands in a text box brings the phone's keyboard up. Windows' own caret first (classic edit boxes: no cost), then UI
 # Automation's focused element through pythonnet in pylib (.NET Framework's UIAutomationClient: ~0.4 s to load once, ~2 ms a question after;
@@ -1500,6 +1638,70 @@ def focus_text():
         return str(el.GetCurrentPattern(_UIA[1].Pattern).Current.Value)
     except Exception:
         return None
+
+
+SELECTED_MAX = 12000  # characters of a selection taken; more is said to be too much
+PAD_MAX = 4000  # characters of Notepad's text shown in the chat; the rest is counted
+
+
+def _pattern(el, which):
+    try:
+        return el.GetCurrentPattern(which.Pattern)
+    except Exception:  # (it has none)
+        return None
+
+
+_TERMINAL_CLASS = re.compile(r"ConsoleWindowClass|CASCADIA_HOSTING|TermControl|mintty|PuTTY|VirtualConsole|wezterm|alacritty|xterm", re.I)
+
+
+def clip_count():
+    """Windows' own count of what was put on the clipboard; 0 when it isn't told."""
+    return user32.GetClipboardSequenceNumber() if WIN and user32 else 0
+
+
+def in_terminal(hwnd):
+    k = ctypes.create_unicode_buffer(64)
+    user32.GetClassNameW(hwnd, k, 64)
+    return bool(_TERMINAL_CLASS.search(k.value))
+
+
+def selected_text(hwnd, focused=False):
+    """The text selected in a window, as the program itself tells Windows -> {"text", "edit": it can be typed over}, None: nothing is, or it tells none (2026-12-28).
+    Never a password's box, nor a browser's address bar; a terminal's text is told, but never typed over (what stands there would run). `focused`: only in the box that has the keyboard. Nothing is clicked, copied or typed. Blocking, 0.1 to 0.5 s."""
+    if not WIN:
+        return None
+    try:
+        first = _focused()
+        from System import IntPtr
+        from System.Windows.Automation import AndCondition, ControlType, OrCondition, PropertyCondition, TextPattern, TreeScope
+        A, Value = _UIA
+        root = A.FromHandle(IntPtr(hwnd))
+        els = [first] if first is not None and first.Current.ProcessId == root.Current.ProcessId else []
+        if els and first.Current.IsPassword:
+            return None
+        shell = bool(_TERMINAL_CLASS.search(str(root.Current.ClassName)))
+        if not focused:
+            boxes = root.FindAll(TreeScope.Descendants, AndCondition(PropertyCondition(A.IsTextPatternAvailableProperty, True), OrCondition(
+                PropertyCondition(A.ControlTypeProperty, ControlType.Document), PropertyCondition(A.ControlTypeProperty, ControlType.Edit))))
+            els += [boxes[i] for i in range(min(boxes.Count, 20))]
+    except Exception:
+        return None
+    found = None
+    for el in els:
+        try:
+            now, text = el.Current, _pattern(el, TextPattern)
+            if now.IsPassword or not text or str(now.ClassName) == "OmniboxViewViews" or str(now.AutomationId) == "urlbar-input":  # (Chrome's, Edge's and Brave's address bar; Firefox's)
+                continue
+            said = "\n".join(str(r.GetText(SELECTED_MAX + 1)) for r in text.GetSelection())
+            if said.strip():
+                holds = _pattern(el, Value)
+                edit = bool(now.IsEnabled) and not shell and not (holds and holds.Current.IsReadOnly) and now.ControlType != ControlType.Text and not _TERMINAL_CLASS.search(str(now.ClassName))
+                if edit and (not found or said.strip() == found["text"].strip()):  # (a page tells what is selected in one of its boxes too, and can't be typed over itself)
+                    return {"text": said, "edit": True}
+                found = found or {"text": said, "edit": False}
+        except Exception:  # (it went away meanwhile)
+            continue
+    return found
 
 
 def find_box():
@@ -1853,6 +2055,9 @@ def store_launch(app, start):
     return f"shell:appsFolder\\{best}"
 
 
+CODE_LIKE = {"visual studio code", "visual studio code insiders", "cursor", "windsurf", "kiro", "antigravity ide", "vscodium"}  # started once more they show the window they have; --new-window makes one
+
+
 class Apps:
     def __init__(self, driver):
         self.driver = driver
@@ -2082,27 +2287,60 @@ def find_text(lines, label):
 
 
 # -- the web ----------------------------------------------------------------------------------------------------------
+def _amazon():
+    """Amazon's shop for the country set in Windows (2026-12-29: "search Amazon" went to the American one)."""
+    name = ctypes.create_unicode_buffer(16)
+    got = WIN and ctypes.windll.kernel32.GetUserDefaultGeoName(name, 16)
+    return "https://www.amazon." + {"IN": "in", "GB": "co.uk", "DE": "de", "FR": "fr", "IT": "it", "ES": "es", "CA": "ca", "JP": "co.jp", "AU": "com.au", "AE": "ae"}.get(name.value if got else "", "com")
+
+
 SITES = {"youtube": "https://www.youtube.com", "google": "https://www.google.com", "gmail": "https://mail.google.com",
          "github": "https://github.com", "stackoverflow": "https://stackoverflow.com", "stack overflow": "https://stackoverflow.com",
-         "wikipedia": "https://www.wikipedia.org", "amazon": "https://www.amazon.com", "reddit": "https://www.reddit.com",
+         "wikipedia": "https://www.wikipedia.org", "amazon": _amazon(), "reddit": "https://www.reddit.com",
          "twitter": "https://x.com", "x": "https://x.com", "linkedin": "https://www.linkedin.com", "facebook": "https://www.facebook.com",
          "instagram": "https://www.instagram.com", "netflix": "https://www.netflix.com", "maps": "https://maps.google.com",
          "google maps": "https://maps.google.com", "drive": "https://drive.google.com", "google drive": "https://drive.google.com",
          "npm": "https://www.npmjs.com", "pypi": "https://pypi.org", "bing": "https://www.bing.com", "duckduckgo": "https://duckduckgo.com",
          "whatsapp web": "https://web.whatsapp.com", "chatgpt": "https://chatgpt.com", "claude": "https://claude.ai",
-         "gemini": "https://gemini.google.com", "news": "https://news.google.com", "spotify": "https://open.spotify.com"}
+         "gemini": "https://gemini.google.com", "news": "https://news.google.com", "spotify": "https://open.spotify.com",
+         "youtube history": "https://www.youtube.com/feed/history", "youtube subscriptions": "https://www.youtube.com/feed/subscriptions", "youtube playlists": "https://www.youtube.com/feed/playlists",
+         "youtube watch later": "https://www.youtube.com/playlist?list=WL", "youtube liked videos": "https://www.youtube.com/playlist?list=LL",
+         # (2026-12-29: "open Flipkart" offered a web search for the word, "open Google Sheets" too; each address was looked up that day)
+         **{f"google {x}": f"https://{x}.google.com" for x in ("docs", "sheets", "slides", "calendar", "keep", "meet", "photos", "translate", "classroom", "forms", "news", "play", "scholar", "trends", "contacts")},
+         "docs": "https://docs.google.com", "google play store": "https://play.google.com", "play store": "https://play.google.com", "google flights": "https://www.google.com/travel/flights", "google colab": "https://colab.research.google.com",
+         "google cloud": "https://console.cloud.google.com", "firebase": "https://console.firebase.google.com", "onedrive": "https://onedrive.live.com", "outlook": "https://outlook.live.com", "copilot": "https://copilot.microsoft.com",
+         "canva": "https://www.canva.com", "figma": "https://www.figma.com", "notion": "https://www.notion.so", "trello": "https://trello.com", "slack": "https://slack.com", "zoom": "https://zoom.us", "discord": "https://discord.com/app",
+         "telegram web": "https://web.telegram.org", "pinterest": "https://www.pinterest.com", "quora": "https://www.quora.com", "twitch": "https://www.twitch.tv", "soundcloud": "https://soundcloud.com", "imdb": "https://www.imdb.com",
+         "prime video": "https://www.primevideo.com", "hotstar": "https://www.hotstar.com", "flipkart": "https://www.flipkart.com", "myntra": "https://www.myntra.com", "ajio": "https://www.ajio.com", "meesho": "https://www.meesho.com",
+         "ebay": "https://www.ebay.com", "blinkit": "https://blinkit.com", "zepto": "https://www.zepto.com", "swiggy": "https://www.swiggy.com", "zomato": "https://www.zomato.com", "irctc": "https://www.irctc.co.in",
+         "makemytrip": "https://www.makemytrip.com", "bookmyshow": "https://in.bookmyshow.com", "paytm": "https://paytm.com", "phonepe": "https://www.phonepe.com", "uber": "https://www.uber.com", "ola": "https://www.olacabs.com",
+         "digilocker": "https://www.digilocker.gov.in", "umang": "https://web.umang.gov.in", "perplexity": "https://www.perplexity.ai", "grok": "https://grok.com", "deepseek": "https://chat.deepseek.com",
+         "hacker news": "https://news.ycombinator.com", "times of india": "https://timesofindia.indiatimes.com", "ndtv": "https://www.ndtv.com", "cricbuzz": "https://www.cricbuzz.com", "espncricinfo": "https://www.espncricinfo.com",
+         "vercel": "https://vercel.com", "netlify": "https://app.netlify.com", "supabase": "https://supabase.com", "render": "https://render.com", "hugging face": "https://huggingface.co", "docker hub": "https://hub.docker.com",
+         "kaggle": "https://www.kaggle.com", "leetcode": "https://leetcode.com", "geeksforgeeks": "https://www.geeksforgeeks.org", "w3schools": "https://www.w3schools.com", "udemy": "https://www.udemy.com",
+         # (the owner's own pages there: "open my orders on Amazon" looked for an app of that name; each leads to its sign-in and back)
+         "amazon orders": _amazon() + "/gp/your-account/order-history", "amazon cart": _amazon() + "/gp/cart/view.html", "amazon wishlist": _amazon() + "/hz/wishlist/ls", "flipkart orders": "https://www.flipkart.com/account/orders",
+         "myntra orders": "https://www.myntra.com/my/orders", "myntra cart": "https://www.myntra.com/checkout/cart", "linkedin messages": "https://www.linkedin.com/messaging/", "linkedin jobs": "https://www.linkedin.com/jobs/",
+         "instagram messages": "https://www.instagram.com/direct/inbox/", "github notifications": "https://github.com/notifications", "github pull requests": "https://github.com/pulls", "netflix list": "https://www.netflix.com/browse/my-list",
+         "coursera": "https://www.coursera.org", "duolingo": "https://www.duolingo.com", "yahoo": "https://www.yahoo.com"}
 SEARCH = {None: "https://www.google.com/search?q={}", "google": "https://www.google.com/search?q={}",
           "youtube": "https://www.youtube.com/results?search_query={}", "bing": "https://www.bing.com/search?q={}",
           "duckduckgo": "https://duckduckgo.com/?q={}", "github": "https://github.com/search?q={}",
           "stackoverflow": "https://stackoverflow.com/search?q={}", "stack overflow": "https://stackoverflow.com/search?q={}",
-          "wikipedia": "https://en.wikipedia.org/w/index.php?search={}", "amazon": "https://www.amazon.com/s?k={}",
+          "wikipedia": "https://en.wikipedia.org/w/index.php?search={}", "amazon": SITES["amazon"] + "/s?k={}",
           "reddit": "https://www.reddit.com/search/?q={}", "npm": "https://www.npmjs.com/search?q={}", "pypi": "https://pypi.org/search/?q={}",
           "maps": "https://www.google.com/maps/search/{}", "google maps": "https://www.google.com/maps/search/{}",
           "images": "https://www.google.com/search?tbm=isch&q={}", "google images": "https://www.google.com/search?tbm=isch&q={}",
           "bing images": "https://www.bing.com/images/search?q={}",
           "news": "https://news.google.com/search?q={}", "google news": "https://news.google.com/search?q={}",
           "twitter": "https://x.com/search?q={}", "x": "https://x.com/search?q={}", "linkedin": "https://www.linkedin.com/search/results/all/?keywords={}",
-          "spotify": "https://open.spotify.com/search/{}"}
+          "spotify": "https://open.spotify.com/search/{}",
+          "flipkart": "https://www.flipkart.com/search?q={}", "myntra": "https://www.myntra.com/{}", "ajio": "https://www.ajio.com/search/?text={}", "meesho": "https://www.meesho.com/search?q={}", "ebay": "https://www.ebay.com/sch/i.html?_nkw={}",
+          "blinkit": "https://blinkit.com/s/?q={}", "swiggy": "https://www.swiggy.com/search?query={}", "pinterest": "https://www.pinterest.com/search/pins/?q={}", "quora": "https://www.quora.com/search?q={}",
+          "udemy": "https://www.udemy.com/courses/search/?q={}", "coursera": "https://www.coursera.org/search?query={}", "kaggle": "https://www.kaggle.com/search?q={}", "hugging face": "https://huggingface.co/models?search={}",
+          "docker hub": "https://hub.docker.com/search?q={}", "google scholar": "https://scholar.google.com/scholar?q={}", **dict.fromkeys(("google play", "play store"), "https://play.google.com/store/search?q={}"), "imdb": "https://www.imdb.com/find/?q={}",
+          "netflix": "https://www.netflix.com/search?q={}", "prime video": "https://www.primevideo.com/search?phrase={}", "twitch": "https://www.twitch.tv/search?term={}", "soundcloud": "https://soundcloud.com/search?q={}",
+          "times of india": "https://timesofindia.indiatimes.com/topic/{}"}
 # -- browsers: what Windows registers, never a list kept here (docs/adr/0035; the owner, 2026-11-13: "it should know automatically what
 #    are the browsers … from the Windows") ------------------------------------------------------------------------------------------------
 BROWSERS_TTL_S = 60.0  # the registrations are read again after this long: a browser installed while Monday runs is known within a minute
@@ -2197,6 +2435,13 @@ def url_for(target):
     if _URLISH.match(t):
         return t if t.lower().startswith("http") else "https://" + t
     return SITES.get(_norm(t))
+
+
+def site_near(name):
+    """The website a slip in its name means ("gmial", "instgram"), or None: only ever asked about, never opened by itself (2026-12-29: "isn't installed" was all that was said)."""
+    n = _norm(name)
+    got = difflib.get_close_matches(n, [s for s in SITES if len(s) > 4 and " " not in s], n=1, cutoff=0.8) if len(n) > 4 else []
+    return SITES[got[0]] if got and got[0][0] == n[0] else None
 
 
 def app_name(target):
@@ -2536,7 +2781,7 @@ class Computer:
         return next((w for w in windows() if w.hwnd == seen.get("hwnd") and w.pid == seen.get("pid")), None)
 
     async def wait_window(self, pred, timeout=WINDOW_WAIT_S):
-        end, since, held = time.monotonic() + timeout, time.time() - 2, {}  # (what was started for this wait began a moment ago)
+        end, since, held = time.monotonic() + timeout, time.time() - 5, {}  # (what was started for this wait began a moment ago; on a busy PC starting it alone took over 2 s)
         try:
             while time.monotonic() < end:
                 w = next((w for w in windows() if pred(w)), None)
@@ -2603,14 +2848,15 @@ class Computer:
         near = await self.apps.near(t)  # (a misheard or mistyped name: asked, never guessed and started)
         return failed(f"{t} isn't installed or couldn't be located." + (f" Did you mean {near}?" if near else ""), near=near)
 
-    async def open_app(self, app, args=None):
+    async def open_app(self, app, args=None, again=False):
+        """`again`: one more window of it, though it has one (new_window)."""
         if isinstance(app, str):
             name = app
             app = await self.apps.find(app)
             if not app:
                 return failed(f"{name} isn't installed or couldn't be located.")
         existing = self.windows_for(app["name"], app)
-        if existing and not args:
+        if existing and not args and not again:
             ok = activate(existing[0].hwnd)
             return done(f"{app['name']} was already open; {'brought it to the front' if ok else 'Windows kept another window in front'}.",
                         verified=ok, app=app["name"], window=existing[0].view())
@@ -2622,6 +2868,9 @@ class Computer:
         if new and time.monotonic() - t0 > SLOW_OPEN_S:  # (2026-12-27: Notepad took 1 to 9 s; Windows' start, or Monday's wait?)
             with contextlib.suppress(psutil.Error):
                 print(f"{app['name']} was slow to open: {time.monotonic() - t0:.1f} s (Windows took the order in {started:.1f} s, its program began {max(0, psutil.Process(new.pid).create_time() - asked):.1f} s after it)", flush=True)
+        if not new and again and existing:
+            activate(existing[0].hwnd)
+            return failed(f"No second {app['name']} window came: it seems to keep to the one it has.", app=app["name"], window=existing[0].view())
         if not new and args:  # e.g. VS Code reused a window and retitled it instead of opening a new one
             new = next(iter(self.windows_for(app["name"], app)), None)
         if not new:
@@ -2717,7 +2966,7 @@ class Computer:
         if not app:
             return failed(f"{(editor or 'VS Code').title()} isn't installed or couldn't be located.")
         before = {w.hwnd: w.title for w in windows()}
-        launch(app, [str(p)])
+        launch(app, (["--new-window"] if _norm(app["name"]) in CODE_LIKE else []) + [str(p)])  # (never in place of what a window holds; a folder already open is brought up)
         folder = p.name.lower()
         w = await self.wait_window(lambda w: folder in w.title.lower() and before.get(w.hwnd) != w.title and not self.is_own(w)
                                    and w in self.windows_for(app["name"], app), timeout=WINDOW_WAIT_S + 5)
@@ -2929,6 +3178,13 @@ class Computer:
             w = self.front()
         if not w:
             return failed("No app window is open to read.")
+        pad = await asyncio.to_thread(notepad_says, w.hwnd) if app and what == "window" else None
+        if pad is not None:  # (its own words, not read off the picture of the part that shows, 2026-12-29)
+            from . import clips
+            said = pad.strip()
+            if clips.tells_secret(said):  # (what is told stays in the chat's history)
+                return failed("What is in Notepad seems to hold a password, a key or a card number, so I don't read it out or write it into our chat.", window=w.view())
+            return done(f"In {w.title}:\n{said[:PAD_MAX]}" + (f"\n… and {len(said) - PAD_MAX:,} more characters." if len(said) > PAD_MAX else "") if said else f"Nothing is written in {w.title}.", verified=True, window=w.view())
         box = message_box(w.hwnd) if what == "error" else None
         if box:  # what the app says itself, whatever its words ("Word found unreadable content in …"); a long one ("Save as") is no message
             try:
@@ -3225,13 +3481,39 @@ class Computer:
             press(["ctrl", "l"])
         return w, None
 
+    async def new_window(self, name):
+        """One more window of an app that is no browser ("open a new window of VS Code"). VS Code and its like are told to; most others open one when they are started once more. One
+        that keeps to a single window is said, never called a new one."""
+        app = await self.apps.find(name)
+        if not app:
+            return failed(f"{name} isn't installed or couldn't be located.")
+        r = await self.open_app(app, ["--new-window"] if _norm(app["name"]) in CODE_LIKE else None, again=True)
+        return {**r, "text": r["text"].replace(f"Opened {app['name']}.", f"Opened a new {app['name']} window.")}
+
     @staticmethod
     def fills(e):
         """May what this control holds be replaced (set_value replaces all of it)? When it is empty, a list's box, or one for searching or an address; never a
         draft or a document (2026-12-23: "type … in Message" wiped what the owner had half written there)."""
         return not str(e.get("value") or "").strip() or e.get("role") == "ComboBox" or bool(re.search(r"\b(?:search|find|filter|address|url)\b", e.get("name") or "", re.I))
 
-    async def type(self, text, field=None, enter=False, w=None):
+    async def speed(self, to):
+        """The YouTube video in front, or in the browser window that shows one, at that speed (a number, "faster", "slower"), by the page's own keys: Shift+< and Shift+> go a quarter at a time and stop
+        at 0.25 and 2 (tried on YouTube, 2026-12-29). Never while the keyboard is in a text box: there they would be typed."""
+        here = self.front()
+        w = next((w for w in [here, *self.browser_windows()] if w and re.search(r"\S - YouTube(?! Music)\b", w.title)), None)
+        if not w:
+            return failed("I can change the speed of a YouTube video only, and I see none in front in your browser.")
+        if not activate(w.hwnd):
+            return failed(f"Windows didn't let me focus {w.title}, so I didn't press anything.", window=w.view())
+        if await asyncio.to_thread(focus_editable) is not False:
+            return failed("The keyboard isn't on the video but in a text box on that page, so I pressed nothing. Click the video once, then say it again.", window=w.view())
+        slower, faster = ["shift", ","], ["shift", "."]
+        for keys in [{"faster": faster, "slower": slower}[to]] if isinstance(to, str) else [slower] * 8 + [faster] * round((to - 0.25) / 0.25):
+            press(keys)
+            await asyncio.sleep(0.03)
+        return done("A step faster." if to == "faster" else "A step slower." if to == "slower" else "Back to normal speed." if to == 1 else f"The video plays at {to:g}x now.", window=w.view())
+
+    async def type(self, text, field=None, enter=False, w=None, line=False):
         dialog, w = w is None, w or self.front()
         if not w:
             return failed("No app window is open to type into.")
@@ -3264,8 +3546,11 @@ class Computer:
                 press(["ctrl", "end"])
         elif not dialog and not activate(w.hwnd):
             return failed(f"Windows didn't let me focus {w.title}, so I didn't type anything.")
-        there = None if field or dialog else await asyncio.to_thread(notepad_put, w.hwnd, text)  # (None: not a Notepad)
+        there = None if field or dialog else await asyncio.to_thread(notepad_put, w.hwnd, text, *((False, True) if line else ()))  # (None: not a Notepad)
         front = user32.GetForegroundWindow() if user32 else None
+        if line:  # (never typed into another program: "at the end" is only known of Notepad's own box)
+            return done(f"Added it on a new line at the end of {w.title}. Ctrl+Z takes it back." if there else f"I added it to {w.title}, but I can't see it there; Ctrl+Z takes it back.", verified=there, window=w.view()) \
+                if there is not None else failed(f"I couldn't reach the text box of {w.title}, so I added nothing.", window=w.view())
         try:
             how = "Typed" if there is not None else await self.insert(text)
             if enter:
@@ -3283,6 +3568,27 @@ class Computer:
         said = {True: " I can see it there.", False: " but I can't see it there, so it may have gone elsewhere.", None: ""}[ok]
         return done(f"Typed {len(text)} characters into {w.title}." + said if ok is not False
                     else f"Typed {len(text)} characters into {w.title}," + said, verified=ok, window=w.view())
+
+    async def type_over(self, was, text, hwnd):
+        """`text` in place of the text `was`, which the owner selected in this window: only while exactly that is still selected there, in a box that takes typing."""
+        w = next((w for w in windows() if w.hwnd == hwnd), None)
+        if not w:
+            return failed("The window you selected it in is closed, so I changed nothing.")
+        if not activate(w.hwnd):
+            return failed(f"Windows didn't let me focus {w.title}, so I changed nothing.", window=w.view())
+        now, until = None, time.monotonic() + 1.5
+        while not now and time.monotonic() < until:  # (its box takes the keyboard back a moment after its window comes to the front)
+            await asyncio.sleep(0.15)
+            now = await asyncio.to_thread(selected_text, w.hwnd, True)
+        if not now or now["text"] != was or not now["edit"]:
+            return failed("That text isn't selected any more, so I changed nothing. Select it again and ask me again.", window=w.view())
+        try:
+            await self.insert(text)
+        except ComputerError as e:
+            return failed(f"{e} It was meant for {w.title}.", window=w.view())
+        left = await asyncio.to_thread(selected_text, w.hwnd, True)
+        ok = False if left and left["text"] == was and text != was else None if (there := await asyncio.to_thread(focus_text)) is None else " ".join(text.split()) in " ".join(there.split())
+        return done("Put it in place of what you selected. Ctrl+Z brings the old text back." if ok is not False else "I typed it, but I can't see it there; Ctrl+Z brings the old text back.", verified=ok, window=w.view())
 
     async def insert(self, text):
         """Puts `text` into the focused control: short text as keystrokes (KEYEVENTF_UNICODE), long or multi-line text through the clipboard
@@ -3347,7 +3653,15 @@ class Computer:
             return failed(f"Windows didn't let me focus {w.title}, so I didn't press anything.")
         if w and keys in (["ctrl", "="], ["ctrl", "-"]) and (w.process or "").lower() in ("winword.exe", "powerpnt.exe", "excel.exe", "outlook.exe"):
             return await self.zoom(1 if keys[1] == "=" else -1, w)  # (there these two write a subscript and a hyphen)
+        n = clip_count() if keys in (["ctrl", "c"], ["ctrl", "x"]) and w and not in_terminal(w.hwnd) else 0  # (in a terminal it stops what runs)
         press(keys)
+        if n:  # ("copy this and paste it in Notepad" with nothing selected pasted what was copied long ago, 2026-12-29)
+            end = time.monotonic() + COPY_WAIT_S
+            while clip_count() == n:
+                if time.monotonic() > end:
+                    return failed(f"Nothing was copied: I saw nothing selected in {w.title}. Select it, then say it again.", window=w.view())
+                await asyncio.sleep(0.03)
+            return done(f"{'Copied' if keys[1] == 'c' else 'Cut'} what was selected in {w.title}.", verified=True, window=w.view())
         return done(f"Pressed {'+'.join(keys)}" + (f" in {w.title}." if w else "."), verified=None, window=w.view() if w else None)
 
     async def rewrite(self, text, w):
@@ -4053,7 +4367,18 @@ if __name__ == "__main__":  # python -m core.computer [--live]
     for _said in ("stop whatsapp from starting with windows", "add chrome to my startup apps", "turn off startup apps", "how old is the universe", "how much ram do I have", "system status", "cpu usage", "what's my cpu usage", "what is using my cpu", "which windows are open", "how much battery is left", "what gpu load do I have", "",
                   "what's the temperature", "how hot is it outside", "when does the meeting start", "amount specification"):
         assert pc_fact(_said) is None, (_said, pc_fact(_said))
-    for _k, _xs in (("speed", ("how fast is my internet", "run a speed test", "speed test", "check my internet speed", "is my wifi slow", "what's the internet speed", "is my internet slow?")),
+    # who uses the camera and the microphone, and what makes the sound (2026-12-29)
+    assert used_words("which app is using my camera").startswith("Windows keeps who uses the camera in a file") and used_words("who is using my mic", {}).startswith("No app has your microphone open")
+    assert used_words("who is using my mic", {"monday.exe": 0}).startswith("Only I have your microphone open") and used_words("who is using my mic", {"zoom.exe": 0, "monday.exe": 0}).startswith("Zoom has your microphone open right now. So do I, to hear my name.")
+    _s = lambda exe, p: type("S", (), {"exe": exe, "pid": 0, "peak": lambda self: p})()  # noqa: E731
+    assert loud_now(lambda: [_s("spotify.exe", 0.4), _s("chrome.exe", 0.0)], 2, 0) == {"spotify.exe": 0} and loud_words({}).startswith("No program") and loud_words({"chrome.exe": 0}).startswith("Chrome is making the sound. In a browser")
+    assert [fact_kind(x) for x in ("which app is using my camera", "who is using my microphone", "is anything using my webcam?", "is my camera in use", "which app is making noise", "where is this sound coming from", "what's making that noise", "which app is making this sound right now")] == ["users"] * 4 + ["loud"] * 4
+    assert not any(fact_kind(x) for x in ("which app should I use for my camera", "who is using my car", "what is on my mic stand", "what is making sound waves", "which song is playing", "how do I use my camera", "what is using the internet"))
+    assert guard_words("is my antivirus on", (0, 2)) == "By Windows' own Security Center, your antivirus is on." and "off or out of date. Open" in guard_words("is my firewall on", (0, 2))
+    assert guard_words("is my pc protected", (0, 0)).endswith("your antivirus is on and your firewall is on.") and "can't tell" in guard_words("is my firewall on", (0, 1)) and "doesn't tell" in guard_words("is my antivirus on", (None, None))
+    for _k, _xs in (("guard", ("is my antivirus on", "is the firewall on", "is Windows Defender running", "is my antivirus and firewall on", "am i protected", "is my laptop protected against viruses", "is my firewall still on?")),
+                    (None, ("turn off my firewall", "which antivirus should i buy", "is an antivirus needed", "is the firewall in chapter 3 on fire", "am i protected by the lease")),
+                    ("speed", ("how fast is my internet", "run a speed test", "speed test", "check my internet speed", "is my wifi slow", "what's the internet speed", "is my internet slow?")),
                     ("paired", ("which devices are connected", "what bluetooth devices are connected", "are my headphones connected", "is my bluetooth mouse connected?", "what's my mouse battery", "how much battery is left in my headphones", "how much battery does my mouse have", "is my mouse's battery low")),
                     (None, ("why is my laptop slow", "why is my wifi so slow", "how do i do a speed test", "is this page slow", "which devices are connected to my wifi", "is my phone connected", "how do i connect my headphones", "how long does a mouse battery last", "how much battery is left", "what battery does my keyboard need to buy", "what battery does a mouse use", "what is a good internet speed", "test the speed of my code",
                             "is my internet working"))):
@@ -4683,6 +5008,58 @@ if __name__ == "__main__":  # python -m core.computer [--live]
                 _pressed.clear(), _fs.update(on=was_, box=box_, does=does_)
                 _r = asyncio.run(_xc.full_screen(w_, on_))
                 assert _pressed == keys_ and _r["verified"] is ok_ and says_ in _r["text"], (w_.title, on_, was_, box_, _pressed, _r)
+            assert [site_near(x) for x in ("gmial", "instgram", "facbook", "spotfy")] == [SITES[x] for x in ("gmail", "instagram", "facebook", "spotify")] and not any(site_near(x) for x in ("opex", "capcut", "gamma", "x", "wix site"))
+            assert url_for("Canva") == site_near("canva") == "https://www.canva.com" and url_for("google docs") == "https://docs.google.com" and SEARCH["amazon"] == url_for("amazon") + "/s?k={}"
+            assert all(u.startswith("https://") for u in SITES.values()) and all(u.count("{}") == 1 for u in SEARCH.values()) and {k for k in SEARCH if k} - set(SITES) <= {"images", "google images", "bing images"}, {k for k in SEARCH if k} - set(SITES)
+            _was2, _ran2, _open2 = {k: _g[k] for k in ("launch", "windows", "activate")}, [], [_ty.SimpleNamespace(hwnd=1, title="notes - Cursor", view=lambda: {"hwnd": 1})]
+            _xc2 = _ty.SimpleNamespace(apps=_ty.SimpleNamespace(find=lambda n: asyncio.sleep(0, {"name": n} if n != "Opex" else None)), is_own=lambda w: False, windows_for=lambda n, a=None: _open2)
+            async def _first(ok, **k):
+                return next((w for w in _open2 if ok(w)), None)
+            _xc2.wait_window, _xc2.open_app = _first, lambda *a, **k: Computer.open_app(_xc2, *a, **k)
+            try:  # one more window: made, told to be made (VS Code's kind), or said that none came
+                _g.update(windows=lambda: list(_open2), activate=lambda h: True)
+                _g["launch"] = lambda app, args=None: (_ran2.append(args), _open2.append(_ty.SimpleNamespace(hwnd=3, title="core - Cursor", view=lambda: {"hwnd": 3})))
+                _here = str(Path(__file__).parent)
+                assert asyncio.run(Computer.open_project(_xc2, _here, "Cursor"))["ok"] and _ran2 == [["--new-window", _here]], ("a project never takes the place of what a window holds", _ran2)
+                for name_, makes_, ok_, args_ in (("Notepad", True, True, None), ("Cursor", True, True, ["--new-window"]), ("Spotify", False, False, None), ("Opex", False, False, 0)):
+                    _ran2.clear(), _open2.__setitem__(slice(None), _open2[:1])
+                    _g["launch"] = lambda app, args=None: (_ran2.append(args), makes_ and _open2.append(_ty.SimpleNamespace(hwnd=2, view=lambda: {"hwnd": 2})))
+                    _r = asyncio.run(Computer.new_window(_xc2, name_))
+                    assert _r["ok"] is ok_ and _ran2 == ([] if args_ == 0 else [args_]) and ("Opened a new" if ok_ else "isn't installed" if args_ == 0 else "No second") in _r["text"] and _r.get("focused", True), (name_, _r, _ran2)
+            finally:
+                _g.update(_was2)
+            _was3, _n3 = {k: _g[k] for k in ("press", "clip_count", "activate", "in_terminal", "COPY_WAIT_S")}, [5]  # Ctrl+C with nothing selected is said (2026-12-29)
+            _c3 = _ty.SimpleNamespace(front=lambda: _ty.SimpleNamespace(hwnd=1, title="Notes", process="notepad.exe", view=lambda: {}))
+            try:
+                _g.update(activate=lambda h: True, in_terminal=lambda h: False, clip_count=lambda: _n3[0], COPY_WAIT_S=0.1, press=lambda k: _n3.__setitem__(0, 6))
+                assert asyncio.run(Computer.keys(_c3, ["ctrl", "c"]))["text"] == "Copied what was selected in Notes."
+                _g["press"] = lambda k: None
+                assert "Nothing was copied" in asyncio.run(Computer.keys(_c3, ["ctrl", "c"]))["text"] and asyncio.run(Computer.keys(_c3, ["ctrl", "v"]))["ok"]
+                _g["in_terminal"] = lambda h: True
+                assert asyncio.run(Computer.keys(_c3, ["ctrl", "c"]))["ok"], "in a terminal Ctrl+C stops what runs"
+            finally:
+                _g.update(_was3)
+            # a video's speed (2026-12-29): the page's own keys, a quarter at a time from the slowest; nothing pressed in a text box or without a video
+            _g.update(press=lambda k: _pressed.append("".join(k).replace("shift", "")))
+            _xc.browser_windows = lambda *a: [_n, _yt]
+            for front_, box_, to_, keys_, ok_ in ((_yt, False, 1.5, "," * 8 + "." * 5, True), (_n, False, 0.25, "," * 8, True), (_yt, False, "faster", ".", True), (_yt, False, "slower", ",", True), (_yt, True, 2, "", False), (_yt, None, 2, "", False)):
+                _pressed.clear(), _fs.update(box=box_)
+                _xc.front = lambda: front_
+                _r = asyncio.run(_xc.speed(to_))
+                assert "".join(_pressed) == keys_ and _r["ok"] is ok_, (to_, box_, _pressed, _r)
+            _xc.browser_windows, _xc.front = (lambda *a: [_n]), (lambda: _n)
+            assert not asyncio.run(_xc.speed(2))["ok"], "no video: said so"
+            _says, _tw = _g["notepad_says"], _xc.target_window
+            _xc.target_window = lambda app=None: asyncio.sleep(0, (_ty.SimpleNamespace(hwnd=6, title="list - Notepad", view=lambda: {}), None))
+            try:  # Notepad's own words, a long one cut and counted, none with a password in it
+                for held_, ok_, says_ in (("buy chalk\ncall the bank\n", True, "In list - Notepad:\nbuy chalk\ncall the bank"), ("", True, "Nothing is written in list - Notepad."), ("a " * 3000, True, "1,999 more characters."), ("my wifi password is Kite7Lamp3Moss9!", False, "a password")):
+                    _g["notepad_says"] = lambda h: held_
+                    _r = asyncio.run(_xc.read("window", "Notepad"))
+                    assert _r["ok"] is ok_ and says_ in _r["text"] and "Kite7" not in str(_r), _r
+            finally:
+                _g["notepad_says"] = _says
+                _xc.target_window = _tw
+            del _xc.browser_windows, _xc.front
         finally:
             _g.update(_was)
         _xc.open = lambda t: asyncio.sleep(0, done("Opened Notepad.", verified=True))
@@ -5016,9 +5393,50 @@ if __name__ == "__main__":  # python -m core.computer [--live]
     assert memory_words(0.8, 15.7, _G) == "Memory is nearly full: 0.8 of 16 GB is free. The most is held by Chrome (3.0 GB), Windows' virus scanner (0.3 GB). Closing what you don't need of that helps most."
     assert memory_words(8, 15.7, _G).startswith("8.0 of 16 GB of memory is free. The most is held by Chrome (3.0 GB)"), memory_words(8, 15.7, _G)
     assert slow_words(12, 8, 15.7, _G, 100, 1, False).startswith("Nothing stands out right now") and "Drive C has only 3.0 GB" in slow_words(12, 8, 15.7, _G, 3, 9, True) and "9 days" in slow_words(12, 8, 15.7, _G, 3, 9, True)
+    _dl = Path(tempfile.mkdtemp(prefix="monday-dl-"))  # waited for by the owner: a download, the battery, the charger (stand-ins)
+    _was, _bat = (psutil.sensors_battery, charging), {"percent": 50, "power_plugged": True}
+    psutil.sensors_battery, charging = lambda: types.SimpleNamespace(**_bat) if _bat else None, lambda: _bat.get("on")
+    try:
+        (_dl / "old.crdownload").write_text("x")
+        os.utime(_dl / "old.crdownload", (1, 1))
+        _t0 = time.time()
+        assert happened({"of": "download"}, _t0, _dl)[0] and "no new file" in happened({"of": "download"}, _t0, _dl)[1]
+        (_dl / "film.mp4.crdownload").write_text("x")
+        assert happened({"of": "download"}, _t0, _dl)[0] is False
+        (_dl / "film.mp4.crdownload").rename(_dl / "film.mp4")
+        assert happened({"of": "download"}, _t0, _dl) == (True, "The download is done: film.mp4."), happened({"of": "download"}, _t0, _dl)
+        assert happened({"of": "battery", "n": 40, "side": ""})[0] is False and happened({"of": "battery", "n": 50, "side": ""})[0] and happened({"of": "battery", "n": 40, "side": "above"})[0] and happened({"of": "mains", "is": False})[0] is False
+        assert happened({"of": "full", "is": True})[0] is False
+        _bat.update(percent=97, on=False)
+        assert happened({"of": "full", "is": True}) == (True, "The battery is at 97% and doesn't charge any further.")
+        _bat.clear()
+        assert happened({"of": "mains", "is": True})[0] is None, "a PC without a battery"
+    finally:
+        psutil.sensors_battery, charging = _was
+        shutil.rmtree(_dl, ignore_errors=True)
+    import types as _tns  # what the owner selected, typed over only while exactly that is still selected in a box that takes typing (stand-ins: nothing is typed)
+    _was, _put, _box = (selected_text, windows, activate, focus_text), [], {"sel": {"text": "we shud go", "edit": True}, "there": "Asha, we should go."}
+
+    async def _ins(text):
+        _put.append(text)
+        _box["sel"] = None
+        return "Typed"
+    selected_text, windows, activate, focus_text = lambda h, focused=False: _box["sel"], lambda: [_tns.SimpleNamespace(hwnd=7, title="Notes", view=lambda: {})], lambda h: True, lambda: _box["there"]
+    _over = lambda hwnd=7: asyncio.run(Computer.type_over(_tns.SimpleNamespace(insert=_ins), "we shud go", "we should go", hwnd))  # noqa: E731
+    try:
+        assert not _over(8)["ok"] and not _put and (_r := _over())["ok"] and _r["verified"] and _put == ["we should go"], (_put, _r)
+        for _s in (None, {"text": "another", "edit": True}, {"text": "we shud go", "edit": False}):
+            _box["sel"] = _s
+            assert not (_r := _over())["ok"] and "changed nothing" in _r["text"] and len(_put) == 1, (_s, _r)
+        _box.update(sel={"text": "we shud go", "edit": True}, there="Asha,")
+        assert _over()["verified"] is False, "typed, and not there: said so"
+    finally:
+        selected_text, windows, activate, focus_text = _was
+    assert selected_text(0) is None, "no such window: nothing"
+    assert all(_TERMINAL_CLASS.search(x) for x in ("ConsoleWindowClass", "CASCADIA_HOSTING_WINDOW_CLASS", "TermControl", "mintty")) and not any(_TERMINAL_CLASS.search(x) for x in ("Notepad", "Chrome_WidgetWin_1", "RichEditD2DPT", "_WwG"))
     if sys.platform == "win32":  # the idle time is no process, and Windows' one answer says what psutil says of this one
         _t = {x["pid"]: x for x in process_table(cpu=True)}
-        assert 0 not in _t and len(_t) > 20 and abs(_t[os.getpid()]["mb"] - rss_mb(os.getpid())) < 40 and sum(x["cpu"] for x in _t.values()) < 130, (len(_t), _t.get(os.getpid()))
+        assert 0 not in _t and len(_t) > 20 and abs(_t[os.getpid()]["mb"] - rss_mb(os.getpid())) < 40 and sum(x["cpu"] for x in _t.values()) < 130, (len(_t), _t.get(os.getpid()), rss_mb(os.getpid()), sum(x["cpu"] for x in _t.values()))
     _real_table, _real_proc = process_table, psutil.Process
 
     class _Stuck:

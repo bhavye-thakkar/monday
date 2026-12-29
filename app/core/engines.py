@@ -77,19 +77,26 @@ def keep_skills(folder, roots):
     work after i logged out of the claude too"): what Claude fetched for its account goes with the account, and a skill that is gone there stays here."""
     folder, n = Path(folder), 0
     for name, src in found_skills(roots).items():
-        dst, part = folder / name, folder / f".{name}.part"
+        dst, part, old = folder / name, folder / f".{name}.part", folder / f".{name}.old"
         try:
             has = _files_of(src)
             if src.parent == folder or sum(s for s, _t in has.values()) > SKILL_MOST or dst.is_dir() and _files_of(dst) == has:
                 continue
-            shutil.rmtree(part, ignore_errors=True)
+            _clear(part)
+            _clear(old)
             for rel in has:
                 (part / rel).parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(src / rel, part / rel)
             if dst.exists():
-                shutil.rmtree(dst)
-            os.replace(part, dst)
+                os.replace(dst, old)  # (whole or not at all: a file of it that is open keeps the copy as it is, 2026-12-28: half of one was deleted)
+            try:
+                os.replace(part, dst)
+            except OSError:
+                if old.exists():
+                    os.replace(old, dst)
+                raise
             n += 1
+            _clear(old)
         except OSError as e:  # (one it can't read or that is open: next time; the others go on)
             print(f"skills: {name} wasn't copied: {type(e).__name__}", flush=True)
     return n
@@ -99,17 +106,41 @@ def _target(p):
     return os.path.normcase(os.readlink(p)).removeprefix("\\\\?\\")
 
 
+def _plugin(root):
+    """The name of the plugin this skills folder belongs to, "" for one of the owner's own."""
+    try:
+        return re.sub(r"[^\w.-]+", "-", str(json.loads((Path(root).parent / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8")).get("name") or ""))
+    except (OSError, ValueError, AttributeError):
+        return ""
+
+
 def found_skills(roots):
-    """{name: its folder}: every skill in `roots` (a folder holding SKILL.md; the first root with a name wins; meeting skills stay out)."""
+    """{name: its folder}: every skill in `roots` (a folder holding SKILL.md; the first root with a name wins, another plugin's own skill of that name is "<plugin>-<name>",
+    2026-12-28: "/marketing:competitive-brief" ran product management's; meeting skills stay out, and a copy that was cut off: ".x.part")."""
     want = {}
     for root in roots:
         try:
             for d in sorted(Path(root).iterdir()):
-                if d.name not in want and not SKILL_SKIP.search(d.name) and (d / "SKILL.md").is_file():
-                    want[d.name] = d
+                name = d.name
+                if name.startswith(".") or SKILL_SKIP.search(name) or not (d / "SKILL.md").is_file():
+                    continue
+                if name in want:
+                    if not _plugin(root) or (d / "SKILL.md").read_bytes() == (want[name] / "SKILL.md").read_bytes():
+                        continue
+                    name = f"{_plugin(root)}-{name}"
+                want.setdefault(name, d)
         except OSError:
             continue
     return want
+
+
+def _clear(p):
+    """rmtree that takes read-only files too (a git checkout's, a plugin's)."""
+    def again(fn, path, _e):
+        os.chmod(path, 0o700)
+        fn(path)
+    if os.path.lexists(p):
+        shutil.rmtree(p, onexc=again)
 
 
 def link_skills(folder, roots):
@@ -136,7 +167,7 @@ def link_skills(folder, roots):
 
 # Slash commands in Monday's Chat, as in Claude Code (the owner, 2026-12-03: "add it like a slash command … like we do in the claude"): "/rea …" or
 # "/skill-name …" gives the request to Monday's agent, which has those skills (link_skills), with the one named.
-SLASH = re.compile(r"/(?:[\w.-]+:)?(?P<n>[\w.-]+)(?:\s+(?P<r>.+))?", re.S)  # ("/ponytail:ponytail-review" as Claude names a plugin's)
+SLASH = re.compile(r"/(?:(?P<p>[\w.-]+):)?(?P<n>[\w.-]+)(?:\s+(?P<r>.+))?", re.S)  # ("/ponytail:ponytail-review" as Claude names a plugin's)
 SLASH_SHORT = {"rea": "reverse-engineer-anything"}
 SLASH_AGENT = "deepseek_harness"
 SLASH_LIST = ("/", "/help", "/skills")  # these alone: Monday says which there are
@@ -148,7 +179,8 @@ def slash(text, engines, roots=None):
     if not m or SLASH_AGENT not in engines:
         return None
     n = SLASH_SHORT.get(m["n"].lower(), m["n"])
-    n = next((k for k in found_skills(claude_skill_roots() if roots is None else roots) if k.lower() == n.lower()), None)
+    have = {k.lower(): k for k in found_skills(claude_skill_roots() if roots is None else roots)}
+    n = have.get(f"{m['p']}-{n}".lower()) or have.get(n.lower())
     if not n:
         return None
     return SLASH_AGENT, f"Use your skill “{n}”: read its SKILL.md first and follow it. " + (m["r"] or "Say what it does and what you need from me to start.").strip()
@@ -372,6 +404,22 @@ if __name__ == "__main__":  # python -m core.engines
             assert keep_skills(kept, roots) == 4 and keep_skills(kept, roots) == 0 and sorted(p.name for p in kept.iterdir()) == got, sorted(p.name for p in kept.iterdir())
             (h / ".claude/plugins/synced/acct/engineering/skills/debug/more.md").write_text("new", encoding="utf-8")
             assert keep_skills(kept, roots) == 1 and (kept / "debug" / "more.md").read_text() == "new", "only what changed is copied again"
+            _pm, _ro = h / ".claude/plugins/synced/acct/product", kept / "debug" / "more.md"  # another plugin's skill of the same name; a read-only file; a file that is open
+            (_pm / "skills/debug").mkdir(parents=True)
+            (_pm / ".claude-plugin").mkdir()
+            (_pm / ".claude-plugin/plugin.json").write_text('{"name": "product"}', encoding="utf-8")
+            (_pm / "skills/debug/SKILL.md").write_text("the product's", encoding="utf-8")
+            roots = claude_skill_roots(h)
+            assert "“product-debug”" in slash("/product:debug x", has, roots)[1] and "“debug”" in slash("/engineering:debug x", has, roots)[1] and "“debug”" in slash("/debug x", has, roots)[1]
+            shutil.rmtree(_pm)
+            roots = claude_skill_roots(h)
+            os.chmod(_ro, 0o400)
+            (h / ".claude/plugins/synced/acct/engineering/skills/debug/more.md").write_text("newer", encoding="utf-8")
+            with open(kept / "debug" / "SKILL.md"):
+                assert keep_skills(kept, roots) == 0 and _ro.read_text() == "new", "open elsewhere: the copy stays whole"
+            (kept / ".half.part").mkdir(exist_ok=True)
+            (kept / ".half.part" / "SKILL.md").write_text("x", encoding="utf-8")
+            assert keep_skills(kept, roots) == 1 and _ro.read_text() == "newer" and not [k for k in found_skills([kept]) if k.startswith(".")]
             shutil.rmtree(h / ".claude/plugins/synced")
             assert keep_skills(kept, [*roots, kept]) == 0 and link_skills(out, [*roots, kept]) == got, "signed out: every skill is still there"
             assert _target(out / "debug") == os.path.normcase(str(kept / "debug")) and slash("/debug x", has, [*roots, kept])[0] == SLASH_AGENT

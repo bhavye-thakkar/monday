@@ -97,6 +97,7 @@ class Message {
   final int? editOf; // a new version (an edit, Regenerate) of the owner's message with this id
   final List<int> hides; // what was said after the version it replaced: gone with that one (2026-12-20)
   final List<PcFile> files; // an answer's own files, on the PC (2026-12-24)
+  final List<String> options; // the answers to a question of Monday's (2026-12-28)
   Message({
     required this.id,
     required this.role,
@@ -113,6 +114,7 @@ class Message {
     this.editOf,
     this.hides = const [],
     this.files = const [],
+    this.options = const [],
   });
   factory Message.fromJson(Map<String, dynamic> j) => Message(
         id: _i(j['id']) ?? 0,
@@ -132,6 +134,7 @@ class Message {
           for (final e in (j['files'] as List? ?? const []))
             if (e is Map && e['path'] is String) (name: _s(e['name']), path: e['path'] as String, size: _i(e['size']), mime: _s(e['mime']))
         ],
+        options: [for (final e in (j['options'] as List? ?? const [])) if (e is String) e],
       );
 }
 
@@ -683,7 +686,8 @@ class HomeInfo {
   final List<Decision>? decisions;
   final List<({String name, String status})>? tools; // the AI tools installed on the PC, as Core last saw them
   final double? toolsAt;
-  const HomeInfo({required this.at, this.usage = const [], this.week, this.today, this.decisions, this.tools, this.toolsAt});
+  final bool canUnlock; // the PC is locked now and Monday may open it (docs/adr/0072)
+  const HomeInfo({required this.at, this.usage = const [], this.week, this.today, this.decisions, this.tools, this.toolsAt, this.canUnlock = false});
   factory HomeInfo.fromJson(Map<String, dynamic> j) => HomeInfo(
         at: _d(j['at']) ?? 0,
         usage: _ml(j['usage']).map(PlanCard.fromJson).toList(),
@@ -692,6 +696,7 @@ class HomeInfo {
         decisions: j['decisions'] == null ? null : _ml(j['decisions']).map(Decision.fromJson).toList(),
         tools: j['tools'] == null ? null : _ml(j['tools']).map((t) => (name: _s(t['name']), status: _s(t['status']))).toList(),
         toolsAt: _d(j['tools_at']),
+        canUnlock: _b(j['can_unlock']),
       );
 }
 

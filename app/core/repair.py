@@ -50,8 +50,10 @@ PROTECTED = {
     "core/repair.py": None,  # a repair that rewrote verify() would leave the next one unguarded
     "core/hidden.py": None,  # the hidden tests: an agent that could change how they are kept or counted could pass them (docs/adr/0064)
     "core/monday.py": ("execute", "write_hidden", "hidden_now", "check_code", "request_permission", "decide_permission", "heal", "repair_self", "pass_on", "load", "restart",
-                       "ask_open", "ask_answer", "ask_reply", "grant", "hand", "_hand", "owner_words"),
-    "core/router.py": ("permit", "_permit", "tier", "classify", "request_risk", "command_risk", "grant_key", "grantable", "standing", "ask_kind", "_outside"),
+                       "ask_open", "ask_answer", "ask_reply", "grant", "hand", "_hand", "owner_words", "cmd_unlock", "_there", "_came_from"),
+    "core/router.py": ("permit", "_permit", "tier", "classify", "request_risk", "command_risk", "grant_key", "grantable", "standing", "ask_kind", "_outside", "unlock_op",
+                       "without_password", "asks_unlock", "tells_password"),
+    "core/unlock.py": None,  # what types the owner's password runs as Windows itself (docs/adr/0072)
     "core/caution.py": None,  # what asks again once text from outside was read (router.permit)
     "core/executor.py": ("_gate",),
     "core/remote.py": ("_device", "_code_ok", "_pair_failed", "_limited", "_refuse", "revoke", "set_capability", "_caps", "_build"),  # the phone's

@@ -17,7 +17,7 @@ import secrets
 import textwrap
 from pathlib import Path
 
-from . import evidence, hidden, repair, reviews
+from . import evidence, files as pcfiles, hidden, repair, reviews
 
 # Who made the model behind each: an AI is no second pair of eyes for one of its own family
 MAKER = {"openai": "openai", "codex": "openai", "anthropic": "anthropic", "claude_code": "anthropic", "gemini_api": "google", "gemini": "google", "gemini_cli": "google",
@@ -103,13 +103,26 @@ def _read(path):
     return None if b"\0" in raw[:8000] else raw.decode("utf-8", "replace").replace("\r\n", "\n")
 
 
+def private(home, rel):
+    """Is this file of a project kept from other AIs, its name too when a job is planned: keys and passwords (files.SECRET), or the owner's own beside the code (hidden._owners)?"""
+    return pcfiles.secret(rel) or hidden._owners(home, home / rel)
+
+
+_CONF = (".yaml", ".yml", ".ini", ".toml", ".cfg", ".conf", ".properties", ".json", ".xml", ".txt", "")
+_SET = re.compile(r"""(?im)^([+\- ]?\s*(?:export\s+|-\s+)?["']?[\w.-]*(?:passw(?:or)?d|passphrase|pwd|secret|api[_-]?key|access[_-]?key|token)["']?\s*[:=]\s*)(["']?)([^\s"',;(){}\[\]$<]{4,})(["']?\s*,?\s*(?:#.*)?)$""")
+
+
+def _without_passwords(rel, diff):
+    """`password: tulip42`, which looks like nothing much (evidence.redact lets it by): any set value in a settings file, in code only one in quotes with a digit in it."""
+    conf = Path(rel).suffix.lower() in _CONF
+    return _SET.sub(lambda m: f"{m[1]}{m[2]}[REDACTED:secret_assignment]{m[4]}" if (conf or m[2] and re.search(r"\d", m[3])) and not re.fullmatch(r"(?i)null|none|true|false|\[?redacted.*", m[3]) else m[0], diff)
+
+
 def before(root):
-    """A project's text files as they are now, before an agent works on them: {file: its words, or None when it isn't kept}. Never a .env, nor what is the owner's own
-    beside the code (hidden._owners)."""
+    """A project's text files as they are now, before an agent works on them: {file: its words, or None when it isn't kept}. Never a private one (`private`)."""
     home, out, left = Path(root).resolve(), {}, KEPT
     for f, (_, size) in sorted(repair.stamps(root).items(), key=lambda x: x[1][1]):
-        mine = Path(f).name.startswith(".env") or hidden._owners(home, home / f)
-        text = None if mine or size > min(ONE_FILE, left) else _read(home / f)
+        text = None if private(home, f) or size > min(ONE_FILE, left) else _read(home / f)
         out[f], left = text, left - (size if text is not None else 0)
     return out
 
@@ -126,13 +139,13 @@ def change(root, was, files):
             unseen.append(Path(f).name)  # (outside the project)
             continue
         old, new = (was or {}).get(rel, ""), _read(p) if p.exists() else ""
-        if old is None or new is None or p.name.startswith(".env") or reviews.SKIP_FILE.search(rel) or hidden._owners(home, home / rel):
+        if old is None or new is None or reviews.SKIP_FILE.search(rel) or private(home, rel):
             unseen.append(rel)
             continue
         diff = "\n".join(difflib.unified_diff(old.split("\n"), new.split("\n"), f"a/{rel}", f"b/{rel}", n=8, lineterm=""))
         if diff:
             seen.append(rel)
-            parts.append(f"diff --git a/{rel} b/{rel}\n{diff}\n")
+            parts.append(f"diff --git a/{rel} b/{rel}\n{_without_passwords(rel, diff)}\n")
     text, left, cut = reviews.trim(evidence.redact("".join(parts)))
     return {"text": text, "files": [f for f in seen if f not in left], "unseen": unseen + left, "cut": cut}
 
@@ -146,22 +159,35 @@ def between(material):
 def brief(ask, material, faults=()):
     """What a reviewer is given: the request, the faults to judge when there are any, and the material."""
     listed = "\n".join(f"{i}. {f['file'] + ': ' if f['file'] else ''}{f['what']}" + (f" The line: {f['line']}" if f["line"] else "") for i, f in enumerate(faults, 1))
-    return f"What was asked for:\n{str(ask)[:6000]}\n\n" + (f"What is said to be wrong:\n{listed}\n\n" if listed else "") + between(material)
+    return f"What was asked for:\n{evidence.redact(str(ask)[:6000])}\n\n" + (f"What is said to be wrong:\n{listed}\n\n" if listed else "") + between(material)
 
 
 # ---- what is believed of their answers
 
 def _object(text):
-    """The first JSON object in an AI's answer, or {}."""
-    at = str(text or "").find("{")
-    try:
-        got = json.JSONDecoder().raw_decode(str(text)[at:])[0] if at >= 0 else {}
-    except ValueError:
-        return {}
-    return got if isinstance(got, dict) else {}
+    """The first JSON object in an AI's answer (a brace in a sentence before it is none), or {}."""
+    text = str(text or "")
+    for m in list(re.finditer(r"\{", text))[:60]:
+        try:
+            got = json.JSONDecoder().raw_decode(text, m.start())[0]
+        except ValueError:
+            continue
+        if got:
+            return got
+    return {}
 
 
 _flat = lambda s: " ".join(str(s or "").split())  # noqa: E731
+_SIGNS = {**{ord(a): b for a, b in zip("’‘“”–—\u00a0", "''\"\"-- ")}, **dict.fromkeys(map(ord, "*`_"))}  # what a model writes its own way when it copies a line
+_like = lambda s: _flat(str(s or "").translate(_SIGNS))  # noqa: E731
+
+
+def _own(material, name, now=False):
+    """One changed file's own lines of a diff, its heads left out; now: without those that were taken out."""
+    at = material.find(f"diff --git a/{name} b/{name}\n")
+    part = material[at:].split("\ndiff --git ", 1)[0] if at >= 0 else material
+    part = re.sub(r"(?m)^(?:diff --git |--- |\+\+\+ |@@).*$", "", part)
+    return _like(re.sub(r"(?m)^[+\-]", "", re.sub(r"(?m)^-.*$", "", part) if now else part))
 
 
 def faults(answer, material, files=()):
@@ -170,14 +196,16 @@ def faults(answer, material, files=()):
     d = _object(answer)
     if not isinstance(d.get("faults"), list):
         return None, 0
-    have, out, dropped = _flat(re.sub(r"(?m)^[+\-]", "", material) if files else material), [], 0
+    have, out, dropped = {}, [], 0
     for f in d["faults"][:MOST * 2]:
         f = f if isinstance(f, dict) else {}
         line, what = _flat(f.get("line")), _flat(f.get("what"))[:300]
-        line = line if line in have else line.lstrip("+- ")
         name = str(f.get("file") or "").replace("\\", "/")
         name = next((x for x in files if name and (x == name or x.endswith("/" + name) or name.endswith("/" + x))), "")
-        if len(line) < LINE_MIN or line not in have or not what or files and not name:
+        if name not in have:
+            have[name] = _own(material, name) if files else _like(material)
+        line = line if _like(line) in have[name] else line.lstrip("+- ")
+        if len(_like(line)) < LINE_MIN or _like(line) not in have[name] or not what or files and not name:
             dropped += 1
             continue
         out.append({"file": name, "line": line[:200], "what": what, "fix": _flat(f.get("fix"))[:300], "serious": f.get("serious") is True})
@@ -188,11 +216,11 @@ def faults(answer, material, files=()):
 
 def together(found):
     """{reviewer: its faults} -> one list, the serious first; what two saw is one fault, by both."""
-    out = []
+    out, own = [], lambda f: f["what"].lower().removeprefix("asked for, but not there: ")  # (those words alone made “a login page” and “unit tests” one)
     for who, fs in found.items():
         for f in fs:
             same = next((x for x in out if x["file"] == f["file"] and who not in x["by"] and (f["line"] and x["line"] == f["line"]
-                         or difflib.SequenceMatcher(None, x["what"].lower(), f["what"].lower()).ratio() >= SAME)), None)
+                         or difflib.SequenceMatcher(None, own(x), own(f)).ratio() >= SAME)), None)
             if same:
                 same["by"].append(who)
                 same["serious"] = same["serious"] or f["serious"]
@@ -207,14 +235,31 @@ def verdicts(answer, n):
     return real if isinstance(real, list) and len(real) == n and all(isinstance(x, bool) for x in real) else None
 
 
-def still(answer, fs, material):
-    """The second look: which of the faults are there yet -> [True | False] for each, or None when it gave no answer. Like a fault itself, only with a line that is really in
-    the work now (2026-12-28: a small model said a sentence was still wrong that was gone); what was missing altogether has no line to show."""
-    named, have = _object(answer).get("still"), _flat(re.sub(r"(?m)^[+\-]", "", material)) + "\n" + _flat(material)
+def still(answer, fs, material, files=()):
+    """The second look: which of the faults are there yet -> for each True, False, or None (it says so, and shows no line that is in the work now: 2026-12-28, a small model said
+    a sentence was still wrong that was gone; the owner hears both); or None when it gave no answer at all. What was missing altogether has no line to show."""
+    named, lines, out = _object(answer).get("still"), {}, []
     if not isinstance(named, list):
         return None
-    lines = {x.get("n"): _flat(x.get("line")) for x in named if isinstance(x, dict)}
-    return [i in lines and (not f["line"] or len(lines[i]) >= LINE_MIN and any(x in have for x in (lines[i], lines[i].lstrip("+- ")))) for i, f in enumerate(fs, 1)]
+    for x in named:
+        n = re.fullmatch(r"\D?(\d{1,2})\D?", str(x.get("n")).strip()) if isinstance(x, dict) else None
+        if n:
+            lines[int(n[1])] = _like(x.get("line"))
+    for i, f in enumerate(fs, 1):
+        have = _own(material, f.get("file") or "", now=True) if files else _like(material)
+        shows = i in lines and len(lines[i]) >= LINE_MIN and any(x in have for x in (lines[i], lines[i].lstrip("+- ")))
+        out.append(i in lines and (not f["line"] or shows or None))
+    return out
+
+
+def looked_again(read, found, own=False):
+    """What the second look says, in words. found: for each fault, each reader's word on it (`still`). own: the one who looks is the one who made the change."""
+    there, unsure = sum(any(x is True for x in f) for f in found), sum(None in f and True not in f for f in found)
+    n, rest = len(found), "" if not own else " (It made the change itself, so that is no second opinion.)"
+    if not there and not unsure:
+        return f"{_and(read)} looked again: " + ("all of it is put right." if n > 1 else "it is put right.") + rest
+    return f"{_and(read)} looked again: " + "; ".join(x for x in (f"{there} of {n} still there" if there else "", (f"{unsure} of {n} may still be there" if n > 1 else "it may still be there")
+                                                                 + ", but nobody showed the line" if unsure else "") if x) + "." + rest
 
 
 def judged(all_, theirs, who, answer):
@@ -236,9 +281,11 @@ def sure(fs):
     return [f for f in fs if not f["doubt"]]
 
 
-def said(fs, who, seen, note=""):
-    """(the review in the owner's words, what is said out loud). seen: "the 3 changed files", "the answer"."""
+def said(fs, who, seen, note="", unshown=0):
+    """(the review in the owner's words, what is said out loud). seen: "the 3 changed files", "the answer". unshown: what they named without a line that is there."""
     real, unsure = sure(fs), [f for f in fs if f["doubt"]]
+    if not fs and unshown:
+        return f"{_and(who)} read {seen} and named {unshown} thing{'s' * (unshown != 1)}, but showed no line of it that is there, so I leave that out. Nothing else was wrong.{note}", f"{_and(who)} found nothing they could show me."
     if not fs:
         return f"{_and(who)} read {seen} and found nothing wrong.{note}", f"{_and(who)} found nothing wrong."
     lines = [f"{i}. **{'Serious' if f['serious'] else 'Small'}**{' · ' + f['file'] if f['file'] else ''}: {f['what']}" + (f"\n   `{f['line'].replace('`', chr(39))}`" if f["line"] else "")
@@ -270,16 +317,17 @@ SPLIT_CHOICES = [("Split it between several", "split"), ("One AI does it all", "
 PLAN_CHOICES = [("Start", "start"), ("One AI does it all", "one"), ("Don't do it", "no")]
 _LEAD = re.compile(r"^(?:(?:hey|ok(?:ay)?|yes|yeah|please|haan?|ji)[\s,.!]+)*(?:(?:do|use|take|with|go\s+with|let|just|make|have)\s+)?", re.I)
 _TAIL = re.compile(r"(?:[\s,.!]+(?:please|thanks|thank\s+you|now|then|do\s+it|check\s+it|(?:one|ones|ai|ais)))*[\s,.!?]*$", re.I)
-_MEANS = {"answer": r"answer(?:\s+(?:it|me|from\s+(?:it|them|that)))?|use\s+(?:it|them)", "always": r"always(?:\s+(?:do\s+(?:that|it|so)|yes))?|yes\s*,?\s+always", "*": r"(?:all|both|every)(?:\s+(?:one|of\s+them|of\s+it|addresses|accounts))?|everything", "yes": r"(?:yes|yeah|yep|sure|ok(?:ay)?|please|do\s+it|go\s+ahead|go|haan?|ji(?:\s+haan)?|kar\s+do|theek\s+hai)", "both": r"(?:both|all\s+of\s+them|the\s+two)",
+_NTH = r"(?:[1-9]|first|second|third|fourth|fifth|sixth|last)"
+_MEANS = {"without": r"(?:just\s+)?answer\s+(?:it\s+)?(?:without(?:\s+(?:it|them|that))?|normally|yourself)|without(?:\s+(?:it|them|that))?", "answer": r"answer(?:\s+(?:it|me|from\s+(?:it|them|that)))?|use\s+(?:it|them)", "always": r"always(?:\s+(?:do\s+(?:that|it|so)|yes))?|yes\s*,?\s+always", "*": r"(?:all|both|every)(?:\s+(?:one|of\s+them|of\s+it|addresses|accounts))?|everything", "yes": r"(?:yes|yeah|yep|sure|ok(?:ay)?|please|do\s+it|go\s+ahead|go|haan?|ji(?:\s+haan)?|kar\s+do|theek\s+hai)", "both": r"(?:both|all\s+of\s+them|the\s+two)",
           "all": r"(?:(?:fix|correct|repair)\s+)?(?:it|them|all|everything|both|that|those|these)(?:\s+all|\s+of\s+(?:them|it))?|(?:fix|correct)|put\s+(?:it|them)\s+right",
           "serious": r"(?:(?:fix|only|just)\s+)*(?:the\s+)?(?:serious|important|big|bad|worst)", "split": r"(?:split(?:\s+it)?(?:\s+(?:up|between|across|among).*)?|several|many|more|multiple|a\s+team|different)",
           "one": r"(?:(?:only|just)\s+)?(?:one|a\s+single|single)(?:\s+(?:ai|agent))?(?:\s+does\s+it(?:\s+all)?)?|don'?t\s+split(?:\s+it)?", "start": r"(?:start|begin|run|looks\s+good|perfect|good)(?:\s+it)?",
           "no": r"(?:no|nope|nah|nahi|leave(?:\s+(?:it|them|that))?(?:\s+(?:as\s+(?:it|they)\s+(?:is|are)|be|alone))?|nothing|never\s*mind|not\s+now|it'?s\s+(?:fine|ok(?:ay)?|good)|cancel|skip(?:\s+it)?|don'?t(?:\s+(?:do\s+it|fix\s+(?:it|them)|bother))?|rehne\s+do)(?:[\s,]+(?:it'?s\s+fine|thanks|leave\s+it))*"}
 
 
-def pick(text, choices, name="Monday"):
+def pick(text, choices, name="Monday", listed=0):
     """Which of a question's choices the owner's words take -> its key; None: they say something else, a request of its own. A number or a letter counts, a plain yes is
-    the first one, and a no always the "no" (without one, "no")."""
+    the first one, and a no always the "no" (without one, "no"). listed: so many numbered faults stand above the question, and a number means those: "n:2", "n:1,3"."""
     t = _flat(re.sub(rf"^(?:(?:hey|ok(?:ay)?)\s+)?{re.escape(name)}\s*[,:]?\s+", "", _flat(text), flags=re.I)).replace("’", "'").strip(" .,!?")
     keys = [k for _, k in choices]
     for label, key in choices:
@@ -287,6 +335,11 @@ def pick(text, choices, name="Monday"):
             return key
     if re.fullmatch(_MEANS["no"], t, re.I):
         return "no"
+    one = rf"(?:(?:the|number|no\.?|fault|problem|#)\s*)*{_NTH}(?:\s+(?:one|fault|problem))?"
+    if listed and re.fullmatch(rf"(?:(?:fix|correct|repair|only|just)\s+)*{one}(?:(?:\s*,\s*(?:and\s+)?|\s+and\s+){one})*(?:\s+(?:only|please))*", t, re.I):
+        which = {"last": listed, **{w: i for i, w in enumerate(("first", "second", "third", "fourth", "fifth", "sixth"), 1)}}
+        ns = sorted({which.get(x.lower()) or int(x) for x in re.findall(rf"\b{_NTH}\b", t, re.I)})
+        return f"n:{','.join(map(str, ns))}" if ns[-1] <= listed else None
     m = re.fullmatch(r"(?:option\s+|number\s+|the\s+)?(?:([a-d])|([1-4])|(first|second|third|last))(?:\s+one)?", t, re.I)
     if m:
         i = ord(m[1].lower()) - 97 if m[1] else int(m[2]) - 1 if m[2] else {"first": 0, "second": 1, "third": 2, "last": len(keys) - 1}[m[3].lower()]
@@ -307,19 +360,28 @@ def pick(text, choices, name="Monday"):
 
 _WHO = r"(?:codex|chatgpt|gpt|gemini|claude|grok|antigravity|kilo)"
 _OTHER = rf"(?:(?:an?other|a\s+(?:different|second)|(?:the\s+)?other|different|(?:two|2|some)\s+other|several|multiple|more)\s+(?:ai|llm)?\s*(?:ais?|models?|llms?|ones?)|{_WHO}(?:\s+(?:and|or|,)\s+{_WHO})*)"
-_IT = r"(?:that|this|it|(?:your|the|my|its)\s+(?:own\s+)?(?:last\s+|latest\s+)?(?:work|answer|reply|result|research|report|code|changes?|whiteboard|board|document|doc|task)|what\s+(?:you|it)(?:'ve|\s+have|\s+has)?\s+(?:just\s+)?(?:did|made|wrote|done|written|said))"
+# Monday's last work. “My report”, and “ask Codex to check the code”, are something else: a job for that AI (2026-12-28)
+_THING, _MADE = r"(?:work|answer|reply|result|research|report|code|changes?|whiteboard|board|document|doc|task)", r"what\s+(?:you|it)(?:'ve|\s+have|\s+has)?\s+(?:just\s+)?(?:did|made|wrote|done|written|said)"
+_IT = rf"(?:that|this|it|(?:your|its)\s+(?:own\s+)?(?:last\s+|latest\s+)?{_THING}|(?:the|my)\s+(?:last|latest)\s+{_THING}|the\s+{_THING}|{_MADE})"
+_ITS = rf"(?:that|this|it|(?:your|its)\s+(?:own\s+)?(?:last\s+|latest\s+)?{_THING}|(?:the|my)\s+(?:last|latest)\s+{_THING}|the\s+(?:answer|reply|result|work|whiteboard|board)|{_MADE})"
 _POLITE = r"(?:(?:hey|please|can\s+you|could\s+you|will\s+you|i\s+want\s+you\s+to|now|and|also)[\s,]+)*"
 _ASKED = [re.compile(p + r"(?:\s+(?:please|now|too|again|for\s+me))*[\s.!?]*", re.I) for p in (
     rf"{_POLITE}(?:double[\s-]?check|cross[\s-]?check|check|review|verify|look\s+over|go\s+over)\s+{_IT}\s+(?:again\s+)?(?:with|using|by|through)\s+(?P<who>{_OTHER})",
-    rf"{_POLITE}(?:let|have|get|ask|make)\s+(?P<who>{_OTHER})\s+(?:to\s+)?(?:double[\s-]?check|cross[\s-]?check|check|review|verify|look\s+(?:over|at)|go\s+over)\s+{_IT}",
+    rf"{_POLITE}(?:let|have|get|ask|make)\s+(?P<who>{_OTHER})\s+(?:to\s+)?(?:double[\s-]?check|cross[\s-]?check|check|review|verify|look\s+(?:over|at)|go\s+over)\s+{_ITS}",
     rf"{_POLITE}(?:(?:get|give|bring|ask\s+for|i\s+(?:want|need))\s+(?:me\s+)?)?a\s+second\s+opinion(?:\s+(?:on|about)\s+{_IT})?(?:\s+from\s+(?P<who>{_OTHER}))?",
-    rf"{_POLITE}review\s+(?:your|its)\s+(?:own\s+)?(?:last\s+)?(?:work|answer|reply|result|code|research)")]
+    rf"{_POLITE}review\s+(?:your|its)\s+(?:own\s+)?(?:last\s+)?(?:work|answer|reply|result|code|research)",
+    r"(?:(?:is\s+(?:that|this|it)\s+(?:really\s+)?(?:right|true|correct)|are\s+you\s+sure)[\s?.,]+)?ask\s+(?:an?other|a\s+(?:different|second))\s+(?:ai|model|llm)(?:\s+to\s+(?:check|review|verify)(?:\s+(?:it|that|this))?)?",
+    r"(?:(?:ise|isko|yeh|ye|usko|use)\s+)?(?:kisi\s+)?(?:aur|du?s+ra|du?s+re|doosr[ea])\s+ai\s+se\s+(?:check|review|verify)\s+ka?r(?:wao|wa\s+do|va\s+do|vao|ao|o|\s+do)?")]
 _MANY = r"(?:(?:several|multiple|many|different|various|a\s+few|two|three|four|2|3|4|more\s+than\s+one)\s+(?:different\s+)?(?:coding\s+)?(?:ai\s+(?:agents?|models?)|ais?|agents?|models?)|a\s+team\s+of\s+(?:coding\s+)?(?:ais?|agents?))"
 _SPLIT = [re.compile(p, re.I | re.S) for p in (
     r"(?:please\s+)?orchestrate\s*[:,]?\s+(?P<what>.+)",
     rf"{_POLITE}(?:use|have|let|get)\s+{_MANY}\s+(?:to\s+|for\s+)?(?P<what>.+)",
     rf"{_POLITE}split\s+(?:this|it|that|the\s+(?:job|work|task))(?:\s+up)?\s+(?:between|across|among|over|into\s+parts\s+for)\s+{_MANY}\s*(?:[:,.]\s*(?P<what>.+))?",
     rf"(?P<what>.+?)[\s,]+(?:with|using|by|between|across)\s+{_MANY}[\s.!]*")]
+_AIS = re.compile(r"\b(?:ais?|coding)\b", re.I)
+_SOFT = re.compile(r"\b(?:apps?|application|(?:web)?sites?|web\s*page|page|games?|tool|script|program(?:me)?|bot|api|server|service|dashboard|plugin|extension|library|cli|system|shop|store|back-?end|front-?end|feature|database|project|module|"
+                   r"component|calculator|editor|player|tracker|clone|software|code|platform|portal|login|cart|checkout|widget|parser|bugs?|tests?)\b", re.I)  # what coding agents are for: “an appointment with two agents” is none
+_ABOUT = re.compile(r"\b(?:that|which)\s+\w+$|\b(?:works?|compatible|integrates?|deals?|talks?|about|difference|compar\w+|meeting|call|chat)$", re.I)  # “a website that works with different AI models”: that is the website
 _BUILD = re.compile(r"\b(?:build|make|create|write|code|implement|develop|add|fix|refactor|rewrite|port|design|set\s+up|convert|finish|orchestrate)\b", re.I)
 
 
@@ -333,7 +395,8 @@ def asked(text, name="Monday"):
     for i, p in enumerate(_SPLIT):
         m = p.fullmatch(t)
         what = _flat(m["what"]).strip(" .,") if m and m["what"] else ""
-        if m and (i in (0, 2) or _BUILD.search(what)) and not re.match(r"(?:what|who|why|how|when|where|which|is|are|do|does|did|should|can\s+i)\b", t, re.I):
+        others = t if i != 1 else t[:m.start("what")] if m else ""
+        if m and (i in (0, 2) or _BUILD.search(what) and (_SOFT.search(what) or _AIS.search(others[m.end("what"):] if i == 3 else others)) and not (i == 3 and _ABOUT.search(what))) and not re.match(r"(?:what|who|why|how|when|where|which|is|are|do|does|did|should|can\s+i)\b", t, re.I):
             return {"op": "split", "what": what}
     return None
 
@@ -414,6 +477,12 @@ def _selfcheck():
         c = change(root, was, ["shop.py", str(root / "lib" / "new.py"), ".env", "logo.png", "C:/Windows/win.ini"])
         assert c["files"] == ["shop.py", "lib/new.py"] and c["unseen"] == [".env", "logo.png", "win.ini"] and "+    return sum(items) * 1.18" in c["text"], c
         assert "SHOP_KEY" not in c["text"] and "Kite7Lamp3Moss9" not in c["text"], c["text"]
+        (root / "config").mkdir()
+        for name, words in (("prod.env", "DB_PASSWORD=tulip42\n"), ("config/secrets.json", '{"db_password": "tulip42river"}'), ("settings.yaml", "name: shop\npassword: tulipriver\ntokens: 500\n"), ("db.py", "password = 'tulip42'\npassword = user_password\nlabel = 'Password'\n")):
+            (root / name).write_text(words, "utf-8")
+        c2 = change(root, was, ["prod.env", "config/secrets.json", "settings.yaml", "db.py"])
+        assert "tulip" not in c2["text"] and c2["unseen"] == ["prod.env", "config/secrets.json"] and "+password = user_password" in c2["text"] and "+label = 'Password'" in c2["text"] and "+name: shop" in c2["text"], c2
+        assert "asha@lamp.example" not in brief("write to asha@lamp.example", "x")
         assert "+def total" in change(root, None, ["shop.py"])["text"], "nothing kept from before: the file as it is"
     # what is believed: a fault stands on a line that is really there, in a file that was changed
     good = {"file": "shop.py", "line": "return sum(items) * 1.18", "what": "The tax is added twice when total() is called on taxed prices.", "fix": "Leave the tax to the caller.", "serious": True}
@@ -422,14 +491,23 @@ def _selfcheck():
     assert [f["what"][:7] for f in fs] == ["The tax", "Asked f"] and dropped == 4, (fs, dropped)
     assert faults(ans({**good, "line": "+    return sum(items) * 1.18"}), c["text"], c["files"])[0] and faults("I can't help with that.", "x") == (None, 0) and faults(ans(), "x") == ([], 0)
     assert faults(ans({"line": "Tea came to India in 1700.", "what": "It was 1820s."}), "Tea came to India in 1700. More.")[0][0]["file"] == ""
+    assert not faults(ans({**good, "line": "b/shop.py"}, {**good, "line": "@@ -1,2 +1,2 @@"}, {**good, "line": "print(1)"}), c["text"], c["files"])[0], "a head of the diff, or another file's line, proves nothing"
+    assert faults(ans({"line": "The bank's fee - 2%", "what": "It is 3%."}), "The **bank’s fee** – 2%. More.")[0] and faults("In {this} case: " + ans({"line": "Tea came in 1700", "what": "No."}), "Tea came in 1700")[0]
+    lost = together({"Codex": faults(ans(missing=["a login page"]), "x")[0], "Gemini": faults(ans(missing=["unit tests"]), "x")[0]})
+    assert [f["by"] for f in lost] == [["Codex"], ["Gemini"]] and "named 2 things" in said([], ["Codex"], "the answer", unshown=2)[0], lost
     small = {**good, "line": "print(1)", "file": "lib/new.py", "what": "It prints 1 on import.", "serious": False}
     both = together({"Codex": [good], "Gemini": [{**good, "what": "Tax counted twice."}, small]})
     assert [f["by"] for f in both] == [["Codex", "Gemini"], ["Gemini"]] and both[0]["serious"], both
     judged(both, [both[1]], "Codex", '{"real": [false]}')
     assert both[1]["doubt"] == ["Codex"] and sure(both) == both[:1] and verdicts('{"real": [true]}', 2) is None and verdicts("no", 1) is None
     again = [{"line": "sum(items) * 1.18"}, {"line": "print(1)"}, {"line": ""}]
-    assert still('{"still": [{"n": 1, "line": "return sum(items) * 1.18"}, {"n": 2, "line": "print(2)"}, {"n": 3}]}', again, c["text"]) == [True, False, True] and still('{"still": []}', again, "x") == [False] * 3 \
-        and still("sorry", again, "x") is None and still('{"still": [{"n": 1, "line": ""}]}', again, "x") == [False] * 3, "still wrong only with a line that is there now"
+    assert still('{"still": [{"n": 1, "line": "return sum(items) * 1.18"}, {"n": 2, "line": "print(2)"}, {"n": 3}]}', again, c["text"]) == [True, None, True] and still('{"still": []}', again, "x") == [False] * 3 \
+        and still("sorry", again, "x") is None and still('{"still": [{"n": 1, "line": ""}]}', again, "x") == [None, False, False], "still wrong only with a line that is there now; named without one, that is said"
+    gone = [{**good, "line": "return sum(items)"}]
+    assert still('{"still": [{"n": "1", "line": "return  sum(items) * 1.18"}]}', [good], c["text"], ["shop.py"]) == [True] and still('{"still": [{"n": [1], "line": "x"}]}', [good], c["text"], ["shop.py"]) == [None] \
+        and still('{"still": [{"n": 1, "line": "-    return sum(items)\\n"}]}', gone, c["text"].replace("* 1.18", ""), ["shop.py"]) == [True] and still('{"still": [{"n": 1, "line": "def total(goods)"}]}', gone, "diff --git a/shop.py b/shop.py\n-def total(goods):\n+def total(items):\n", ["shop.py"]) == [None]
+    assert looked_again(["Codex"], [[False]]) == "Codex looked again: it is put right." and looked_again(["Codex", "Gemini"], [[True, False], [None, False], [False, False]]) == "Codex and Gemini looked again: 1 of 3 still there; 1 of 3 may still be there, but nobody showed the line." \
+        and looked_again(["Codex"], [[None]], own=True) == "Codex looked again: it may still be there, but nobody showed the line. (It made the change itself, so that is no second opinion.)"
     text, loud = said(both, ["Codex", "Gemini"], "the 2 changed files")
     assert text.startswith("Codex and Gemini read the 2 changed files and found 1 serious problem.") and "Both see it." in text and "Not agreed" in text and loud.startswith("Codex and Gemini found 1 serious problem."), (text, loud)
     assert said([], ["Codex"], "the answer")[0] == "Codex read the answer and found nothing wrong."
@@ -441,15 +519,21 @@ def _selfcheck():
                                  ("leave it", fix, "no"), ("yes", fix, "all"), ("haan", fix, "all"), ("split it", SPLIT_CHOICES, "split"), ("one ai", SPLIT_CHOICES, "one"), ("no", SPLIT_CHOICES, "no"), ("start it", PLAN_CHOICES, "start"),
                                  ("Don't do it", PLAN_CHOICES, "no"), ("open notepad", two, None), ("what did it find", fix, None), ("fix the login page", fix, None), ("play some music", PLAN_CHOICES, None), ("codex, write me a poem", two, None)):
         assert pick(words, choices) == want, (words, pick(words, choices), want)
+    for words, want in (("the second one", "n:2"), ("2", "n:2"), ("fix number 2", "n:2"), ("fix 1 and 3", "n:1,3"), ("only the last one", "n:3"), ("the first and the third", "n:1,3"), ("fix the 4th", None), ("4", None), ("b", "serious"), ("yes", "all"), ("fix all 3", "all"), ("no", "no")):
+        assert pick(words, fix if "3" not in words or words != "fix all 3" else [("Fix all 3", "all")], listed=3) == want, (words, pick(words, fix, listed=3), want)
+    assert pick("answer without it", [("Answer from it", "answer"), ("Always do that", "always"), ("Just show me", "no"), ("Answer without it", "without")]) == "without"
     # the words that ask for it, and their neighbours
-    for words, want in (("review that with another ai", []), ("check your answer with a different model", []), ("double check this with codex", ["codex"]), ("let gemini review your work", ["gemini"]),
+    for words, want in (("review that with another ai", []), ("check your answer with a different model", []), ("double check this with codex", ["codex"]), ("let gemini review your work", ["gemini"]), ("kisi aur ai se check karwao", []), ("isko dusre ai se check karo", []),
+                        ("is that right? ask another ai", []), ("ask another ai to check it", []),
                         ("get a second opinion", []), ("Monday, get a second opinion on that from codex", ["codex"]), ("review your work", []), ("have codex and gemini check it", ["codex", "gemini"])):
         assert asked(words) == {"op": "review", "with": want}, (words, asked(words))
     for words, want in (("orchestrate a tea shop website with a cart", "a tea shop website with a cart"), ("build me a notes app with several agents", "build me a notes app"), ("use multiple ais to build a todo app", "build a todo app"),
                         ("split it between several ais", ""), ("make a snake game using a team of agents", "make a snake game")):
         assert asked(words) == {"op": "split", "what": want}, (words, asked(words))
     for words in ("review owner/name#12", "check my mail", "check it", "review the pull request", "what is a second opinion worth", "how do several agents work together", "should I make an app with several agents",
-                  "ask gemini about tea", "check the weather with accuweather", "is there another ai", "compare codex and gemini", "write a story about two agents", "split the bill between three people", "review this document"):
+                  "make an appointment with two agents", "have two agents make an appointment", "create a chat room with three agents", "write a summary of the difference between two models", "make a website that works with different AI models",
+                  "write an email about our work with different agents", "ask codex to check the code", "let codex review my code", "ask claude to review my report", "check my document with gemini",
+                  "ask gemini about tea", "ask another ai what tea is", "is that right?", "check the weather with accuweather", "is there another ai", "compare codex and gemini", "write a story about two agents", "split the bill between three people", "review this document"):
         assert asked(words) is None, (words, asked(words))
     assert big("build a shop:\n- a cart\n- a login\n- a checkout\n- an admin page") and big("make it " + "nice and quick " * 20) and not big("fix the typo in the header") and not big("add a dark mode to the app, and a switch for it")
     # the parts

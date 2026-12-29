@@ -932,6 +932,7 @@ class Remote:
                 # (2026-12-18, Phase 6) its reactions; a new version of an earlier message (edit_of: the first one's id), or one replaced
                 "reactions": [e for e in meta.get("reactions") or [] if isinstance(e, str)], "edit_of": meta.get("edit_of"), "hides": [i for i in meta.get("after") or [] if isinstance(i, int)],  # (said after the old version)
                 "superseded": bool(meta.get("superseded")),
+                "options": [o for o in meta.get("options") or [] if role == "assistant" and isinstance(o, str)][:8],  # a question's answers: buttons on the phone (2026-12-28)
                 # an answer's own files (2026-12-24: a presentation it made, a screenshot, their last photo), fetched by /remote/files/get, which has the last word on each
                 "files": [{"name": f.get("name") or Path(f["path"]).name, "path": f["path"], "size": f.get("size"), "mime": f.get("mime") or ""}
                           for f in meta.get("attachments") or [] if role == "assistant" and isinstance(f, dict) and f.get("path")][:6]}
@@ -1095,6 +1096,11 @@ class Remote:
             out["tools_at"] = core.ai_tools_at
         self._home = out
         return out
+
+    def _can_unlock(self):
+        """The PC is locked now, and its owner set up that Monday may open it (docs/adr/0072): the phone shows its “Unlock my PC”."""
+        from . import jev, unlock
+        return unlock.state()[0] is True and unlock.set_up() is not None and unlock.password(jev.ROOT / ".env") is not None
 
     async def _changes(self, t):
         """A task's changed files for the phone: the name, and the lines added and removed since the last commit when git can say (null when it
@@ -1672,8 +1678,8 @@ class Remote:
 
         @app.get("/remote/home")
         async def home(request: Request):
-            await dev(request)
-            return await self.home()
+            d = await dev(request)
+            return {**await self.home(), "can_unlock": d["capabilities"]["control"] and await asyncio.to_thread(self._can_unlock)}
 
         @app.get("/remote/projects")
         async def projects(request: Request):
@@ -2268,6 +2274,7 @@ def _selfcheck():
     _pm = {"id": 1, "role": "monday", "text": "Here", "created_at": 1.0, "meta": {"attachments": [{"id": "a", "name": "s.png", "path": "C:\\s.png", "size": 5, "mime": "image/png"}, {"id": "b", "path": "C:\\n.txt", "mime": "text/plain"}, {"id": "c"}]}}
     assert Remote._message(_pm)["files"] == [{"name": "s.png", "path": "C:\\s.png", "size": 5, "mime": "image/png"}, {"name": "n.txt", "path": "C:\\n.txt", "size": None, "mime": "text/plain"}], Remote._message(_pm)
     assert Remote._message({**_pm, "role": "user"})["files"] == [] == Remote._message({**_pm, "meta": None})["files"]
+    assert Remote._message({**_pm, "meta": {"options": ["Detailed", {"x": 1}, "Regular"]}})["options"] == ["Detailed", "Regular"] and Remote._message(_pm)["options"] == [] == Remote._message({**_pm, "role": "user", "meta": {"options": ["x"]}})["options"]
     f = c.get("/remote/files/get", params={"path": str(tree / "docs" / "report.docx")}, headers=bearer1)
     assert f.status_code == 200 and f.content == b"WORD", f.status_code
     for secret in (".env", "sub/sign.key", ".ssh/id_rsa", "sub/monday.db", "AppData/Local/x.txt"):
@@ -2368,6 +2375,9 @@ def _selfcheck():
     hm = c.get("/remote/home", headers=bearer1).json()
     assert hm["week"] is None and hm["today"] is None and hm["usage"] == [] and hm["tools"] is None and hm["at"] > 0, f"missing stays missing: {hm}"
     assert [(d["id"], d["status"], d["by"], d["what"]) for d in hm["decisions"]] == [(str(pid), "GRANTED", "phone:Bhavy's Pixel", "Run a command: command: rm x")], hm
+    r._can_unlock = lambda: True
+    assert c.get("/remote/home", headers=bearer1).json()["can_unlock"] is True and hm["can_unlock"] is False, "never from the half-minute-old answer"
+    r._can_unlock = lambda: False
     core.ai_tools_at = now - 60
     core.ai_tools = [{"key": "claude_code", "name": "Claude Code", "installed": True, "status": "available", "exe": "C:/Users/x/claude.exe"},
                      {"key": "codex", "name": "Codex", "installed": False, "status": "unavailable"}]

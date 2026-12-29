@@ -442,6 +442,73 @@ def summary(board):
     return f"{n} note{'s' if n != 1 else ''}" + (f", {a} arrow{'s' if a != 1 else ''}" if a else "")
 
 
+def _named(board, words):
+    """The notes whose text holds these words, the ones that are just those words first."""
+    want = " ".join(re.findall(r"\w+", str(words or "").lower()))
+    things = [(i, " ".join(re.findall(r"\w+", str(i.get("text") or "").lower()))) for i in board["items"] if i.get("kind") in ("note", "box")]
+    whole = [i for i, t in things if want and t == want]
+    return whole or [i for i, t in things if want and f" {want} " in f" {t} "]
+
+
+def _one(board, words):
+    """That one note -> (it, None), or (None, why not)."""
+    got = _named(board, words)
+    if len(got) == 1:
+        return got[0], None
+    if not got:
+        return None, f"I see nothing about “{words}” on it, so I changed nothing."
+    return None, f"{len(got)} things on it mention “{words}”: " + ", ".join(f"“{i['text']}”" for i in got[:4]) + ". Say the words of the one you mean."
+
+
+def _free(items, x, y):
+    """The first free place from there down: what the owner put where they want it stays there."""
+    while any(abs(i["x"] - x) < W + 10 and abs(i["y"] - y) < H + 10 for i in items):
+        y += H + GAP_Y
+    return x, y
+
+
+def change(board, do):
+    """One thing on a board changed as the owner said it, at once and with no AI (2026-12-29: "put a box about sunlight on the whiteboard" drew a whole new board) -> (the new board, None when
+    nothing changed; what to say). do: {"do": "add", "text", "near"} | {"do": "remove", "text"} | {"do": "link", "a", "b"} | {"do": "say", "text", "to"}. Every other thing keeps its place."""
+    b = json.loads(json.dumps(board))
+    items, things = b["items"], [i for i in b["items"] if i.get("kind") in ("note", "box")]
+    arrows = [i for i in items if i.get("kind") == "arrow"]
+    for i in things:
+        i["x"], i["y"] = i.get("x") or 0, i.get("y") or 0
+    new_id = lambda p: next(f"{p}{k}" for k in range(1, 10 ** 6) if not any(i.get("id") == f"{p}{k}" for i in items))  # noqa: E731
+    if do["do"] == "add":
+        text = " ".join(do["text"].split())[:TEXT_MAX]
+        text = text[:1].upper() + text[1:]
+        ends = {a["to"] for a in arrows}
+        near, why = _one(b, do["near"]) if do.get("near") else (next((i for i in things if i["id"] not in ends and any(a["from"] == i["id"] for a in arrows)), None), None)
+        if why:
+            return None, why
+        x, y = _free(things, near["x"] + W + GAP_X, near["y"]) if near else _free(things, max([i["x"] for i in things], default=-W - GAP_X) + W + GAP_X, 0)
+        items.append({"id": new_id("m"), "kind": "box", "x": x, "y": y, "w": W, "h": H, "text": text, "color": (near or {}).get("color") or "yellow"})
+        if near:
+            items.append({"id": new_id("a"), "kind": "arrow", "from": near["id"], "to": items[-1]["id"], "text": ""})
+        return b, f"I put a box “{text}” on it" + (f", with an arrow from “{near['text']}”." if near else ".")
+    if do["do"] == "link":
+        a, why = _one(b, do["a"])
+        z, why2 = _one(b, do["b"]) if a else (None, None)
+        if why or why2:
+            return None, why or why2
+        if a is z or any(i["from"] == a["id"] and i["to"] == z["id"] for i in arrows):
+            return None, f"“{a['text']}” already has an arrow to “{z['text']}”." if a is not z else "That is one and the same box, so I drew no arrow."
+        items.append({"id": new_id("a"), "kind": "arrow", "from": a["id"], "to": z["id"], "text": ""})
+        return b, f"I drew an arrow from “{a['text']}” to “{z['text']}”."
+    it, why = _one(b, do["text"])
+    if why:
+        return None, why
+    if do["do"] == "say":
+        was, it["text"] = it["text"], " ".join(do["to"].split())[:TEXT_MAX]
+        it["text"] = it["text"][:1].upper() + it["text"][1:]
+        return b, f"“{was}” now says “{it['text']}”."
+    gone = [i for i in arrows if it["id"] in (i["from"], i["to"])]
+    b["items"] = [i for i in items if i is not it and not any(i is g for g in gone)]
+    return b, f"I took “{it['text']}” off it" + (f", with its {'arrow' if len(gone) == 1 else f'{len(gone)} arrows'}." if gone else ".")
+
+
 if __name__ == "__main__":  # python -m core.board
     import tempfile
     s = clean({"title": "  Launch  plan ", "nodes": [{"id": "a", "text": "Idea"}, {"id": "b", "text": "Build", "kind": "box", "color": "blue"},
@@ -467,6 +534,26 @@ if __name__ == "__main__":  # python -m core.board
     m = r.done()
     assert m["title"] == "Mango" and m["shape"] == "mindmap" and [n["id"] for n in m["nodes"]] == ["c", "v", "a", "u", "s", "n", "k"], m
     assert len(m["edges"]) == 6 and m["edges"][1]["text"] == "e.g." and grew == sorted(grew) and grew[0] < 7, ("the drawing grows line by line", grew)
+    # (2026-12-29) one thing on it changed by words: everything else stays where the owner put it
+    cb = layout(m)
+    cb["items"].append({"id": "s1", "kind": "stroke", "points": [[0, 0], [5, 5]]})
+    at_ = lambda x: {i["id"]: (i["x"], i["y"]) for i in x["items"] if i["kind"] in ("note", "box")}  # noqa: E731
+    more_, told_ = change(cb, {"do": "add", "text": "sunlight"})
+    new_ = next(i for i in more_["items"] if i.get("text") == "Sunlight")
+    assert at_(cb).items() <= at_(more_).items() and more_["items"][-1]["from"] == "c" and more_["items"][-1]["to"] == new_["id"] and "from “Mango”" in told_, told_
+    assert not any(abs(x - new_["x"]) < W and abs(y - new_["y"]) < H for i, (x, y) in at_(more_).items() if i != new_["id"]) and len(cb["items"]) == len(more_["items"]) - 2, "on nothing else; the board given isn't changed"
+    under_ = change(more_, {"do": "add", "text": "grafting", "near": "varieties"})[0]
+    assert under_["items"][-1]["from"] == "v" and len({i["id"] for i in under_["items"]}) == len(under_["items"]), "under the one named; no id twice"
+    less_, told_ = change(cb, {"do": "remove", "text": "varieties"})
+    assert "v" not in at_(less_) and not any("v" in (i.get("from"), i.get("to")) for i in less_["items"]) and "its 2 arrows" in told_ and any(i["kind"] == "stroke" for i in less_["items"]), told_
+    assert change(cb, {"do": "remove", "text": "tomatoes"})[0] is None and "tomatoes" in change(cb, {"do": "remove", "text": "tomatoes"})[1]
+    two_ = change(more_, {"do": "add", "text": "sunlight and rain"})[0]
+    assert change(two_, {"do": "remove", "text": "sunlight"})[1].startswith("I took “Sunlight” off") and change(change(two_, {"do": "remove", "text": "sunlight"})[0], {"do": "add", "text": "less rain"})[0]
+    assert "2 things on it mention “rain”" in change(change(two_, {"do": "add", "text": "less rain"})[0], {"do": "remove", "text": "rain"})[1], "never a guess between two"
+    tie_, told_ = change(cb, {"do": "link", "a": "smoothies", "b": "nutrition"})
+    assert (tie_["items"][-1]["from"], tie_["items"][-1]["to"]) == ("s", "n") and change(tie_, {"do": "link", "a": "smoothies", "b": "nutrition"})[0] is None and change(cb, {"do": "link", "a": "uses", "b": "uses"})[0] is None
+    assert change(cb, {"do": "say", "text": "uses", "to": "how it is used"})[1] == "“Uses” now says “How it is used”." and change({"v": 1, "items": []}, {"do": "add", "text": "first"})[0]["items"][0]["x"] == 0
+    assert change({"v": 1, "items": [{"id": "q", "kind": "note", "text": ""}]}, {"do": "remove", "text": "?!"})[0] is None and change({"v": 1, "items": [{"id": "q", "kind": "note", "text": "Tea"}]}, {"do": "add", "text": "milk", "near": "tea"})[0]["items"][1]["x"] > 0
     old = Reader()
     old.feed('```json\n{"title": "T", "nodes": [{"id": "a", "text": "A"}, {"id": "b", "text": "B"}],\n "edges": [{"from": "a", "to": "b"}]}\n```')
     assert [n["id"] for n in old.done()["nodes"]] == ["a", "b"] and old.spec()["edges"], "one object in the old shape is still read"

@@ -249,7 +249,11 @@ class _ChatPageState extends State<ChatPage> {
                 ),
         ),
         if (height >= chatLeast(context)) _ChatModelPill(session: s),
-        if (quick) QuickReplies(box: _text, focus: _focus),
+        // a question of Monday's that nothing was said after: its answers, in the quick replies' place
+        if (s.paired && s.pending.isEmpty && (msgs.lastOrNull?.options.isNotEmpty ?? false))
+          AnswerChips(options: msgs.last.options, onPick: (o) => unawaited(s.send(o)))
+        else if (quick)
+          QuickReplies(box: _text, focus: _focus),
         _Composer(
             controller: _text,
             focus: _focus,

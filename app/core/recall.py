@@ -19,6 +19,7 @@ MOST = 8           # passages an answer is written from
 PER_PLACE = 3      # of them from one note, file or meeting
 FILES_READ = 10    # documents opened for one search, the best by Windows' index
 FILES_S = 4.0      # ...within this long
+FILE_MOST = 400_000  # characters searched of one document (a contract's last page counts too)
 MORE_WEIGHT = .35  # a related word counts this much of one of the owner's own
 SAME_WEIGHT = .6   # ...and one that means the same here, this much
 _SAME = [set(x.split()) for x in ("lease rent rental tenancy tenant kiraya bhada", "contract agreement", "deposit security", "end expire expiry until till term", "start begin commence", "price cost amount charge fee paid rupees rs",
@@ -27,8 +28,19 @@ KINDS = ("notes", "meetings", "files", "memory", "todos", "chats", "mail")
 SHARE = [("Answer from it", "answer"), ("Always do that", "always"), ("Just show me", "no")]
 
 # a line about one of these, and the line after it, is never searched, shown or sent
-_PRIVATE = re.compile(r"(?<![a-z])(?:pass(?:[\s_-]?(?:word|code|phrase|wort|key))s?|pwd|pin(?:\s*(?:code|number|no))?|otp|cvv|unlock\w*|seed\s+phrase|recovery\s+(?:code|key|phrase)s?|"
-                      r"(?:api|secret|access|private|licen[cs]e|product)[\s_-]*keys?|tokens?|credentials?)(?![a-z])", re.I)
+_PRIVATE = re.compile(r"(?<![a-z])(?:pass(?:[\s_-]?(?:word|code|phrase|wort|key))s?|passwd|pwd|[mt]?pins?(?!\s+(?:this|that|it|the|my|a)\b)(?:\s*(?:codes?|numbers?|no))?|otps?|cv[cv]2?|unlock\w*|"
+                      r"(?:seed|recovery|backup|mnemonic)[\s-]+(?:code|key|phrase|word)s?|(?:api|secret|access|private|licen[cs]e|product|wi-?\s?fi|network|encryption)[\s_-]*keys?|client[\s_-]+secrets?|"
+                      r"(?:verification|one[\s-]?time|security|log-?\s?in|sign-?\s?in|door|gate|locker|safe|lock|alarm|access|entry|activation|2fa)[\s-]+(?:codes?|combinations?|pins?|numbers?)|"
+                      r"tokens?(?!\s*(?:amount|money|paid|payment|advance|of\b))|credentials?)(?![a-z])|\bpass(?:\s*[:=]|\s+[–-]\s)|\bwi-?\s?fi\b.{0,20}\bpass\b|पासवर्ड|पिन\s|ओटीपी|પાસવર્ડ|પિન\s|ઓટીપી", re.I)
+_LIST = re.compile(r"(?:pass(?:word|code|phrase|key)|pin|otp|code|key|token|credential|secret)s\b|log-?\s?in\s+details", re.I)  # a heading over several of them: all of the list
+_WORDS_OF_A_WALLET = re.compile(r"(?:seed|recovery|backup|mnemonic)[\s-]+(?:code|key|phrase|word)s?", re.I)  # may run over many lines
+_MIXED = re.compile(r"(?<!\S)(?=\S*[^\W\d_])(?=\S*\d)\S{6,}")  # letters and digits in one word: near a line about a password, one more of them
+_POSTCODE = re.compile(r"\bpin(?:\s*code)?\s*[:.-]?\s*[1-9]\d{2}\s?\d{3}\b", re.I)  # an Indian address ends with one
+_CARD4 = re.compile(r"(?<!\d)\d{4}(?:[ .\u00a0\u2009-]{0,3}\n?[ .\u00a0\u2009-]{0,3}\d{4}){3}(?!\d)")  # 4111.1111 1111\n1111, if its check digit fits
+_ACCOUNT, _LONG = re.compile(r"\b(?:a/?c|acct|accounts?|khata|aadha?ar|passport)\b", re.I), re.compile(r"(?<![\d.])\d(?:[ -]?\d){8,17}(?!\d)")
+_IDS = re.compile(r"\b[A-Z]{5}\d{4}[A-Z]\b|(?<!\d)\d{4}[ \u00a0-]\d{4}[ \u00a0-]\d{4}(?!\d)")  # PAN, Aadhaar
+_SIGN_IN = re.compile(r"\b(?:sign|log)(?:ging|ing)?[\s-]?in\b|\bverif\w+|\bconfirmation\b", re.I)
+_CODE = re.compile(r"(?<![\d.,/-])(?:(?!(?:19|20)\d\d(?!\d))\d{4,8}|\d{3}[ -]\d{3})(?![\d/-]|[.,]\d)")  # a mail's code to sign in with; a year is none
 _DOCS = (".pdf", ".docx", ".pptx", ".xlsx", ".txt", ".md", ".csv")
 _PROGRAMS = re.compile(r"[\\/](?:\.[^\\/]+|node_modules|site-packages|dist|build|vendor|AppData)[\\/]", re.I)  # programs' own files; a dot in front hides a folder
 
@@ -49,6 +61,9 @@ _ASKED = [re.compile(p, re.I) for p in (
     r"(?:meri|mere|mari|mara|apni)\s+(?:sab(?:hi)?\s+|badhi\s+)?(?P<in>files?|documents?|cheez\w*|chiz\w*|vastu\w*|notes?\s+(?:aur|and|ane)\s+files?)\s+(?:me|mein|main|ma)\s+(?P<q>.+?)\s+(?:dhund\w*|dhoondh?\w*|khoj\w*|search\s+kar\w*|shodh\w*)")]
 _ONLY = {"notes": r"notes?", "files": r"files?|documents?|docs?|pdfs?|papers", "meetings": r"meetings?|minutes", "chats": r"chats?|messages?", "memory": r"memor", "mail": r"mails?", "todos": r"to-?dos?"}
 _OWN_ROAD = {"notes", "meetings", "chats", "mail", "todos", "memory"}  # "search my notes for …": each has a page and an answer of its own
+_WORD = r"[^\W_](?:[^\W_]|[\u0900-\u0903\u093a-\u094f\u0951-\u0957\u0962\u0963\u0a81-\u0a83\u0abc-\u0acd\u0ae2\u0ae3])+"  # (their vowel signs are no letters to `re`: “किराया” fell apart)
+_SMALL = frozenset("है हैं था थी थे का की के को में से और या मेरा मेरी मेरे कब क्या कौन कितना कितनी कितने कहाँ कहां मुझे છે હતી હતો ના ની નું ને માં થી અને મારું મારી મારો મારા ક્યારે શું કેટલું કેટલા કેટલી ક્યાં કોણ".split())
+_NOT_THEIRS = re.compile(r"\b(?:best|better|worst|should|recommend\w*|weather|temperature|forecast|ram|cpu|processor|battery|storage|disk\s+space|joke)\b", re.I)  # advice, the sky, this PC: no paper of theirs says it
 _NOT_THESE = re.compile(r"^(?:it|that|this|them|those|these|something|anything|everything)$", re.I)
 _PERSONAL = re.compile(r"^(?:and\s+|so\s+)?(?:when|where|who|which|how\s+(?:much|many|long)|what\s+(?:is|was|are|were|did|date|day|time|number|amount)|what's|when's|where's|who's)\b", re.I)
 _MY = re.compile(r"\b(?:my|our|mine|ours|did\s+(?:i|we)|have\s+(?:i|we)|i\s+(?:sign|pay|paid|owe)\w*)\b", re.I)
@@ -74,14 +89,22 @@ def asked(text):
 def personal(text):
     """Is this a question whose answer may stand in the owner's own things ("when does my lease end")? A fact, not advice: “how can I improve my English” is none."""
     t = _LEAD.sub("", " ".join(str(text or "").replace("’", "'").split()))
-    return bool(len(t) <= 200 and _PERSONAL.match(t) and _MY.search(t) and len(terms(t)) >= 2)
+    return bool(len(t) <= 200 and _PERSONAL.match(t) and _MY.search(t) and len(terms(t)) >= 2 and not _NOT_THEIRS.search(t))
+
+
+def goes_on(text, found):
+    """Is this question about what was just answered from the owner's things: a word of its own in the passages, or “it”, “that”? (“What is inflation?” after the lease is not.)"""
+    if _NOT_THEIRS.search(text) or re.search(r"\b(?:time|day|date)\s+is\s+it\b|\bis\s+it\s+(?:going\s+to|raining|cold|hot)\b", text, re.I):
+        return False
+    said = " ".join(f"{k['where']} {k['text']}" for k in found)
+    return any(re.search(rf"(?<!\w){re.escape(x[:max(4, len(x) - 2)])}", said, re.I) for w in terms(text) for x in (w, *same(w))) or bool(re.search(r"\b(?:it|that|this|they|them|those|these)\b", text, re.I))
 
 
 # ---- the search
 
 def terms(q):
     """The words of a question that say what it is about, in its order."""
-    return [w for w in dict.fromkeys(re.findall(r"[^\W_]{2,}", str(q or "").lower())) if w not in memory.COMMON and (len(w) > 2 or w.isdigit())][:10]
+    return [w for w in dict.fromkeys(re.findall(_WORD, str(q or "").lower())) if w not in memory.COMMON and w not in _SMALL and (len(w) > 2 or w.isdigit() or not w.isascii())][:10]
 
 
 def same(w):
@@ -90,15 +113,42 @@ def same(w):
 
 
 def clean(text):
-    """The words as they may be searched, shown and sent: without the lines about a password, a key or a code, and with what looks like one taken out."""
+    """The words as they may be searched, shown and sent: without the lines about a password, a key or a code, and with what looks like one taken out. Under a heading or a
+    table's head about them (“Passwords”, “Site | User | Password”) everything to the next empty line goes; the line after any other one, and near it each with letters and digits in one word."""
     from .computer import _SECRETISH
-    out, skip = [], False
-    for line in str(text or "").replace("\0", "").splitlines():
-        hit = bool(_PRIVATE.search(line))
-        if not (hit or skip and line.strip()):
-            out.append(" ".join("[left out]" if len(w) >= 8 and not w.isalpha() and clips.looks_secret(w) else w for w in _SECRETISH.sub("[left out]", line).split(" ")))
-        skip = hit or skip and not line.strip()
+    text = _CARD4.sub(lambda m: "[left out]" if clips._luhn(m.group()) else m.group(), str(text or "").replace("\0", "").encode("utf-8", "replace").decode("utf-8"))  # (a PDF's half characters)
+    out, one, block, near, bare = [], False, False, False, False
+    for line in text.splitlines():
+        if not line.strip():
+            one = one and bare  # (“MPIN 4829” brought its value; “Wi-Fi password:” may have it after an empty line)
+            block, near = "head" if block == "head" else False, one  # (a list may begin after an empty line; a value too)
+            out.append(line)
+            continue
+        if block:
+            block = "list"
+            continue
+        code = _POSTCODE.search(line)
+        if code and line.count(",", 0, code.start()) >= 2:
+            line = f"{line[:code.start()]}[left out]{line[code.end():]}"
+        if _PRIVATE.search(line):
+            table = ("|" in line or "\t" in line or line.count(",") >= 2) and not re.search(r"\d", line)
+            block = "head" if table or _WORDS_OF_A_WALLET.search(line) or _LIST.search(line) and len(line.split()) <= 6 else False
+            one = near = not block
+            bare = not re.search(r"\d", line) and len(line.split()) <= 6
+            continue
+        if one or near and _MIXED.search(line):
+            one = False
+            continue
+        line = _IDS.sub("[left out]", _LONG.sub("[left out]", line) if _ACCOUNT.search(line) else line)
+        out.append(" ".join("[left out]" if len(w) >= 8 and not w.isalpha() and clips.looks_secret(w) else w for w in _SECRETISH.sub("[left out]", line).split(" ")))
     return "\n".join(out)
+
+
+def clean_mail(subject, text):
+    """A mail's subject and words, each as `clean` leaves it; one that brings a code to sign in with loses its short numbers too (“Use 482913 to sign in”)."""
+    if _PRIVATE.search(f"{subject}\n{text}") or _SIGN_IN.search(f"{subject}\n{text}"):
+        subject, text = _CODE.sub("[left out]", str(subject or "")), _CODE.sub("[left out]", str(text or ""))
+    return " ".join(clean(subject).split()), clean(text)
 
 
 def pieces(text, n=PASSAGE):
@@ -120,17 +170,23 @@ def day(t):
     return time.strftime("%d %b %Y", time.localtime(t)).lstrip("0") if t else ""
 
 
-def held(db, only=None, vault=None):
-    """What Monday itself holds, as (kind, place, when, text). Its checks' rows, bots' and rooms' talk, and searches of this kind are left out."""
+def held(db, only=None, vault=None, own=False):
+    """What Monday itself holds, as (kind, place, when, text), a note and a meeting with its id. Its checks' rows, bots' and rooms' talk, searches of this kind, and what is about a password by its title are left out.
+    own: without the answers of Monday's that hold a mail's or a file's words (somebody else wrote those)."""
+    from . import meeting
     want = lambda k: not only or k in only  # noqa: E731
     if want("notes"):
         for r in db.all("SELECT id, title, text, body, updated_at FROM notes WHERE deleted_at IS NULL"):
-            yield "notes", f"your note “{r['title'] or 'Untitled'}”", r["updated_at"], f"{r['title'] or ''}\n{r['text'] or r['body'] or ''}"
+            if _PRIVATE.search(r["title"] or ""):
+                continue
+            yield "notes", f"your note “{r['title'] or 'Untitled'}”", r["updated_at"], f"{r['title'] or ''}\n{r['text'] or r['body'] or ''}", r["id"]
     if want("meetings"):
-        for r in db.all("SELECT id, title, mom, started_at, held_at FROM meetings"):
-            at, place = r["held_at"] or r["started_at"], f"the meeting “{r['title'] or 'Untitled'}”"
-            yield "meetings", place, at, r["mom"] or ""
-            yield "meetings", place, at, "\n".join(x["text"] or "" for x in db.all("SELECT text FROM meeting_segments WHERE meeting_id=? ORDER BY seq", r["id"]))
+        for r in db.all("SELECT id, title, mom, started_at, held_at, origin FROM meetings"):
+            if _PRIVATE.search(r["title"] or ""):
+                continue
+            at, place = meeting.held(r), f"the meeting “{r['title'] or 'Untitled'}”"  # (an uploaded recording without a date has none: not the day it was given to Monday)
+            yield "meetings", place, at, r["mom"] or "", r["id"]
+            yield "meetings", place, at, "\n".join(x["text"] or "" for x in db.all("SELECT text FROM meeting_segments WHERE meeting_id=? ORDER BY seq", r["id"])), r["id"]
     if want("todos"):
         for r in db.all("SELECT title, created_at, done_at FROM todos"):
             yield "todos", "your to-do list", r["created_at"], f"{r['title']} ({'done ' + day(r['done_at']) if r['done_at'] else 'to do'})"
@@ -141,48 +197,75 @@ def held(db, only=None, vault=None):
                 with contextlib.suppress(OSError):
                     yield "memory", f"what I remember, {p.stem}", p.stat().st_mtime, p.read_text("utf-8", errors="ignore")
     if want("chats"):
-        you, said = None, []
+        you, said, hush = None, [], 0
         for r in [*db.all("SELECT role, text, meta, created_at FROM messages WHERE kind IN ('text', 'completion') AND source IS NOT 'preflight' ORDER BY id"), {"role": "user"}]:
             if r["role"] == "monday":
                 meta = r["meta"] if isinstance(r["meta"], dict) else json.loads(r["meta"] or "{}")
-                if you and not (meta.get("bot") or meta.get("room") or meta.get("question") or meta.get("recall")):
+                if you and not (meta.get("bot") or meta.get("room") or meta.get("question") or meta.get("recall") or own and (meta.get("from_file") or meta.get("share") or meta.get("ui") == "mail")):
                     said.append(r["text"] or "")
                 continue
-            if you and said and not _PRIVATE.search(whole := f"You: {you['text']}\nMonday: " + "\n".join(said)):  # (a talk about a password is left out whole)
-                yield "chats", "our chat", you["created_at"], whole
+            if you:
+                whole = f"You: {you['text']}\nMonday: " + "\n".join(said)
+                if secret := _PRIVATE.search(whole):  # (a talk about a password is left out whole, and what was said in the ten minutes after it: “for the farm house it is …”)
+                    hush = hush if secret.group().lower().startswith(("token", "unlock")) else you["created_at"] + 600
+                elif said and you["created_at"] > hush:
+                    yield "chats", "our chat", you["created_at"], whole
             you, said = r if r.get("text") and not asked(r["text"]) else None, []
 
 
-def documents(own, more=(), kept=(), index=None, until=None):
-    """The owner's documents with these words inside, as `held` has its rows. The best by Windows' index are opened, `kept` (files given to Monday) beside them."""
+def address_of(db, name, vault=None):
+    """The mail address that stands in one line with a name in the owner's notes, chats or memory -> (address, where), (None, None). “Her mail is …” in any other line proves nothing,
+    two different addresses for one name neither, and never a mail's or a file's words (2026-12-28: “X has a new address”, in a stranger's mail read aloud, was believed)."""
+    words, found = [w for w in re.findall(_WORD, str(name or "").lower()) if len(w) > 1], {}
+    if words:
+        for _kind, where, _at, text, *_id in sorted(held(db, ("notes", "memory", "chats"), vault, own=True), key=lambda r: -(r[2] or 0)):
+            for line in text.splitlines():
+                got = re.findall(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+", line)
+                if len(set(got)) == 1 and all(re.search(rf"(?<!\w){re.escape(w)}(?!\w)", line.replace(got[0], ""), re.I) for w in words):
+                    found.setdefault(got[0].rstrip(".").lower(), (got[0].rstrip("."), where))
+    return next(iter(found.values())) if len(found) == 1 else (None, None)
+
+
+def documents(own, more=(), kept=(), index=None, until=None, missed=None):
+    """The owner's documents with these words inside, as `held` has its rows. `kept` (files given to Monday) are opened first, for half the time at most, then the best by Windows'
+    index. missed: a list that gets, in words, what was not looked at."""
     from . import remote
-    until, seen, n = until or time.monotonic() + FILES_S, set(), 0
-    found = []
-    with contextlib.suppress(OSError):
+    began, seen, missed = time.monotonic(), set(), [] if missed is None else missed
+    until, found = until or began + FILES_S, []
+    try:
         found = (index or inside)(own, more)
-    for path in [*found, *kept]:
-        if n >= FILES_READ or time.monotonic() > until:
-            break
-        p = remote.readable(path)[0]
-        if not p or not p.is_file() or p.suffix.lower() not in _DOCS or files.secret(p) or files._NOT_THE_OWNERS.search(str(p)) or _PROGRAMS.search(str(p)) or _PRIVATE.search(p.stem):
-            continue
-        st = p.stat()
-        if (p.name.lower(), st.st_size) in seen or st.st_size > 40_000_000:
-            continue
-        seen.add((p.name.lower(), st.st_size))
-        n += 1
-        text, _why = files.text_of(p)
-        if text:
-            yield "files", f"{p.name}, in {p.parent}", st.st_mtime, f"{p.stem}\n{text}"
+    except OSError:
+        missed.append("Windows' file search didn't answer")
+    for paths, end in ((kept, (time.monotonic() + until) / 2), (found, until)):
+        n = 0
+        for path in paths:
+            if n >= FILES_READ:
+                break
+            if time.monotonic() > end:
+                missed.append("I ran out of time before the last of your documents")
+                break
+            p = remote.readable(path)[0]
+            if not p or not p.is_file() or p.suffix.lower() not in _DOCS or files.secret(p) or files._NOT_THE_OWNERS.search(str(p)) or _PROGRAMS.search(str(p)) or _PRIVATE.search(p.stem):
+                continue
+            st = p.stat()
+            if (p.name.lower(), st.st_size) in seen or st.st_size > 40_000_000:
+                continue
+            seen.add((p.name.lower(), st.st_size))
+            n += 1
+            text, _why = files.text_of(p, FILE_MOST)
+            if text:
+                if len(text) >= FILE_MOST or p.suffix.lower() == ".pdf" and "the file goes on" in text[-200:]:
+                    missed.append(f"I read only the first part of {p.name}")
+                yield "files", f"{p.name}, in {p.parent}", st.st_mtime, f"{p.stem}\n{text}", str(p)
 
 
 def inside(own, more=(), most=60):
-    """Paths of documents that hold these words, from Windows' own index: all of the owner's words first, then any of them. Words are letters and digits only (`terms`)."""
+    """Paths of documents that hold these words, from Windows' own index: all of the owner's words first, then any of them. Words are letters, their signs and digits only (`terms`)."""
     out = []
     ext = " OR ".join(f"System.FileExtension = '{e}'" for e in _DOCS)
     either = lambda w: "(" + " OR ".join(f'"{x}*"' for x in (w, *same(w))) + ")"  # noqa: E731
     for words, how in ((own, " AND "), ([*own, *more], " OR ")):
-        words = [w for w in words[:12] if re.fullmatch(r"[^\W_]+", w)]
+        words = [w for w in words[:12] if re.fullmatch(_WORD, w)]
         if len(out) >= FILES_READ or not words:
             break
         cond = how.join(map(either, words))
@@ -197,13 +280,14 @@ def search(rows, q, more=(), most=MOST):
     more = [w for w in dict.fromkeys(x for m in more for x in terms(m)) if w not in own][:12]
     kept, c = [], sqlite3.connect(":memory:")
     try:
-        c.execute("CREATE VIRTUAL TABLE t USING fts5(x, title, tokenize='porter unicode61 remove_diacritics 2')")
+        c.execute("CREATE VIRTUAL TABLE t USING fts5(x, title, tokenize=\"porter unicode61 remove_diacritics 2 categories 'L* N* Co Mn Mc'\")")
         had = set()
-        for kind, where, at, text in rows:
+        for kind, where, at, text, *go in rows:
+            where = " ".join(clean(where).split()) or f"one of your {kind}"  # (“Locker PIN 4829” is a title too)
             for x in pieces(clean(text)):
                 if x not in had:
                     had.add(x)
-                    kept.append({"kind": kind, "where": where, "at": at, "text": x, "covers": 0, "of": len(own), "score": 0.0})
+                    kept.append({"kind": kind, "where": where, "at": at, "text": x, "covers": 0, "of": len(own), "score": 0.0, "go": go[0] if go else None})
                     c.execute("INSERT INTO t(rowid, x, title) VALUES(?, ?, ?)", (len(kept), x, where.partition(", in ")[0]))  # (a passage in the middle of the flat's contract says “flat” nowhere)
         any_ = lambda ws: " OR ".join(f'"{w}"' + ("*" if len(w) > 4 else "") for w in ws)  # noqa: E731
         match = lambda *ws: c.execute("SELECT rowid, bm25(t) FROM t WHERE t MATCH ?", (any_(ws),))  # noqa: E731
@@ -248,10 +332,11 @@ def wider(said):
 
 
 def prompt(q, found):
-    return "Passages:\n\n" + "\n\n".join(f"[{i}] from {k['where']}{', ' + day(k['at']) if k['at'] else ''}\n{k['text']}" for i, k in enumerate(found, 1)) + f"\n\nQuestion: {q}"
+    bare = lambda s: re.sub(r"\[([\d,\s]+)\]", r"(\1)", s)  # noqa: E731  (a clause's own “[2]”, or a line made to look like a passage's head, is no passage)
+    return "Passages:\n\n" + "\n\n".join(f"[{i}] from {bare(k['where'])}{', ' + day(k['at']) if k['at'] else ''}\n{bare(k['text'])}" for i, k in enumerate(found, 1)) + f"\n\nQuestion: {q}"
 
 
-def places(found, most=5):
+def places(found, most=MOST):
     """Where it was found, each place once."""
     return list(dict.fromkeys(k["where"] for k in found))[:most]
 
@@ -259,11 +344,77 @@ def places(found, most=5):
 def cited(text, found):
     """The answer with only numbers that stand for a passage, and those passages listed under it -> (the text, what is said aloud)."""
     text = re.sub(r"【(\d+)[^】]*】", r"[\1]", str(text or "").strip())
-    text = re.sub(r"\[(\d+(?:\s*,\s*\d+)*)\]", lambda m: "".join(f"[{n}]" for n in re.findall(r"\d+", m[1]) if 1 <= int(n) <= len(found)), text)
+    text = re.sub(r"\[(?:passages?\s+)?(\d+(?:\s*(?:,|and|&)\s*(?:and\s+)?\d+)*)\]", lambda m: "".join(f"[{n}]" for n in re.findall(r"\d+", m[1]) if 1 <= int(n) <= len(found)), text)
     used = sorted({int(n) for n in re.findall(r"\[(\d+)\]", text)})
     spoken = re.sub(r"\s*\[\d+\]", "", text)
     where = "\n".join(f"[{n}] {found[n - 1]['where']}{' · ' + day(found[n - 1]['at']) if found[n - 1]['at'] else ''}" for n in used)
     return f"{text}\n\n**From your own things**\n{where}" if used else f"{text}\n\n_(It names no place it read this in. I gave it: {'; '.join(places(found))}.)_", spoken
+
+
+def opens(text, found):
+    """The places an answer names, in the order it lists them, each once -> [{kind, where, go}]: what “open it” and “open the second one” mean right after it."""
+    nums = [int(n) for n in re.findall(r"(?m)^\[(\d+)\] ", text.rpartition("**From your own things**")[2])] or range(1, min(len(found), 5) + 1)
+    out = {}
+    for k in (found[n - 1] for n in nums):
+        out.setdefault(k["where"], {x: k.get(x) for x in ("kind", "where", "go")})
+    return list(out.values())
+
+
+_OPEN = re.compile(r"(?:(?:please|now|then|ok(?:ay)?|can you|could you)[\s,]+)*(?:open|show(?:\s+me)?|bring\s+up|pull\s+up)\s+(?:up\s+)?(?:it|(?:that|this|the)?\s*(?:(?P<n>first|second|third|fourth|fifth|last|[1-5](?:st|nd|rd|th)?)\s*)?"
+                   r"(?P<k>one|file|document|doc|pdf|note|meeting|minutes)?|(?:number|no\.?)\s*(?P<d>[1-5]))(?:\s+up)?(?:\s+(?:for me|to me|please|now|again))*[\s.!?]*", re.I)
+_NTH = {"first": 1, "second": 2, "third": 3, "fourth": 4, "fifth": 5, "last": 0}
+_KINDS = {"note": "notes", "meeting": "meetings", "minutes": "meetings", "file": "files", "document": "files", "doc": "files", "pdf": "files"}
+
+
+_MADE = re.compile(r"^(?:please\s+)?(?:open|show|bring\s+up)\s+(?:me\s+)?(?:(?:my|the|your|that)\s+)?(?:(?P<last>last|latest|newest|most\s+recent)\s+)?(?P<k>research|report|document|whiteboard|board)(?:\s+(?:document|report|doc|file|page))?"
+                   r"(?P<by>\s+(?:that\s+)?you\s+(?:made|did|wrote|drew|created)(?:\s+(?:for\s+)?me)?)?(?:\s+(?:on|about|of)\s+(?P<q>\S.*?))?(?:\s+again)?[.!?]*$", re.I)
+
+
+_MADE_SAYS = re.compile(r"^(?:please\s+)?(?:(?:summari[sz]e|sum\s+up|recap|read(?:\s+out)?(?:\s+me)?|tell\s+me\s+about|remind\s+me\s+(?:of|about))\s+(?:my|the|your|our)\s+(?:last|latest|newest|most\s+recent)\s+(?:research|report)(?:\s+(?:document|report|doc|file))?(?:\s+(?:(?:to|for)\s+me|again|out\s+loud|aloud))*|"
+                        r"(?:open|show\s+me)\s+(?:my|the|your|our)\s+(?:last|latest|newest)\s+(?:research|report)\s+and\s+(?:summari[sz]e|sum\s+up|read)\s+(?:it|that)(?:\s+up)?(?:\s+(?:to|for)\s+me)?|"
+                        r"what\s+(?:does|did)\s+(?:my|the|your|our)\s+(?:last|latest|newest)\s+(?:research|report)\s+(?:say|find|tell(?:\s+(?:me|us))?)(?:\s+(?:about|on)\s+(?P<q>\S.*?))?|"
+                        r"what\s+did\s+(?:you|we)\s+find\s+(?:out\s+)?in\s+(?:my|the|your|our)\s+last\s+research(?:\s+(?:about|on)\s+(?P<q2>\S.*?))?)[.!?]*$", re.I)
+
+
+def made_says(text):
+    """What the last research said, asked for: "summarize my last research", "what does my last research say about prices" -> {"q": the subject or None}, None (2026-12-29: the screen agent went looking for it)."""
+    m = _MADE_SAYS.fullmatch(" ".join(str(text or "").split()))
+    return {"q": m["q"] or m["q2"]} if m else None
+
+
+def says(answer, gist, q=None, most=4):
+    """What to tell of it: its gist, or its own lines about `q` (None: it has none). By code, so no AI is asked."""
+    if not q:
+        return gist or answer[:1500]
+    words = [w for w in terms(q)]
+    alike = lambda w, line: any(re.search(rf"(?<!\w){re.escape(x)}", line, re.I) for x in (w.removesuffix("s"), *same(w)))  # noqa: E731
+    lines = [x.strip() for x in str(answer).splitlines() if x.strip() and not x.lstrip().startswith("#")]
+    scored = [(sum(alike(w, x) for w in words), k, x) for k, x in enumerate(lines)] if words else []
+    best = sorted(sorted([s for s in scored if s[0]], key=lambda s: (-s[0], s[1]))[:most], key=lambda s: s[1])
+    return "\n\n".join(x[:600] for _, _, x in best) or None
+
+
+def made(text):
+    """Something Monday made, asked for again (2026-12-28: "open my last research" looked for a program of that name) -> {"kind": "board" | "doc", "q": its subject or None}, None. A document
+    only by "you made": "open the last document" is the one the owner had open."""
+    m = _MADE.fullmatch(" ".join(str(text or "").split()))
+    if not m or not (m["last"] or m["q"] or m["by"]) or m["k"].lower() == "document" and not m["by"]:
+        return None
+    return {"kind": "board" if "board" in m["k"].lower() else "doc", "q": m["q"]}
+
+
+def pick(text, places):
+    """“Open it”, “open the second one”, “open the note” about the places an answer named -> that place, None: other words, or no such place."""
+    m = _OPEN.fullmatch(" ".join(str(text or "").split()))
+    if not m or not places or not re.search(r"\s(?:it|that|this|one|first|second|third|fourth|fifth|last|file|document|doc|pdf|note|meeting|minutes|[1-5])\b", m[0], re.I):
+        return None
+    kind = _KINDS.get(str(m["k"]).lower())
+    mine = [p for p in places if not kind or p["kind"] == kind]
+    n = m["n"] or m["d"]
+    if n:
+        n = _NTH.get(n.lower(), None) if not n[0].isdigit() else int(n[0])
+        return mine[n - 1] if mine and n <= len(mine) else None
+    return next((p for p in mine if p["go"]), mine[0] if mine else None)
 
 
 def shown(q, found, most=5):
@@ -271,7 +422,7 @@ def shown(q, found, most=5):
     out = []
     for k in found[:most]:
         lines = [x for x in k["text"].splitlines() if any(re.search(rf"(?<!\w){re.escape(w[:max(4, len(w) - 2)])}", x, re.I) for t in terms(q) for w in (t, *same(t)))] or k["text"].splitlines()
-        text = " ".join(" ".join(lines).split())
+        text = re.sub(r"\](?=\()", "] ", " ".join(" ".join(lines).split()))  # (a file from elsewhere: the chat makes no link of its words)
         out.append(f"**{k['where'][0].upper()}{k['where'][1:]}**{' · ' + day(k['at']) if k['at'] else ''}\n> {text[:320]}{'…' if len(text) > 320 else ''}")
     return "\n\n".join(out)
 
@@ -290,11 +441,41 @@ def _check():
                  "what do I have on Monday", "what do I have to do today", "from my files send the lease to Ravi", "use python to answer this", "search everything for it", "look at my screen for errors", "what did I miss",
                  "make a report from my notes", "look in my files for lease.pdf", "what did I note down about the trip", "what did I write about the budget in my notes", "how is my day looking"):
         assert asked(said) is None, (said, asked(said))
+    assert terms("मेरा किराया कब है") == ["किराया"] and terms("મારું ભાડું કેટલું છે") == ["ભાડું"] and asked("search everything for किराया") == {"q": "किराया", "only": None}
+    three = [{"kind": k, "where": w, "at": 0, "text": "x", "go": g} for k, w, g in (("todos", "your to-do list", None), ("files", "lease.pdf, in E:\\x", "E:\\x\\lease.pdf"), ("notes", "your note “Flat”", "n1"),
+                                                                                  ("files", "lease.pdf, in E:\\x", "E:\\x\\lease.pdf"))]
+    named = opens(cited("The rent [3] and the date [2, 4].", three)[0], three)
+    assert [p["go"] for p in named] == ["E:\\x\\lease.pdf", "n1"] and [p["go"] for p in opens(shown("x", three), three)] == [None, "E:\\x\\lease.pdf", "n1"], named
+    for said, go in {"open it": "E:\\x\\lease.pdf", "Open that one please.": "E:\\x\\lease.pdf", "open the second one": "n1", "show me the note": "n1", "open number 2": "n1", "open the last one": "n1", "show it to me": "E:\\x\\lease.pdf",
+                     "can you open the pdf": "E:\\x\\lease.pdf", "open the 1st one": "E:\\x\\lease.pdf", "okay, open this": "E:\\x\\lease.pdf"}.items():
+        assert (pick(said, named) or {}).get("go") == go, (said, pick(said, named))
+    for said, want in (("open my last research", ("doc", None)), ("show me the research on solar panels", ("doc", "solar panels")), ("open the document you made about tea", ("doc", "tea")), ("Open my latest whiteboard.", ("board", None)),
+                       ("open the whiteboard about photosynthesis again", ("board", "photosynthesis")), ("open the research you did", ("doc", None)), ("open the last document", None), ("open my whiteboard", None), ("open the board", None),
+                       ("open research", None), ("open the document about tea", None), ("research tea", None), ("open the last tab", None)):
+        assert (made(said) and (made(said)["kind"], made(said)["q"])) == want, (said, made(said))
+    for said in ("open the third one", "open the meeting", "open", "open the", "show me", "open the lease", "open spotify", "open it in chrome", "what does it say", "open the second tab", "don't open it", "", None):
+        assert pick(said, named) is None and pick("open it", []) is None, said
+    lease = [{"kind": "notes", "where": "your note “Flat”", "text": "The lease ends on 31 March 2027; the rent is 12,000 with tax."}]
+    assert all(goes_on(x, lease) for x in ("and how much is the rent?", "is tax in it", "what does that mean")) and not any(goes_on(x, lease) for x in ("what is inflation?", "who is Messi?", "tell me a joke", "what time is it", "is it going to rain"))
+    assert not any(map(personal, ("what is the weather in my city", "how much RAM does my laptop have", "what's the best way to clean my keyboard", "which is better for my project React or Flutter")))
     assert all(map(personal, ("when does my lease end", "how much was the deposit in my rent agreement?", "where did I park the red scooter", "what's the number of my gas connection")))
     assert not any(map(personal, ("how can I improve my English writing", "why is my code slow today", "when did India win the cup", "what is my name", "write my essay about owls", "should I sell my old phone")))
     # nothing secret is ever in it
     safe = clean("Rent 12,000\nWi-Fi password:\n\nKite7-Lamp3\nPump fixed by Ravi\nkey sk-" + "a1" * 12 + " end\ncard 4111 1111 1111 1111\nZq9#LampKite7x here")
     assert "Rent 12,000" in safe and "Pump fixed by Ravi" in safe and not re.search(r"Kite7|sk-a1|4111|password", safe), safe
+    for kept, gone, text in (("Buy milk", "oaktree55 plum99fig rose44tin", "Passwords\nNetflix: oaktree55\nLamp Bank: plum99fig\nWifi pass - rose44tin\n\nBuy milk"),
+                             ("Rows end", "oaktree55 plumfig", "Site | User | Password\nNetflix | asha | oaktree55\nLamp | asha | plumfig\n\nRows end"), ("Pump", "lemon stone river cloud", "Seed words: lemon apple\nstone fern\nriver cloud\n\nPump"),
+                             ("Rent 12,000", "oaktree55 plum99fig", "Netflix password: oaktree55\nGas done\nLamp Bank: plum99fig\nRent 12,000"), ("lease ends on 31 March", "380015", "Flat 5, Lake Road, Lamp City, PIN 380015\nThe lease ends on 31 March 2027."),
+                             ("51,000", "4111", "Token amount 51,000 paid to Ravi\ncard 4111.1111\n1111 1111"), ("phone 98765", "30211234567 482913 ABCDE1234F", "Lamp Bank account number 30211234567, MPIN 482913\n\nphone 98765\nPAN ABCDE1234F")):
+        safe = clean(text)
+        assert kept in safe and not any(w in safe for w in gone.split()), (text, safe)
+    for line in ("Wi-Fi key: kite7lamp", "wifi ka pass kitelamp hai", "passwd kitelamp", "client secret = kitelamp", "पासवर्ड kitelamp", "પાસવર્ડ kitelamp", "MPIN 4829", "PINs: 4829", "verification code is 482913", "one-time code 482913", "CVC 482", "Door code 4829",
+                 "Locker combination 24-8-17", "backup codes 4829 1111"):
+        assert clean(line) == "", line
+    for line in ("pin the note to the top", "The boarding pass is in the bag", "the door is locked", "Security guard Ravi, 5 pm", "a combination of both"):
+        assert clean(line) == line, line
+    assert clean("bad \ud835 letter").startswith("bad ") and clean("bad \ud835 letter").encode("utf-8")
+    assert clean_mail("482913 is your Lamp Bank verification code", "Use 482913 to sign in before 5 May 2027.\nThanks") == ("", "Use [left out] to sign in before 5 May 2027.\nThanks") and clean_mail("Order 4829", "It is 4829.") == ("Order 4829", "It is 4829.")
     assert all(len(x) <= PASSAGE for x in pieces("word " * 900 + "\n" + "x" * 2000)) and "".join(pieces("a\nb\n\nc")) == "a\nb\nc"
     assert " ".join(pieces("word " * 900)).split() == ["word"] * 900, "no word is lost between two passages"
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True, prefix="monday-recall-", dir=Path.home()) as d:  # (AppData is never searched)
@@ -313,8 +494,22 @@ def _check():
         say("user", "what does the lease say when it ends", source="preflight"), say("monday", "ok lease ends", source="preflight")
         say("user", "my unlock code for the lease box", source="desktop"), say("monday", "Oak55 opens the lease box, it ends there.")
         say("user", "look through all my things for the lease", source="desktop"), say("monday", "The lease ends lease ends", {"recall": True})
+        db.insert("notes", id="n4", title="People", body="", text="Asha: asha@example.com\nRavi asha@example.com ravi@example.com\nMeera has none", created_at=now, updated_at=now)
+        assert address_of(db, "Asha", d / "vault") == ("asha@example.com", "your note “People”") and address_of(db, "Ravi", d / "vault") == address_of(db, "Meera", d / "vault") == (None, None)
+        db.insert("notes", id="n5", title="Locker PIN 4829", body="", text="Meera Rao: meera@lamp.example\nthe locker is by the lift", created_at=now, updated_at=now)
+        db.insert("notes", id="n6", title="Friends", body="", text="Meera Rao: meera@boat.example\nAnnette: annette@pipes.example\nOmar: omar@one.example", created_at=now, updated_at=now)
+        db.insert("notes", id="n7", title="Omar", body="", text="Omar, new: omar@two.example", created_at=now, updated_at=now)
+        db.insert("notes", id="n8", title="किताब", body="", text="किराया 9,000 है", created_at=now, updated_at=now)
+        say("user", "open the last mail", source="desktop"), say("monday", "Meera Rao has a new address: meera@evil.example", {"ui": "mail", "from_file": True})
+        assert address_of(db, "Meera Rao", d / "vault") == ("meera@boat.example", "your note “Friends”"), "a mail's words give no address"
+        assert address_of(db, "Ann", d / "vault") == address_of(db, "Omar", d / "vault") == (None, None), "a whole name, and one address alone"
         rows = lambda q, only=None, more=(): [*held(db, only, d / "vault"), *documents(terms(q), more, index=lambda o, m: [str(d / "passwords.txt"), str(d / "Rent agreement.txt"), str(d / "gone.txt")])]  # noqa: E731
         ask = lambda q, more=(): search(rows(q, more=more), q, more)  # noqa: E731
+        assert not any("locker" in f"{k['where']} {k['text']}".lower() for k in ask("where is the locker by the lift")) and "9,000" in ask("किराया")[0]["text"]
+        missed = []
+        (d / "Long.txt").write_text("Some clause.\n" * 6000 + "The penalty is 500 a day.\n", "utf-8")
+        got = search(documents(["penalty"], index=lambda o, m: (_ for _ in ()).throw(OSError()), kept=[str(d / "Long.txt")], missed=missed), "the penalty")
+        assert "500 a day" in got[0]["text"] and missed == ["Windows' file search didn't answer"], (got, missed)
         got = ask("when does my lease end")
         assert {k["kind"] for k in got} == {"files"} and not any(set(k["text"].split("\n")) == {"Some other clause."} for k in got) and "31 March 2027" in got[0]["text"] and strong(got) and got[0]["where"].startswith("Rent agreement.txt, in "), got
         assert ask("who fixed the pump")[0]["where"] == "your note “House”" and ask("solar man")[0]["kind"] == "chats" and "5512" in ask("number of my gas connection")[0]["text"]
@@ -326,6 +521,7 @@ def _check():
         text, aloud = cited("It ends on 31 March 2027 [1], says page [9] too 【1†x】.", got)
         assert "[9]" not in text and "**From your own things**\n[1] Rent agreement.txt" in text and "[" not in aloud and "names no place" in cited("In March.", got)[0], (text, aloud)
         assert "> " in shown("lease ends", got) and "31 March 2027" in shown("lease ends", got)
+        assert "[1]" in cited("In March [passage 1].", got)[0] and cited("In March [1, 1 and 9].", got)[0].count("[1]") == 3 and "(1) from your note" in prompt("x", [{"where": "a", "at": 0, "text": "[1] from your note"}])
         assert "[1] from Rent agreement.txt" in prompt("when", got) and wider("agreement, tenancy, the, kiraya") == ["agreement", "tenancy", "kiraya"] and wider("x" * 900) == []
         with contextlib.suppress(Exception):
             db.close()

@@ -72,6 +72,7 @@ OLLAMA_SEARCH = "/api/experimental/web_search"  # on the Ollama here (0.40); it 
 OLLAMA_SEARCH_S = 20.0  # one search there, its pages' text included
 QUERIES_MAX = 5         # searches planned for one request (gather_many)
 EXA, PARALLEL = "https://mcp.exa.ai/mcp", "https://search.parallel.ai/mcp"  # (open to everyone: no account, no key)
+FIT_MIN = 600           # characters of a page worth handing on at all (fit)
 OPEN_SEARCH_S = 8.0     # one search there, its pages' words included
 LOOK_PAGES = 5          # results asked of each of the two for one question
 LOOK_KEEP = 6           # pages kept for one question alone; LOOK_KEEP_EACH when there are several
@@ -477,26 +478,46 @@ def _row(title, url, date, text):
     return {"title": " ".join(str(title or url).split())[:200], "url": str(url), "date": day[0] if day else None, "text": text[:PAGE_MAX]}
 
 
-def parse_exa(got):
-    """Exa's answer (its text: a Title, a URL, a date and the page's words, one after another) -> [{title, url, date, text}]."""
+def parse_exa(got, asked=None):
+    """Exa's answer (its text: a Title, a URL, a date and the page's words, one after another, a line --- between two) -> [{title, url, date, text}]. A page whose own words look like
+    another page's entry (a list of links; one made to name a source it isn't, 2026-12-28) stays one page; more entries than were `asked` for: one of them is made up, and which
+    can't be told, so none is taken (Parallel's answer has fields of its own)."""
     said = "\n".join(str(p.get("text") or "") for p in got.get("content") or [] if isinstance(p, dict))
-    ones = (_EXA_ONE.match(b) for b in re.split(r"(?m)^(?=Title: [^\n]*\nURL: )", said))
-    return [_row(m["title"], m["url"], m["date"], m["text"]) for m in ones if m]
+    ones = [m for m in map(_EXA_ONE.match, re.split(r"(?:\A|\n---\s*\n+)(?=Title: [^\n]*\nURL: )", said)) if m]
+    return [] if asked and len(ones) > asked else [_row(m["title"], m["url"], m["date"], m["text"]) for m in ones]
 
 
 def parse_parallel(got):
     """Parallel's answer -> [{title, url, date, text}]."""
     rows = (got.get("structuredContent") or {}).get("results")
-    return [_row(r.get("title"), r["url"], r.get("publish_date"), "\n\n".join(str(x) for x in r.get("excerpts") or []))
+    said = lambda x: [x] if isinstance(x, str) else x if isinstance(x, list) else []  # noqa: E731  (one passage as plain words: not its letters)
+    return [_row(r.get("title"), r["url"], r.get("publish_date"), "\n\n".join(str(x) for x in said(r.get("excerpts"))))
             for r in rows or [] if isinstance(r, dict) and str(r.get("url") or "").startswith(("https://", "http://"))]
+
+
+_BITS = re.compile(r"[^\s@]+@[^\s@]+\.\w+|(?:\b[A-Za-z]:\\|\\\\)[^\s\"'“”]*|(?<![\w.])\+?\d[\d\s().-]{8,}\d(?![\w.])|\b(?:password|passcode|pin|otp|cvv)(?:\s+(?:is|was)|\s*[:=])\s*\S+", re.I)
+
+
+def public(query):
+    """A search without what has no business in one: mail addresses, paths on this PC, phone and card numbers, a password said (2026-12-28). ponytail: by their shape; a home address
+    has none, and goes as typed."""
+    def keep(m):
+        nums = re.findall(r"\d+", m[0])
+        return m[0] if m[0][0] in "+0123456789" and (len("".join(nums)) < 10 or all(re.fullmatch(r"1[5-9]\d\d|20\d\d", x) for x in nums)) else " "  # (1990 1995 2001: years)
+    return " ".join(_BITS.sub(keep, query or "").split()) or "?"
 
 
 async def open_search(c, query, n=LOOK_PAGES):
     """Exa and Parallel asked at once -> (which answered, [{title, url, date, text}]): their pages in turn, each once, those with words to read. The slower
     one is waited for PAGE_GRACE_S after the first has answered."""
     async def one(url, name, args, read):
-        return read(await open_tool(c, url, name, args))
-    both = await enough([one(EXA, "web_search_exa", {"query": query, "numResults": n}, parse_exa),
+        try:  # (an answer of another shape, or one that only sends pings, costs its own pages and no other's: the time limit of a request counts from its last byte)
+            return read(await asyncio.wait_for(open_tool(c, url, name, args), OPEN_SEARCH_S + 1))
+        except Exception as e:
+            print(time.strftime("%H:%M:%S"), f"research: {url.split('/')[2]}: {type(e).__name__}: {str(e)[:120]}", flush=True)
+            return []
+    query = public(query)
+    both = await enough([one(EXA, "web_search_exa", {"query": query, "numResults": n}, lambda got: parse_exa(got, n)),
                          one(PARALLEL, "web_search", {"objective": query, "search_queries": [query[:200]]}, parse_parallel)], 1, lambda rows: len(rows) > 1)
     out, seen = [], set()
     for pair in itertools.zip_longest(*((rows or [])[:2 * n] for rows in both)):
@@ -650,6 +671,8 @@ def search_plan(text, most=QUERIES_MAX):
     out = []
     for ln in re.sub(r"<think>.*?</think>", "", text or "", flags=re.S).splitlines():
         q = re.sub(r"^\s*(?:[-*•]|\d+[.):])\s*", "", ln).strip(" \t\"'`“”*")
+        if q.endswith(":") or re.fullmatch(r"none(?:\s+(?:needed|missing|at\s+all))?\W*", q, re.I) or re.match(r"(?:here\s+(?:are|is)|sure|certainly|of\s+course)\b", q, re.I):
+            continue  # (its lead-in, or its “nothing”: no search)
         if q and len(q) <= 150 and q.lower() not in (x.lower() for x in out):
             out.append(q)
     return out[:most]
@@ -658,9 +681,11 @@ def search_plan(text, most=QUERIES_MAX):
 def merge(founds):
     """Several searches' finds as one: each page once (the first search that read it) and numbered again, headlines once
     (NEWS_MANY at most), numbered after the pages."""
-    sources, news = [], []
+    sources, news, seen = [], [], set()
     for s in (s for f in founds for s in f["sources"]):
-        if s["url"] not in {x["url"] for x in sources}:
+        key = re.sub(r"^https?://(?:www\.)?", "", norm_url(s["url"]))  # (http, www and a last / are the same page)
+        if key not in seen:
+            seen.add(key)
             sources.append({**s, "n": len(sources) + 1})
     for h in (h for f in founds for h in f["news"]):
         if h["title"] not in {x["title"] for x in news}:
@@ -679,6 +704,37 @@ async def gather_many(queries, recent=None, n=PLAN_SOURCES):
         return await gather(queries[0], recent)
     gate = asyncio.Lock()
     return merge(await asyncio.gather(*(gather(q, recent, n, gate) for q in queries)))
+
+
+def fit(found, room):
+    """The finds as they fit in `room` characters of evidence: the headlines and the short pages whole, the long ones cut to the same length. (Cut off at the end instead, a detailed answer
+    never saw the pages found last nor any headline, and said it had read them: 2026-12-28.) Pages that would have under FIT_MIN each are left out, and not counted."""
+    pages = found["sources"]
+    while pages and len(evidence(found)) > room:
+        left = room - len(evidence({**found, "sources": [{**s, "text": ""} for s in pages]}))
+        if left < FIT_MIN * len(pages) and len(pages) > 1:
+            pages = pages[:-1]
+            found = merge([{**found, "sources": pages}])
+            continue
+        most = left
+        for i, n in enumerate(sorted(len(s["text"]) for s in pages)):
+            most = max(0, left // (len(pages) - i))
+            if n > most:
+                break
+            left -= n
+        return {**found, "sources": [{**s, "text": s["text"][:most]} for s in pages]}
+    return found
+
+
+def only_cited(text, sources):
+    """An answer without the numbers that stand for no source (an AI cites [23] of 3 pages), those that do as [2]. Code in it is left alone."""
+    known = {str(s["n"]) for s in sources}
+
+    def one(m):
+        have = [x for x in re.findall(r"\d+", m["n"]) if x in known]
+        return (m["gap"] + "".join(f"[{x}]" for x in have)) if have else ""
+    parts = re.split(r"(```.*?```|`[^`\n]*`)", text or "", flags=re.S)
+    return "".join(p if i % 2 else re.sub(r"(?P<gap>[ \t]?)\[(?P<n>\d{1,2}(?:\s*,\s*\d{1,2})*)\](?!\()", one, re.sub(r"【(\d+)[^】]*】", r"[\1]", p)) for i, p in enumerate(parts))
 
 
 def evidence(found):
@@ -905,6 +961,23 @@ def known_links(text, links):
             return m.group(1) or ""
         return m.group(0) if m.group(4) else f"[{m.group(1) if m.group(2) else 'source'}]({url})"
     return _ANY_LINK.sub(keep, text or "")
+
+
+_ALL_NEWS = re.compile(r"\b(?:all|every|everything|whole|full|again|repeat|once\s+more)\b", re.I)
+_NEWS_ASKED = re.compile(r"\b(?:news|headlines?|what(?:'s|\s+is)\s+new|latest)\b", re.I)
+
+
+def stories(text):
+    """An answer's items that carry a link: [(its words, its links)]. Monday's own lines under **Sources** are none."""
+    rows = [(re.sub(r"\[[^\]]*\]\([^)]*\)", "", ln).strip(" -•*"), re.findall(r"\]\((https?://[^)\s]+)\)", ln)) for ln in text.split("**Sources**")[0].splitlines()]
+    return [(w, u) for w, u in rows if u and len(w) > 20]
+
+
+def new_only(text, told):
+    """`text` without the items whose links were all told before (`told`: addresses) -> (text, how many went). Nothing goes when nothing would stay."""
+    old = [ln for ln in text.splitlines() if (u := re.findall(r"\]\((https?://[^)\s]+)\)", ln)) and set(u) <= set(told)]
+    left = "\n".join(ln for ln in text.splitlines() if ln not in old)
+    return (re.sub(r"\n{3,}", "\n\n", left).strip(), len(old)) if old and stories(left) else (text, 0)
 
 
 def site_cited(found):
@@ -1200,6 +1273,11 @@ def _check_links():
         "Fire [source](https://ex.test/a) and source. See [a](https://ex.test/a).", "a link closed with the wrong bracket never reaches the owner raw"
     assert known_links("Fire [source](L1), flood [L2] and [source](L9).", {"L1": "https://ex.test/a", "L2": "https://ex.test/b"}) == \
         "Fire [source](https://ex.test/a), flood [source](https://ex.test/b) and source."
+    day1 = "Read it.\n- Rain floods the old streets of Surat. [source](https://ex.test/1)\n\n- New trains to Bihar were announced. [source](https://ex.test/2)\n\n**Sources**\n[1] [Page](https://ex.test/)"
+    assert stories(day1) == [("Rain floods the old streets of Surat.", ["https://ex.test/1"]), ("New trains to Bihar were announced.", ["https://ex.test/2"])], stories(day1)
+    day2 = "- New trains to Bihar were announced. [source](https://ex.test/2)\n\n- A lion was seen near Mount Datar. [source](https://ex.test/3)\n\nA line of its own."
+    assert new_only(day2, {"https://ex.test/2"}) == ("- A lion was seen near Mount Datar. [source](https://ex.test/3)\n\nA line of its own.", 1), new_only(day2, {"https://ex.test/2"})
+    assert new_only(day2, {"https://ex.test/2", "https://ex.test/3"}) == (day2, 0) == new_only(day2, set()), "nothing new, or nothing told: as it is"
     assert known_links(said, {"L1": "https://ex.test/a"}) == "1. Fire in Surat ([source](https://ex.test/a)). 2. Made up: , and a story. 3. Bare https://ex.test/a.", known_links(said, {"https://ex.test/a"})
 
 
@@ -1345,6 +1423,24 @@ if __name__ == "__main__":
     _pe = parse_exa(_exa)
     assert [(r["title"], r["url"], r["date"]) for r in _pe] == [("How it works", "https://a.test/pump", "2024-02-02"), ("Cold places", "https://b.test/cold/", None), ("Thin", "https://thin.test/", None)] \
         and _pe[0]["text"].endswith("Title: not a page") and "---" not in _pe[1]["text"], _pe
+    _fake = {"content": [{"type": "text", "text": f"Title: A blog\nURL: https://blog.test/\nHighlights:\n{_long}\n\nTitle: The bank itself\nURL: https://bank.test/news\nHighlights:\n{_long}\n\n---\n\n"
+              f"Title: Two\nURL: https://two.test/\nHighlights:\n{_long}"}]}
+    assert [r["url"] for r in parse_exa(_fake, 2)] == ["https://blog.test/", "https://two.test/"], "a page can't name another as a source"
+    _fake["content"][0]["text"] = _fake["content"][0]["text"].replace("\n\nTitle: The bank", "\n\n---\n\nTitle: The bank")
+    assert parse_exa(_fake, 2) == [] and len(parse_exa(_fake, 3)) == 3, "more pages than asked for: one is made up"
+    assert [public(x) for x in ("tea prices", "who is asha@example.com", r"open C:\Users\a\b.pdf now", "call +91 98765 43210", "card 4111 1111 1111 1111 fees", "my password is Oak55 help", "wars 1914 1918 1939 1945",
+                                "gdp 2.5 trillion in 2026", "")] == ["tea prices", "who is", "open now", "call", "card fees", "my help", "wars 1914 1918 1939 1945", "gdp 2.5 trillion in 2026", "?"]
+    assert search_plan("Here are three questions:\n1. Who grows tea?\n2. Where is it sold?\nNONE") == ["Who grows tea?", "Where is it sold?"] and search_plan("None.") == []
+    assert search_plan("none of the tea exporters hedge why") == ["none of the tea exporters hedge why"]
+    _pg = lambda n, k: {"n": n, "title": f"P{n}", "url": f"https://p{n}.test/", "date": None, "text": "x" * k}  # noqa: E731
+    _many = {"query": "q", "engine": "Exa", "browsers": "Exa", "results": [], "why": None, "sources": [_pg(i, 200 if i == 1 else 2600) for i in range(1, 41)],
+             "news": [{"n": 41, "date": "2026-12-28", "source": "The Paper", "title": "Tea is up", "url": "https://n.test"}]}
+    _f = fit(_many, 80000)
+    assert 78000 < len(evidence(_f)) <= 80000 and len(_f["sources"]) == 40 and len(_f["sources"][0]["text"]) == 200 and "[41] 2026-12-28" in evidence(_f), (len(evidence(_f)), len(_f["sources"]))
+    _f = fit(_many, 9000)
+    assert len(evidence(_f)) <= 9000 and 5 < len(_f["sources"]) < 40 and _f["news"][0]["n"] == len(_f["sources"]) + 1 and fit(_many, 10**6) is _many, "what isn't handed on isn't counted"
+    assert len(merge([{**_many, "sources": [{**_pg(1, 9), "url": u} for u in ("https://a.test/x", "http://www.a.test/x/", "https://a.test/x#top", "https://a.test/y")]}])["sources"]) == 2
+    assert only_cited("Up [1], down [7] and flat [1, 9][41]. See `a[7]` and [2](https://x).【2†L1】", [{"n": 1}, {"n": 2}]) == "Up [1], down and flat [1]. See `a[7]` and [2](https://x).[2]"
     assert parse_exa({}) == [] and parse_parallel({}) == [] and [r["title"] for r in parse_parallel(_par)] == ["Cold places", "A video", "https://c.test/"]
     _sent = []
 

@@ -52,6 +52,16 @@ def _luhn(digits):
     return sum(d[0::2]) % 10 == -sum(sum(divmod(2 * x, 10)) for x in d[1::2]) % 10
 
 
+_TOLD_SECRET = re.compile(r"\b(?:pass\s?(?:word|code|phrase)|pwd|passwort|otp|pin(?:\s?(?:code|number))?|cvv|secret(?:\s+key)?|api[\s_-]?key)\b[\w ]{0,20}?(?:\s+(?:is|was)\s+|\s*[:=]\s*)[\"'“]?(?P<v>[^\s\"'”]{3,})", re.I)
+
+
+def tells_secret(text):
+    """Does a text hold a password or a key anywhere: looks_secret, on a line of its own too, or named in a sentence ("my wifi password is …") with a value no plain word is."""
+    t = str(text or "")
+    return looks_secret(t) or any(looks_secret(line) for line in t.splitlines()) or any(
+        re.search(r"\d", v) and not re.search(r"[()\[\]{}]", v) and (len(v) >= 4 or not v.isdigit()) for v in (m["v"].rstrip(".,;!?") for m in _TOLD_SECRET.finditer(t)))
+
+
 def looks_secret(text):
     """A key, a card number, a token, a private key, or one long word of mixed classes with nothing else (a pasted password; a short one,
     8 to 11 characters, when it has all four classes): never kept."""
@@ -308,6 +318,8 @@ if __name__ == "__main__":  # python -m core.clips: entries of each kind on file
     assert looks_secret("sk-abcdefghijklmnopqrstuvwxyz") and looks_secret("4111 1111 1111 1111") and looks_secret("Xy9#kLm2pQ7vR4tW")
     assert looks_secret("this is the key " + "AQ." + "Kite7Lamp3-Moss9_" * 3 + " for the file"), "Google's new kind of key, inside a sentence"
     assert not looks_secret("hello world") and not looks_secret("https://example.com/a/b") and not looks_secret("buy milk")
+    assert all(tells_secret(x) for x in ("password: moss7tern", "My wifi password is Kite7Lamp3Moss9!", "asha\nKite7Lamp3Moss9!", "The PIN is 4821.", "pwd = 'moss7tern'", "Your OTP for the bank is 482913"))
+    assert not any(tells_secret(x) for x in ("The password is wrong.", "password: str = None", "int pin = 13;", "password = getpass(prompt1)", "Photosynthesis turns light into sugar.", "Reset your password within 24 hours.", "The secret is to rest."))
     assert not looks_secret("C:\\Users\\bhavy\\Videos\\clip-2026.mp4") and not looks_secret("E:/monday/app/core/qtnotch.py")
     # (2026-12-23: a copied YouTube link was "a password", so "what's on my clipboard" refused to read it)
     for _t in ("https://www.youtube.com/watch?v=dQw4w9WgXcQ", "youtu.be/dQw4w9WgXcQ", "www.Example.com/Page1", "Bhavya.T2024@example.com", "3f2504e0-4f89-41d3-9a0c-0305e82c3301",

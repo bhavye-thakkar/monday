@@ -55,7 +55,7 @@ WEB = re.compile(r"\.(html?|css|js|chm)$", re.I)  # packages' docs and web parts
 DRIVER = re.compile(r"^playwright[\\/]driver[\\/]package[\\/]", re.I)  # Playwright's own program is JavaScript: without it Monday's browser can't start (no package had it until now)
 PY_SKIP = re.compile(r"^Lib[\\/](test|idlelib|tkinter|turtledemo|ensurepip|site-packages)[\\/]|^Lib[\\/]turtle\.py$|^DLLs[\\/](_test|_ctypes_test|_tkinter|tcl86t|tk86t|zlib1|python_lib\.cat)|\.ico$", re.I)
 OLD_SHELL = ("webview", "bottle", "proxy_tools", "pywebview")  # pylib's WebView2 shell, gone 2026-10-15: nothing imports it
-PACKAGES = ["fastapi", "httpx", "psutil", "pydantic", "uvicorn", "pillow", "pywin32", "typesafe-sdk", "httpx2", "PyYAML", "pypdf",
+PACKAGES = ["fastapi", "httpx", "psutil", "pydantic", "uvicorn", "pillow", "pywin32", "typesafe-sdk", "httpx2", "PyYAML", "pypdf", "pypdfium2",
             "requests", "cryptography", "winrt-runtime", "winrt-Windows.Foundation", "winrt-Windows.Foundation.Collections", "winrt-Windows.Globalization",
             "winrt-Windows.Graphics.Imaging", "winrt-Windows.Media.Control", "winrt-Windows.Media.Ocr", "winrt-Windows.Storage.Streams",
             "playwright",  # (2026-10-30: the web is Monday's own Chrome by default, driven by Playwright through the PC's installed Chrome)

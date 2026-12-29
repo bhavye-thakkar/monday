@@ -714,9 +714,9 @@ TEST = re.compile(
 _PREFIXES = [re.compile(p, re.I) for p in (
     r"^(?:if|elseif|while|foreach|for)\s*\((?:[^()]|\([^()]*\))*\)\s*\{\s*", r"^(?:if|elif|while|until)\s+(?=[^\s(])",
     r"^(?:then|do|else|try|finally)\b\s*\{?\s*", r"^[{(]\s*", r"^&\s*", r"^(\w+=\S*\s+)+",
-    r"^(?:sudo|doas)(?:\s+(?:-[ugCphUrtD]\s+\S+|-\S+))*\s+", r"^xargs(?:\s+(?:-[nIPLdsaE]\s+\S+|-\S+))*\s+",
-    r"^env(?:\s+(?:-[uCS]\s+\S+|-\S+))*\s+", r"^(?:nohup|exec|command)(?:\s+-\S+)*\s+",
-    r"^(?:timeout(?:\s+(?:-[sk]\s+\S+|-\S+))*\s+\d+[smhd]?|time|nice(?:\s+-n\s+\S+|\s+-\S+)*|npx|bunx|pnpm\s+exec|uv\s+run|poetry\s+run)\s+",
+    r"^(?:sudo|doas)(?:\s+(?:-[ugCphUrtD]\s+(?!-)\S+|-\S+))*\s+", r"^xargs(?:\s+(?:-[nIPLdsaE]\s+(?!-)\S+|-\S+))*\s+",  # (?!-): "-k --" read in two ways hung for ever (2026-12-29)
+    r"^env(?:\s+(?:-[uCS]\s+(?!-)\S+|-\S+))*\s+", r"^(?:nohup|exec|command)(?:\s+-\S+)*\s+",
+    r"^(?:timeout(?:\s+(?:-[sk]\s+(?!-)\S+|-\S+))*\s+\d+[smhd]?|time|nice(?:\s+-n\s+(?:-\d+|(?!-)\S+)|\s+-(?!n\s+-\d)\S+)*|npx|bunx|pnpm\s+exec|uv\s+run|poetry\s+run)\s+",
     r"^[\"']?[^\s\"']*[\\/](?=[\w.-]+[\"']?(\s|$))")]  # ./node_modules/.bin/jest -> jest
 _HEREDOC = re.compile(r"<<-?\s*(['\"]?)([A-Za-z_][\w-]*)\1[^\n]*\n[\s\S]*?\n[ \t]*\2[ \t]*(?=\n|$)")
 # a shell handed a script; its path may be quoted: Codex on Windows runs every command as "C:\…\powershell.exe" -Command '…' (seen live)
@@ -1465,6 +1465,9 @@ def line(t):
 
 
 if __name__ == "__main__":  # python -m core.evidence
+    for _rx in _PREFIXES:  # an option read in two ways: this loop would never end (2026-12-29)
+        for _w, _p in (("timeout", "  -k --"), ("sudo", " -u --"), ("xargs", " -n --"), ("env", " -u --"), ("nice", " -n -n")):
+            _rx.match(_w + _p * 200)
     assert parts("cd app && CI=1 npm test | tail") == ["cd app", "npm test", "tail"]
     parts("cd app && CI=1 npm test | tail").clear()  # (a caller's own copy: what is remembered stays whole)
     assert parts("cd app && CI=1 npm test | tail") == ["cd app", "npm test", "tail"] and parts(None) == [] == parts("")

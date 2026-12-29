@@ -13,7 +13,7 @@ PAGES = {"home": "Home", "chat": "Chat", "tasks": "Tasks", "browser": "Browser",
          "camera": "Camera", "general": "General", "pills": "Active pills", "agents": "Agents", "integrations": "Integrations",
          "shortcuts": "Shortcuts", "pets": "Mini & Pets", "mcp": "Connectors", "phone": "Phone settings", "minutes": "MOM",
          "whiteboard": "Whiteboard", "aichats": "AI chats", "mail": "Mail"}  # ("Phone settings": "open your phone" isn't Monday's page; "your pet" is the pet itself)
-WORDS = {**{v.lower(): k for k, v in PAGES.items()}, "stats": "stats", "pills": "pills", "pets": "pets", "mini and pets": "pets", "agent history": "history", "office": "history", "agent office": "history"}
+WORDS = {**{v.lower(): k for k, v in PAGES.items()}, "plugins": "mcp", "stats": "stats", "pills": "pills", "pets": "pets", "mini and pets": "pets", "agent history": "history", "office": "history", "agent office": "history"}
 # names that are something else too (a browser, Windows' camera, a site's activity page): Monday's only with "your" / "Monday's"
 SHARED = {"mail", "office", "home", "chat", "browser", "camera", "phone", "general", "activity", "tests", "whiteboard", "shortcuts"}
 _GO = r"(?:open(?:\s+up)?|show|go\s+to|switch\s+to|take\s+me\s+to|bring\s+up|where(?:'s|\s+is|\s+are))"
@@ -95,7 +95,7 @@ WIN_PAGES = {"wifi": "network-wifi", "wi-fi": "network-wifi", "network": "networ
              "background": "personalization-background", "theme": "themes", "themes": "themes", "colour": "personalization-colors", "color": "personalization-colors", "colours": "personalization-colors",
              "colors": "personalization-colors", "lock screen": "lockscreen", "taskbar": "taskbar", "default apps": "defaultapps", "default app": "defaultapps", "startup": "startupapps", "startup apps": "startupapps",
              "installed apps": "appsfeatures", "apps": "appsfeatures", "date and time": "dateandtime", "time": "dateandtime", "language": "regionlanguage", "windows update": "windowsupdate",
-             "update": "windowsupdate", "updates": "windowsupdate", "update check": "windowsupdate-action", "about this pc": "about", "system": "about", "multitasking": "multitasking", "clipboard": "clipboard"}
+             "update": "windowsupdate", "updates": "windowsupdate", "update check": "windowsupdate-action", "about this pc": "about", "system": "about", "multitasking": "multitasking", "clipboard": "clipboard", "data usage": "datausage"}
 _WIN_PAGE = re.compile(rf"^(?:the\s+|my\s+)?(?:windows'?s?\s+)?(?P<x>{'|'.join(sorted(map(re.escape, WIN_PAGES), key=len, reverse=True))})\s+settings?(?:\s+(?:page|menu|screen))?(?:\s+(?:in|of|on)\s+windows)?$", re.I)
 
 

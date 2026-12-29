@@ -4615,6 +4615,9 @@ class Notch(QWidget):
         elif page == "aichats" and "aichats" in getattr(self.win, "screens", {}):  # "search my chats for …" (Monday.cmd_chats): the page on that search
             self.open_window(page)
             self.win.screens["aichats"].ask((d or {}).get("q"), (d or {}).get("ai"), (d or {}).get("view"))
+        elif page == "mcp" and (d or {}).get("mode") and "mcp" in getattr(self.win, "screens", {}):  # "connect Notion" (mcphub.plugin_words): the page on it
+            self.open_window(page)
+            self.win.screens["mcp"].ask(d["mode"], d.get("q"))
         elif page == "mail" and "mail" in getattr(self.win, "screens", {}):  # "show my mail", "open the last mail from …" (Monday.cmd_mail): the page on it
             self.open_window(page)
             self.win.screens["mail"].ask(d or {})

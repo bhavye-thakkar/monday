@@ -50,7 +50,13 @@ void main() {
     return (s, pc);
   }
 
-  Future<void> later(WidgetTester t) => t.runAsync(() => Future.delayed(const Duration(milliseconds: guardMs + 50)));
+  var now = 0; // the guard's clock
+  setUp(() => AnswerGuard.now = () => now);
+  Future<void> later(WidgetTester t) {
+    now += guardMs + 50;
+    return t.runAsync(() => Future.delayed(Duration.zero));
+  }
+
   Future<void> end(WidgetTester t) async {
     await t.pump(const Duration(seconds: 2));
     await t.pumpAndSettle();

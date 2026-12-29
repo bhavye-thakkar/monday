@@ -145,6 +145,11 @@ class _Session:
         finally:
             _release(p)
 
+    @property
+    def active(self):  # IAudioSessionControl::GetState: 0 inactive, 1 active, 2 expired
+        v = c_int32()
+        return not _com(self.ctl, 3, byref(v), types=(c_void_p,)) & 0x80000000 and v.value == 1
+
     def volume(self, level=None):
         def use(p):
             v = c_float()
@@ -167,12 +172,12 @@ class _Session:
         return self._with(IID_METER, _peak)
 
 
-def _sessions():
+def _sessions(flow=0, role=1):
     """Each program with sound on the default speakers; one is let go when the next is asked for.
     ponytail: the default output only, and by program: all tabs of one browser share one line, as in Windows' own mixer."""
     dev = man = lines = None
     try:
-        dev = _device(0, 1)
+        dev = _device(flow, role)
         man, lines, n = _activate(dev, IID_MANAGER2), c_void_p(), c_int32()
         _check(_com(man, 5, byref(lines), types=(c_void_p,)), "The mixer can't be read")
         _check(_com(lines, 3, byref(n), types=(c_void_p,)), "The mixer can't be read")
@@ -204,6 +209,11 @@ def app_volume(exes, level=None, sessions=_sessions):
 def programs(sessions=_sessions):
     """The programs Windows' mixer lists now ("spotify.exe", lower case)."""
     return {s.exe for s in sessions() if s.exe} if available() or sessions is not _sessions else set()
+
+
+def recording(sessions=_sessions):
+    """The programs that have the default microphone open now ("zoom.exe" -> its process id). Read only: no microphone is opened, nothing is heard."""
+    return {s.exe or "Windows": s.pid for role in (0, 2) for s in sessions(1, role) if s.active}
 
 
 def app_muted(exes, to, sessions=_sessions):

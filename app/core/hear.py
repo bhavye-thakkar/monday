@@ -562,6 +562,7 @@ def mind_card(eng, say, wait=time.sleep):
             if now.split("(")[0] != told:
                 told = now.split("(")[0]
                 say(f"ear: {now}"[:200])
+            told = told if eng.fast is None else None  # (a reading that failed takes the card away without a word here: its return is said again)
         elif left is not None and left < FAST_KEEP_MB:
             eng.fast = None
             with card.lock:  # (the reading under way ends first)
@@ -2479,6 +2480,9 @@ if __name__ == "__main__":
             _left.pop(0)
             return not _left
         mind_card(_eng, _said.append, _next)
+        _left[:], _back, _e2 = [5000, 5000, 5000], [], SimpleNamespace(fast=None)
+        mind_card(_e2, _back.append, lambda _s: (_left.pop(0), len(_left) == 1 and setattr(_e2, "fast", None)) and not _left)  # (a reading that failed took it away)
+        assert len(_back) == 2 and "reads what is said" in _back[1], ("its return is told", _back)
         globals().update(room=_g["room"], load_fast=_g["load_fast"])
         assert _had == [False, True, True, False, False, True] and _closed == [1] and len(_said) == 5 and _waits == [30, 5, 5, 120, 30, 5], (_had, _closed, _said, _waits)
         # one that is put away soon after it came waits longer each time; one that lasted starts over

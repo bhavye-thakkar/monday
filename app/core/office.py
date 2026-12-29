@@ -12,9 +12,13 @@ automation (COM, pywin32) in a window the owner sees, block by block, then saves
 - `docx_bytes(blocks)`, `plain_text(blocks)`: the same blocks as a .docx or as text, made here with no Office and nothing opening (a meeting's MOM saved as a file).
 Self-check: python -m core.office (the parsing) · python -m core.office --live (each app hidden; files in data/tmp, deleted after)
 """
+import contextlib
+import csv
 import os
 import re
+import shutil
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -317,6 +321,62 @@ def build(kind, blocks, path, visible=True, cursor=None, front=None):
         raise OfficeError(f"{KINDS[kind][1]} refused: {info}") from e
     finally:
         pythoncom.CoUninitialize()
+
+
+OFFICE_OPENS = {".doc": "word", ".docx": "word", ".rtf": "word", ".odt": "word", ".xls": "excel", ".xlsx": "excel", ".ods": "excel", ".csv": "excel", ".ppt": "powerpoint", ".pptx": "powerpoint"}
+
+
+def convert(path, out):
+    """The owner's own Word, Excel or PowerPoint file as a PDF, or one of an older kind (and a PDF) as .docx or .xlsx, by Office itself, out of sight: opened read only, its macros off, never saved. Raises when Office can't."""
+    import pythoncom
+    from win32com.client import DispatchEx
+    kind, src, out = OFFICE_OPENS.get(Path(path).suffix.lower(), "word"), str(Path(path)), str(Path(out))  # (Word reads a PDF too)
+    ok, why = available(kind)
+    if not ok:
+        raise OSError(why)
+    split, tmp = 5, None  # (Excel's own word for "no separator"; a workbook has none)
+    if src.lower().endswith(".csv"):  # (Excel splits one at commas only, and reads it as Unicode only with a mark in front: a copy with both, so ₹ and é stay)
+        raw = Path(src).read_bytes()
+        try:
+            text = raw.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            text = raw.decode("mbcs", "replace")
+        first = text.split("\n", 1)[0]
+        split, tmp = 2, tempfile.mkdtemp(prefix="monday-csv-")
+        src = str(Path(tmp) / Path(src).name)
+        with open(src, "w", encoding="utf-8-sig", newline="") as f:
+            csv.writer(f).writerows(csv.reader(text.splitlines(True), delimiter=max(",;\t", key=first.count)))
+    pythoncom.CoInitialize()
+    app = d = None
+    try:
+        app = DispatchEx({"word": "Word.Application", "excel": "Excel.Application", "powerpoint": "PowerPoint.Application"}[kind])
+        app.AutomationSecurity = 3  # msoAutomationSecurityForceDisable
+        app.DisplayAlerts = 1 if kind == "powerpoint" else 0  # (ppAlertsNone is 1)
+        if kind == "word":  # (a wrong password on purpose: a locked file fails, instead of a question nobody sees)
+            d = app.Documents.Open(src, False, True, False, "?")
+            d.SaveAs2(out, 16) if out.endswith(".docx") else d.ExportAsFixedFormat(out, 17)
+        elif kind == "excel":
+            d = app.Workbooks.Open(src, 0, True, split, "?")
+            with contextlib.suppress(Exception):  # (Excel measures its pages by a printer, and refuses when the owner's isn't reachable: Windows' own PDF printer, for this Excel only; it takes one only with a file open)
+                import winreg
+                with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows NT\CurrentVersion\Devices") as key:
+                    port = winreg.QueryValueEx(key, "Microsoft Print to PDF")[0].split(",")[1]
+                app.ActivePrinter = f"Microsoft Print to PDF on {port}"
+            d.SaveAs(out, 51) if out.endswith(".xlsx") else d.SaveAs(out, 62) if out.endswith(".csv") else d.ExportAsFixedFormat(0, out)  # (62: xlCSVUTF8)
+        else:
+            d = app.Presentations.Open(src, -1, 0, 0)  # read only, no window
+            d.SaveAs(out, 32)
+    finally:
+        with contextlib.suppress(Exception):
+            if d is not None:
+                d.Close() if kind == "powerpoint" else d.Close(0 if kind == "word" else False)
+        with contextlib.suppress(Exception):
+            if app is not None and not (app.Documents if kind == "word" else app.Workbooks if kind == "excel" else app.Presentations).Count:  # (PowerPoint is one program for all: theirs stays open)
+                app.Quit()
+        d = app = None
+        pythoncom.CoUninitialize()
+        if tmp:
+            shutil.rmtree(tmp, ignore_errors=True)
 
 
 def _window(cls, name, wait=3.0):

@@ -1817,10 +1817,13 @@ class Minutes:
             rest = router.wake_rest(text, self.core.name)
         except Exception:
             return False
-        cmd = router.minutes_cmd(rest.strip().rstrip(".!?")) if rest else None
+        two = router.two_parts(rest.strip()) if rest else None  # ("Monday, stop the MOM and mail it to Asha" did nothing and said nothing, 2026-12-28)
+        cmd = router.minutes_cmd((two[0] if two else rest).strip().rstrip(".!?")) if rest else None
         if not cmd or cmd.get("op") not in ("stop", "pause", "resume"):
             return False
         asyncio.ensure_future(self.control(cmd["op"]))
+        if two:  # (only the order to MOM itself is taken from a room that is being recorded)
+            self.core.reply(f"I did the first part. For “{two[1]}”, say it to me once more.", meta={"quiet": True})
         return True
 
     # -- pause, resume, stop ---------------------------------------------------------------------------------------------------------------------

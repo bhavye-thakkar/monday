@@ -106,6 +106,26 @@ void main() {
         ['Today', 'Yesterday', 'Monday 30 November', 'Tuesday 2 December 2025']);
   });
 
+  testWidgets('a locked PC: "Unlock my PC" stands on Home only then, and nothing is sent before the yes', (tester) async {
+    final opened = <String>[];
+    final (s, pc) = await _pump(tester, Scaffold(body: HomePage(open: opened.add)), set: (s) => s.home = HomeInfo.fromJson({'at': 1, 'can_unlock': true}));
+    await tester.tap(find.text('Unlock my PC'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Cancel'));
+    await tester.pumpAndSettle();
+    expect([pc.sent, opened], [isEmpty, isEmpty]);
+    await tester.tap(find.text('Unlock my PC'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Unlock'));
+    await tester.pumpAndSettle();
+    expect(pc.sent, ['unlock my PC']);
+    expect(opened, ['Chat']);
+    s.home = HomeInfo.fromJson({'at': 2});
+    s.notifyListeners();
+    await tester.pump();
+    expect(find.text('Unlock my PC'), findsNothing, reason: 'open again, or not set up');
+  });
+
   testWidgets('the app opens on Home; a tap makes another agent the hero; Agents and Services open from it', (tester) async {
     await _pump(tester, const Shell(), set: (s) => s.agents = [_agent('one', 'working'), _agent('two', 'idle')]);
     expect(find.widgetWithText(Semantics, 'Home'), findsWidgets);
