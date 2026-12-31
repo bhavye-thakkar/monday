@@ -248,7 +248,7 @@ async def run_plan(run, steps):
                     return s, {"ok": False, "text": "I have no file from the step before, so I did nothing more with it.", "verified": False}
                 s["args"].update(path=it, picked=True)
             if s["tool"] == "filesystem" or (s["tool"] == "computer" and s["action"] == "save"):
-                s = _resolve_paths(s, core)  # before the gate: it rules on the real file, not on the words
+                s = await asyncio.to_thread(_resolve_paths, s, core)  # before the gate: it rules on the real file, not on the words (in a thread: it looks through folders, and the window, voice and phone wait on this loop)
             if s["tool"] == "power":
                 p, api = power.pending(), getattr(core, "power_api", None) or power.win32()
                 if (p and p["action"] == s["action"]) or not power.supported(api).get(s["action"], (False,))[0]:
@@ -645,7 +645,7 @@ def _resolve_paths(s, core=None):
             a["path"] = str(path)
             a["overwrite"] = path.exists() or (not path.suffix and path.with_name(path.name + ".txt").exists())
         return s
-    if action in ("find", "bin", "recent") or action == "send" and (a.get("name") or a.get("it")):  # (a name to look for, not yet a file)
+    if action in ("find", "bin", "recent") or action == "send" and (a.get("name") or a.get("it")) or action == "newest" and a.get("days"):  # (a name to look for, not yet a file; photos of some days: in every folder)
         return s
     if action == "empty_bin":  # what the card says, and what a yes covers: as Windows counts it now, never as a plan says
         got = files.bin_state()
@@ -1789,7 +1789,7 @@ async def _act(core, run, s, previous):
         if action == "move_mouse":
             return await c.move_mouse(a.get("x"), a.get("y"), a.get("target"))
         if action == "processes":
-            return await c.processes(a.get("query"), a.get("sort", "memory"))
+            return await c.processes(a.get("query"), a.get("sort", "memory"), **({"close": True} if a.get("close") else {}))
         if action == "kill":
             return await c.kill(a["target"])
         if action == "inspect":
@@ -1995,7 +1995,7 @@ async def _act(core, run, s, previous):
             r = await asyncio.to_thread(files.find, a["name"], to_open=True)
             return await asyncio.to_thread(files.inside_zip if a["facts"] == "inside" else files.facts, r["path"]) if r["ok"] else r
         if action in ("find", "recent") and not a.get("many"):
-            r = await (asyncio.to_thread(files.largest, a.get("kind")) if a.get("largest") else asyncio.to_thread(files.find, a.get("name"), a.get("kind"), to_open=bool(a.get("open")), **({"group": True} if a.get("theirs") == "many" else {}), **({"days": a["days"], "said": a["said"]} if a.get("days") else {})) if action == "find" else
+            r = await (asyncio.to_thread(files.longest, a["kind"], least=bool(a.get("least"))) if a.get("largest") == "length" else asyncio.to_thread(files.largest, a.get("kind"), least=bool(a.get("least"))) if a.get("largest") else asyncio.to_thread(files.find, a.get("name"), a.get("kind"), to_open=bool(a.get("open")), **({"group": True} if a.get("theirs") == "many" else {}), **({"days": a["days"], "said": a["said"]} if a.get("days") else {})) if action == "find" else
                        asyncio.to_thread(files.recent, a.get("kind"), a.get("day"), bool(a.get("open")), changed=bool(a.get("changed"))))
             if not (r["ok"] and a.get("open")) or not r["text"].startswith("Opened "):
                 return r
@@ -2048,7 +2048,7 @@ async def _act(core, run, s, previous):
                 return await asyncio.to_thread(files.about, path, a["facts"])
             return await asyncio.to_thread({"words": files.count_words, "inside": files.inside_zip, "rows": files.rows}.get(a["facts"], files.facts), path)
         if action == "size":
-            got = await asyncio.to_thread(files.filling_apart if a.get("drive") else files.twins if a.get("twins") else files.sizes, path)
+            got = await asyncio.to_thread(files.filling_apart if a.get("drive") else files.twins if a.get("twins") else (lambda p: files.sizes(p, folders=True)) if a.get("folders") else files.sizes, path)
             return {**got, "text": got["text"] + await asyncio.to_thread(files.goes_at_once, files.known_folder("downloads"))} if a.get("free") and got["ok"] else got
         if action == "send" and a.get("it"):  # "take a screenshot and send it to my phone": the file of the step before
             it = next((r["path"] for r in reversed(previous or []) if r.get("path")), None)
@@ -2079,7 +2079,7 @@ async def _act(core, run, s, previous):
             o = await c.open_path(str(last), select=True)
             return {**o, "text": f"{last.name} is { {'screenshots': 'your last screenshot', 'camera roll': 'your last photo', 'videos': 'your last video'}.get(a.get('folder'), 'what you downloaded last')}: it's selected in {last.parent}."} if o["ok"] else o
         if action == "newest":
-            r = await asyncio.to_thread(files.newest, path, a.get("kind"), bool(a.get("today")), bool(a.get("open")), yesterday=bool(a.get("yesterday")), week=bool(a.get("week")), **({"span": a["span"], "said": a["said"]} if a.get("span") else {}))
+            r = await asyncio.to_thread(files.newest, path, a.get("kind"), bool(a.get("today")), bool(a.get("open")), yesterday=bool(a.get("yesterday")), week=bool(a.get("week")), **({"span": a["span"], "said": a["said"]} if a.get("span") else {}), **({"n": a["n"]} if a.get("n") else {}))
             if r["ok"] and a.get("open") and not a.get("app") and a.get("folder") in ("camera roll", "screenshots") and phone_right(core, run, "control") is not None:  # asked from the phone
                 got, it = to_chat(core, run, r["path"]), Path(r["path"]).name
                 return {**got, "text": r["text"].replace(f"Opened {it}, the newest", f"{it} is the newest", 1) + f" It's {got['where']}"} if got["ok"] else got
@@ -2369,14 +2369,21 @@ async def _of_days(core, run, c, a):
     else:
         its, snaps = await asyncio.to_thread(files.dated, a["kind"], a["days"][0], a["days"][1], None if a.get("total") and a["sort"] != "screenshots" else a["sort"] == "screenshots")
     what, left = a["sort"] if len(its) != 1 else a["sort"].removesuffix("s"), f" (I left out {snaps} screenshot{'s' * (snaps != 1)}.)" if snaps else ""
+    cut = not a.get("last_n") and files._left["cut"]
+    left += " I stopped looking after a few seconds, so there may be more." * cut
     if not its:
-        return done(f"I found no {a['sort']}{' ' + a['said'] if a['said'] and not a.get('last_n') else ''} in your folders on this PC.{left}", verified=True)
+        return done(f"I found no {a['sort']}{' ' + a['said'] if a['said'] and not a.get('last_n') else ''} in your folders on this PC.{left}", verified=not cut)
+    if a.get("total") == "oldest":
+        taken = await asyncio.to_thread(lambda: {p: files.day_taken(p) for p in [p for p in its if Path(p).is_file()][-12:]})  # (the day it was taken put it here, not the file's)
+        its = sorted(taken, key=taken.get)[:3]
+        return done(f"Your oldest {a['sort']} on this PC, by the day they were taken or last changed:\n" + "\n".join(f"• {Path(p).name} · {Path(p).parent} · {time.strftime('%d %b %Y', time.localtime(taken[p])).lstrip('0')}" for p in its),
+                    verified=not cut, path=its[0], paths=its)
     if a.get("total"):
         size = {p: Path(p).stat().st_size for p in its if Path(p).is_file()}
         at = sorted({str(Path(p).parent) for p in size}, key=lambda f: -sum(v for p, v in size.items() if str(Path(p).parent) == f))
         of = lambda f: files._size(sum(v for p, v in size.items() if str(Path(p).parent) == f))  # noqa: E731
         return done((f"You have {len(size):,} {what}, {files._size(sum(size.values()))}" if a["total"] == "count" else f"Your {len(size):,} {what} take up {files._size(sum(size.values()))}") + (f", all in {Path(at[0]).name}" if len(at) == 1 else ": " + ", ".join(f"{of(f)} in {Path(f).name}" for f in at[:3]) + (" and the rest elsewhere" if len(at) > 3 else ""))
-                    + f". I looked in {Path.home()} and the folders in it.", verified=True)
+                    + f". I looked in {Path.home()} and the folders in it.{left}", verified=not cut)
     where = {}
     for p in its:
         where.setdefault(str(Path(p).parent), []).append(p)
@@ -3077,7 +3084,7 @@ async def _notes(core, run, s):
             hit = (rows[0].get("snippet") or "") if len(rows) == 1 else ""
             if hit and not looks_secret(hit) and not re.search(r"\b(?:pass\s*(?:word|code|phrase)s?|pins?|otp|cvv|keys?|secrets?|tokens?)\b", f"{rows[0]['title']} {hit}", re.I):  # one note: what it says, too
                 said = f"{said[:-1]}: {hit}"
-            return {"ok": bool(rows), "verified": True, "text": said, "notes": [r["id"] for r in rows]}
+            return {"ok": bool(rows) or not q, "verified": True, "text": said, "notes": [r["id"] for r in rows]}
         if act in ("checklist", "continue", "open"):
             row = target()
             if not row:
@@ -5595,6 +5602,9 @@ if __name__ == "__main__":  # python -m core.executor  -> offline check of the p
                     except WorkerError as e_:
                         assert "found no photos you downloaded today" in str(e_), e_
                     files.dated = lambda *a_, **k_: ([str(few_ / f"n{i_}.jpg") for i_ in range(4)], 0)
+                    for x_ in ("how many photos do I have", "show me photos from last week", "how many photos did I take last month", "how much space do my photos take"):  # (2026-12-31: none of them got past this step)
+                        s_ = router.route(x_, [])["steps"][0]
+                        assert s_["args"]["days"] and _resolve_paths({**s_, "args": {**s_["args"]}}) and router.permit(s_)["decision"] == "SAFE", x_
                     r_ = asyncio.run(_of_days(types.SimpleNamespace(db=None), types.SimpleNamespace(route={}), Prints(), {**of_, "days": [0, None], "said": "", "total": True}))
                     assert re.match(r"Your 4 photos take up (?:3\.9|4)[\d.]* KB, all in few\.", r_["text"]), r_
                     files.front_folder, files.arrange = lambda: (here_ / "x", []), lambda **k: done(f"Selected {len(k['select'])}")

@@ -137,6 +137,21 @@ def twice_defined(root=ROOT):
     return out
 
 
+def hidden_modules(root=ROOT):
+    """["core/x.py:12 work(files) uses files.recent"] of each function whose own parameter has the name of a module of core/ and which then uses it as that module: an error only when that
+    line runs (2026-12-31: "what did I do today", with every self-check passing)."""
+    trees = {p.stem: _tree(p, p.stat().st_mtime_ns) for p in sorted((root / "core").glob("*.py"))}
+    has = {k: {n.name for n in t.body if hasattr(n, "name")} | {x.id for n in t.body if isinstance(n, ast.Assign) for x in n.targets if isinstance(x, ast.Name)} for k, t in trees.items()}
+    out = []
+    for k, tree in trees.items():
+        brought = {a.asname or a.name for n in tree.body if isinstance(n, (ast.Import, ast.ImportFrom)) for a in n.names} & set(trees)
+        for f in ast.walk(tree) if brought else ():
+            if isinstance(f, (ast.FunctionDef, ast.AsyncFunctionDef)) and (own := {a.arg for a in f.args.args + f.args.kwonlyargs} & brought):
+                out += [f"core/{k}.py:{n.lineno} {f.name}({n.value.id}) uses {n.value.id}.{n.attr}" for n in ast.walk(f)
+                        if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name) and n.value.id in own and n.attr in has[n.value.id]]
+    return out
+
+
 def query_gaps(root=ROOT):
     """["core/x.py:12 2 gaps, 1 value"] of each database query in core/ given more or fewer values than it has “?”: found by counting, for a stand-in database takes
     anything (2026-12-30: db.all(sql, (a, b)) passed its check and failed on the first real daily news). Only queries written out whole; “*values” can't be counted."""
@@ -582,6 +597,10 @@ if __name__ == "__main__":  # python -m core.repair: offline. (python <copy>/cor
                                              '    c.execute("DELETE FROM t WHERE x=?", (a,))\n    c.execute("SELECT ?")\n    db.all("SELECT ?", *a)\n    c.execute("SELECT ?", a)\n', encoding="utf-8")
         assert query_gaps(root) == ["core/q.py:2 2 gaps, 1 value", "core/q.py:6 1 gaps, 0 values"] and query_gaps() == [], (query_gaps(root), query_gaps())
         (root / "core" / "q.py").unlink()
+        (root / "core" / "m.py").write_text("from . import h, b\ndef go(h, x):\n    h.recent(x)\n    h.append(x)\ndef fine(x):\n    h.recent(x)\n", encoding="utf-8")
+        (root / "core" / "h.py").write_text("def recent(x):\n    return x\n", encoding="utf-8")
+        assert hidden_modules(root) == ["core/m.py:3 go(h) uses h.recent"] and hidden_modules() == [], (hidden_modules(root), hidden_modules())
+        (root / "core" / "m.py").unlink(), (root / "core" / "h.py").unlink()
         assert twice_defined(root) == ["core/b.py:7 B.a"] and twice_defined() == [], ("Python keeps the last of two and says nothing", twice_defined(root), twice_defined())
         (root / "core" / "b.py").write_text("B = 2\n", encoding="utf-8")
         (root / "notes.md").write_text("keep me", encoding="utf-8")

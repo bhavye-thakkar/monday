@@ -136,9 +136,9 @@ def _dev_name(dev):
         _release(store)
 
 
-def told(what, off=False, seen=None, level=None):
+def told(what, off=False, seen=None, level=None, muted=False):
     """What the owner asked about their sound, in a sentence: `what` "mic" (which one, and whether it gives sound now: listened to for a second, in memory,
-    never while Monday's microphone is switched off, `off`) or "system" (where the sound goes)."""
+    never while Monday's microphone is switched off, `off`) or "system" (where the sound goes). muted: they asked whether it is muted, so yes and no change places."""
     seen = seen or devices()
     rows = seen.get(what) or []
     name = next((r["name"] for r in rows if r["default"]), rows[0]["name"] if rows else None)
@@ -154,9 +154,11 @@ def told(what, off=False, seen=None, level=None):
         from .wake import mic_level as level
     got = level(1.0)
     if got.get("error"):
-        return f"No: {name} doesn't work now. {got['error']}{more}"
+        return f"{'I can’t tell' if muted else 'No'}: {name} doesn't work now. {got['error']}{more}"
     if got["peak_dbfs"] <= -85:  # (muted in Windows it gives -90.3, one bit, not nothing: "Yes, it works" until 2026-12-26; hear.py's mark too)
-        return f"{name} opens, but no sound comes from it at all: it may be muted by a key, a switch or Windows.{more}"
+        return f"{'It looks like it: ' if muted else ''}{name} opens, but no sound comes from it at all: it may be muted by a key, a switch or Windows.{more}"
+    if muted:
+        return f"No, {name} isn't muted: it gives sound now (at most {got['peak_dbfs']:.0f} dB in the last second).{more}"
     return f"Yes, {name} works: it gives sound now (at most {got['peak_dbfs']:.0f} dB in the last second).{more}"
 
 
@@ -680,9 +682,11 @@ if __name__ == "__main__":
         two_ = {"mic": [{"id": "1", "name": "Array", "default": True}, {"id": "2", "name": "Buds", "default": False}], "system": [{"id": "3", "name": "Speakers", "default": True}]}
         opened_ = []
         lev_ = lambda v: lambda s: opened_.append(s) or v  # noqa: E731
+        assert told("mic", seen=two_, level=lev_({"peak_dbfs": -38.4}), muted=True).startswith("No, Array isn't muted") and told("mic", seen=two_, level=lev_({"peak_dbfs": -90.3}), muted=True).startswith("It looks like it: Array")
         assert told("mic", seen=two_, level=lev_({"peak_dbfs": -38.4})) == "Yes, Array works: it gives sound now (at most -38 dB in the last second). Also connected: Buds."
         assert "no sound comes from it" in told("mic", seen=two_, level=lev_({"peak_dbfs": -120.0})) and told("mic", seen=two_, level=lev_({"error": "In use."})).startswith("No: Array")
         assert "no sound comes from it" in told("mic", seen=two_, level=lev_({"peak_dbfs": -90.3})), "one bit is what a microphone muted in Windows gives: never a yes"
+        assert told("mic", seen=two_, level=lev_({"error": "In use."}), muted=True).startswith("I can’t tell: Array"), "nothing was measured: no “not muted”"
         opened_.clear()
         assert "switched off" in told("mic", True, two_, lev_({"peak_dbfs": -10})) and not opened_, "off is off: never opened to answer"
         assert told("system", seen=two_) == "The sound goes to Speakers." and told("mic", seen={"mic": []}) == "Windows has no microphone right now."

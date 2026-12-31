@@ -189,6 +189,13 @@ _THE_PC = r"(?=.*\b(?:pc|laptop|computer|machine|system|windows)\b)"  # (named: 
 _BT_THING = r"(?:mouse|keyboard|head\s?phones?|head\s?set|ear\s?phones?|ear\s?buds?|air\s?pods|speakers?|controller|gamepad)"
 _NET = r"(?:(?:my|the|our|this)\s+)?(?:internet|net|wi-?\s?fi|network|connection|download)(?:\s+connection)?"
 _PC_FACTS = [(k, re.compile(rx, re.I)) for k, rx in (
+    ("browser", r"^(?:what(?:'s|\s+is)\s+(?:my|the)\s+default\s+(?:web\s+)?browser|(?:which|what)\s+browser\s+is\s+(?:(?:my|the|set\s+as)\s+)*default(?:\s+one)?)(?:\s+(?:here|on\s+this\s+(?:pc|laptop|computer)))?$"),
+    ("update", r"^(?:(?:is|are)\s+there\s+(?:an?\s+|any\s+)?(?:new\s+)?windows\s+updates?(?:\s+(?:waiting|available|pending))?|do\s+i\s+have\s+(?:any\s+)?(?:windows\s+updates?|(?:pending|waiting)\s+updates)|is\s+(?:windows|my\s+(?:pc|laptop|computer))\s+up\s?-?to\s?-?date|when\s+(?:did\s+(?:windows|my\s+(?:pc|laptop|computer))\s+last\s+update|was\s+(?:the|my)\s+last\s+windows\s+update))$"),
+    ("me", r"^what(?:'s|\s+is)\s+(?:my|the)\s+(?:windows\s+)?user\s?name$"),
+    ("printer", r"^(?:(?:which|what)\s+printers?\s+(?:do\s+i\s+have|(?:is|are)\s+(?:connected|installed|there|(?:(?:my|the)\s+)?default))|what(?:'s|\s+is)\s+my\s+(?:default\s+)?printer(?:\s+called)?)$"),
+    ("keys", r"^(?:(?:which|what)\s+(?:language|layout)\s+is\s+my\s+keyboard(?:\s+(?:in|on|set\s+to))?|(?:which|what)\s+keyboard\s+(?:language|layout)\s+(?:am\s+i\s+using|do\s+i\s+have|is\s+(?:on|active|set))|what(?:'s|\s+is)\s+my\s+keyboard(?:'s)?\s+(?:language|layout))$"),
+    ("night", r"^is\s+(?:(?:the|my|windows)\s+)*night\s?light\s+(?:on|off|enabled|active)(?:\s+now)?$"),
+    ("new", r"^(?:(?:which|what)\s+(?:(?:new\s+)?(?:apps?|programs?|software)\s+)?(?:did|have)\s+i\s+(?:(?:recently|last|just)\s+)?install(?:ed)?(?:\s+(?:recently|lately|last))?|(?:show|list|tell)\s+(?:me\s+)?(?:the\s+|my\s+)?(?:recently|last|newly)\s+installed\s+(?:apps?|programs?|software))$"),
     ("users", r"^(?:(?:which|what)\s+(?:apps?|programs?)\s+(?:is|are)|(?:is\s+)?(?:any(?:thing|one|body)|some(?:thing|one|body)|(?:any|some)\s+(?:apps?|programs?))(?:\s+is)?|who(?:'s|\s+is)|what(?:'s|\s+is))\s+(?:currently\s+|still\s+|now\s+)?"
               r"(?:using|accessing|recording\s+(?:with|through)|listening\s+(?:to|through)|watching\s+(?:me\s+)?through)\s+(?:my\s+|the\s+)?(?:web\s?cam(?:era)?|camera|mic(?:rophone)?)(?:\s+(?:right\s+)?now)?$|"
               r"^is\s+(?:my|the)\s+(?:web\s?cam(?:era)?|camera|mic(?:rophone)?)\s+(?:being\s+used|in\s+use)(?:\s+(?:by\s+\w+(?:\s+\w+)?|(?:right\s+)?now))?$|^(?:which|what)\s+(?:app|program)\s+(?:last\s+used|used)\s+(?:my|the)\s+(?:web\s?cam(?:era)?|camera|mic(?:rophone)?)(?:\s+last)?$"),
@@ -196,23 +203,23 @@ _PC_FACTS = [(k, re.compile(rx, re.I)) for k, rx in (
              r"what(?:'s|\s+is)\s+(?:making|playing)\s+(?:(?:the|this|that|all)\s+)*(?:sounds?|noises?|audio))(?:\s+(?:right\s+)?now)?$"),
     ("speed", rf"^(?:(?:(?:what(?:'s|\s+is)|check|test|measure|tell\s+me|how(?:'s|\s+is))\s+)?{_NET}(?:'s)?\s+speed(?:\s+test)?|(?:(?:run|do|start|make)\s+)?(?:an?\s+|the\s+)?(?:internet\s+|wi-?\s?fi\s+)?speed\s?test|"
               rf"how\s+(?:fast|slow|good)\s+is\s+{_NET}|is\s+{_NET}\s+(?:so\s+|very\s+|really\s+)?(?:slow|fast))(?:\s+(?:right\s+)?now|\s+today)?$"),
-    ("paired", rf"^(?!.*\b(?:how\s+(?:do|can|to)|phone|wi-?\s?fi|network|router|disconnect|usb)\b)(?:(?:what|which|list|show|are\s+(?:there\s+)?any)\b.*\bdevices?\b.*\b(?:connected|paired)\b|(?:list|show)\s+(?:me\s+)?(?:my\s+)?bluetooth\s+devices|"
+    ("paired", rf"^(?!.*\b(?:how\s+(?:do|can|to)|phone|wi-?\s?fi|network|router|disconnect|usb)\b)(?:what(?:'s|\s+is)\s+(?:connected|paired)\s+(?:to|with|over|by)\s+(?:my\s+)?bluetooth|(?:what|which|list|show|are\s+(?:there\s+)?any)\b.*\bdevices?\b.*\b(?:connected|paired)\b|(?:list|show)\s+(?:me\s+)?(?:my\s+)?bluetooth\s+devices|"
                rf"(?:is|are)\s+(?:my|the)\s+(?:\w+\s+)?{_BT_THING}\s+(?:still\s+)?(?:connected|paired)|(?!.*\b(?:long|last|replace|change|buy|kind|type)\b)(?:what|how|is|show|check|tell)\b.*(?:\bbattery\b.*\b(?:my|the)\s+(?:\w+\s+)?{_BT_THING}\b|\b(?:my|the)\s+(?:\w+\s+)?{_BT_THING}\b.*\bbattery\b))"),
     ("startup", r"^(?!.*\b(?:stop|disable|enable|remove|turn|add|don'?t|open|make)\b.*\b(?:start-?\s?up|start(?:ing|s)?)\b)(?:.*\bstart-?\s?up\s+(?:apps?|programs?)\b|"
-                r"(?:what|which|show|list)\b.*\b(?:start|run|open|launch|load)s?\b.*\b(?:with\s+windows|at\s+(?:start-?\s?up|boot|log\s?in|sign-?\s?in)|on\s+(?:start-?\s?up|boot)|"
+                r"(?:what|which|show|list)\b.*\b(?:start|run|open|launch|load)s?\b.*\b(?:with\s+(?:windows|(?:my|the|this)\s+(?:pc|laptop|computer))|at\s+(?:start-?\s?up|boot|log\s?in|sign-?\s?in)|on\s+(?:start-?\s?up|boot)|"
                 r"(?:when|once)\s+(?:i\s+(?:sign|log|turn|start|switch)|windows\s+starts|(?:my|the|this)\s+(?:pc|laptop|computer)\s+(?:starts|boots|turns))))"),
     ("guard", r"^(?:is|are)\s+(?:my\s+|the\s+|this\s+)?(?:(?:pc|laptop|computer)(?:'s)?\s+)?(?:windows(?:'s?)?\s+)?(?:anti-?\s?virus|virus\s+protection|fire\s?wall|defender)(?:\s+(?:and|or)\s+(?:my\s+|the\s+)?(?:fire\s?wall|anti-?\s?virus))?\s+"
               r"(?:(?:still|turned|switched)\s+)*(?:on|off|running|active|enabled|disabled|working)(?:\s+(?:right\s+)?now)?$|^(?:is\s+(?:my|this)\s+(?:pc|laptop|computer)|am\s+i)\s+protected(?:\s+(?:from|against)\s+viruses)?$"),
     ("age", r"^how\s+old\s+is\s+(?:my|this|the)\s+(?:pc|laptop|computer|machine)$|^when\s+(?:was\s+(?:my|this|the)\s+(?:pc|laptop|computer)\s+(?:made|built|bought)|did\s+i\s+(?:buy|get)\s+(?:my|this)\s+(?:pc|laptop|computer))$"),
     ("heat", r"^(?=.*\b(?:pc|laptop|computer|machine|cpu|gpu|processor|graphics)\b).*\b(?:temperature|temp|hot|overheat(?:ing|ed)?)\b"),
     ("wear", r"^(?!.*\b(?:phone|remote|car|watch|mouse|keyboard|head\w+|ear\w+|how\s+(?:do|can|to))\b)(?:.*\bbattery\b.*\b(?:health\w*|worn|wear|condition|degraded|capacity|cycles)\b|.*\b(?:health\w*|worn|condition|capacity|wear|cycles|should\s+i\s+replace)\b.*\bbattery\b|"
-             r"is\s+(?:my|the)\s+battery\s+(?:still\s+)?(?:ok(?:ay)?|good|bad)$)"),
+             r"is\s+(?:my|the)\s+battery\s+(?:still\s+)?(?:ok(?:ay)?|good|bad)$|how\s+old\s+is\s+(?:my|the)\s+(?:(?:laptop|pc|computer)(?:'s)?\s+)?battery$)"),
     ("disk", r"^(?!.*\b(?:space|room|full|free|left|fail\w*|dying|healthy?|ok(?:ay)?|slow|fast|broken|buy|should)\b)(?:do|does|is|what|which|how\s+many)\b.*\b(?:ssd|hdd|nvme|hard\s+(?:disk|drive)s?)\b"),
     ("touch", r"^(?:do|does|is|has)\b(?!.*\b(?:working|broken|on|off)\b).*\btouch\s?-?screen\b"), ("screens", r"\bhow\s+many\s+(?:\w+\s+)?(?:monitors|screens|displays)\b(?!.*\b(?:can|could|support)\b)"),
     ("name", r"^(?!.*\b(?:rename|change|set|give)\b)(?:.*\b(?:pc|laptop|computer|machine)(?:'s)?\s+name\b|.*\bname\s+of\s+(?:my|this|the)\s+(?:pc|laptop|computer|machine)\b|.*\b(?:pc|laptop|computer)\s+called\b|.*\bhost\s?name\b)"),
     ("all", rf"^{_THE_PC}.*\bspec(?:s|ifications?)\b"),
     ("up", r"\buptime\b|\bhow\s+long\s+(?:has|have|is)\b.*\b(?:pc|laptop|computer|windows|system|machine)\b.*\b(?:on|up|running)\b|"
-           rf"^{_THE_PC}.*\b(?:when|last)\b.*\b(?:re)?(?:start|boot)(?:ed)?\b|^when\s+(?:did\s+i\s+last\s+(?:restart|reboot|shut\s+down|turn\s+(?:on|off))(?:\s+(?:my|this|the)\s+(?:pc|laptop|computer))?|was\s+(?:my|the)\s+last\s+(?:restart|reboot|shut\s?down))$"),
+           rf"^{_THE_PC}.*\b(?:when|last)\b.*\b(?:pc|laptop|computer|windows|system|machine)\s+(?:(?:last|was|get|got|been|did|has|had)\s+)*(?:re)?(?:start|boot)(?:ed)?\b|^when\s+(?:did\s+i\s+last\s+(?:restart|reboot|shut\s+down|turn\s+(?:on|off))(?:\s+(?:my|this|the)\s+(?:pc|laptop|computer))?|was\s+(?:my|the)\s+last\s+(?:restart|reboot|shut\s?down)|did\s+i\s+(?:(?:start|turn\s+on|switch\s+on|boot(?:\s+up)?)\s+(?:my|this|the)\s+(?:pc|laptop|computer)|(?:turn|switch)\s+(?:my|this|the)\s+(?:pc|laptop|computer)\s+on)(?:\s+(?:today|this\s+morning))?)$"),
     ("windows", r"\bwindows\b.*\b(?:version|edition|build)\b|\b(?:version|edition|build)\b.*\bwindows\b|\boperating\s+system\b|\b(?:which|what)\s+os\b|"
                 r"\b(?:which|what)\s+windows\s+(?:do\s+i\s+have|am\s+i\s+(?:on|using)|is\s+this)$|^(?:is|do|does|am|what|which)\b.*\b(?:32|64)[\s-]*bit\b"),
     ("cpu", r"\b(?:what|which|name|model)\b.*\b(?:processor|cpu)\b|\bhow\s+many\s+(?:\w+\s+)?cores\b.*\b(?:i|my|this|the)\b"), ("gpu", r"^do(?:es)?\s+(?:i|(?:my|this)\s+\w+)\s+have\b.*\b(?:gpu|graphics\s+card|nvidia|geforce|radeon)\b|\b(?:what|which|name|model)\b.*\b(?:gpu|(?:graphics?|video)(?:\s+card)?)\b"),
@@ -324,9 +331,15 @@ def loud_words(got=None):
     return f"{' and '.join(dict.fromkeys(names))} {'are' if len(set(names)) > 1 else 'is'} making the sound.{tab} Say “mute {names[0]}” to silence it."
 
 
+_AN_APP = r"(?!(?:my|the|this|that|a|an|it|windows|monday)\b)[\w .+&'-]{2,30}?"
+_APP_ASKED = re.compile(rf"^(?:(?:which|what)\s+version\s+of\s+(?P<a>{_AN_APP})\s+(?:do\s+i\s+have|am\s+i\s+(?:on|using|running)|is\s+(?:installed|this))(?:\s+installed)?|(?:which|what)\s+(?P<b>{_AN_APP})\s+version\s+(?:do\s+i\s+have|am\s+i\s+(?:on|using|running)|is\s+(?:installed|this))|"
+                        rf"what(?:'s|\s+is)\s+my\s+(?P<c>{_AN_APP})\s+version|when\s+(?:did\s+i\s+install\s+(?P<d>{_AN_APP})|was\s+(?P<e>{_AN_APP})\s+installed)|"
+                        rf"how\s+much\s+(?:disk\s+)?(?:space|storage|room)\s+(?:does|is)\s+(?P<f>{_AN_APP})\s+(?:take|taking|use|using)(?:\s+up)?)$", re.I)
+
+
 def fact_kind(asked):
     """Which of the PC's facts the words ask for, or None."""
-    return next((k for k, rx in _PC_FACTS if rx.search(asked.strip(" ?.!"))), None)
+    return next((k for k, rx in _PC_FACTS if rx.search(asked.strip(" ?.!"))), None) or ("app" if program_words(asked) else None)
 
 
 def guard():
@@ -497,6 +510,83 @@ def startup_switch(name, on, rows=startup_list, write=_startup_write):
     return done(f"{it} starts with Windows from now on." if on else f"{it} no longer starts with Windows. It still opens when you open it.", verified=True)
 
 
+def _programs():
+    """Each program in Windows' own list of what can be uninstalled, as its values {name: value}. (Apps from the Store aren't in it.)"""
+    import winreg
+    for root, key in ((winreg.HKEY_LOCAL_MACHINE, ""), (winreg.HKEY_LOCAL_MACHINE, "WOW6432Node\\"), (winreg.HKEY_CURRENT_USER, "")):
+        try:
+            with winreg.OpenKey(root, rf"SOFTWARE\{key}Microsoft\Windows\CurrentVersion\Uninstall") as h:
+                for i in range(winreg.QueryInfoKey(h)[0]):
+                    with contextlib.suppress(OSError), winreg.OpenKey(h, winreg.EnumKey(h, i)) as k:
+                        yield {v[0]: v[1] for v in (winreg.EnumValue(k, j) for j in range(winreg.QueryInfoKey(k)[1]))}
+        except OSError:
+            continue
+
+
+def _store_apps():
+    """(package, version) of each app from the Store, by its folder's name in Windows' own list."""
+    import winreg
+    with contextlib.suppress(OSError), winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages") as h:
+        for i in range(winreg.QueryInfoKey(h)[0]):
+            yield tuple(winreg.EnumKey(h, i).split("_")[:2])
+
+
+def _real_day(raw):
+    """"20261229" when that is a day there is, else "" (some installers write the day first: "20122026" ended the whole answer, 2026-12-31)."""
+    with contextlib.suppress(ValueError):
+        return time.strftime("%Y%m%d", time.strptime(raw, "%Y%m%d")) if re.fullmatch(r"20\d{6}", raw or "") else ""
+    return ""
+
+
+_HELPER = re.compile(r"\b(?:launcher|updater|helper|installer|bootstrap\w*|documentation|redistributable|plug-?in|add-?in|web\s?view\w*)\b", re.I)
+
+
+def installed_app(said, programs=_programs, store=_store_apps):
+    """(name, version, "20261229" or "", its size in KB or 0) of the installed program `said` names, or None: whole words of its name; the program before its launcher
+    or updater, a name that starts with it before one that only has it, the shortest name first."""
+    low = lambda x: " ".join(re.findall(r"[a-z0-9+]+", x.lower()))  # noqa: E731
+    want = low(said)
+    if not want:
+        return None
+    rows = [(str(x["DisplayName"]).strip(), str(x.get("DisplayVersion") or ""), _real_day(str(x.get("InstallDate") or "")), int(x.get("EstimatedSize") or 0))
+            for x in programs() if x.get("DisplayName") and not x.get("SystemComponent") and f" {want} " in f" {low(str(x['DisplayName']))} "]
+    if rows:
+        return min(rows, key=lambda x: (bool(_HELPER.search(x[0])), not f"{low(x[0])} ".startswith(want + " "), len(x[0])))
+    words = lambda n: re.findall(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|\d+", n)  # noqa: E731  ("AgileBits.1Password" is no "word")
+    kept = [x for x in store() if len(want) > 3 and any("".join(w[i:j]).lower() == want.replace(" ", "") for w in [words(x[0])] for i in range(len(w)) for j in range(i + 1, len(w) + 1))]
+    return (said.strip().title(), min(kept, key=lambda x: len(x[0]))[1], "", 0) if kept else None
+
+
+def program_words(asked):
+    """Its version, the day it came or the room it takes, by Windows' own list; None when no such program is installed."""
+    m = _APP_ASKED.match(asked.strip(" ?.!"))
+    got = m and installed_app(next(x for x in (m["a"], m["b"], m["c"], m["d"], m["e"], m["f"]) if x))
+    if not got:
+        return None
+    name, version, day, kb = got
+    if m["a"] or m["b"] or m["c"]:
+        return f"{name}: version {version}." if version else f"Windows names no version for {name}."
+    if m["d"] or m["e"]:
+        return f"{name} was installed or last updated on {time.strftime('%d %B %Y', time.strptime(day, '%Y%m%d')).lstrip('0')}, by Windows' own list." if day else f"Windows' list names no day for {name}."
+    return f"{name} takes about {f'{kb / 2**20:.1f} GB' if kb >= 2**20 else f'{kb / 2**10:.0f} MB'}, by Windows' own list." if kb else f"Windows' list doesn't say how much room {name} takes."
+
+
+def installed_last(n=6):
+    """The programs that came last: [(name, "20261229")], newest first."""
+    out = {}
+    for has in _programs():
+        name, day = str(has.get("DisplayName") or "").strip(), _real_day(str(has.get("InstallDate") or ""))
+        if name and day and not has.get("SystemComponent"):
+            out[name] = max(day, out.get(name, ""))
+    return sorted(out.items(), key=lambda x: (x[1], x[0]), reverse=True)[:n]
+
+
+def installed_words(rows):
+    if not rows:
+        return "Windows' list of programs names no day for any of them."
+    return "Installed or updated last, by Windows' own list (Store apps aren't in it):\n" + "\n".join(f"• {n} · {time.strftime('%d %b %Y', time.strptime(d, '%Y%m%d')).lstrip('0')}" for n, d in rows)
+
+
 def pc_fact(asked, gpu=None):
     """What this PC is, as Windows says it, for the words that ask for that ("what windows version do I have"), else None: until 2026-12-24
     each of these got the processor's load. gpu: the graphics card as core/probes.py read it (its name and temperature)."""
@@ -546,6 +636,56 @@ def pc_fact(asked, gpu=None):
         size = screen().removesuffix(" (the main screen).")
         return f"One screen is on: {size}." if n == 1 else f"{n} screens are on; the main one is {size}."
 
+    def mine(key, name):  # (the owner's own part of the registry)
+        with contextlib.suppress(OSError), winreg.OpenKey(winreg.HKEY_CURRENT_USER, key) as h:
+            return winreg.QueryValueEx(h, name)[0]
+
+    def printer():
+        used, all_ = str(mine(r"Software\Microsoft\Windows NT\CurrentVersion\Windows", "Device") or "").split(",")[0], []
+        with contextlib.suppress(OSError), winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows NT\CurrentVersion\Devices") as h:
+            all_ = [winreg.EnumValue(h, i)[0] for i in range(winreg.QueryInfoKey(h)[1])]
+        rest = ", ".join(x for x in all_ if x != used)
+        return (f"Windows prints on {used}." + (f" It also has {rest}." if rest else "")) if used else f"Windows has {rest}, and none is the default." if rest else "Windows has no printer."
+
+    def keys():
+        u, said, had = ctypes.windll.user32, ctypes.create_unicode_buffer(120), (ctypes.c_void_p * 16)()
+        u.GetKeyboardLayout.restype = ctypes.c_void_p
+
+        def named(x):
+            ctypes.windll.kernel32.GetLocaleInfoW((x or 0) & 0xFFFF, 0x72, said, 120)  # LOCALE_SENGLISHDISPLAYNAME
+            return said.value
+        now = named(u.GetKeyboardLayout(u.GetWindowThreadProcessId(u.GetForegroundWindow(), None)))
+        rest = [n for n in dict.fromkeys(named(had[i]) for i in range(u.GetKeyboardLayoutList(16, had))) if n != now]
+        return f"The keyboard is on {now}." + (f" Windows + Space changes it to {' or '.join(rest)}." if rest else "")
+
+    def update():  # (what Windows itself found when it last looked: nothing is asked online here; 8 to 15 s)
+        import pythoncom
+        import win32com.client
+
+        def ask():  # (its own function: every COM object is let go before CoUninitialize)
+            had = win32com.client.Dispatch("Microsoft.Update.AutoUpdate").Results
+            find = win32com.client.Dispatch("Microsoft.Update.Session").CreateUpdateSearcher()
+            find.Online = False
+            got = find.Search("IsInstalled=0 and IsHidden=0").Updates
+            return *((d.timestamp() if d else 0) for d in (had.LastSearchSuccessDate, had.LastInstallationSuccessDate)), [str(got.Item(i).Title) for i in range(got.Count)]
+        pythoncom.CoInitialize()
+        try:
+            looked, put, names = ask()
+        except pythoncom.com_error:
+            return "Windows doesn't say. Say “check for windows updates” and I open its page."
+        finally:
+            pythoncom.CoUninitialize()
+        with contextlib.suppress(OSError), winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired"):
+            names.append("and a restart to finish the last ones")
+        day = lambda t: time.strftime("%d %B at %H:%M", time.localtime(t)).lstrip("0")  # noqa: E731
+        return ((f"Waiting: {', '.join(names)}." if names else "Windows is up to date: no update is waiting.") + (f" Windows last looked on {day(looked)}" + (f" and last installed one on {day(put)}." if put else ".") if looked else ""))
+
+    def night():  # (no documented way to ask: the byte Windows' own switch writes, 0x15 on, 0x13 off)
+        key = r"Software\Microsoft\Windows\CurrentVersion\CloudStore\Store\DefaultAccount\Current\default$windows.data.bluelightreduction.bluelightreductionstate\windows.data.bluelightreduction.bluelightreductionstate"
+        data = mine(key, "Data") or b""
+        on = {0x15: "on", 0x13: "off"}.get(data[18]) if len(data) > 18 else None
+        return f"Night light is {on}, by Windows' own record." if on else "Windows doesn't say whether night light is on. Say “turn on night light” and I open its page."
+
     def touch():
         n = ctypes.windll.user32.GetSystemMetrics(95)
         return f"Yes, Windows sees a touch screen, for {n} fingers at once." if n else "No, Windows sees no touch screen on this PC."
@@ -586,7 +726,8 @@ def pc_fact(asked, gpu=None):
         return "\n".join([f"• {n}: {f()}" for n, f in (("Model", model), ("Windows", windows), ("Processor", cpu), ("Graphics", cards), ("Screen", screen))]
                          + [f"• Memory: {psutil.virtual_memory().total / 2**30:.0f} GB."])
     return {"up": up, "windows": windows, "cpu": cpu, "gpu": cards, "screen": screen, "model": model, "heat": heat, "startup": startup, "age": age, "users": lambda: used_words(asked), "loud": loud_words,
-            "speed": lambda: speed_words(net_speed()), "paired": lambda: paired_words(paired()), "guard": lambda: guard_words(asked, guard()), "wear": lambda: wear_words(battery_wear()), "disk": disk, "touch": touch, "screens": screens, "name": name}[want]()
+            "speed": lambda: speed_words(net_speed()), "paired": lambda: paired_words(paired()), "guard": lambda: guard_words(asked, guard()), "wear": lambda: wear_words(battery_wear()), "disk": disk, "touch": touch, "screens": screens, "name": name,
+            "browser": lambda: f"Windows opens links in {b.title()}." if (b := default_browser_name()) else "Windows doesn't say which browser is your default.", "new": lambda: installed_words(installed_last()), "printer": printer, "keys": keys, "night": night, "update": update, "app": lambda: program_words(asked), "me": lambda: f"You're signed in to Windows as {os.environ.get('USERNAME') or 'someone Windows gives no name for'}, on the PC called {os.environ.get('COMPUTERNAME') or 'nothing'}."}[want]()
 
 
 def placed(op, rect, work):
@@ -4237,8 +4378,8 @@ class Computer:
             return None
         return await self._copied(mark)
 
-    async def processes(self, query=None, sort="memory", limit=10):
-        """What's running: the top processes by memory or CPU, or whether a given app is running."""
+    async def processes(self, query=None, sort="memory", limit=10, close=False):
+        """What's running: the top processes by memory or CPU, or whether a given app is running. close: they asked to close the heaviest one: it is named, never picked."""
         titles = {x.pid: x.title for x in windows()}
         if query:  # names first (~10 ms), then memory for the matches alone
             hits = process_matches(query, process_table(memory=False), titles, loose=True)
@@ -4269,7 +4410,7 @@ class Computer:
             return done(battery_words(busy, by_app(procs).values(), psutil.sensors_battery(), wear), verified=True)
         if sort == "full":
             m = psutil.virtual_memory()
-            return done(memory_words(m.available / 2**30, m.total / 2**30, by_app(procs).values()), verified=True)
+            return done(("I closed nothing yet: say which one, like “close Spotify”. " if close else "") + memory_words(m.available / 2**30, m.total / 2**30, by_app(procs).values()), verified=True)
         if sort == "slow":
             groups = by_app(procs)
             m, d, b = psutil.virtual_memory(), shutil.disk_usage(os.environ.get("SystemDrive", "C:") + os.sep if sys.platform == "win32" else "/"), psutil.sensors_battery()
@@ -4489,7 +4630,7 @@ if __name__ == "__main__":  # python -m core.computer [--live]
                        ("when did I last restart my pc", r"^Windows last started on "), ("when did I last restart?", r"^Windows last started on "), ("what are my laptop's specs", r"(?s)^• Model: .*Memory: \d+ GB\.$"),
                        ("is my windows 64 bit", r"^Windows \d+ .*(?:64|32)-bit"), ("how many cores do I have", r"\d+ cores\.$"), ("how many monitors do i have", r"^(?:One screen is on:|\d screens are on; the main one is) \d+ × \d+ at \d+ Hz\.$"),
                        ("do i have a touch screen", r"^(?:Yes|No), Windows sees"), ("do i have an ssd", r"^(?:The disk is |\d+ disks are connected: |Windows names)"), ("what is my computer name", r"^In your network .* is called .+\. It is a .+\.$"),
-                       ("when was my last restart", r"^Windows last started on "), ("when did i last shut down my laptop", r"^Windows last started on "), ("do i have a graphics card", r"\w+\.$"), ("which apps start with windows", r"^(?:\d+ start|Nothing starts) with Windows"), ("what are my startup apps?", r"^(?:\d+ start|Nothing starts) with Windows"),
+                       ("when was my last restart", r"^Windows last started on "), ("when did i last shut down my laptop", r"^Windows last started on "), ("do i have a graphics card", r"\w+\.$"), ("what apps start with my pc", r"^(?:\d+ start|Nothing s)"), ("which apps start with windows", r"^(?:\d+ start|Nothing starts) with Windows"), ("what are my startup apps?", r"^(?:\d+ start|Nothing starts) with Windows"),
                        ("show me the programs that run when I turn my laptop on", r"^(?:\d+ start|Nothing starts) with Windows"), ("how old is this laptop", r"^Windows doesn't know when .* on \d+ \w+ \d{4}\.$")):
         assert sys.platform != "win32" or re.search(_rx, pc_fact(_said) or ""), (_said, pc_fact(_said))
     assert sys.platform != "win32" or all(pc_fact(x, {"temp": 47.0}).startswith("The graphics card is at 47 °C.") for x in ("how hot is my laptop", "what is my cpu temperature"))
@@ -4501,6 +4642,25 @@ if __name__ == "__main__":  # python -m core.computer [--live]
     assert used_words("who is using my mic", {"monday.exe": 0}).startswith("Only I have your microphone open") and used_words("who is using my mic", {"zoom.exe": 0, "monday.exe": 0}).startswith("Zoom has your microphone open right now. So do I, to hear my name.")
     _s = lambda exe, p: type("S", (), {"exe": exe, "pid": 0, "peak": lambda self: p})()  # noqa: E731
     assert loud_now(lambda: [_s("spotify.exe", 0.4), _s("chrome.exe", 0.0)], 2, 0) == {"spotify.exe": 0} and loud_words({}).startswith("No program") and loud_words({"chrome.exe": 0}).startswith("Chrome is making the sound. In a browser")
+    assert [fact_kind(x) for x in ("is there a windows update", "are there any windows updates", "is my pc up to date", "when did windows last update")] == ["update"] * 4 and not fact_kind("is my report up to date") and not fact_kind("update windows")
+    assert pc_fact("what's my username").startswith("You're signed in to Windows as ") and not fact_kind("what's my name")
+    assert pc_fact("which printer do I have").startswith("Windows ") and pc_fact("what's my keyboard layout").startswith("The keyboard is on ") and "ight light" in pc_fact("is night light on")
+    _list = lambda: iter([{"DisplayName": "Kite Lamp Helper", "DisplayVersion": "9"}, {"DisplayName": "Kite Lamp", "DisplayVersion": "2.1", "InstallDate": "20261229", "EstimatedSize": 2048}, {"DisplayName": "Hidden Kite", "SystemComponent": 1}])  # noqa: E731
+    assert installed_app("kite lamp", _list, lambda: []) == ("Kite Lamp", "2.1", "20261229", 2048) and installed_app("hidden kite", _list, lambda: []) is None and installed_app("kit", _list, lambda: []) is None
+    assert _real_day("20261229") == "20261229" and _real_day("20122026") == "" == _real_day("") == _real_day("20261340")
+    two_ = lambda: [{"DisplayName": "Lamp Launcher", "DisplayVersion": "3"}, {"DisplayName": "Lamp 4.1 (64-bit)", "DisplayVersion": "4.1"}, {"DisplayName": "My Lamp", "DisplayVersion": "1"}]  # noqa: E731
+    assert installed_app("lamp", two_, lambda: [])[1] == "4.1" and installed_app("lamp launcher", two_, lambda: [])[1] == "3", "the program, not its launcher"
+    assert installed_app("lamp", lambda: [], lambda: [("Kite.1Clamps", "8.1")]) is None and installed_app("kitebird", lambda: [], lambda: [("99.KiteBirdDesktop", "2.0")])[1] == "2.0", "whole words of its name"
+    assert installed_app("moss tern", lambda: [], lambda: [("12.MossTernDesktop", "3.0")]) == ("Moss Tern", "3.0", "", 0) and installed_app("", _list) is None
+    _was, globals()["installed_app"] = installed_app, lambda x: ("Kite Lamp", "2.1", "20261229", 2048) if x == "kite lamp" else None
+    try:
+        assert [program_words(x) for x in ("which version of kite lamp do I have?", "when did I install kite lamp", "how much space does kite lamp take up", "when was kite lamp installed")] == \
+            ["Kite Lamp: version 2.1.", _day := "Kite Lamp was installed or last updated on 29 December 2026, by Windows' own list.", "Kite Lamp takes about 2 MB, by Windows' own list.", _day]
+        assert fact_kind("what's my kite lamp version") == "app" and not any(fact_kind(x) for x in ("which version of the bible do I have", "how much space does a piano take", "when did I install the shelf", "how much space does kite take"))
+    finally:
+        globals()["installed_app"] = _was
+    assert fact_kind("what's connected to my bluetooth") == "paired" and fact_kind("what's connected to my phone") is None
+    assert installed_words([("Lamp", "20261229")]).endswith("• Lamp · 29 Dec 2026") and all(len(x) == 2 for x in installed_last()) and pc_fact("what is my default browser").startswith("Windows ")
     assert [fact_kind(x) for x in ("which app is using my camera", "who is using my microphone", "is anything using my webcam?", "is my camera in use", "which app is making noise", "where is this sound coming from", "what's making that noise", "which app is making this sound right now")] == ["users"] * 4 + ["loud"] * 4
     assert not any(fact_kind(x) for x in ("which app should I use for my camera", "who is using my car", "what is on my mic stand", "what is making sound waves", "which song is playing", "how do I use my camera", "what is using the internet"))
     assert guard_words("is my antivirus on", (0, 2)) == "By Windows' own Security Center, your antivirus is on." and "off or out of date. Open" in guard_words("is my firewall on", (0, 2))

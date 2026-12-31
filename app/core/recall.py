@@ -271,7 +271,20 @@ def inside(own, more=(), most=60):
         cond = how.join(map(either, words))
         out += [x for x in files.ask_index(f"SELECT TOP {most * 4} System.ItemPathDisplay FROM SystemIndex WHERE scope='file:' AND ({ext}) AND (CONTAINS(System.Search.Contents, '{cond}') "
                                            f"OR CONTAINS(System.FileName, '{cond}')) ORDER BY System.Search.Rank DESC") if x not in out and not _PROGRAMS.search(x) and not files._NOT_THE_OWNERS.search(x)]
-    return out[:most]
+    return list(dict.fromkeys([*by_name(own), *out]))[:most]
+
+
+def by_name(own, near=None, n=5):
+    """The documents with a word of the question in their name, in the folders Windows' index leaves out (files._unindexed), those with most of its words first; what is only in OneDrive's
+    cloud stays there. ponytail: by name only, half of FILES_READ; what they say needs an index of Monday's own."""
+    got = []
+    for p, at in files._beside_index(_DOCS, deep=3) if near is None else near:
+        k = sum(bool(re.search(rf"(?<![^\W_]){re.escape(w)}", Path(p).stem.lower())) for w in own)
+        if k and not _PROGRAMS.search(p):
+            with contextlib.suppress(OSError):
+                if not getattr(os.stat(p), "st_file_attributes", 0) & 0x441000:  # (offline, recall on open, recall on data access)
+                    got.append((k, at, p))
+    return [p for _, _, p in sorted(got, reverse=True)[:n]]
 
 
 def search(rows, q, more=(), most=MOST):
@@ -530,6 +543,11 @@ def _check():
     t = time.perf_counter()
     big = [("notes", f"note {i}", 0, f"line {i} about lamps and boats\n" * 20) for i in range(3000)]
     assert search([*big, ("notes", "the one", 0, "the kiln is hot")], "is the kiln hot")[0]["where"] == "the one" and time.perf_counter() - t < 15
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True, prefix="monday-recall-", dir=Path.home()) as d:
+        near = [(str(Path(d) / n), i) for i, n in enumerate(("lamp lease.pdf", "Lease kiln 2026.docx", "release notes.md", "boats.txt"))]
+        for p, _ in near:
+            Path(p).write_bytes(b"x")
+        assert [Path(p).name for p in by_name(["lease", "kiln"], [*near, (str(Path(d) / "gone lease.pdf"), 9)])] == ["Lease kiln 2026.docx", "lamp lease.pdf"] and by_name([], near) == []
     print("recall self-check: OK (what asks for it; nothing secret in it; notes, meetings, chats, memory and documents in one search; related words; only passages that are there are cited)")
 
 

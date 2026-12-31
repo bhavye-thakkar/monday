@@ -12,6 +12,8 @@ from . import places
 
 # Devanagari and Gujarati words -> how the grammar below spells them. Whole words only; any other word stays as it is (a song, a name).
 SCRIPT = dict(p.split("=") for p in """
+बहन=behen बहेन=behen पत्नी=patni बीवी=biwi पति=pati माँ=maa मां=maa पापा=papa जन्मदिन=janamdin बर्थडे=birthday एलर्जी=allergy भूल=bhool कब=kab जनवरी=january फरवरी=february मार्च=march अप्रैल=april मई=may जून=june जुलाई=july अगस्त=august सितंबर=september अक्टूबर=october नवंबर=november दिसंबर=december
+બહેન=ben બહેનનો=ben_no બહેનનું=ben_nu ભાઈ=bhai ભાઈનો=bhai_no ભાઈનું=bhai_nu પત્ની=patni પત્નીનો=patni_no પત્નીનું=patni_nu જન્મદિવસ=janamdivas બર્થડે=birthday એલર્જી=allergy ભૂલી=bhooli જાન્યુઆરી=january ફેબ્રુઆરી=february માર્ચ=march માર્ચે=march એપ્રિલ=april એપ્રિલે=april જૂન=june જુલાઈ=july ઓગસ્ટ=august સપ્ટેમ્બર=september ઓક્ટોબર=october નવેમ્બર=november ડિસેમ્બર=december
 तुम=tum सकते=sakte सकती=sakti તમે=tame શકો=shako કેટલા=ketla
 खोलो=kholo खोल=khol खोलना=kholna खोलिए=kholiye खोलें=kholo ओपन=open बंद=band बन्द=band क्लोज=close क्लोज़=close करो=karo करना=karna कर=kar कीजिए=kijiye
 कीजिये=kijiye करें=karo दो=do देना=dena दे=de दीजिए=dijiye लो=lo ले=le लेना=lena चालू=chalu शुरू=shuru स्टार्ट=start चलाओ=chalao चला=chala चलाना=chalana चलाइए=chalao बजाओ=bajao
@@ -52,6 +54,11 @@ SCRIPT = dict(p.split("=") for p in """
 બેટરી=battery કહો=kaho કહેજો=kahejo બતાવજો=batavjo મોસમ=mausam ડોલર=dollar યુરો=euro પાઉન્ડ=pound ભાવ=bhav રેટ=rate નો=no ની=ni નું=nu નુ=nu કેટલી=ketli કેટલો=ketlo બાકી=baki સમાચાર=samachar ન્યૂઝ=news ન્યુઝ=news સમય=samay ટાઇમ=time ટાઈમ=time
 વાગ્યા=vagya મેલ=mail ઈમેલ=email ચેક=check શટડાઉન=shutdown બ્રાઇટનેસ=brightness ઇન્ટરનેટ=internet ઈન્ટરનેટ=internet નેટ=net ચાલે=chale ડિલીટ=delete કોપી=copy પેસ્ટ=paste પેજ=page લિંક=link સેવ=save બનાવો=banavo કેમ=kem જલ્દી=jaldi
 ઉતરી=utri જાય=jay નામ=naam ગુજરાતી=gujarati હિન્દી=hindi અંગ્રેજી=english સમજાવો=samjhao એપ=app ડ્રાઇવ=drive
+सूर्यास्त=suryast सूर्योदय=suryoday सूरज=suraj डूबेगा=dubega ढलेगा=dhalega निकलेगा=nikalega उगेगा=ugega छुट्टी=chutti रैम=ram मेमोरी=memory बड़ा=bada बड़ी=badi बडा=bada छोटी=chhoti सा=sa सी=si पुरानी=purani खोला=khola खोली=kholi फोल्डर=folder फ़ोल्डर=folder वीडियो=video
+સૂર્યાસ્ત=suryast સૂર્યોદય=suryoday સૂરજ=suraj ક્યારે=kyare આવતીકાલે=aavtikale રજા=raja રેમ=ram મેમરી=memory મોટો=moto મોટી=moti મોટું=motu સૌથી=sauthi કયો=kayo કયું=kayu ફોલ્ડર=folder વિડિયો=video વીડિયો=video ખોલ્યું=kholyu જૂની=juni
+पास=paas लंबी=lambi लम्बी=lambi लंबा=lamba लम्बा=lamba पुराना=purana स्टोरेज=storage
+रिसर्च=research રિસર્ચ=research गई=gai ગયું=gayu થઈ=thai વાગ્યું=vagyu मिस=miss મિસ=miss पच्चीस=25 पचीस=25 चालीस=40 पचास=50 साठ=60 सत्तर=70 अस्सी=80 नब्बे=90 सौ=100 પચ્ચીસ=25 ત્રીસ=30 ચાલીસ=40 પચાસ=50 સાઠ=60 સિત્તેર=70 એંસી=80 નેવું=90 વીસ=20
+માઈક=mic માઇક=mic સ્પીકર=speaker ઈન્ટરનેટ=internet ઇન્ટરનેટ=internet પીસીમાં=pc_ma લેપટોપમાં=laptop_ma જગ્યા=jagya મેં=me કર્યું=karyu પાસે=pase આવાજ=awaaj જૂનો=juno લાંબો=lambo લાંબી=lambi નોટ્સ=notes
 """.split())
 _DIGITS = {ord(c): str(i % 10) for i, c in enumerate("०१२३४५६७८९૦૧૨૩૪૫૬૭૮૯")}
 
@@ -97,6 +104,8 @@ _AND = re.compile(r"\s+(?:aur(?:\s+(?:phir|fir))?|phir|fir|ane(?:\s+pachh?i)?|an
 _NUM = {w: n for n, ws in enumerate(("", "ek", "do be", "teen tin tran", "char chaar", "paanch panch", "chhe chhah chha che chah", "saat sat", "aath ath", "nau nav no",
                                      "das dus", "gyarah gyara agiyar", "barah bara baar"), 0) for w in ws.split()}
 _NUM.update({"pandrah": 15, "pandra": 15, "bees": 20, "vis": 20, "pachees": 25, "tees": 30, "tis": 30, "chalis": 40, "pachas": 50})
+_LEVELS = {**_NUM, "saath": 60, "sath": 60, "sattar": 70, "sitter": 70, "assi": 80, "ensi": 80, "nabbe": 90, "nevu": 90, "sau": 100, "aadha": 50, "half": 50, "full": 100}  # ("volume pachas karo"; "saath" is also "with": only here)
+_LEVEL = r"(?:\d{1,3}|" + "|".join(sorted(_LEVELS, key=len, reverse=True)) + ")"
 _N = r"(?:\d{1,3}|" + "|".join(sorted(_NUM, key=len, reverse=True)) + ")"
 _UNIT = r"(?P<unit>minute?s?|minat|min|ghante|ghanta|ghanto|kalak|hours?|seconds?|sekand)(?:_ma)?"
 _LATER = r"(?:ke\s+baad|baad|bad|mein|me|ma|pachh?i|_ma)"
@@ -141,6 +150,16 @@ _LEFT = re.compile(rf"\b(?:har|dar|roz|roj|rozana|baje|vagye|vage|tareekh|tarikh
 _NO_TIME = re.compile(rf"{_LEFT.pattern}|\b(?:ke\s+baad|pachh?i|jab|jyare|mahine|hafte|weekend)\b", re.I)
 
 
+# What they tell of themselves: whose, what, and words that are no name ("mera naam list mein hai", "mera naam pata hai")
+_KIN = {w: en for en, ws in {"sister": "behen bahen behan bahan ben", "brother": "bhai", "wife": "biwi bivi patni", "husband": "pati", "mother": "maa ma mummy", "father": "papa pita pitaji pappa", "son": "beta dikro", "daughter": "beti dikri",
+                                 "friend": "dost mitra", "colour": "rang", "food": "khana", "song": "gaana gana"}.items() for w in ws.split()}
+_MINE = (r"(?P<my>mer[aei]|mar[aiou]|hamar[aei]|amar[aiou])\s+(?:(?!(?:pc|laptop|computer|phone|mobile|wi-?fi|net|files?|folders?|app|printer|router|hotspot)\b)(?P<of>[a-z']+?)(?:\s+|_)(?:k[aei]|n[aiou])\s+)?")
+_WHAT = r"(?:(?P<day>birthday|bday|jana?m\s?din|jana?mdivas|(?:shaadi\s+ki\s+)?(?:anniversary|salgirah))|(?P<name>naam|name))"
+_WORD = (r"(?!(?:nahi+n?|nai|nathi|mat|na|galat|sahi|khotu|kya|kyun?|kab|kaun|kaise|kaisa|kis\w*|shu|su|sha\w*|bhi|pan|aur|ane|pata|khabar|yaad|likh\w*|wahi|yahi|same|hai|mein|me|pe|par|se|ko|k[aei]|n[iou]|thi|batao|bolo|"
+         r"ka(?:ha+n?|un\w*)|ko(?:u|)n\s?s[aei]|kidhar|kyaa?n|ket\w+|kitn\w+|aa(?:ta|ti|te)?|ja(?:ta|ti|te)|ho(?:ta|ti|te)?|kar(?:ta|ti|te)?|lag(?:ta|ti|te)|chal(?:ta|ti|te)?|baj(?:ta|ti)|re?h(?:ta|ti|te)|rah[aei]|ga[iy][aei]?|chuk[aei]|"
+         r"bachpan|usse|isse|unse|inse|bahut|bohot|bahu|thod[aiu]|kabhi|hamesha|pehle|saal\w*|varsh\w*|mahin\w+|dino?n?|kal|aaj|subah|raat|abhi|have|kuch|sab|kaafi)\b)\S+")
+_VALUE = rf"{_WORD}(?:\s+{_WORD})?"
+_IS = r"(?:(?:aata|aati|hota|aave|hoy|padta)\s+)?(?:hai|he|chh?e)"
 MONTH_NAMES = "January February March April May June July August September October November December".split()
 
 
@@ -230,7 +249,7 @@ def english(text, now=None):
     raw = re.sub(r"\b(\d{1,2})[: ]([0-5]\d)(?=\s+(?:ka|ko|pe|par|nu|no)\s+(?:alarm|reminder|uth|jag|yaad))", r"\1:\2 baje", raw, flags=re.I)  # ("kal 6:30 ka alarm lagao")
     if raw.endswith("?") and raw.rstrip("? "):  # ("gaana band karu?" asks whether to: never done. "laptop slow kyun hai?" is a question in English too)
         en = english(raw.rstrip("? "), now)
-        if en and re.match(r"(?:what|why|how|which|when|where|who|say\s+that\s+again)\b", en):
+        if en and re.match(r"(?:what|why|how|which|when|where|who|did|is|say\s+that\s+again|read\s+my\s+last\s+note|show\s+my\s+notes)\b", en):
             return en
     if not raw or len(raw) > 240 or raw.rstrip().endswith("?") and not re.search(r"\b(?:time|baje|samay|vagya)\b|समय|टाइम|बजे|વાગ્યા", raw, re.I):
         return None
@@ -258,10 +277,18 @@ def _told(did, c):
     return _TOLD.get(did) or (f"the {m[1]} rate" if (m := re.fullmatch(r"what's the (\w+) rate today", did)) else None)
 
 
+_KAL_WAS = re.compile(r"\bkal\w*\b.*\b(?:tha|thi|hat[iou])\b", re.I)  # "kal" is yesterday and tomorrow: with "tha" it is over
 _SKY_D = {"aaj": "today", "aaje": "today", "kal": "tomorrow", "kale": "tomorrow", "parso": "the day after tomorrow", "parson": "the day after tomorrow"}
 _SKY = re.compile(rf"(?:kya\s+)?(?:(?P<d>{'|'.join(_SKY_D)})\s+(?:k[ae]\s+|nu\s+)?)?(?:(?P<p>(?!(?:{'|'.join(_SKY_D)}|kya|is|mere?|aaj)\b)[a-z]+(?:\s[a-z]+)?)\s+(?:mein|me|mai|ma|ka|nu)\s+)?(?:(?P<e>{'|'.join(_SKY_D)})\s+(?:k[ae]\s+|nu\s+)?)?"
                   r"(?:(?P<rain>(?:baa?rish|varsaa?d)\s+(?:hogi|aayegi|ayegi|padegi|aa?vsh?e|padsh?e|thash?e))|(?P<now>(?:baa?rish|varsaa?d)\s+(?:(?:ho|pad)\s+rah[ai]|pade)\s+(?:hai|he|chh?e))|"
-                  r"(?:mausam|havaman|weather)(?:\s+(?:kaisa|kevu|kya)(?:\s+(?:hai|he|chh?e|hoga|rahega|raheshe|hash?e))?)?(?:\s+(?:bata(?:o|iye|vo|vjo|\s+do)|kaho|kahejo))?|(?P<hot>(?:bahar\s+)?kitni\s+(?:garmi|thandi?)\s+(?:hai|he)))(?:\s+kya)?", re.I)
+                  r"(?:mausam|havaman|weather)(?:\s+(?:kaisa|kevu|kya)(?:\s+(?:hai|he|chh?e|hoga|rahega|raheshe|hash?e))?)?(?:\s+(?:bata(?:o|iye|vo|vjo|\s+do)|kaho|kahejo))?|(?P<hot>(?:bahar\s+)?kitni\s+(?:garmi|thandi?)\s+(?:hai|he)))(?:\s+kya)?(?:\s+(?P<q>(?!(?:kya|bahar|ghar|hindi|english|angrezi|gujarati|marathi|subah|dopahar|bapore|shaam|sham|saanj|raat|raate|savare|short|detail|gaon|gaam|kamre|room|shahar|sheher|city|der|baad|celsius|fahrenheit)\b)[a-z]{3,20})\s+(?:mein|me|ma))?", re.I)
+
+
+def _whose(x):
+    """"my sister's birthday" of what _MINE and _WHAT caught."""
+    of = (x["of"] or "").lower()
+    what = "name" if x["name"] else "birthday" if re.match("b|j", x["day"], re.I) else "anniversary"
+    return " ".join(filter(None, ("our" if x["my"].lower().startswith(("h", "a")) else "my", of and f"{_KIN.get(of, of)}'s", what)))
 
 
 def _one(words, said, now):
@@ -291,7 +318,7 @@ def _one(words, said, now):
         did = _one(words[:i] + words[j:], said[:i] + said[j:], now)
         if (not day or w[0].startswith("every")) and (told := _told(did, c[:w[1]] + c[w[2]:])):
             return f"{at} tell me {told}"
-        if did and (not day or not re.match(r"shut|restart|put" if w[0].startswith("every") else r"shut|restart|put|play", did)) and re.match(r"(?:open|close|play|pause|mute|unmute|lock|stop\s+the|shut\s+down\s+my|restart\s+my|put\s+the\s+PC|check\s+my\s+mail|tell\s+me\s+the\s+news|research|make\s+a\s+whiteboard)\b", did):
+        if did and (not day or not re.match(r"shut|restart|put" if w[0].startswith("every") else r"shut|restart|put|play", did)) and re.match(r"(?:open|close|play|pause|mute|unmute|turn\s+(?:on|off)|lock|stop\s+the|shut\s+down\s+my|restart\s+my|put\s+the\s+PC|check\s+my\s+mail|tell\s+me\s+the\s+news|research|make\s+a\s+whiteboard)\b", did):
             return f"{did} {at}"
     first = re.fullmatch(rf"({OPEN}|{CLOSE}|{PLAY}|{START})\s+(\S.*)", c, re.I)  # "kholo Chrome", "band karo Chrome": the verb said first
     shift = None
@@ -304,9 +331,24 @@ def _one(words, said, now):
         n0, n1 = line[:i].count(" "), line[:j].count(" ")
         return " ".join(words[n0:n1 + 1]).strip(" .,!?।\"'“”")
 
+    if w and re.fullmatch(r"on \d+ [A-Z]\w+", w[0]) and (x := re.fullmatch(rf"{_MINE}{_WHAT}\s+(?:e\s+)?{_IS}", re.sub(r"\s+", " ", f"{c[:w[1]]} {c[w[2]:]}"), re.I)) and x["day"]:
+        return f"{_whose(x)} is {w[0]}"  # "meri behen ka birthday 4 march ko hai"
+    if x := re.fullmatch(rf"{_MINE}(?:{_WHAT}\s+(?:(?P<when>kab|kyare)\s+{_IS}|(?P<what>kya|shu|su)\s+{_IS}|(?P<forget>bh[ou]+l\s*(?:jao|ja|jaiye|jajo))|(?P<v>{_VALUE})\s+{_IS}|{_IS}\s+(?P<v2>{_VALUE}))|(?:favou?rite|pasandida|manpasand)\s+(?P<k>[a-z]+)\s+(?:(?P<whatk>kya|k(?:au|o)n\s?s[aei]|shu|su|kay[ou])|(?P<vk>{_VALUE}))\s+{_IS})", c, re.I):
+        if x["k"] and not x["of"]:
+            k = f"my favourite {_KIN.get(x['k'].lower(), x['k'].lower())}"
+            return f"what's {k}" if x["whatk"] else f"{k} is {own(x, 'vk')}"
+        if x["forget"]:
+            return f"forget {_whose(x)}"
+        if x["day"] and x["when"] or x["name"] and x["what"]:
+            return f"{'when is' if x['day'] else 'what is'} {_whose(x)}"
+        if x["name"] and (v := x["v"] and "v" or x["v2"] and "v2"):
+            return f"{_whose(x)} is {own(x, v)}"
+    if (x := re.fullmatch(rf"(?P<me>(?:mujhe|muje|mane)\s+)?(?:(?P<q>kis(?:\s+ch?ee?z)?|kya|shani|sheni|kai\s+vastu)(?:\s+(?:se|ki|ni|thi))?|(?P<v>{_VALUE})\s+(?:se|ki|ni|thi))\s+allergy\s+{_IS}", c, re.I)) and (x["me"] or re.search(r"\b(?:mujhe|muje|mane)\s*$", line[:a], re.I)):
+        return "what am I allergic to" if x["q"] else f"I am allergic to {own(x, 'v')}"
     if sky := _SKY.fullmatch(c):  # "kal barish hogi kya", "aaj Pune ka mausam kaisa hai" (2026-12-30: a web search)
         asked = "will it rain" if sky["rain"] else "is it raining" if sky["now"] else "how hot is it" if sky["hot"] else "what's the weather"
-        return " ".join(filter(None, (asked, f"in {own(sky, 'p')}" if sky["p"] else "", "" if sky["now"] else _SKY_D.get((sky["d"] or sky["e"] or "").lower(), ""))))
+        at = "p" if sky["p"] else "q"
+        return " ".join(filter(None, (asked, f"in {own(sky, at)}" if sky[at] else "", "" if sky["now"] else _SKY_D.get((sky["d"] or sky["e"] or "").lower(), ""))))
 
     def name(x):
         """An app, a site or a song's words: never a piece of another sentence. "mera / meri" is "my"."""
@@ -340,6 +382,63 @@ def _one(words, said, now):
         return f"what time is it in {x['x']}"  # (a place the time zones don't know isn't exact: router.route leaves it to Jev)
     if x := m(r"(?:(?:maine|humne|me|ame)\s+)?(?P<d>aaj|aaje|kal|kale)\s+(?:(?:maine|humne|me|ame)\s+)?(?:kya(?:\s+kya)?(?:\s+kaam)?\s+ki(?:ya|ye)|shu(?:\s+shu)?\s+karyu)(?:\s+(?:hai|tha|hatu))?"):
         return f"what did I do {'today' if x['d'].lower().startswith('aaj') else 'yesterday'}"
+    be = r"(?:\s+(?:hai|hain|he|chh?e|tha|thi|the|hatu))?(?:\s+kya)?"  # questions about this PC and Monday itself (2026-12-31)
+    if x := m(rf"(?:(?:mere|mera|mari|mara)\s+)?(?:kitne|ketla)\s+(?P<k>alarm|timer|reminder)s?(?:\s+(?:lage|lagaye|set|chalu|chal\s+rahe|mukya))?{be}"):
+        return f"how many {x['k'].lower()}s do I have"
+    if x := m(rf"(?P<d>aaj|kal|gaikale)\s+(?:kya(?:\s+kya)?|shu|su)\s+(?:fail\s+(?:hua|hui|thayu)|galat\s+hua){be}"):
+        return f"what failed {'today' if x['d'].lower() == 'aaj' else 'yesterday'}"
+    if x := m(rf"(?:maine\s+|me\s+)?(?P<d>aaj|kal|gaikale)\s+(?:maine\s+|me\s+)?(?:tumse|tujhse|aapse|tumko|tane|tamne)\s+(?:kya(?:\s+kya)?|shu|su)\s+(?:p(?:oo|u)chh?(?:a|i|yu)|bola|kaha){be}"):
+        return f"what did I ask you {'today' if x['d'].lower() == 'aaj' else 'yesterday'}"
+    if x := m(rf"(?:(?P<p>[a-z]{{3,20}})\s*(?:mein|me|ma|_ma)\s+)?(?:(?P<d>aaj|kal|aaje|kale|aavtikale)\s+)?(?:(?:suraj|sooraj|sun)\s+(?:kab|kyare|kitne\s+baje|ketla\s+vage)\s+(?:(?P<set>d[ou]+bega|dhalega|aathmase|aathamse)|(?:nik(?:a)?lega|ugega|ugse|uugse))|(?P<set2>suryast|sooryast|suryaast|sunset)\s+(?:kab|kyare|kitne\s+baje|ketla\s+vage)|(?:suryoday|sooryoday|sunrise)\s+(?:kab|kyare|kitne\s+baje|ketla\s+vage)){be}(?:\s+(?P<p2>[a-z]{{3,20}})\s*(?:mein|me|ma|_ma))?"):
+        where = x["p"] or x["p2"]
+        if _KAL_WAS.search(c):  # ("kal suryast kab tha": yesterday's)
+            return None
+        return f"what time is {'sunset' if x['set'] or x['set2'] else 'sunrise'} {'tomorrow' if (x['d'] or '').lower() in ('kal', 'kale', 'aavtikale') else 'today'}" + (f" in {where}" if where else "")
+    if x := m(rf"(?:kya\s+)?(?P<d>aaj|kal|aaje|kale|aavtikale)\s+(?:ko\s+)?(?:(?:koi|koy|public|bank|sarkari)\s+)?(?:ki\s+|ni\s+)?(?:chh?utt[iy]+|raja|holiday){be}"):
+        if _KAL_WAS.search(c):
+            return None
+        return f"is {'today' if x['d'].lower() in ('aaj', 'aaje') else 'tomorrow'} a holiday"
+    if x := m(rf"(?:mere|mara|meri|mari)\s+(?P<f>downloads?|documents?|pictures|videos|desktop)\s*(?:mein|me|ma|_ma)?\s+(?:sabse|sauthi)\s+(?:bad[aie]|mot[iou]+)\s+folder\s+(?:kaun\s*sa|konsa|kayu|kyu){be}"):
+        return f"what's the biggest folder in my {x['f'].lower()}"
+    if x := m(rf"(?:(?:mera|meri|maru|mari|maro)\s+)?(?:sabse|sauthi)\s+(?:(?P<s>chh?ot[aie]|nan[iou]+)|bad[aie]|mot[iou]+)\s+(?P<k>video|photo|pdf)\s+(?:kaun\s*s[ai]|kons[ai]|kayu|kyu|kayo|kai){be}"):
+        return f"what's my {'smallest' if x['s'] else 'biggest'} {x['k'].lower()}"
+    if x := m(rf"(?P<x>(?!pc\b|laptop\b|computer\b|windows\b|ye\b|yeh\b|aa\b|kaun)[a-z][\w]{{2,19}})\s+(?:kitni|kitna|ketli|ketlu)\s+(?:ram|memory|raim|raima)\s+(?:le|kha|use\s+kar|vapre|lay|khay)(?:\s+rah[aio]+)?{be}"):
+        return f"how much ram is {x['x'].lower()} using"
+    if m(rf"(?:(?:mere|mara|is|iss|aa)\s+)?(?:pc|laptop|computer)(?:\s*(?:mein|me|ma|_ma|par|pe))?\s+(?:(?:abhi|ab)\s+)?(?:kitn[aei]|ketl[aiu]+)\s+(?:jagah|jagya|space|storage)\s+(?:bach[aei]|baa?k[iy]|khaa?li|free|left)?{be}"):
+        return "how much space is left on my pc"
+    if x := m(rf"(?:(?:mere|mari|mara)\s+(?:paas|pass|pas|pase)|(?:mere|mara)(?:\s+(?:pc|laptop)\s*(?:mein|me|ma|_ma))?)\s+(?:kitn[aei]|ketl[aiu]+)\s+(?P<k>photo|video|pdf|gaan[ae]|song|note)s?{be}"):
+        k = x["k"].lower()
+        return f"how many {'songs' if k.startswith('gaan') else k + 's'} do I have"
+    if x := m(rf"(?:(?:mera|meri|maru|mari|maro)\s+)?(?:sabse|sauthi)\s+(?:(?P<o>puran[aei]|jun[aiou])|lamb[aeiou])\s+(?P<k>photo|video|pdf|gaana)\s+(?:kaun\s*s[ai]|kons[ai]|kayu|kyu|kayo|kai){be}"):
+        k = {"gaana": "song"}.get(x["k"].lower(), x["k"].lower())
+        return f"what's my oldest {k}" if x["o"] else f"what's my longest {k}" if k in ("video", "song") else None
+    if m(rf"(?:mera|maru|mere)\s+(?:pc|laptop|computer)\s+(?:ka|nu)\s+naam\s+(?:kya|shu|su){be}"):
+        return "what is my computer name"
+    if m(rf"(?:mera|maru|abhi)\s+wi-?\s?fi\s+(?:kaun\s*sa|konsa|kayu|kyu){be}") or m(rf"(?:main|hum|hu|me)?\s*(?:abhi\s+)?(?:kaun\s*se|kis|konse|kaya)\s+wi-?\s?fi\s+(?:se|par|pe)\s+(?:connected|juda|jud[ae]|jodayelo)(?:\s+(?:hu|hoon|hun|chhu|chu|hai))?"):
+        return "which wifi am I on"
+    if m(rf"(?:(?:pc|laptop)\s+(?:ka|ki|ni|no)\s+)?(?:volume|awaa?[zj]|awaa?j)\s+(?:abhi\s+)?(?:kitn[aei]|ketl[aiou]+){be}"):
+        return "what's the volume"
+    if x := m(rf"(?:maine\s+|me\s+)?(?P<d>aaj|kal|gaikale|aaje)\s+(?:maine\s+|me\s+)?(?:kya(?:\s+kya)?|shu|su)\s+(?:khola|kholi|kholyu|kholyu\s+hatu|open\s+(?:kiya|karyu)){be}"):
+        return f"what did I open {'today' if x['d'].lower() in ('aaj', 'aaje') else 'yesterday'}"
+    if m(rf"(?:(?:mere|mara)\s+)?(?:pc|laptop|computer|windows)\s+(?:ke|ki|ni|na)?\s*(?:saath|sath|sathe)\s+(?:kaun\s*se|kaun\s*si|konse|konsi|kya\s+kya|kai|kayi)\s+apps?\s+(?:start|chalu|shuru)\s*(?:hot[eia]|thay)?{be}"):
+        return "which apps start with my pc"
+    if m(rf"(?:meri|mari)\s+(?:(?:laptop|pc)\s+(?:ki|ni)\s+)?battery\s+(?:kitni|ketli)\s+(?:purani|juni){be}"):
+        return "how old is my battery"
+    if m(rf"(?:mera|maro|mari)\s+(?:last|aakhri|pichla|chhello)\s+(?:sawal|savaal|command)\s+(?:kya|shu|su){be}"):
+        return "what was my last question"
+    if m(rf"(?:kya\s+)?windows\s+(?:ka|ke|ki|nu|na)\s+(?:koi|koy|naya|navu)?\s*updates?(?:\s+(?:aaya|baaki|baki|aavyu))?{be}"):
+        return "is there a windows update"
+    if x := m(rf"(?:sabse|sauthi)\s+(?:zyada|jyada|jada|vadhare)\s+(?P<k>memory|ram|battery)\s+(?:kaun|kon|kya|konsa\s+app|kaunsi\s+app|kaunsa\s+app)\s+(?:le|kha|use\s+kar|vapre|khay)(?:\s+rah[aie])?{be}") \
+            or m(rf"(?:kaun\s*sa|kaun\s*si|konsa|konsi|kai|kayi)\s+app\s+(?:sabse|sauthi)\s+(?:zyada|jyada|jada|vadhare)\s+(?P<k>memory|ram|battery)\s+(?:le|kha|use\s+kar|vapre|khay)(?:\s+rah[aie])?{be}"):
+        return "which app is using the most battery" if x["k"].lower() == "battery" else "which app is using the most memory"
+    if m(rf"(?:(?:mera|mere\s+paas|maru|mari\s+pase)\s+)?(?:kaun\s*sa|konsa|kayu|kyu)?\s*printer\s+(?:kaun\s*sa|konsa|kayu|kyu|laga|jod[ai])(?:\s+(?:laga|jod[ai]|hua))?{be}"):
+        return "which printer do I have"
+    if m(rf"(?:mera\s+|maru\s+)?keyboard\s+(?:kis|kaun\s*si|konsi|kai)\s+(?:language|bhasha)\s*(?:mein|me|ma|_ma|par|ka)?(?:\s+set)?{be}"):
+        return "what's my keyboard language"
+    if m(r"(?:kya\s+)?(?:meri\s+|mari\s+)?night\s?light\s+(?:on|chalu|band|off)\s+(?:hai|he|chh?e)(?:\s+kya)?"):
+        return "is night light on"
+    if m(rf"(?:tumhe|tumko|tujhe|aapko|tane|tamne)\s+(?:mere|mara)\s+(?:baare|bare|vishe)\s*(?:mein|me|ma|_ma)?\s+(?:kya(?:\s+kya)?|shu|su)\s+(?:pata|yaad|malum|maloom|khabar){be}"):
+        return "what do you know about me"
     if x := m(r"(?:(?:maine|humne|me|ame)\s+)?(?P<d>aaj|aaje|kal|kale|is\s+hafte)\s+(?:(?:maine|humne|me|ame)\s+)?(?:kya(?:\s+kya)?|shu(?:\s+shu)?)\s+downloads?\s+(?:ki(?:ya|ye)|karyu)(?:\s+(?:hai|tha|hatu))?"):
         return f"what did I download {'today' if x['d'].lower().startswith('aaj') else 'this week' if x['d'].lower().startswith('is') else 'yesterday'}"
     if x := m(r"(?:mera\s+|meri\s+|mari\s+|maru\s+)?(?P<x>anti\s?virus|firewall)\s+(?:chalu|on|chal\s+rah[ai]|kaam\s+kar\s+rah[ai])\s+(?:hai|he|chhe|che)(?:\s+(?:kya|ke\s+nahi|ki\s+nahi))?"):
@@ -374,6 +473,53 @@ def _one(words, said, now):
         return "delete my last note"
     if m(r"(?:mera\s+|meri\s+|maru\s+)?(?:last|aakhri|akhri|chhell[ou])\s+download\s+(?:kahan|kaha|kya)\s+(?:hai|he|chhe|che|gaya)"):
         return "where is my last download"
+    if x := m(rf"(?:(?:mera|meri|maru|maro|mari|apna)\s+)?(?P<x>mic|mike|microphone|speakers?|internet|net)(?:\s+(?:ko|ne))?\s+(?:(?P<on>{START})|(?:band|bandh|off|mute)\s+{DO})"):  # no apps to open or close
+        k = x["x"].lower()
+        return f"turn {'on' if x['on'] else 'off'} {'my mic' if k.startswith('mi') else 'the internet'}" if k[0] != "s" else f"{'unmute' if x['on'] else 'mute'} the sound"
+    made = rf"(?:bana\s*(?:o|do|de|dena|iye|vo|vi\s+do)|banavo|create\s+{DO}|{DO})"
+    place = r"(?:(?:(?:mere|mara)\s+)?(?P<at>desktop|documents?|downloads?|pictures)(?:\s+(?:pe|par|per|mein|me|ma)|_ma)\s+)"
+    new = r"(?:(?:ek|1)\s+)?(?:(?:naya|navu|nayaa|new)\s+)?folder"
+    if (x := m(rf"{place}?{new}\s+{made}(?:\s+(?P<n>[\w][\w -]{{0,40}}?)\s+(?:naam|name|nam)\s+(?:ka|se|nu|thi))?") or m(rf"{place}?(?!(?:is|iss|aa|ye|yeh|naye?|wo|us)\b)(?P<n>[\w][\w -]{{0,40}}?)\s+(?:naam|name|nam)\s+(?:ka|se|nu|thi)\s+{new}\s+{made}")
+            or m(rf"{new}\s+{place}{made}")):  # "desktop pe ek folder banao project naam ka" (2026-12-31: the translating AI)
+        n = re.sub(r"\s+(?:ke|ka|ki|na|nu)$", "", own(x, "n"), flags=re.I) if "n" in x.re.groupindex and x["n"] else ""
+        return f"make a {'' if n else 'new '}folder{f' named {n}' if n else ''}{' on my desktop' if (x['at'] or '').lower() == 'desktop' else ' in my ' + x['at'].lower().rstrip('s') + 's' if x['at'] else ''}"
+    if m(rf"(?:(?:screen|video|meri|mari)\s+)?recording\s+(?:band|bandh|stop|khatam)\s+{DO}|recording\s+(?:roko|rok\s+do|atkavo)"):
+        return "stop the recording"
+    if m(rf"(?:(?:ye|yeh|is|aa)\s+)?(?:(?:page|tab|website|site)\s+(?:ko\s+|ne\s+)?)?(?:refresh|reload)\s+{DO}"):
+        return "refresh the page"
+    if x := m(rf"(?:(?:mera|meri|maru|mari)\s+)?(?:(?P<a>[\w-]{{3,30}})\s+(?:wal[ai]\s+|vali\s+)?file|file\s+(?P<b>[\w-]{{3,30}}))\s+(?:kahan|kaha|kidhar|kya)(?:\s+(?:pe|par))?{be}"):
+        k = "a" if x["a"] else "b"
+        if x[k].lower() not in ("mera", "meri", "maru", "mari", "ek", "koi", "woh", "wo", "vo", "us", "ye", "yeh", "aakhri", "last", "pichhli", "pichli", "nayi", "purani", "badi", "sabse", "konsi", "kaunsi", "teri", "tera", "uski", "iski", "unki", "inki", "tumhari", "aapki", "hamari", "tari", "tamari", "saari", "sari", "sab", "doosri", "dusri", "dono", "save", "gayab", "kal", "aaj", "abhi", "zip", "pdf", "excel", "word", "wali"):
+            return f"where is my {own(x, k)} file"
+    if m(rf"(?:maine|me|mene)\s+(?:kya(?:\s+kya)?|kuch|shu|kai)\s+miss\s+(?:kiya|kia|kar\s+diya|karyu|kari\s+didhu)(?:\s+kya)?{be}") or m(rf"(?:mere|mari|mara)\s+(?:peeche|piche|pichhe|pachhal|bina|vina|jaane\s+ke\s+baad|gaya\s+pachhi)\s+(?:kya(?:\s+kya)?|kuch|shu|kai)\s+(?:hua|thayu)(?:\s+kya)?{be}") \
+            or m(rf"jab\s+(?:main|mai|me)\s+(?:nahi|nahin|bahar|door)\s+(?:tha|thi)\s+(?:tab\s+|to\s+)?(?:kya(?:\s+kya)?|kuch)\s+hua(?:\s+kya)?{be}") or m(rf"(?:kuch|kai|kuchh)\s+(?:naya|nayi|navu)\s+(?:hai|he|chhe|che)(?:\s+(?:kya|mere\s+liye))?") or m(rf"(?:mere\s+liye\s+)?koi\s+(?:update|nayi\s+khabar)\s+(?:hai|he)(?:\s+(?:kya|mere\s+liye))?"):
+        return "what did I miss"
+    MY, DAY_ = r"(?:(?:mera|meri|mere|maru|maro|mari|mara)\s+)?", {"aaj": "today", "aaje": "today", "kal": "yesterday", "gaikale": "yesterday", "is hafte": "this week", "aa athvadiye": "this week"}
+    if x_ := m(rf"(?:mera|meri|mari|maru)\s+(?P<x>to\s?-?\s?do|shopping|grocery|packing|reading|watch)\s*list\s+(?:kya|shu){be}") or m(rf"(?:mera|meri|mari|maru)\s+(?P<x>(?:to\s?-?\s?do|shopping|grocery|packing|reading|watch)\s*)?list\s+ma\s+(?:shu|kya)(?:\s+(?:shu|kya))?{be}"):
+        k_ = (x_["x"] or "").strip().lower()
+        return f"what's on my {re.sub('to.?.?do', 'to-do', k_) + ' ' if k_ else ''}list"
+    if m(rf"(?:maine\s+|me\s+)?(?:apne\s+|mere\s+|mari\s+)?(?:last|aakhri|akhri|pichh?le|chelli)\s+notes?\s+(?:me|mein|mai|ma)\s+(?:kya|shu)\s+(?:likha|lakhyu|lakhelu|hai|tha|hatu){be}"):
+        return "read my last note"
+    if x_ := m(rf"(?P<d>aaj|kal|is\s+hafte|aaje|gaikale|aa\s+athvadiye)\s+(?:maine\s+|me\s+)?(?:kitne|ketli|ketla)\s+notes?\s+(?:banaye|banayi|likhe|likhi|lakhi|lakhya|banavi){be}"):
+        return f"how many notes did I make {DAY_[' '.join(x_['d'].lower().split())]}"
+    if x_ := m(rf"{MY}(?P<d>aaj|kal|is\s+hafte|aaje|gaikale|aa\s+athvadiye)\s*(?:ke|ki|ka|na|ni)\s+{MY}notes?(?:\s+(?:dikhao|batao|batavo|padho|dikha\s+do|bata\s+do))?"):
+        return f"show my notes from {DAY_[' '.join(x_['d'].lower().split())]}"
+    if x_ := m(rf"(?:(?:aaj\s+)?(?:subah|savare)\s+)?{MY}(?P<k>alarm|timer|reminder)\s+(?:baja|baji|vagyu|vagyo)(?:\s+(?:tha|thi|hatu))?(?:\s+(?:kya|ke\s+nahi))?"):
+        return f"did my {x_['k'].lower()} ring"
+    if m(rf"{MY}research\s+(?:puri\s+|pura\s+|puru\s+|poori\s+)?(?:(?:ho|thai)\s+(?:gaya|gayi|gai|gayu)|khatam\s+(?:hui|hua|ho\s+gayi|ho\s+gaya)|ban\s+gayi|taiyar\s+(?:hai|che)|kahan\s+tak\s+(?:pahunchi|hui))(?:\s+(?:kya|hai|hai\s+kya|ke\s+nahi))?"):
+        return "is my research ready"
+    if x_ := m(r"(?P<d>kal\s+)?(?:main|mai|maine|me|hu)\s+(?P<e>kal\s+)?(?:kya\s+kar\s+(?:raha|rahi)\s+(?:tha|thi)|shu\s+kart[oi]\s+hat[oi]|kahan\s+tak\s+pahunch[ai]\s+(?:tha|thi)|kahan\s+(?:chhoda|choda|ruka|ruki)\s+(?:tha|thi))"):
+        return "what was I doing yesterday" if x_["d"] or x_["e"] else "where did I leave off"
+    if m(r"(?:(?:tum|tu|aap|tame)\s+)?(?:abhi|atyare)\s+(?:(?:tum|tu|aap|tame)\s+)?(?:kya\s+kar\s+(?:rahe|rahi|raha)\s+(?:ho|hai)|shu\s+karo\s+(?:cho|chho))"):
+        return "what are you working on"
+    if m(rf"(?:maine|me|mene|hamne|humne)\s+(?:tumse|tujhse|aapse|tamari\s+sathe)\s+(?:last|aakhri\s+baar|akhri\s+baar|chelle)\s+kab\s+baat\s+(?:ki|kari)(?:\s+(?:thi|hati))?"):
+        return "when did we last speak"
+    if m(rf"(?:aaj\s+)?(?:maine\s+|me\s+)?{MY}(?:laptop|pc|computer)\s+(?:aaj\s+)?kab\s+(?:chalu|on|start|shuru)\s+(?:kiya|hua|kiya\s+tha|hua\s+tha)"):
+        return "when did I turn on my laptop today"
+    if m(rf"(?:sabse|sauthi)\s+(?:(?:bhari|bhaari|heavy)|(?:zyada|jyada|vadhu|vadhare)\s+(?:memory|ram)\s+(?:lene\s*wal[ai]|khane\s*wal[ai]|leti|leto|khati))\s+(?:app|program)\s+(?:ko\s+|ne\s+)?(?:band|bandh|close)\s+{DO}"):
+        return "close the heaviest app"
+    if m(rf"(?:(?:mera|meri|maru|maro|mari)\s+)?(?:agla|agli|pehla|pahla|aagla|aaglu|pehlu)\s+reminder\s+(?:kab(?:\s+ka)?|kaun\s*sa|kya|kyare|kayu|shu){be}"):
+        return "which reminder is next"
     if x := m(rf"(?:(?:mera|meri|maru|mari)\s+)?(?P<x>wi-?\s?fi|bluetooth|night\s?light|(?:mobile\s+)?hot\s?spot|(?:air|aero)\s?plane\s+mode|flight\s+mode)(?:\s+(?:ko|ne))?\s+(?:(?P<on>{START})|(?:band|bandh|off)\s+{DO})"):
         return f"turn {'on' if x['on'] else 'off'} {'wifi' if x['x'].lower().startswith('wi') else x['x'].lower()}"
     the = r"(?:is|iss|ye|yeh|aa)\s+(?P<k>file|folder)"  # what is open or selected in the folder window in front ("is folder mein kya hai", 2026-12-29)
@@ -755,8 +901,8 @@ def _one(words, said, now):
         return f"{'open' if x['o'] else 'put'} {x['a']} and {x['b']} side by side"
     if x := m(rf"(?:(?:mer[aie]|maru|mari)\s+)?(?:aakhri|akhri|last|latest|chhell[iuo]|chell[iuo])\s+(?P<k>pdf|excel|word\s+file|zip|powerpoint|ppt)(?:\s+(?:file|ko|ne))?\s+{OPEN}"):
         return f"open the last {x['k'].lower()}"
-    if x := m(rf"{VOL}\s+(?P<n>\d{{1,3}}|full|aadha|half)\s*(?:%|percent|per\s+cent|taka)?(?:\s+{IN})?\s+(?:set\s+)?(?:{DO}|rakho|rakh\s+do|rakhjo)"):
-        n = {"full": 100, "aadha": 50, "half": 50}.get(x["n"].lower(), x["n"])
+    if x := m(rf"{VOL}\s+(?P<n>{_LEVEL})\s*(?:%|percent|per\s+cent|taka)?(?:\s+{IN})?\s+(?:set\s+)?(?:{DO}|rakho|rakh\s+do|rakhjo)"):
+        n = _LEVELS.get(x["n"].lower(), x["n"])
         return f"set volume to {n}" if int(n) <= 100 else None
     if x := m(rf"(?:{BIT}\s+)?(?:screen|display)(?:\s+(?:ko|ne))?(?:\s+(?:{BIT}|(?P<f>full)))?\s+(?:(?P<d>dim|dark)|bright)\s+{DO}"):
         return "brightness down" if x["d"] else "full brightness" if x["f"] else "brightness up"
@@ -764,8 +910,8 @@ def _one(words, said, now):
         return "brightness up"
     if m(rf"{LIT}\s+{DOWN}"):
         return "brightness down"
-    if x := m(rf"{LIT}\s+(?P<n>\d{{1,3}}|full)\s*(?:%|percent)?(?:\s+{IN})?\s+{DO}"):
-        return "full brightness" if x["n"].lower() == "full" else f"set brightness to {x['n']}" if int(x["n"]) <= 100 else None
+    if x := m(rf"{LIT}\s+(?P<n>{_LEVEL})\s*(?:%|percent)?(?:\s+{IN})?\s+{DO}"):
+        return "full brightness" if x["n"].lower() == "full" else f"set brightness to {n}" if (n := int(_LEVELS.get(x["n"].lower(), x["n"]))) <= 100 else None
     if m(rf"(?:{VOL}\s+(?:band|bandh|mute|off)|mute|silent)\s+{DO}"):
         return "mute"
     if m(rf"(?:{VOL}\s+(?:chalu|unmute|on)|unmute)\s+{DO}"):
@@ -938,6 +1084,8 @@ def _one(words, said, now):
         return f"summarize this {x['p'].lower()}" + (f" in {n} {x['k'].lower().rstrip('s')}{'s' * (n > 1)}" if n else "")
     if m(r"(?:ye|yeh|aa)(?:\s+(?:article|page|post))?\s+(?:kab|kyare)\s+(?:publish|likha|post|lakhayu)\s*(?:hu[aie]|gaya|kiya\s+gaya|thayu)?(?:\s+(?:tha|thi|hai|hatu))?"):
         return "when was this published"
+    if x := m(r"(?:(?:maine|humne|me|ame)\s+)?(?P<x>[\w-]+(?:\s[\w-]+){0,3}\.\w{2,5})\s+(?:(?:maine|humne|me|ame)\s+)?(?:kab|kyare)\s+download\s+(?:ki(?:ya|ye|yi)?|kari|karyu|karyo|kari\s+hati)(?:\s+(?:hai|he|tha|thi|hatu|hati|chhe))?"):
+        return f"when did I download {own(x, 'x')}"
     if x := m(rf"(?P<x>\S.*?)\s+{OPEN}\s+(?:nay[aei]|nav[aiu])\s+tab\s+{IN}"):  # ("google kholo naye tab mein": the place said last)
         return f"open {name(x['x']) or x['x']} in a new tab"
     if x := m(rf"(?:(?:gaa?n[aei]|video|song|movie|is|ise|isko|ye|yeh)(?:\s+ko)?\s+)?(?:(?P<n>\d(?:\.\d+)?)\s*(?:x(?:\s+speed)?|speed)|(?P<norm>normal)\s+speed)\s+{IN}\s+(?:{PLAY}|{RUN}|{DO})"):
@@ -1081,7 +1229,7 @@ def _remind(x, own, a, words, line, now):
         far = x["e" if side == "b" else "b"] or ""
         if what and any(_LEFT.search(part) for part in (said[:w[1]], said[w[2]:], far)):
             return f"remind me to {what} {UNSURE}"
-        return f"remind me {w[0]} to {what}" if what else None
+        return f"remind me {w[0]} to {what}" if what else f"remind me {w[0]}" if re.match(r"in \d", w[0]) else None  # ("mujhe 10 minute baad yaad dilana")
     if any(x[side] and _NO_TIME.search(x[side]) for side in ("b", "e")):  # (never on to a calendar or a chat, where it rings nowhere)
         return f"remind me to {' '.join(filter(None, (own(x, side) for side in ('b', 'e') if x[side])))} {UNSURE}"
     return None
@@ -1171,6 +1319,7 @@ if __name__ == "__main__":  # python -m core.hinglish
      ("screen full bright karo", "full brightness"), ("screen ki light kam karo", "brightness down"), ("screen no prakash ochho karo", "brightness down"), ("gaane ki aawaz kam karo", "volume down"), ("light kam karo", None), ("room ki light kam karo", None), ("screen dim mat karo", None),
      ("chrome kholo aur screen dim karo", "open chrome and brightness down"), ("screen ki brightness badhao", "brightness up"), ("brightness 40 karo", "set brightness to 40"), ("awaaz badhao", "volume up"), ("awaaz thodi kam karo", "volume down"), ("volume thoda kam karo", "volume down"), ("thoda volume badhao", "volume up"), ("awaj thodo ochho karo", "volume down"), ("brightness thodi si kam karo", "brightness down"),
      ("phir se bolo", "say that again"), ("ek baar phir bolo", "say that again"), ("fari thi bolo", "say that again"), ("tumne kya kaha", "say that again"), ("tum kya kya kar sakte ho", "what can you do"), ("tame shu kari shako cho", "what can you do"), ("tum kya kar rahe ho", None), ("2 acre mein kitne square feet hote hain", "how many square feet in 2 acre"), ("ek acre ma ketla guntha thay", "how many guntha in one acre"), ("drawer mein kitne chamche hai", None), ("hum kya kar sakte hai", None), ("tum kya kya kar sakte ho?", "what can you do"), ("mera laptop slow kyun hai?", "why is my laptop so slow"),
+     ("lease.pdf kab download kiya tha", "when did I download lease.pdf"), ("maine rent bill.pdf kab download ki thi", "when did I download rent bill.pdf"), ("maine rent bill.pdf kab download kiya", "when did I download rent bill.pdf"),
      ("battery batao", "how much battery is left"), ("बैटरी बताओ", "how much battery is left"), ("બેટરી કેટલી છે", "how much battery is left"), ("डॉलर का रेट बताओ", "what's the dollar rate today"), ("कितनी बैटरी बची है", "how much battery is left"),
      ("हर रोज सुबह 8 बजे मुझे बैटरी बताओ", "every day at 8 am tell me how much battery is left"), ("દરરોજ સવારે 8 વાગે મને બેટરી કહો", "every day at 8 am tell me how much battery is left"), ("मम्मी को 8 बजे बैटरी बताओ", None),
      ("maine aaj kya download kiya", "what did I download today"), ("मैंने आज क्या डाउनलोड किया", "what did I download today"), ("brave mein naya tab kholo", "open a new tab in brave"), ("ब्रेव में नया टैब खोलो", "open a new tab in brave"), ("naya tab chrome mein kholo", "open a new tab in chrome"),
@@ -1215,6 +1364,9 @@ if __name__ == "__main__":  # python -m core.hinglish
      ("isko hindi me translate karo", "translate this to Hindi"), ("ye text english mein translate karo", "translate this text to English"), ("ise chhota karo", "make this shorter"), ("spelling theek karo", "fix the spelling"),
      ("aaj maine kya download kiya", "what did I download today"), ("is hafte maine kya download kiya", "what did I download this week"), ("mera antivirus on hai kya", "is my antivirus on"), ("firewall chalu hai", "is my firewall on"),
      ("ek ghante ke liye notifications band karo", "stop notifications for 1 hour"), ("notifications 6 baje tak band karo", "stop notifications until 6"), ("kitna battery bacha hai aur time kya hua hai", "how much battery is left and what time is it"),
+     ("kitne alarm lage hain", "how many alarms do I have"), ("aaj kya fail hua", "what failed today"), ("kal maine tumse kya pucha tha", "what did I ask you yesterday"), ("maine aaj tumse kya kya poocha", "what did I ask you today"), ("mera last sawal kya tha", "what was my last question"),
+     ("kya windows ka koi update hai", "is there a windows update"), ("sabse zyada memory kaun le raha hai", "which app is using the most memory"), ("kaunsi app sabse zyada battery kha rahi hai", "which app is using the most battery"), ("mera printer kaun sa hai", "which printer do I have"),
+     ("keyboard kis language mein hai", "what's my keyboard language"), ("night light on hai kya", "is night light on"), ("tumhe mere baare mein kya pata hai", "what do you know about me"), ("tane mara vishe shu khabar chhe", "what do you know about me"),
      ("kal maine kya kiya", "what did I do yesterday"), ("aaje me shu karyu", "what did I do today"), ("mic chal raha hai kya", "is my mic working"), ("mera mic kaam kar raha hai", "is my mic working"),
      ("mera aakhri note padho", "read my last note"), ("mera last download kahan hai", "where is my last download"), ("clipboard saaf karo", "clear my clipboard"), ("maine isse pehle kya copy kiya tha", "what did I copy before this"),
      ("wifi band karo", "turn off wifi"), ("bluetooth chalu karo", "turn on bluetooth"), ("mera wifi on karo", "turn on wifi"), ("night light chalu karo", "turn on night light"), ("hotspot on karo", "turn on hotspot"), ("airplane mode band karo", "turn off airplane mode"),
@@ -1294,7 +1446,43 @@ if __name__ == "__main__":  # python -m core.hinglish
      ("કાલે સવારે 7 વાગ્યે યાદ કરાવજો દૂધ લેવાનું", "remind me tomorrow at 7 am to દૂધ લેવાનું"), ("ketla vagya", "what time is it"), ("aaj kaunsi tareekh hai", "what's the date today"), ("aaje kai tarikh chhe", "what's the date today"), ("aaj kya din hai", "what day is it"), ("c drive mein kitni jagah hai", "how much space is left on my c drive"),
      ("kaunsa app zyada battery kha raha hai", "which app is using the most battery"), ("copy karo", "copy this"), ("paste kar do", "paste it"), ("chrome kholje", "open chrome"), ("mara laptop ne lock karo", "lock my PC"), ("copy karo ye file desktop par", None), ("aaj meeting kya hai", None),
     ]
-    NEG = ["aaj kya hai", "kal kya karna hai", "usne aaj kya kiya", "mic kahan hai",
+    for said, want in (("aaj suraj kab dubega pune me", "what time is sunset today in pune"), ("kal suryoday kitne baje hai", "what time is sunrise tomorrow"), ("કાલે સૂર્યાસ્ત ક્યારે છે", "what time is sunset tomorrow"), ("kal chutti hai kya", "is tomorrow a holiday"), ("कल छुट्टी है क्या", "is tomorrow a holiday"),
+                       ("mere downloads me sabse bada folder kaunsa hai", "what's the biggest folder in my downloads"), ("mera sabse bada video kaunsa hai", "what's my biggest video"), ("chrome kitni ram le raha hai", "how much ram is chrome using"), ("क्रोम कितनी रैम ले रहा है", "how much ram is chrome using"), ("मेरा सबसे बड़ा वीडियो कौन सा है", "what's my biggest video"), ("આવતીકાલે રજા છે", "is tomorrow a holiday"),
+                       ("maine kal kya khola tha", "what did I open yesterday"), ("pc ke saath kaunse apps start hote hai", "which apps start with my pc"), ("meri battery kitni purani hai", "how old is my battery")):
+        assert (english(said) or "").lower() == want.lower(), (said, english(said))
+    for said, want in (("mere pc mein kitni jagah bachi hai", "how much space is left on my pc"), ("મારા પીસીમાં કેટલી જગ્યા બાકી છે", "how much space is left on my pc"), ("mere paas kitne photos hai", "how many photos do I have"), ("मेरे पास कितने वीडियो हैं", "how many videos do I have"),
+                       ("mere kitne notes hai", "how many notes do I have"), ("sabse purani photo kaunsi hai", "what's my oldest photo"), ("meri sabse lambi video kaunsi hai", "what's my longest video"), ("mere pc ka naam kya hai", "what is my computer name"),
+                       ("mera wifi kaunsa hai", "which wifi am I on"), ("aaj mausam kaisa hai Pune mein", "what's the weather in Pune today"), ("awaaz kitni hai", "what's the volume"), ("અવાજ કેટલો છે", "what's the volume"), ("આજે મેં શું ડાઉનલોડ કર્યું", "what did I download today")):
+        assert (english(said) or "").lower() == want.lower(), (said, english(said))
+    for said, want in (("mic band karo", "turn off my mic"), ("mic on karo", "turn on my mic"), ("माइक बंद करो", "turn off my mic"), ("માઈક બંધ કરો", "turn off my mic"), ("speaker band karo", "mute the sound"), ("speaker chalu karo", "unmute the sound"),
+                       ("internet band karo", "turn off the internet"), ("net chalu karo", "turn on the internet"), ("mera pehla reminder kab hai", "which reminder is next"), ("agla reminder kab ka hai", "which reminder is next")):
+        assert english(said) == want, (said, english(said))
+    for said, want in (("naya folder banao", "make a new folder"), ("desktop pe ek folder banao project naam ka", "make a folder named project on my desktop"), ("project naam ka folder banao", "make a folder named project"), ("एक नया फोल्डर बनाओ", "make a new folder"),
+                       ("naya folder desktop pe banao", "make a new folder on my desktop"), ("downloads mein trips naam ka folder bana do", "make a folder named trips in my downloads"), ("maa ke naam ka folder banao", "make a folder named maa"), ("recording band karo", "stop the recording"), ("page refresh karo", "refresh the page"),
+                       ("resume file kahan hai", "where is my resume file"), ("mujhe 10 minute baad yaad dilana", "remind me in 10 minutes"), ("मुझे दस मिनट बाद याद दिलाना", "remind me in 10 minutes"), ("વોલ્યુમ પચાસ કરો", "set volume to 50"), ("volume saath karo", "set volume to 60"), ("brightness assi percent karo", "set brightness to 80"), ("वॉल्यूम सौ करो", "set volume to 100")):
+        assert english(said) == want, (said, english(said))
+    for said, want in (("maine kya miss kiya", "what did I miss"), ("mere peeche kya hua", "what did I miss"), ("jab main nahi tha tab kya hua", "what did I miss"), ("kuch naya hai kya", "what did I miss"), ("koi update hai", "what did I miss"), ("मैंने क्या मिस किया", "what did I miss"),
+                       ("sabse bhari app band karo", "close the heaviest app"), ("sabse zyada ram khane wali app band karo", "close the heaviest app")):
+        assert english(said) == want, (said, english(said))
+    for said, want in (("meri to do list kya hai", "what's on my to-do list"), ("mari list ma shu che", "what's on my list"), ("maine last note me kya likha tha", "read my last note"), ("is hafte maine kitne notes banaye", "how many notes did I make this week"),
+                       ("kal ke notes dikhao", "show my notes from yesterday"), ("mera alarm baja kya", "did my alarm ring"), ("subah alarm baja tha kya", "did my alarm ring"), ("maru alarm vagyu", "did my alarm ring"), ("research ho gaya kya", "is my research ready"),
+                       ("मेरी रिसर्च हो गई क्या", "is my research ready"), ("મારું રિસર્ચ થઈ ગયું", "is my research ready"), ("મારું એલાર્મ વાગ્યું", "did my alarm ring"), ("पिछले नोट में क्या लिखा था", "read my last note"), ("tum abhi kya kar rahe ho", "what are you working on"), ("maine tumse last kab baat ki thi", "when did we last speak"), ("aaj laptop kab chalu kiya tha", "when did I turn on my laptop today")):
+        assert english(said) == want, (said, english(said))
+    assert english("mera alarm baja kya?") == "did my alarm ring" and english("kal ke notes dikhao?") and english("gaana band karu?") is None
+    assert english("kal main kya kar raha tha") == english("kal maine kahan chhoda tha") == "what was I doing yesterday" and english("main kahan tak pahuncha tha") == "where did I leave off" == english("me shu karto hato")
+    for said, want in (("meri behen ka birthday 4 march ko hai", "my sister's birthday is on 4 March"), ("meri behen ka janamdin kab hai", "when is my sister's birthday"), ("mera birthday 9 may ko aata hai", "my birthday is on 9 May"),
+                       ("mera naam Kiran hai", "my name is Kiran"), ("mera naam hai Kiran", "my name is Kiran"), ("mera naam kya hai", "what is my name"), ("meri biwi ka naam Ana hai", "my wife's name is Ana"), ("mere plumber ka naam kya hai", "what is my plumber's name"),
+                       ("mere plumber ka naam bhool jao", "forget my plumber's name"), ("mujhe peanuts se allergy hai", "I am allergic to peanuts"), ("mujhe kis cheez se allergy hai", "what am I allergic to"), ("mera naam kahan hai", None), ("mera naam aata hai", None), ("mere bhai ka naam aa raha hai", None), ("mera favourite gaana chal raha hai", None),
+                       ("mera favourite rang konsa hai", "what's my favourite colour"), ("mujhe bahut allergy hai", None), ("mujhe bachpan se allergy hai", None), ("mujhe usse allergy hai", None), ("mera naam Ankita hai", "my name is Ankita"),
+                       ("raat 11 baje internet band karo", "turn off the internet at 11 pm"), ("10 minute baad mic band karo", "turn off my mic in 10 minutes"), ("kal suryast kab tha", None), ("kal chutti thi kya", None), ("kal chutti hai kya", "is tomorrow a holiday"),
+                       ("aaj ka mausam batao hindi mein", None), ("aaj ka mausam batao Surat mein", "what's the weather in Surat today"), ("teri file kahan hai", None), ("kal wali file kahan hai", None), ("mera favourite rang green hai", "my favourite colour is green"),
+                       ("mera favourite colour kya hai", "what's my favourite colour"), ("hamari anniversary kab hai", "when is our anniversary"), ("mari ben no birthday 4 march e che", "my sister's birthday is on 4 March"), ("maru naam Kiran che", "my name is Kiran"),
+                       ("mari patni nu naam shu che", "what is my wife's name"), ("mane peanuts ni allergy che", "I am allergic to peanuts"), ("मेरी बहन का जन्मदिन 4 मार्च को है", "my sister's birthday is on 4 March"), ("मेरा नाम किरण है", "my name is किरण"),
+                       ("મારી બહેનનો જન્મદિવસ 4 માર્ચે છે", "my sister's birthday is on 4 March"), ("મારું નામ કિરણ છે", "my name is કિરણ")):
+        assert english(said) == want, (said, english(said))
+    for said in ("mera naam galat hai", "mera naam list mein hai", "mera naam pata hai", "mera naam mat bhoolna", "tumhara naam kya hai", "mere phone ka naam Nova hai", "meri behen ka birthday kal hai", "meri behen ka birthday hai", "mera favourite gaana kaisa hai", "mujhe bhi allergy hai", "mera naam bhi Kiran hai", "usko peanuts se allergy hai", "peanuts se allergy hai"):
+        assert english(said) is None, (said, english(said))
+    NEG = ["main kahan tak pahuncha tha is film me", "tum kya kar rahe ho kal", "maine usse last kab baat ki thi", "chai ki research kahan hoti hai", "kal alarm lagana hai kya", "kya hua bhai", "usne mujhe miss kiya", "kuch naya khana banao", "mere peeche kaun hai", "meri file kahan hai", "wo file kahan hai", "is folder mein kya banao", "folder banana seekhna hai", "file kaise banate hai", "mic achha hai kya", "mere bhai ke paas kitne photos hai", "awaaz kitni achhi hai", "sabse purani gaadi kaunsi hai", "mere paas kitne paise hai", "kal chutti chahiye", "kal chutti le raha hu", "usne kal kya khola", "meri gaadi kitni purani hai", "suraj kab aayega", "usne kal tumse kya pucha", "alarm lagao mat", "printer kharab hai", "windows saaf karo mat", "aaj exam mein kaun fail hua", "aaj kya hai", "kal kya karna hai", "usne aaj kya kiya", "mic kahan hai",
      "goa ki yaadein kahan", "usne kya download kiya", "antivirus kya hai",
      "do it", "do it again", "open the band page", "play the band Kaleo", "play Band Baaja Baaraat", "what do you do", "the man on the roof", "to do list", "add milk to my to do list", "lo and behold", "open Chrome",
      "close Notepad", "play lofi on YouTube", "set a timer for 10 minutes", "stop", "type hello in Notepad", "remind me at 5 to call", "make it do that", "main screen", "who is Karo", "karo", "kar do", "open karo", "kholo", "bajao",

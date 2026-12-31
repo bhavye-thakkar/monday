@@ -275,10 +275,12 @@ class Bridge(QObject):
         """Until every call has come back (the checks and the pictures wait for Core's answers, never a fixed time)."""
         end = time.monotonic() + timeout
         app = K.QApplication.instance()
-        while self.pending and time.monotonic() < end:
+        while time.monotonic() < end:
+            waited = bool(self.pending)
             app.processEvents()
-            time.sleep(0.01)
-        app.processEvents()
+            if not waited and not self.pending:  # (a whole round with nothing under way: a timer in the last one may have asked again, 2026-12-31)
+                return True
+            time.sleep(0.01 if self.pending else 0)
         return not self.pending
 
 
@@ -18041,6 +18043,8 @@ def _check():
           "nothing; the way back stays in sight in a small window", one_ == [True, ["More"], *[True] * 12, [], True], str(one_))
     hit = lambda q: [h[:3] for h in two_.find_settings(q)]  # noqa: E731
     two_.bridge.settle()
+    QTimer.singleShot(0, lambda: two_.bridge.get("/api/minutes", lambda *_: None))
+    check("settle: a question a timer asks in its last round is waited for too", two_.bridge.settle() and not two_.bridge.pending, str(two_.bridge.pending))
     calls2, found_ = len(core2.calls), [hit("voice")[0], hit("shorcuts")[0][0], [h[1] for h in hit("theme")][:1], hit("zzzz")]
     check("search: the nearest name first, a slip put right, everyday words; it asks Core nothing", found_[0][2] == "Settings" and found_[0][1] == "Voice"
           and found_[1] == "shortcuts" and "ppearance" in found_[2][0] and found_[3] == [] and len(core2.calls) == calls2, f"{found_} {core2.calls[calls2:]}")

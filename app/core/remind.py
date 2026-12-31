@@ -138,7 +138,7 @@ _MOVE = (re.compile(rf"^(?:move|change|shift|push|reschedule|postpone|delay|upda
                     rf"(?:(?:by\s+)?(?P<len>{_DUR})(?:\s+(?P<early>earlier|sooner)|\s+later)?|to\s+(?P<whole>{_DUR})|(?:to|till|until|for|at)\s+(?P<to>{_HOURS}(?:\s*,?\s+{_TIMES})?|{_TIMES}))$", re.I),
          re.compile(rf"^add\s+(?P<len>{_DUR})\s+(?:to|on)\s+{_WHICH}$", re.I))
 _RANG = re.compile(r"^(?:(?:did|have)\s+i\s+miss(?:ed)?\s+(?:any|an?|my|the)\s+(?P<a>reminder|alarm|timer)s?|(?:what|which)\s+(?P<b>reminder|alarm|timer)s?\s+(?:(?:did|have)\s+i\s+miss(?:ed)?|rang|went\s+off)|"
-                   r"(?:(?:any|my|show(?:\s+me)?(?:\s+my)?)\s+)?missed\s+(?P<c>reminder|alarm|timer)s?|did\s+(?:my|the)\s+(?P<d>reminder|alarm|timer)\s+(?:ring|go\s+off))(?:\s+today)?$", re.I)
+                   r"(?:(?:any|my|show(?:\s+me)?(?:\s+my)?)\s+)?missed\s+(?P<c>reminder|alarm|timer)s?|did\s+(?:my|the|any|an?)\s+(?P<d>reminder|alarm|timer)s?\s+(?:already\s+)?(?:ring|go\s+off))(?:\s+(?:today|this\s+morning|last\s+night|yet))?$", re.I)
 _AGAIN = re.compile(rf"^(?:snooze(?:\s+(?:it|that|this|(?:the|my|that|this)\s+(?:alarm|reminder|timer)))?|remind\s+me\s+(?:(?:about|of)\s+(?:it|that|this)\s+)?again)"
                     rf"(?:\s+(?:(?:for|until|till)\s+)?(?:(?P<len>{_DUR})|(?P<when>{_TIMES})))?$", re.I)
 AGAIN_S, JUST_RANG_S = 600, 3600  # "snooze" with no length; one that rang longer ago than this isn't what "again" means
@@ -146,8 +146,9 @@ _LIST = re.compile(r"^(?:(?:what|which)\s+(?:are\s+(?:my|the)\s+)?(?:reminders|t
                    r"(?:what\s+are|show(?:\s+me)?|list|tell\s+me|read(?:\s+me)?)\s+(?:all\s+)?(?:my\s+|the\s+)?(?:reminders|timers|alarms)|(?:what(?:'?s|\s+is)\s+(?:on|in)\s+)?my\s+(?:reminders|timers|alarms)(?:\s+list)?|"
                    r"(?:(?:do\s+i\s+have|are\s+there)\s+)?(?:any|an?)\s+(?:reminders?|timers?|alarms?)(?:\s+set)?|"
                    r"(?:how\s+(?:much\s+(?:time|longer)|long)\s+(?:is\s+|do\s+i\s+have\s+)?(?:left|remaining|more)?\s*(?:is\s+)?(?:left\s+)?(?:on|for|in)\s+(?:the|my)\s+timer)|"
-                   r"(?:what(?:'?s|\s+is)|show(?:\s+me)?|tell\s+me)\s+(?:my|the)\s+next\s+(?:reminder|timer|alarm)|"
+                   r"(?:what(?:'?s|\s+is)|show(?:\s+me)?|tell\s+me)\s+(?:my|the)\s+next\s+(?:reminder|timer|alarm)|which\s+(?:reminder|timer|alarm)\s+(?:is|rings|comes)\s+(?:up\s+)?next|"
                    r"(?:(?:for|at)\s+)?(?:when(?:'?s|\s+is|\s+does)|what\s+time(?:'?s|\s+is|\s+does))\s+(?:my|the)\s+(?:next\s+)?(?:reminder|timer|alarm)(?:\s+(?:go\s+off|ring|end|set(?:\s+(?:for|to|at))?))?|"
+                   r"how\s+many\s+(?:reminders|timers|alarms)(?:\s+(?:do\s+i\s+have|are\s+(?:there|set|on|running)|have\s+i\s+set))?(?:\s+(?:set|now))?|"
                    r"what(?:'?s|\s+is)\s+(?:my|the)\s+(?:next\s+)?(?:alarm|reminder|timer)\s+set\s+(?:for|to|at))$", re.I)
 # "Don't disturb me until 5 pm" (2026-12-24). "Be quiet" alone is Monday's voice, and focus mode is about the other apps
 # ...and so is Windows' own switch: "turn on do not disturb" stays the screen's, as before
@@ -876,6 +877,7 @@ _JOB_VERBS = set("check checking tell telling show showing open opening close cl
 _JOB_TIME = set("every each daily hourly hour day night morning afternoon evening tonight tomorrow today noon midnight weekday weekend week am pm anymore longer more any now on from in at minute scheduled schedule planned "
                 "monday tuesday wednesday thursday friday saturday sunday".split())
 _JOB_FILLER = set("me my the a an of to for it that this please again about job command".split())
+_JOB_ASKED = set("how much many is are left what when if whether i do did have has was today know let".split())  # (a question's own small words: "tell me how much battery is left" is "the battery" when it is called off, 2026-12-31)
 
 
 def ends(db, text, busy=False):
@@ -892,8 +894,9 @@ def ends(db, text, busy=False):
     words = lambda t: {w if len(w) < 4 or w in _JOB_VERBS | _JOB_TIME else w.rstrip("s") for w in re.findall(r"\w+", t.lower())}  # noqa: E731
     said = words(x)
     time_ = {w for w in said if w in _JOB_TIME - {"it", "on", "more", "any", "now", "from", "in"} or w[0].isdigit()}
-    own = lambda r: words(r["text"]) - _JOB_VERBS - _JOB_FILLER  # noqa: E731
-    hit = [r for r in rows if own(r) and own(r) <= said and not said - own(r) - _JOB_VERBS - _JOB_TIME - _JOB_FILLER - time_] if time_ or (m["plain"] or m["work"]) and not busy else []
+    asked = _JOB_ASKED if m["plain"] or said & {"tell", "telling", "show", "showing", "give", "giving"} else set()  # (not "stop my pc from charging at night")
+    own = lambda r: (w := words(r["text"]) - _JOB_VERBS - _JOB_FILLER) - asked or w  # noqa: E731
+    hit = [r for r in rows if own(r) and own(r) <= said and not said - own(r) - _JOB_VERBS - _JOB_TIME - _JOB_FILLER - asked - time_] if time_ or (m["plain"] or m["work"]) and not busy else []
     if len(hit) > 1:  # (the one at that hour, or of that part of the day)
         part = {"morning": range(3, 12), "afternoon": range(12, 17), "evening": range(16, 22), "night": range(19, 24)}
         at = lambda r: datetime.fromtimestamp(r["at"])  # noqa: E731
@@ -1657,6 +1660,12 @@ def _selfcheck():
     assert ends(jobs, "cancel the news", busy=True) is None and "id" not in ends(jobs, "cancel the news") and len(named(jobs, ends(jobs, "cancel the news"))) == 2
     assert answer(jobs, ends(jobs, "cancel the morning news"), now).startswith("Cancelled") and len(pending(jobs)) == 3 and parse("what have I scheduled")["op"] == parse("show my scheduled commands")["op"] == "list"
     assert answer(jobs, ends(jobs, "cancel all my scheduled commands"), now) and not pending(jobs)
+    ids = [add(jobs, later(x, now), now)["id"] for x in ("every day at 8 tell me how much battery is left", "every day at 9 pm tell me what i downloaded today", "every morning at 7 tell me a joke", "every evening at 7 tell me what i did today", "every day at 10 tell me if my pc is charging", "every morning at 9 tell me the dollar rate")]
+    for x, want in (("stop telling me the battery every day", ids[0]), ("cancel the battery at 8", ids[0]), ("don't tell me the battery anymore", ids[0]), ("stop telling me how much battery is left every day", ids[0]), ("stop telling me what I downloaded every day", ids[1]), ("no more jokes in the morning", ids[2]),
+                    ("stop telling me what I did today every evening", ids[3]), ("stop telling me if my pc is charging every day", ids[4]), ("cancel the daily dollar rate", ids[5])):
+        assert (ends(jobs, x) or {}).get("id") == want, (x, ends(jobs, x))
+    for x in ("stop telling me how much it is", "why is my battery draining every day", "don't let my battery die today", "stop my pc from charging at night", "cancel my dollar order", "stop telling me what to do", "don't tell me what to do every day"):
+        assert ends(jobs, x) is None, (x, ends(jobs, x))
     assert [parse(x, monday_)["op"] for x in ("cancel the reminder for new year", "cancel the alarm for new year's day", "cancel my reminder for christmas", "move my reminder for new year to 8 am")] == ["cancel"] * 3 + ["move"]
     assert parse("remind me to ask what we do on new year's eve tomorrow at 5 pm", monday_)["what"] == "ask what we do on new year's eve"
     assert [parse(f"remind me on new year's eve at {x} to call mom", at(2026, 12, 31, 20)).get("at") for x in ("6 pm", "midnight")] == [None, at(2027, 1, 1)], "said that evening: 6 pm has passed, midnight is to come"

@@ -436,12 +436,14 @@ async def weather(place, day=0, days=1, ask=None, home=None, c=None):
             return None
         p = next((x for x in its if x.get("country_code") == home and (x.get("population") or 0) >= 100_000), its[0])
         r = await c.get(FORECAST, params={"latitude": p["latitude"], "longitude": p["longitude"], "timezone": "auto", "forecast_days": 8, "current": "temperature_2m,apparent_temperature,weather_code", "hourly": "precipitation_probability",
-                                          "daily": "weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max"})
+                                          "daily": "weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,sunrise,sunset"})
         r.raise_for_status()
         d = r.json()
     sky = lambda n: next(w for top, w in _SKY if n <= top)  # noqa: E731
     name, now, by = ", ".join(dict.fromkeys(x for x in (p["name"], p.get("admin1"), p.get("country")) if x)), d["current"], d["daily"]
     called = lambda i: ("Today", "Tomorrow")[i] if i < 2 else time.strftime("%A", time.strptime(by["time"][i], "%Y-%m-%d"))  # noqa: E731
+    if ask in ("sunrise", "sunset"):
+        return f"{ask.capitalize()} in {name} {called(day).lower() if day < 2 else 'on ' + called(day)} is at {by[ask][day][11:16]}, local time there."
     rain = lambda i: by["precipitation_probability_max"][i]  # noqa: E731
     lines = [f"{called(i)}: {round(by['temperature_2m_min'][i])} to {round(by['temperature_2m_max'][i])} °C, {sky(by['weather_code'][i])}" + (f", {rain(i)}% chance of rain" if rain(i) is not None else "") + "."
              for i in range(day, min(day + days, len(by["time"])))]

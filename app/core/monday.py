@@ -113,6 +113,7 @@ JUDGE_HANDOFF = (" It needed doing, not just an answer, so it goes to the comput
                  "pays still waits for your OK.")
 NOW_THEY_SAY = "\n\nNow they say: "  # in an agent's prompt: between the message a follow-up follows and the follow-up itself (_dispatch); its
 #                                      task is named after what is asked now (ask_of), not "The owner's previous message: …" (2026-12-23)
+AWAY_S = 1800  # this long without a word from the owner is a break (missed_text)
 TEST = "preflight"  # the source of the preflight's own commands (its x-monday-test header) and Monday's replies: never the owner's chat
 REDO_CLEAR = 0.5    # Jev's "try again" heard by the open mic re-runs the last request only while it finds these words this clear or clearer (its `ambiguous`
 #                     under this): a re-run is a whole agent task again (2026-11-29: the room's Hindi talk, redo 0.76, ambiguous 0.67, re-ran the owner's last request)
@@ -233,7 +234,7 @@ def streak(dates, today):
     return n
 
 
-LOOK_STEPS = SCREEN_LOOKS | {("computer", "point"), ("computer", "windows"), ("analysis", "answer"), ("analysis", "explain")}
+LOOK_STEPS = SCREEN_LOOKS | {("filesystem", "size"), ("computer", "point"), ("computer", "windows"), ("analysis", "answer"), ("analysis", "explain")}
 
 
 def look_plan(steps):
@@ -614,6 +615,9 @@ _bot = contextvars.ContextVar("monday_bot", default=None)  # the bot the command
 _chatroom = contextvars.ContextVar("monday_chatroom", default=None)
 EAR_TICK_S = 0.1  # how often cmd_voice looks whether the window has switched its microphone, 30 times at most
 _mail_id = contextvars.ContextVar("mail_id", default=None)  # the mail address this request is about
+# The owner's own words: not a routine's, a test's or a bot room's, nor what the open microphone heard and Monday stayed quiet on (2026-12-31: film lines stood first in "what did I ask you today")
+THEIRS_SQL = ("role='user' AND (source IS NULL OR source='desktop' OR source LIKE 'phone:%') AND json_extract(meta, '$.chatroom') IS NULL AND NOT EXISTS (SELECT 1 FROM messages q WHERE q.id > messages.id "
+              "AND q.id < messages.id + 40 AND json_extract(q.meta, '$.reply_to') = messages.id AND json_extract(q.meta, '$.room.named_only'))")
 FROM_OWNER = contextvars.ContextVar("monday_from_owner", default=False)  # the command came from Monday's own window or notch (its token): only that, or the paired phone, starts a recording
 _reading = contextvars.ContextVar("monday_reading", default=None)  # what search_text read in Monday's Chrome for this answer (research.explore)
 _streamed = contextvars.ContextVar("monday_streamed", default=None)  # the reply this answer is writing (chat's stream id): a Stop ends it there
@@ -4586,8 +4590,12 @@ class Monday:
         reading took one over. `said`: the words as heard (the route's request has the name taken off: 2026-10-15)."""
         if spoken != "room":
             return False
-        was = str(d.get("overrode") or "")
-        exact = router.exact(d) and d.get("rule") != "voice:again" if not str(d.get("rule", "")).startswith("jev:") else \
+        was, told = str(d.get("overrode") or ""), str(said or d.get("request") or "")
+        if str(d.get("rule") or "").startswith("memory:") and not re.match(r"\W*(?:please\s+)?(?:remember|note|keep\s+in\s+mind|don'?t\s+forget)\b", told, re.I):
+            return not router.named(told, self.name)  # (2026-12-31: "my name is …" is said in any video, and what is kept answers aloud)
+        if d.get("rule") in ("sleep", "wake"):
+            return self.name.lower() not in told.lower()  # ("good night" is said to anyone, and it switched the microphone off)
+        exact = router.exact(d) and d.get("rule") not in ("voice:again", "minutes:ask", "minutes:met", "day") if not str(d.get("rule", "")).startswith("jev:") else \
             bool(was) and router.exact({"intent": "TASK", "rule": was}) and was != "fallback"
         return not exact and not router.named(said or d.get("request") or "", self.name)
 
@@ -5169,7 +5177,7 @@ class Monday:
                 self.reply(await asyncio.to_thread({"charger": computer.charger_text, "state": computer.state_text, "downloads": computer.downloads_text}.get(d["power"], computer.uptime_text)))
             elif intent == "SYSTEM" and d.get("sound"):
                 from . import audio
-                self.reply(await asyncio.to_thread(audio.told, d["sound"], bool(getattr(self, "mic_off", False))))
+                self.reply(await asyncio.to_thread(audio.told, d["sound"], bool(getattr(self, "mic_off", False)), muted=bool(d.get("muted"))))
             elif intent == "SYSTEM":
                 self.system = {**(self.system or {}), "gpu": await self.metrics.gpu()}
                 self.reply(await asyncio.to_thread(self.system_text, d.get("request") or ""))  # (a sleeping disk or Windows' battery report takes seconds)
@@ -5203,13 +5211,25 @@ class Monday:
                 await self.cmd_graphify_update(d["project"])
             elif intent == "GRAPHIFY_QUERY":
                 await self.cmd_graphify_query(d)
+            elif (intent == "MEMORY" and str(d.get("rule") or "").startswith("memory:") or intent == "LOGS" and (d.get("did") or d.get("day"))) and not self._own_way(source):
+                self.reply("Only you can ask me that: in my window, by voice or on your phone.", meta={"quiet": True})
+            elif intent == "MEMORY" and d.get("items"):
+                self.reply(memory_words(await asyncio.to_thread(memory.items)))
+            elif intent == "MEMORY" and d.get("rule") in ("memory:ask", "memory:forget"):
+                self.reply(await asyncio.to_thread(self.told_text, d.get("about") or d["request"], bool(d.get("about"))), meta={"memory": True})
             elif intent == "MEMORY":
                 said = await self.recall_meeting(d["request"])  # a saved MOM that speaks of it answers first (docs/adr/0032)
                 self.reply(said or self.recall(d["request"], msg["id"]), meta={"memory": True, **({"answer": True} if said else {})})
             elif intent == "ANALYTICS":
                 self.reply(self.analytics_text())
+            elif intent == "LOGS" and d.get("did"):
+                self.reply(self.missed_text() if d.get("of") == "missed" else self.asked_text(d["did"]) if d.get("of") == "asked" else self.did_text(d["did"], d.get("of") == "failed"))
             elif intent == "LOGS" and d.get("day"):
-                self.reply(self.day_text(d["day"], await asyncio.to_thread(files.recent, day=d["day"])))
+                for day in ("today", "yesterday") if d["day"] == "last" else (d["day"],):  # (last: "where did I leave off")
+                    said = self.day_text(day, await asyncio.to_thread(self.day_files, day))
+                    if not re.fullmatch(r"I know of nothing.*|[^\n]*\n• You sent me \d+ messages?\.", said):
+                        break
+                self.reply(said)
             elif intent == "LOGS":
                 self.reply(self.logs_text(d.get("task_id")), task_id=d.get("task_id"))
             elif intent == "STOP_CONFIRM":
@@ -6671,6 +6691,15 @@ class Monday:
                 " Other programs' screen sharing, like a video call's, I can't see."
         if what == "phone":
             return self.phone_text()
+        at_ = lambda x: re.sub(r"^(?=\d)", "at ", remindmod.say_time(x, time.time()))  # noqa: E731
+        if what == "spoke":
+            r = self.db.one("SELECT created_at FROM messages WHERE id < ? AND " + THEIRS_SQL + " ORDER BY id DESC LIMIT 1", _command.get() or 1 << 60)
+            return f"Before this, you last wrote or spoke to me {at_(r['created_at'])}." if r else "This is the first thing you've asked me."
+        if what == "research":  # ("is my research ready": a chat AI can't know)
+            if now_ := self.writing():
+                return f"Not yet. I'm still on {now_[0]}."
+            r = self.db.one("SELECT json_extract(meta, '$.document.name') AS name, created_at FROM messages WHERE role='monday' AND meta LIKE '%\"document\": {%' AND NOT EXISTS (SELECT 1 FROM messages u WHERE u.id = json_extract(messages.meta, '$.reply_to') AND u.source = ?) ORDER BY id DESC LIMIT 1", TEST)
+            return "I'm not writing anything now. " + (f"The last document I made is “{r['name']}”, {at_(r['created_at'])}. “Open my last research” opens it." if r and r["name"] else "I haven't made a document yet.")
         if what == "online":
             net = (self.components.get("internet") or {}).get("status")
             return {"online": "Yes, I'm here, and this PC has internet.", "offline": "I'm here, but this PC has no internet now. What I do on this PC itself still works."}.get(net, "I'm here. I haven't looked at the internet yet.")
@@ -6691,14 +6720,29 @@ class Monday:
             return own + (f" My last answer from an AI came from {writer(r['model'])} ({remindmod.say_time(r['created_at'], time.time())})." if r else "") + " What you ask me to do on this PC mostly needs none."
         if what == "camera":  # (Windows' own record of who uses it misses programs, Monday's ear for one: no "nobody" from that)
             return "Yes, I'm using it now." if self.vision.cap is not None else "I'm not using it. Whether another program is, I can't say for sure: the small light next to the camera is on then."
+        if what == "asked":
+            from . import clips
+            said = self.db.one("SELECT text, created_at FROM messages WHERE role='user' AND id < ? AND source IS NOT ? ORDER BY id DESC LIMIT 1", _command.get() or 1 << 60, TEST)
+            if not said:
+                return "Nothing before this."
+            return f"“{said['text'].strip()[:300]}”, {remindmod.say_time(said['created_at'], time.time())}." if not clips.tells_secret(said["text"]) else "The last thing you asked seems to hold a password or a code, so I don't repeat it."
         last = None if self.runs else self.db.one("SELECT title, status, created_at FROM tasks WHERE source IS NOT ? ORDER BY created_at DESC LIMIT 1", TEST)
         if not last:
             return self.status_text()
         how = {"COMPLETED": "done", "FAILED": "it failed", "CANCELLED": "stopped"}.get(last["status"], last["status"].replace("_", " ").lower())
         return f"The last thing I did for you: “{last['title']}”, {remindmod.say_time(last['created_at'], time.time())}: {how}."
 
+    def writing(self):
+        """The owner's requests whose answer is being written now (a research, a chat answer, another AI: no task of their own), each as “its words”, how long so far."""
+        from . import clips
+        rows = [self.db.one("SELECT text, created_at FROM messages WHERE id=?", m) for m in dict.fromkeys(self.talk_req.values()) if m and m != _command.get() and not self._is_test(m)]
+        return [("something of yours" if clips.tells_secret(r["text"]) else f"“{memory.gist(r['text'], 80)}”") + f", {remindmod.say_length(max(1, round(time.time() - r['created_at'])))} so far" for r in rows if r]
+
     def status_text(self, agent=None):
         runs = [r for r in self.runs.values() if agent is None or r.agent == agent]
+        now_ = [] if agent else self.writing()  # (while a research was being written, "what are you working on" said "Nothing is running", 2026-12-31)
+        if not runs and now_:
+            return "I'm working on " + "; and on ".join(now_) + "."
         if not runs:
             if agent:
                 last = self.db.one("SELECT id, title, status FROM tasks WHERE agent=? AND source IS NOT ? ORDER BY created_at DESC LIMIT 1", agent, TEST)
@@ -6713,7 +6757,7 @@ class Monday:
             out.append(f"{NAMES[r.agent]} · {t['id']}: {t['title']}" + (f" ({t['project']})" if t.get("project") else "")
                        + f"\nStatus: {t['status'].replace('_', ' ').lower()}. Current: {t['current_action'] or 'working…'}. "
                        + f"Running {mins:.0f} min.")
-        return "\n\n".join(out)
+        return "\n\n".join(out + [f"I'm also on {x}." for x in now_])
 
     async def cmd_stop(self, d):
         self.emit("SCREEN_MARKS", {"marks": []}, persist=False)  # what Monday marked on the screen goes too (the owner, 2026-10-29)
@@ -7717,6 +7761,10 @@ class Monday:
         """Where the request being answered was typed or said: "desktop", "phone:…"."""
         return (self.db.one("SELECT source FROM messages WHERE id=?", _command.get()) or {}).get("source") or ""
 
+    def _own_way(self, source):
+        """Did this come by one of the owner's own ways in (window, voice, phone, routine)? What Monday remembers of them, and their day, is told to nobody else: no bot, webhook or MCP prompt (2026-12-31)."""
+        return not _chatroom.get() and not str(source).startswith("bot:") and bool(FROM_OWNER.get() or str(source).startswith(("phone:", "routine")))
+
     def _there(self):
         """Is the owner there to be asked (not a routine, a bot, a room or a test)?"""
         return bool(FROM_OWNER.get() or self._came_from().startswith("phone:")) and not _bot.get() and not _chatroom.get() and not self._is_test(_command.get())
@@ -8288,6 +8336,13 @@ class Monday:
             return self.reply(M.found_words(M.find(self.db, d.get("q") or ""), d.get("q") or ""), meta={"answer": True})
         if op == "pending":
             return self.reply(M.pending_words(self.db), meta={"answer": True})
+        if op == "met":  # (past meetings are what was recorded here; the calendar holds the coming ones)
+            a, b = chatsmod.since(d.get("since"))
+            its = self.db.all("SELECT title, started_at, seconds FROM meetings WHERE started_at >= ? AND started_at < ? ORDER BY started_at DESC", a or 0, b or time.time())
+            if not its:
+                return self.reply(f"I recorded no meeting{' ' + d['since'] if d.get('since') else ''}. One I didn't record, I can't know.", meta={"answer": True})
+            say = lambda r: f"“{r['title'] or 'Untitled'}”, {re.sub('^(?=[0-9])', 'today at ', remindmod.say_time(r['started_at'], time.time()))}" + (f", {remindmod.say_length(r['seconds'])}" if (r["seconds"] or 0) >= 1 else "")  # noqa: E731
+            return self.reply((f"I have recorded {len(its)} meeting{'s' * (len(its) != 1)} so far. " if d.get("many") else "") + f"The last meeting I recorded: {say(its[0])}." if not d.get("since") else f"I recorded {len(its)} meeting{'s' * (len(its) != 1)} {d['since']}: {'; '.join(say(r) for r in its[:6])}.", meta={"answer": True})
         if op == "compare":
             two = M.pick_two(self.db, d.get("q") or "", here)
             if not two:
@@ -8818,7 +8873,7 @@ class Monday:
             if not text:
                 return self.reply("Nothing was said here just before, so there's nothing for me to remember. Say it in one sentence, like “remember that my locker is number 12”.")
         note = memory.remember(kind, text, self.known_names(), source=f"message {msg['id']}")
-        self.receipt(None, "memory.remember", "success", {"kind": kind, "note": str(note.relative_to(ROOT)), "text": text})
+        self.receipt(None, "memory.remember", "success", {"kind": kind, "note": str(note.relative_to(ROOT)) if note.is_relative_to(ROOT) else str(note), "text": text})
         self.emit("MEMORY_SAVED", {"kind": kind, "text": text, "note": note.stem})
         if not quiet:
             self.reply(f"Noted: {text}. Saved to {note.stem} in your Obsidian vault.", meta={"memory": True})
@@ -9556,6 +9611,24 @@ class Monday:
                    key=lambda x: x[1], default=(None, None))
         return {"segments": stats, "bottleneck": slow[0], "recent": recent[:20]}
 
+    def told_text(self, about, forget=False):
+        """A fact the owner told Monday, asked back or taken back (memory.told). One line is forgotten, never a guess among several."""
+        got = memory.told(about)
+        if forget and not (FROM_OWNER.get() or self._came_from().startswith("phone:")):
+            return "Only you can have me forget something: say it in my own window, by voice or on your phone."
+        if not got:
+            return "I keep nothing like that, so there's nothing to forget." if forget else "I find no line about that in what I keep." + (f" What comes nearest: {'; '.join(f'“{memory.gist(x)}”' for x in near)}." if (near := memory.near(about)) else "") + " Say it in one sentence, like “my brother's birthday is on 9 May”, and I keep it."
+        if not forget:
+            return "You told me: " + "; ".join(f"“{x}”" for x in list(dict.fromkeys(g["text"] for g in got))[:5 if "allerg" in about.lower() else 1]) + "."  # (every allergy; of anything else what they said last)
+        if len({g["text"].lower() for g in got}) > 1:
+            return "Which one? I keep: " + "; ".join(f"“{memory.gist(g['text'])}”" for g in got[:5]) + ". Say it with one more word of it."
+        if not memory.whole(about, got[0]["text"]):
+            return f"What comes nearest is “{got[0]['text']}”. That says more than you named, so I left it: the Library page shows it, and there you can forget it."
+        for g in got:
+            memory.forget(g["id"])
+        self.receipt(None, "memory.forget", "success", {"lines": len(got)})
+        return f"Forgotten: “{got[0]['text']}”. The line now stands in Forgotten.md in your vault, where I don't look."
+
     async def recall_meeting(self, text):
         """"What did we decide about the website?": when a saved MOM speaks of it, the answer comes from that MOM's record (docs/adr/0032). None: memory's own search answers."""
         from . import meeting as M
@@ -9672,6 +9745,65 @@ class Monday:
             "streak_days": streak(ever, day_of(today)),
         }
 
+    def asked_text(self, day):
+        """“What did I ask you yesterday”: their own requests of that time, the newest first (a word search for “ask” and “yesterday” until 2026-12-31)."""
+        from . import clips
+        a, b = chatsmod.since(day)
+        its = [r["text"].strip() for r in self.db.all(f"SELECT text FROM messages WHERE {THEIRS_SQL} AND id < ? AND created_at >= ? AND created_at < ? ORDER BY id DESC",
+                                                      _command.get() or 1 << 60, a, b or time.time())]
+        if not its:
+            return f"You asked me nothing {day}."
+        its = [x for x in dict.fromkeys(memory.gist(x, 100) for x in its if x and not clips.tells_secret(x))]
+        return f"{day[:1].upper()}{day[1:]} you asked me {len(its)} thing{'s' * (len(its) != 1)}. The last ones:\n" + "\n".join(f"• {x}" for x in its[:10])
+
+    def missed_text(self, now=None):
+        """“What did I miss”: what ended, failed or rang since the owner's last word before their last break (half an hour without one), from Monday's own
+        records (2026-12-31: a chat AI said "You haven't missed anything" and had looked nowhere)."""
+        from . import clips
+        now = now or time.time()
+        mine = lambda s: s in (None, "desktop") or str(s).startswith("phone:")  # noqa: E731
+        back = left = now
+        for r in self.db.all(f"SELECT created_at FROM messages WHERE {THEIRS_SQL} AND id < ? AND created_at < ? AND created_at > ? ORDER BY created_at DESC", _command.get() or 1 << 60, now, now - 7 * 86400):
+            left = r["created_at"]
+            if back - left >= AWAY_S:
+                break
+            back = left
+        else:
+            left = min(left, now - 86400)
+        its = [t for t in self.db.all("SELECT title, prompt, status, error, source, created_at, finished_at FROM tasks WHERE source IS NOT ? AND (finished_at >= ? AND finished_at <= ? OR finished_at IS NULL AND created_at >= ?) ORDER BY created_at DESC", TEST, left, now, now - 86400)
+               if not (mine(t["source"]) and t["created_at"] >= back) and not (t["status"] in ("COMPLETED", "CANCELLED") and t["finished_at"] and t["finished_at"] < left + 120)  # (what they asked last and saw end isn't missed; that it failed is)
+               and not clips.tells_secret(t["prompt"] or "")]
+        told = [r["text"] for r in self.db.all("SELECT text, created_at FROM messages WHERE role='user' AND source='routine' AND id < ? AND created_at >= ? AND created_at <= ? ORDER BY id DESC", _command.get() or 1 << 60, left, now)
+                if not any(t["source"] == "routine" and abs(t["created_at"] - r["created_at"]) < 60 for t in its)]  # (one that became a task is told as that)
+        rang = self.db.all("SELECT kind, text, rung_at FROM reminders WHERE rung_at >= ? AND rung_at <= ? ORDER BY rung_at DESC", left, now)
+        clock = lambda x: time.strftime("%H:%M" if now - x < 43200 else "%a %H:%M", time.localtime(x))  # noqa: E731
+        some = lambda xs: "; ".join(list(dict.fromkeys(xs))[:5]) + (f"; and {n} more" if (n := len(dict.fromkeys(xs)) - 5) > 0 else "")  # noqa: E731
+        out = [(w, some(x)) for w, x in (("Waits for your answer", [t["title"] for t in its if t["status"] in ("WAITING_FOR_PERMISSION", "WAITING_FOR_USER")]),
+                                         ("Failed", [f"{t['title']} ({memory.gist(t['error'] or 'no reason kept', 80)})" for t in its if t["status"] == "FAILED"]), ("Cut off when I stopped", [t["title"] for t in its if t["status"] == "INTERRUPTED"]), ("Done", [t["title"] for t in its if t["status"] == "COMPLETED"]),
+                                         ("Still going", [t["title"] for t in its if t["status"] in ("RUNNING", "QUEUED", "WAITING", "STARTING", "VERIFYING")]), ("Stopped", [t["title"] for t in its if t["status"] == "CANCELLED"]),
+                                         ("Rang", [f"{r['text'] or 'a ' + r['kind']} at {clock(r['rung_at'])}" for r in rang]), ("Your routines asked", [memory.gist(x, 60) for x in told if not clips.tells_secret(x)])) if x]
+        since = f"since {clock(left)}"
+        return (f"What I have {since}:\n" + "\n".join(f"• {w}: {x}" for w, x in out) if out else f"Nothing with me {since}: no task ended and no reminder rang.") + "\nYour mail and other apps' messages I didn't look at."
+
+    def did_text(self, day, failed=False):
+        """“What did you do today”: the tasks Monday itself had in that time, its routines' too (2026-12-31: "Nothing is running" was the answer)."""
+        a, b = chatsmod.since(day)
+        its = [t for t in self.db.all("SELECT title, status, error FROM tasks WHERE source IS NOT ? AND created_at >= ? AND created_at < ? ORDER BY created_at DESC", TEST, a, b or time.time())]
+        if failed:
+            its = [t for t in its if t["status"] in ("FAILED", "INTERRUPTED")]
+            why = {}
+            for t in its:  # (one that failed five times is named once, with the last reason)
+                why.setdefault(t["title"], memory.gist(t["error"] or "no reason kept", 120))
+            return f"No task failed {day}." if not its else f"{len(its)} task{'s' * (len(its) != 1)} failed {day}:\n" + "\n".join(f"• {x}: {y}" for x, y in list(why.items())[:6])
+        if not its:
+            return f"I had no task {day}, only what we said here."
+        names = list(dict.fromkeys(t["title"] for t in its))
+        return f"I had {len(its)} task{'s' * (len(its) != 1)} {day} ({ended_words(t['status'] for t in its)}). The last ones:\n" + "\n".join(f"• {x}" for x in names[:6])
+
+    @staticmethod
+    def day_files(day):
+        return files.recent(day=day)  # (in _dispatch "files" are the request's attachments: "what did I do today" ended in an error there until 2026-12-31)
+
     def day_text(self, day, opened, now=None):
         """The owner's day as this PC knows it: what they asked, meetings, notes, files opened (`opened`: files.recent's answer). Routines and tests aren't
         theirs. (2026-12-24: "what did I do today" showed the last task's log.)"""
@@ -9680,14 +9812,13 @@ class Monday:
         mine = "(source IS NULL OR source = 'desktop' OR source LIKE 'phone:%')"
         rows = lambda q: self.db.all(q, start, end)  # noqa: E731
         some = lambda xs, n=6: ", ".join(xs[:n]) + (f" and {len(xs) - n} more" if len(xs) > n else "")  # noqa: E731
-        said = rows(f"SELECT id FROM messages WHERE role = 'user' AND {mine} AND created_at >= ? AND created_at < ?")
+        said = rows(f"SELECT id FROM messages WHERE {THEIRS_SQL} AND created_at >= ? AND created_at < ?")
         tasks = rows(f"SELECT title, status FROM tasks WHERE {mine} AND created_at >= ? AND created_at < ? ORDER BY created_at")
         met = [r["title"] or "Untitled" for r in rows("SELECT title FROM meetings WHERE started_at >= ? AND started_at < ? ORDER BY started_at")]
         wrote = [r["title"] or "Untitled" for r in rows("SELECT title FROM notes WHERE deleted_at IS NULL AND updated_at >= ? AND updated_at < ? ORDER BY updated_at DESC")]
         seen = [x[2:].split(" · ")[0] for x in opened["text"].splitlines() if x.startswith("• ")]
-        ended = [(sum(t["status"] == k for t in tasks), w) for k, w in (("COMPLETED", "done"), ("FAILED", "failed"), ("CANCELLED", "stopped"))]
         out = [f"You sent me {len(said)} message{'s' * (len(said) != 1)}." if said else "",
-               f"Tasks: {some([t['title'] for t in tasks])} ({', '.join(f'{n} {w}' for n, w in ended if n) or 'still going'})." if tasks else "",
+               f"Tasks: {some([t['title'] for t in tasks])} ({ended_words(t['status'] for t in tasks)})." if tasks else "",
                f"Meetings: {some(met)}." if met else "", f"Notes: {some(wrote)}." if wrote else "", f"Files opened: {some(seen)}." if seen else ""]
         out = [x for x in out if x]
         return f"{day.capitalize()}, as far as I can see on this PC:\n" + "\n".join(f"• {x}" for x in out) if out else f"I know of nothing you did here {day}: no message to me, no meeting, no note and no file opened."
@@ -11108,6 +11239,23 @@ OPTIONAL_LOGINS = {"claude_code", "codex"}
 STARTUP_SHOWN = 4  # running ones named in the notification; the rest counted
 
 
+def ended_words(states):
+    """"3 done, 1 failed, 1 cut off, 2 still going" of these tasks' states."""
+    states = list(states)
+    n = [(sum(s in of for s in states), w) for of, w in ((("COMPLETED",), "done"), (("FAILED",), "failed"), (("INTERRUPTED",), "cut off"), (("CANCELLED",), "stopped"), (TASK_ACTIVE, "still going"))]
+    return "still going" if n[-1][0] == len(states) else ", ".join(f"{k} {w}" for k, w in n if k)
+
+
+def memory_words(items):
+    """“What do you remember about me?”: the lines about the owner themself; researches and projects are counted (2026-12-31: it was a word search for “remember”)."""
+    own, rest = [m for m in items if m["kind"] in ("preference", "fact")], [m for m in items if m["kind"] not in ("preference", "fact")]
+    if not items:
+        return "Nothing yet. Say “remember that …” and I keep it."
+    said = "\n".join(f"• {memory.gist(m['text'])}" for m in own[:12]) if own else ""
+    more = [f"{len(own) - 12} more about you"] * (len(own) > 12) + [f"{len(rest)} about your research and projects"] * bool(rest)
+    return (f"About you I remember:\n{said}\n" if own else "About you yourself nothing yet. ") + (f"And {' and '.join(more)}. " if more else "") + "The Library page shows all of it, and there you can correct or forget a line."
+
+
 def startup_words(comps):
     """The start-up check in a notification's few words: what needs the owner first (a sign-in, in that tool's own words), what is down,
     then how many run (the first STARTUP_SHOWN named), offline said apart (Monday still works on this PC), what isn't set up.
@@ -11306,6 +11454,8 @@ if __name__ == "__main__":  # python -m core.monday: the pure rules here (the re
     # how this PC is doing: all of it, or only what was asked about (2026-12-23: "how much battery is left" was answered with the CPU, the RAM and the GPU first)
     import psutil
     pc = types.SimpleNamespace(system={"cpu": 18.2, "ram": {"percent": 88, "used": 14 * 2**30, "total": 16 * 2**30}, "gpu": {"util": 5}}, components={}, runs={})
+    mem_ = [{"kind": "preference", "text": f"likes lamp {i}"} for i in range(13)] + [{"kind": "research", "text": "kilns"}]
+    assert "likes lamp 0" in memory_words(mem_) and "1 more about you and 1 about your research" in memory_words(mem_) and "kilns" not in memory_words(mem_) and memory_words([]).startswith("Nothing yet")
     assert "haven't checked" in Monday.system_text(pc), "nothing looked at yet: not “all up”"
     pc.components = {"ollama": {"status": "online"}, "listening": {"status": "blocked", "detail": "The microphone is muted in Windows."}, "computer": {"status": "unavailable", "detail": "x"}}
     assert Monday.system_text(pc).endswith("Needs attention: the ear: The microphone is muted in Windows; Monday's hands unavailable."), Monday.system_text(pc)
@@ -11607,6 +11757,10 @@ if __name__ == "__main__":  # python -m core.monday: the pure rules here (the re
     assert not room("fast-path") and not room("jev:mcp", overrode="fast-path") and not room("jev:office", said="Monday, make a deck") \
         and not Monday.room_talk(me, {"intent": "TOOL", "rule": "jev:office"}, "held", "and Powerpoint."), "exact, named or held: it runs"
 
+    assert room("day", "LOGS", "where was I") and room("minutes:met", "MINUTES", "when was our last meeting") and not room("day", "LOGS", "Monday, what did I miss"), "the owner's day isn't told to the room"
+    assert room("sleep", "SLEEP", "good night") and room("wake", "WAKE", "good morning") and room("minutes:ask", "MINUTES", "we said so in the last meeting") and not room("sleep", "SLEEP", "good night Monday"), "said to each other, too"
+    assert room("memory:fact", "REMEMBER", "my name is Kiran") and room("memory:ask", "MEMORY", "what's my wife's name") and room("memory:fact", "REMEMBER", "mera naam Kiran hai") and not room("memory:fact", "REMEMBER", "Monday, my name is Kiran") \
+        and not room("memory:fact", "REMEMBER", "remember that the gate code changed") and not Monday.room_talk(me, {"intent": "REMEMBER", "rule": "memory:fact"}, "held", "my name is Kiran"), "said by anyone in the room"
     _long = "So the green chairs go there, Monday, lamps, yes, and then we paint the other wall a bit later on."  # (made up, as every sentence here)
     _talk = lambda said=_long, spoken="woke", intent="CLARIFY", kind="chat", unclear=0.8: Monday.no_request({"intent": intent, "jev": {"speech_kind": kind, "ambiguous": unclear}}, spoken, said)  # noqa: E731
     assert _talk() and _talk(intent="CHAT", kind="dictation") and not _talk("Well, well, tell me five facts about owls.") and not _talk(kind="question") and not _talk(kind="command") \
@@ -11805,6 +11959,7 @@ if __name__ == "__main__":  # python -m core.monday: the pure rules here (the re
         assert at("start", "B") > at("end", "A") and order[at("end", "A")][2] == "COMPLETED", ("one screen: B after A", order)
         assert at("start", "R") < at("end", "A"), ("research holds nothing: it ran beside A", order)
         assert at("end", "L") < at("end", "A") and not any(tid == "L" for tid, _w in said), ("a look waits for no one's screen (2026-10-29)", order)
+        assert look_plan([{"tool": "filesystem", "action": "size"}]) and not look_plan([{"tool": "filesystem", "action": "delete"}]), "counting a drive takes a minute and needs no screen (2026-12-31)"
         assert look_plan([{"tool": "computer", "action": "point"}]) and not look_plan([{"tool": "computer", "action": "read_screen"},
                                                                                        {"tool": "computer", "action": "click"}]) and not look_plan([])
         assert ("B", "Waiting for the screen: A is using it") in said, ("the waiting one says who has the screen", said)
@@ -12309,6 +12464,31 @@ if __name__ == "__main__":  # python -m core.monday: the pure rules here (the re
             _own.remote, _own.vision = types.SimpleNamespace(watching=lambda: {"phones": [{"name": "Test phone", "since": time.time()}]}), types.SimpleNamespace(cap=1)
             assert _tell("recording") == "Yes, I'm taking the minutes of a meeting, 12 minutes 34 seconds so far, and it is paused now.", _tell("recording")
             assert _tell("watched").startswith("Yes: Test phone since ") and _tell("camera").startswith("Yes") and _tell("last").startswith("The last thing I did for you: “"), _tell("last")
+            # an answer being written is work too (2026-12-31: "Nothing is running" in the middle of a research)
+            _own.talk_req, _own._is_test, _own.writing = {}, lambda m_: m_ == 7, lambda: Monday.writing(_own)
+            assert _tell("research").startswith("I'm not writing anything now. ") and Monday.status_text(_own).startswith("Nothing is running."), _tell("research")
+            _own.talk_req = {"a": db2.insert("messages", role="user", kind="text", text="research green tea", created_at=time.time() - 130), "b": 7}
+            assert _tell("research") == "Not yet. I'm still on “research green tea”, 2 minutes 10 seconds so far." and Monday.status_text(_own) == "I'm working on “research green tea”, 2 minutes 10 seconds so far.", Monday.status_text(_own)
+            assert re.match(r"Before this, you last wrote or spoke to me (?:at \d|yesterday at \d)", _tell("spoke")), _tell("spoke")
+            def _met(since="", source="routine"):
+                got = []
+                try:
+                    Monday.cmd_minutes(types.SimpleNamespace(db=db2, minutes=_own.minutes, reply=lambda x_, **k_: got.append(x_)), {"op": "met", "since": since}, source).send(None)
+                except StopIteration:
+                    return got[0]
+            assert _met() == "I recorded no meeting. One I didn't record, I can't know." and _met(source="mcp").startswith("Only you can read"), _met()
+            db2.insert("meetings", title="Roof plans", status="ready", started_at=t - 86400 * 40, seconds=1500, updated_at=t)
+            assert _met().startswith("The last meeting I recorded: “Roof plans”, on ") and _met().endswith(", 25 minutes.") and _met("today") == "I recorded no meeting today. One I didn't record, I can't know.", (_met(), _met("today"))
+            # one kept line is forgotten; of several none is picked
+            _was, _gone = (memory.told, memory.forget), []
+            try:
+                memory.told, memory.forget = (lambda q_: [{"id": 1, "text": "my cat is called Miso"}] + [{"id": 2, "text": "my cat is called Tofu"}] * ("cat" == q_)), _gone.append
+                _say = lambda q_, f_, by_="phone:x": Monday.told_text(types.SimpleNamespace(receipt=lambda *a_, **k_: None, _came_from=lambda: by_), q_, f_)  # noqa: E731
+                assert _say("my cat's name", True, "mcp").startswith("Only you") and not _gone
+                assert "I left it" in _say("Miso", True) and not _gone, "a part of a line never takes the line"
+                assert _say("my cat's name", False) == "You told me: “my cat is called Miso”." and _say("cat", True).startswith("Which one?") and not _gone and _say("my cat's name", True).startswith("Forgotten: “my cat is called Miso”") and _gone == [1]
+            finally:
+                memory.told, memory.forget = _was
             assert "by desktop" in Monday.status_text(me, "hermes") and "TASK-2026-0000" in Monday.logs_text(me), (Monday.status_text(me, "hermes"), Monday.logs_text(me))
             # the owner's day: only that day's, never a test's; nothing known is said as nothing
             db2.insert("tasks", id="TASK-2026-0009", title="from yesterday", prompt="x", agent="hermes", status="FAILED", created_at=t - 86400, route={}, source="phone:X")
@@ -12317,6 +12497,27 @@ if __name__ == "__main__":  # python -m core.monday: the pure rules here (the re
             assert "by desktop (1 done)" in day_ and "Files opened: lease.pdf." in day_ and f"by {TEST}" not in day_ and "yesterday" not in day_, day_
             assert "from yesterday (1 failed)" in Monday.day_text(me, "yesterday", {"text": "none"}, now=t) and "by desktop" not in Monday.day_text(me, "yesterday", {"text": "none"}, now=t)
             assert Monday.day_text(me, "yesterday", {"text": "none"}, now=t - 9 * 86400).startswith("I know of nothing you did here yesterday")
+            assert Monday.did_text(me, "yesterday", True) == "1 task failed yesterday:\n• from yesterday: no reason kept" and Monday.did_text(me, "today", True) == "No task failed today.", Monday.did_text(me, "yesterday", True)
+            for x_, at_ in (("dim the lamp", t - 86400), ("my wifi password is Kite7Lamp3Moss9!", t - 86400)):
+                db2.insert("messages", role="user", kind="text", text=x_, created_at=at_, source="desktop")
+            assert "• dim the lamp" in Monday.asked_text(me, "yesterday") and "Kite7" not in Monday.asked_text(me, "yesterday") and "dim the lamp" not in Monday.asked_text(me, "today"), Monday.asked_text(me, "yesterday")
+            db2.x = [db2.insert("messages", role="user", kind="text", text=x_, created_at=t - s_, source="desktop") for x_, s_ in (("water the fern", 9000), ("and now", 60))]
+            for id_, title_, st_, s_, src_ in (("a", "tidy the attic", "COMPLETED", 5000, "routine"), ("b", "bake a cake", "FAILED", 4000, "desktop"), ("c", "seen at once", "COMPLETED", 8995, "desktop"), ("d", "just now", "COMPLETED", 30, "desktop"), ("e", "a test's", "COMPLETED", 4000, TEST)):
+                db2.insert("tasks", id=f"TASK-miss-{id_}", title=title_, prompt=title_, agent="tool", status=st_, created_at=t - s_ - (0 if id_ == "d" else 6 if id_ == "c" else 4100 if id_ == "b" else 2), finished_at=t - s_ + 1, route={}, source=src_)
+            for x_, s_ in (("tidy up the attic please", 5002), ("how is the weather", 3500)):
+                db2.insert("messages", role="user", kind="text", text=x_, created_at=t - s_, source="routine")
+            db2.insert("reminders", kind="reminder", text="feed the cat", at=t - 3000, created_at=t - 9500, rung_at=t - 3000)
+            miss_ = Monday.missed_text(me, t)
+            assert "Done: tidy the attic" in miss_ and "Failed: bake a cake (no reason kept)" in miss_ and "Rang: feed the cat at " in miss_ and "Your routines asked: how is the weather" in miss_ and "please" not in miss_ and not any(x_ in miss_ for x_ in ("seen at once", "just now", "a test's")), miss_
+            film_ = db2.insert("messages", role="user", kind="text", text="the ship leaves at dawn", created_at=t - 2400, source="desktop")  # heard from a film, kept quiet: not theirs
+            db2.insert("messages", role="monday", kind="system", text="Stayed quiet", created_at=t - 2399, meta={"quiet": True, "reply_to": film_, "room": {"named_only": True}})
+            for id_, st_, s_ in (("f", "FAILED", 8911), ("g", "WAITING_FOR_PERMISSION", None), ("h", "WAITING_FOR_USER", None), ("i", "INTERRUPTED", 4000), ("j", "CANCELLED", 4000)):
+                db2.insert("tasks", id=f"TASK-miss-{id_}", title=f"kite {id_}", prompt="x", agent="tool", status=st_, created_at=t - 9001, finished_at=s_ and t - s_, route={}, source="desktop")
+            miss_ = Monday.missed_text(me, t)
+            assert all(x_ in miss_ for x_ in ("Waits for your answer: ", "kite g", "kite h", "Cut off when I stopped: kite i", "Stopped: kite j", "kite f (no reason kept)", "Done: tidy the attic")), miss_
+            assert "the ship leaves" not in Monday.asked_text(me, "today") + Monday.asked_text(me, "yesterday")
+            assert ended_words(["INTERRUPTED"]) == "1 cut off" and ended_words(["RUNNING"]) == "still going" and ended_words(["COMPLETED", "WAITING_FOR_USER"]) == "1 done, 1 still going"
+            assert Monday.missed_text(me, t + 40 * 86400).startswith("Nothing with me since "), Monday.missed_text(me, t + 40 * 86400)
             db2.c.close()
         assert same_words("what is this total outstanding dues", "what is what is this total outstanding dues") and not same_words("open notepad", "open notepad") \
             and not same_words("what is this total due", "what is the weather today") and not same_words(None, "what is this total due")

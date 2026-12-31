@@ -42,11 +42,36 @@ _RULES = [
     ("decision", re.compile(r"^(?:let'?s\s+|we'?ll\s+|we\s+will\s+|i'?ll\s+|going\s+to\s+)?(?:use|go\s+with|stick\s+with|switch\s+to|standardi[sz]e\s+on)\s+"
                             r"(?P<what>[\w.+#/-]+(?:\s+[\w.+#/-]+){0,2})\s+(?:for|as|in)\s+(?:the\s+|our\s+|my\s+)?(?P<scope>(?:[\w-]+\s+){0,3}(?:"
                             + _SCOPE + r"))$", re.I)),
-    ("decision", re.compile(r"^(?:we\s+(?:have\s+)?decided|i(?:'ve|\s+have)?\s+decided|decision:)\s+(?:to\s+|that\s+|on\s+)?(?P<text>.{4,300})$", re.I)),
+    ("decision", re.compile(r"^(?:we\s+(?:have\s+)?decided|i(?:'ve|\s+have)?\s+decided|decision:)\s+(?:to\s+|that\s+|on\s+)?(?P<text>(?!(?:it|that|this|so|not\s+to|yet)\b).{4,300})$", re.I)),
     ("preference", re.compile(r"^(?:i\s+(?:prefer|like|want)\s+(?P<text>.{3,200}?)\s+(?:from\s+now\s+on|always|by\s+default)|"
                               r"(?:from\s+now\s+on|always),?\s+(?P<text2>.{3,200})|i\s+prefer\s+(?P<text3>.{3,200}))$", re.I)),
     ("fact", re.compile(r"^(?:remember|note|keep\s+in\s+mind|don'?t\s+forget)\s+(?:that\s+)?(?P<text>.{3,300})$", re.I)),
+    # a plain lasting fact about them (2026-12-31: "I have noted that" from a chat AI, and nothing was kept; a birthday became a failed calendar entry). No numbers of cards, no passwords, no day that moves
+    ("fact", re.compile(r"^(?!.*\b(?:pass\s?(?:word|code)|pin|otp|cvv|card|bank|account|but|because|today|tomorrow|yesterday|next|this)\b)(?:(?!.*\band\b)(?:my|our)\s+(?:(?:[\w'’]+\s+){1,3}(?:is|are)\s+(?:called|named)\s+(?!(?:off|back|by|out|away|in|for|upon|to|after)\b)|"
+                        r"(?:(?:[\w'’]+\s+){0,3}name|(?:\w+['’]s\s+){0,2}(?:birthday|anniversary)|favou?rite\s+(?:\w+\s+){0,2}\w+|(?:shoe|shirt|trouser|ring|dress)\s+size)\s+is\s+(?!(?:not|wrong|too|so|missing|gone|very|already|over|coming|near)\b))|i(?:'m|\s+am)\s+allergic\s+to\s+)[^\s,;:?\n][^,;:?\n]{0,60}$", re.I)),
 ]
+
+
+def about(text):
+    """(what, whose) of a line or a question about them: ("name", "brother"), ("birthday", ""), ("favourite colour", ""), ("allergic", ""); None: nothing of that kind."""
+    t = re.sub(r"['’]s\b", "", text.lower()).replace("favorite", "favourite")
+    if m := re.search(r"\b(?:am\s+i|i(?:['’]?m|\s+am)?|my\s+(?P<who>\w+(?:\s+\w+)?)(?:\s+is)?)\s+allergic\b", t):
+        return "allergic", m["who"] or ""
+    m = re.search(r"\b(?:my|our)\s+(?P<who>(?:[\w-]+\s+){0,3}?)(?P<k>name|birthday|anniversary|(?:home\s+|office\s+)?address|e-?mail(?:\s+(?:id|address))?|blood\s+group|diet|job|favourite(?:\s+\w+){1,3}?(?=\s+(?:is|are)\b|\W*$)|(?:shoe|shirt|trouser|ring|dress)\s+size|(?:(?:is|are)\s+)?(?:called|named))\b", t)
+    return m and ("name" if m["k"].split()[-1] in ("called", "named") else " ".join(m["k"].split()), " ".join(m["who"].split()))
+
+
+_DATE = re.compile(r"(?:(?:on|in)\s+)?(?:the\s+)?(?:(?:\d{1,2}(?:st|nd|rd|th)?\s+(?:of\s+)?)?(?:jan|feb|mar|apr|may|june?|july?|aug|sep|oct|nov|dec)(?:[a-z]*)\b|\d{1,2}\s*[/.-]\s*\d{1,2}\b)", re.I)
+_NO_FACT = set("a an not no nothing none on in at up off out down back by away for upon to after of from with under every some it that this you him her them what how why where wrong right too so very all also still just now then here there missing gone "
+               "already over coming near close closed open broken stuck empty full playing crashing changing running loading lagging freezing streaming downloading updating starting stopping working dying fading ending showing buffering skipping ringing crash hang slow".split())
+
+
+def _lasts(t):
+    """Does a plain sentence tell something for good? (2026-12-31, a review: "my favourite song is playing", "my name is on the list" and "my birthday is in two weeks" were kept as facts, and the last one answered "what's my favourite song")"""
+    of, v = about(t), re.split(r"\b(?:is|are)\s+(?:called|named)\s+|\ballergic\s+to\s+|\b(?:is|are)\s+", t, maxsplit=1, flags=re.I)[-1].lower()
+    if not of or of[0] in ("birthday", "anniversary"):
+        return bool(of and _DATE.match(v))
+    return v.split()[0] not in _NO_FACT and not (of[0] == "allergic" and re.search(r"\b(?:so|please|without|order)\b", v))
 
 
 def classify(text):
@@ -59,6 +84,8 @@ def classify(text):
         m = rx.match(t)
         if m:
             g = {k: v for k, v in m.groupdict().items() if v}
+            if kind == "fact" and not g and not _lasts(t):
+                continue
             if kind == "decision" and "what" in g:
                 return kind, f"Use {g['what']} for {g['scope']}"
             return kind, (g.get("text") or g.get("text2") or g.get("text3") or t).strip()
@@ -236,6 +263,36 @@ def search(query, limit=8):
 # -- what Monday remembers, for the owner to inspect, correct and forget -----------------------------------------
 def _item_id(note, line):
     return hashlib.sha1(f"{note.relative_to(VAULT).as_posix()}|{line}".encode()).hexdigest()[:16]
+
+
+def _telling(t):
+    """The words of a line or a question that say what it is about."""
+    return {w.replace("favorite", "favourite") for w in re.findall(r"[^\W_]+", re.sub(r"['’]s\b", "", t.lower()))} - {"when", "what", "who", "is", "am", "are", "i", "m", "my", "our", "to", "the", "called", "named", "name"}
+
+
+def _own_lines():
+    return [{"id": i["id"], "text": re.sub(r"\s*\(message \d+\)$", "", i["text"])} for i in items() if i["kind"] in ("fact", "preference")]
+
+
+def told(question):
+    """What the owner told Monday about themselves, asked back: the kept lines ({id, text}, newest first) of the same thing and the same person ("when is my sister's
+    birthday"), else those with every word that matters in the question. (2026-12-31: "when is my birthday" was answered with a brother's.)"""
+    of, words = about(question), _telling(question)
+    return [i for i in _own_lines() if (about(i["text"]) == of if of else words and words <= _telling(i["text"]))]
+
+
+def whole(said, text):
+    """Does `said` name this kept line as a whole: its thing and person, or all its words? Never forgotten for a part of it ("forget I am allergic to peanuts" took the milk along, "forget my email" a line that had the word in it)."""
+    of = about(said)
+    return bool(of and of == about(text) and not _telling(said) - _telling(" ".join(of))) or _telling(said) == _telling(text)
+
+
+def near(question, n=3):
+    """Kept lines about the same person, or with a telling word of the question, for one that has no line of its own ("my sister was born on 9 May" for her birthday)."""
+    of, stem = about(question), lambda ws: {w[:5] for w in ws}
+    words = stem(_telling(question) - {"birthday", "anniversary", "favourite", "size", "how", "do", "you", "know", "tell", "me", "about", "last", "own"})
+    out = [i["text"] for i in _own_lines() if words & stem(_telling(i["text"])) or of and (a := about(i["text"])) and (a[1] == of[1] if of[1] else a[0] == of[0])]
+    return list(dict.fromkeys(out))[:n]
 
 
 def items(now=None):
@@ -435,6 +492,16 @@ if __name__ == "__main__":  # python -m core.memory
     assert classify("Monday, remember that the staging server is on port 8080") == ("fact", "the staging server is on port 8080")
     assert classify("we decided to ship on Friday")[0] == "decision" and classify("I prefer dark mode from now on")[0] == "preference"
     assert classify("use the second voice") is None and classify("should we use FastAPI for the backend?") is None
+    for x in ("my plumber is called Tomas", "my wife's name is Ana", "our landlord's name is Otto", "my sister's birthday is on 4 March", "my favourite colour is green", "I am allergic to peanuts and milk", "my shoe size is 9"):
+        assert classify(x) == ("fact", x), x
+    for x in ("our trip is called off", "my file's name is wrong", "my wifi password's name is Otto", "my sister's birthday is tomorrow", "my laptop is slow", "my folder is called tax, open it", "my card's name is Ana", "is my name Kiran", "my mom is coming", "my song is called Rain and play it", "my plumber is called Tomas?"):
+        assert classify(x) is None, x
+    assert classify("we decided it in the call") is None and classify("we decided to paint the wall green")[0] == "decision"
+    for x in ("my name is on the list", "my favourite song is playing", "my favourite app is crashing", "my sister's birthday is on Friday", "my birthday is in two weeks", "my dad is called up for duty", "my order is named wrong", "my favourite app is crash", "my wife's name is no longer Ana",
+              "I am allergic to nothing", "I'm allergic to nuts so order without nuts"):
+        assert classify(x) is None, ("a remark, no fact", x)
+    for x in ("my favourite hobby is painting", "my birthday is March 4th", "our anniversary is on the 9th of May", "my dog is named Rex", "my name is किरण"):
+        assert classify(x) == ("fact", x), x
     assert classify("open chrome") is None and classify("what time is it") is None
     assert _links("Claude Code fixed the login in Monday Core", ["Claude Code", "Monday Core"]) == "[[Claude Code]] fixed the login in [[Monday Core]]"
     assert _links("[[Open chrome and search]] with Chrome", ["Chrome"]) == "[[Open chrome and search]] with [[Chrome]]", "never a link inside a link"
@@ -555,6 +622,17 @@ if __name__ == "__main__":  # python -m core.memory
         forget(new["id"])
         assert not search("FastAPI") and len(items()) == 1, "a forgotten line is never searched"
         assert "FastAPI and SQLite" in (_sv / FORGOTTEN).read_text(encoding="utf-8"), "…but it is kept, not deleted"
+        remember("fact", "my sister's birthday is on 4 March", source="message 12"), remember("fact", "my wife is called Ana"), remember("fact", "my brother's birthday is on 9 May")
+        says_ = lambda q: [i["text"] for i in told(q)]  # noqa: E731
+        assert says_("when is my sister's birthday") == ["my sister's birthday is on 4 March"] and says_("what's my wife's name?") == ["my wife is called Ana"] and not says_("when is my mother's birthday") and not says_("what is my name")
+        assert remember("fact", "my name is Kiran") and says_("what's my name") == ["my name is Kiran"]
+        assert not says_("my birthday") and len(near("my birthday")) == 2 and forget(told("my wife's name")[0]["id"]) and not says_("what is my wife called"), (says_("my birthday"), near("my birthday"))  # (another's is no answer, 2026-12-31)
+        for x_ in ("I am allergic to peanuts and milk", "I am allergic to penicillin", "the client wants every email in Hindi", "my aunt was born on 2 June"):
+            remember("fact", x_)
+        assert says_("what am I allergic to") == ["I am allergic to penicillin", "I am allergic to peanuts and milk"] or set(says_("what am I allergic to")) == {"I am allergic to penicillin", "I am allergic to peanuts and milk"}, says_("what am I allergic to")
+        assert not says_("what's my brother's name") and near("when is my aunt's birthday") == ["my aunt was born on 2 June"], "his birthday is not his name"
+        assert not whole("my email", "the client wants every email in Hindi") and not whole("I am allergic to peanuts", "I am allergic to peanuts and milk") and whole("my brother's birthday", "my brother's birthday is on 9 May") \
+            and whole("my address", "my address is 4 Lamp Lane") and not whole("my brother's name", "my brother's birthday is on 9 May") and whole("I am allergic to penicillin", "I am allergic to penicillin") and whole("my cat Miso", "my cat is called Miso") and whole("my wife's name", "my wife is called Ana")
         print("memory controls self-check: OK")
     finally:
         VAULT = _orig  # noqa: F811

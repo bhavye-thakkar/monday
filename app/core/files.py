@@ -750,8 +750,8 @@ _UNFINISHED = re.compile(r"\.(?:crdownload|part|partial|tmp|download|opdownload)
 SIZE_S = 20.0  # a folder is measured this long at most; what was counted until then is said as "more than"
 
 
-def sizes(folder, n=5):
-    """How much a folder holds, with everything inside it, and its biggest files (2026-12-24: such questions went to the agent)."""
+def sizes(folder, n=5, folders=False):
+    """How much a folder holds, with everything inside it, and its biggest files (2026-12-24: such questions went to the agent), or its biggest `folders`."""
     p, rows, total, until = Path(folder), [], 0, time.monotonic() + SIZE_S
     if not p.is_dir():
         return failed(f"I couldn't open {p}.")
@@ -772,6 +772,15 @@ def sizes(folder, n=5):
     if not rows:
         return done(f"{p} is empty.", verified=True, path=str(p))
     part = bool(todo)
+    if folders:
+        held = {}
+        for s, x in rows:
+            if os.sep in (at := os.path.relpath(x, p)):
+                held[at.split(os.sep)[0]] = held.get(at.split(os.sep)[0], 0) + s
+        if not held:
+            return done(f"{p} has no folder with files in it.", verified=True, path=str(p))
+        return done(f"The biggest folders in {p}{' I got to in ' + str(round(SIZE_S)) + ' seconds' if part else ''}:\n" + "\n".join(f"• {k} · {_size(s)}" for k, s in sorted(held.items(), key=lambda x: -x[1])[:n]),
+                    verified=not part, path=str(p))
     top = [f"• {os.path.relpath(x, p)} · {_size(s)}" for s, x in sorted(rows, reverse=True)[:n]]
     return done(f"{p} holds {'more than ' if part else ''}{_size(total)} in {len(rows):,} file{'s' if len(rows) != 1 else ''}. The biggest{' I got to in ' + str(round(SIZE_S)) + ' seconds' if part else ''}:\n" + "\n".join(top), verified=True, path=str(p))
 
@@ -933,8 +942,9 @@ def filling(root, n=8, least=2 ** 30, within=None):
     rows = sorted(rows, reverse=True)[:n]
     if not rows:
         return done(f"{head} No single folder in it stands out.", verified=whole, path=str(root))
-    return done(f"{head} {'The most is in' if whole else f'I looked for {round(within or DRIVE_S)} seconds and saw {_size(seen)} of it. The most so far is in'}:\n"
-                + "\n".join(f"• {name} · {_size(s)}" for s, name in rows) + ("\nWindows' own folders share many files, so theirs read higher than they are." if any(x.startswith("Windows\\") for _, x in rows) else ""), verified=whole, path=str(root))
+    return done(f"{head} {'The most is in' if whole else f'I looked for {round(within or DRIVE_S)} seconds' + (f' and saw {_size(seen)} of it' if seen <= u.used else '') + '. The most so far is in'}:\n"
+                + "\n".join(f"• {name} · {_size(s)}" for s, name in rows) + ("\nWindows' own folders share many files, so theirs read higher than they are." if any(x.startswith("Windows\\") for _, x in rows) else "")
+                + ("\nTogether that is more than the drive holds, so some of it doesn't really take up that much room." if seen > u.used else ""), verified=whole, path=str(root))
 
 
 def filling_apart(root):
@@ -972,12 +982,57 @@ def ask_index(sql):
             c.Close()
 
 
+_left = {"at": 0.0, "dirs": [], "cut": False}  # cut: the last look through folders ended by its time, so there may be more. ponytail: one for all, a flag per search if two at the same moment ever matter
+
+
+def _unindexed():
+    """The owner's own folders that Windows' index leaves out, looked at again every ten minutes (2026-12-31: all of OneDrive, so every camera photo, every
+    screenshot and nearly all of the desktop)."""
+    if time.time() - _left["at"] > 600:
+        dirs, sure = [], True
+        for n in ("pictures", "camera roll", "screenshots", "videos", "music", "documents", "desktop"):
+            with contextlib.suppress(OSError):
+                if (p := known_folder(n)) and p.is_dir() and not any(p.is_relative_to(d) for d in dirs):
+                    there = sum(e.name.lower() != "desktop.ini" for e in os.scandir(p))
+                    at = str(p).replace("\\", "/").replace("'", "''")
+                    try:
+                        if len(ask_index(f"SELECT TOP 200 System.ItemPathDisplay FROM SystemIndex WHERE directory='file:{at}'")) * 2 < min(there, 200):
+                            dirs.append(p)
+                    except OSError:  # (no answer once hid all of OneDrive for ten minutes: asked again next time)
+                        sure = False
+        _left.update(at=time.time() if sure else 0.0, dirs=dirs)
+    return _left["dirs"]
+
+
+def _beside_index(exts, deep=9, within=0.8):
+    """[(path, when it changed)] of the files with these endings (none: any) in those folders, the nearest folders first, for `within` seconds. deep: how many folders down,
+    but all the way in Pictures, Videos and Music ("Camera Roll/2026/12"; on the desktop a program's icons lie deep). Names and dates only: nothing is opened, so OneDrive downloads nothing."""
+    full = {known_folder(n) for n in ("pictures", "camera roll", "screenshots", "videos", "music")}
+    look, got, end = [(str(p), 0 if p in full else 9 - deep) for p in _unindexed()], [], time.monotonic() + within
+    _left["cut"] = False
+    for at, depth in look:  # (it grows while it is read)
+        if time.monotonic() > end:
+            _left["cut"] = True
+            break
+        with contextlib.suppress(OSError), os.scandir(at) as there:
+            for e in there:
+                if e.name.startswith((".", "$")):
+                    continue
+                if e.is_dir(follow_symlinks=False):
+                    if depth < 9 and not e.is_junction() and not _NOT_THE_OWNERS.search(e.path + "\\"):
+                        look.append((e.path, depth + 1))
+                elif not exts or os.path.splitext(e.name)[1].lower() in exts:
+                    got.append((e.path, e.stat().st_mtime))
+    return got
+
+
 def _index(words, exts):
     """Paths from Windows' own file index whose name holds every word, last changed first (0.3 s; walking the disk takes minutes)."""
     where = [f"System.FileName LIKE '%{w}%'" for w in words]  # (words are letters and digits only: find() saw to it; none: all of a kind)
     if exts:
         where.append("System.ItemType = 'Directory'" if exts == ["folder"] else "(" + " OR ".join(f"System.FileExtension = '{e}'" for e in exts) + ")")
-    return ask_index(f"SELECT TOP 200 System.ItemPathDisplay FROM SystemIndex WHERE scope='file:' AND {' AND '.join(where)} ORDER BY System.DateModified DESC")
+    got = ask_index(f"SELECT TOP 200 System.ItemPathDisplay FROM SystemIndex WHERE scope='file:' AND {' AND '.join(where)} ORDER BY System.DateModified DESC")
+    return got if exts == ["folder"] else list(dict.fromkeys([*got, *(p for p, _ in _beside_index(exts) if all(w in os.path.basename(p).lower() for w in words))]))
 
 
 def _folders_named(words, roots=None, within=1.5):
@@ -1001,11 +1056,12 @@ def _folders_named(words, roots=None, within=1.5):
     return list(dict.fromkeys(got))
 
 
-def largest(kind=None, n=8, ask=ask_index):
-    """The owner's biggest files, by Windows' own index (2026-12-30: "which files are the biggest" got an agent). Names and sizes only."""
+def largest(kind=None, n=8, ask=ask_index, least=False):
+    """The owner's biggest files, by Windows' own index and in the folders it leaves out (2026-12-30: "which files are the biggest" got an agent). `least`: the smallest. Names and sizes only."""
     ends = " OR ".join(f"System.FileExtension = '{e}'" for e in KINDS.get(kind, "").split())
     try:
-        paths = ask(f"SELECT TOP 100 System.ItemPathDisplay FROM SystemIndex WHERE scope='file:' AND System.ItemType <> 'Directory'{f' AND ({ends})' if ends else ''} ORDER BY System.Size DESC")
+        paths = ask(f"SELECT TOP 100 System.ItemPathDisplay FROM SystemIndex WHERE scope='file:' AND System.ItemType <> 'Directory'{f' AND ({ends})' if ends else ''} ORDER BY System.Size {'ASC' if least else 'DESC'}")
+        paths = dict.fromkeys([*paths, *(p for p, _ in (_beside_index(KINDS.get(kind, "").split()) if ask is ask_index else ()))])
     except OSError as e:
         return failed(f"I couldn't look for them: {e}.")
     rows = []
@@ -1013,10 +1069,10 @@ def largest(kind=None, n=8, ask=ask_index):
         with contextlib.suppress(OSError):  # (the index can be behind: a file that is gone isn't named)
             if not _NOT_THE_OWNERS.search(x) and not secret(x) and Path(x).is_file():
                 rows.append((os.stat(x).st_size, x))
-    rows = sorted(rows, reverse=True)[:n]
+    rows = sorted(rows, reverse=not least)[:n]
     if not rows:
         return done(f"I found no {kind or 'file'} in the folders Windows indexes, usually your own user folder.", verified=True)
-    return done(f"Your biggest {kind or 'file'}s, in the folders Windows indexes (usually your own user folder):\n" + "\n".join(f"• {Path(x).name} · {Path(x).parent} · {_size(s)}" for s, x in rows), verified=True, path=rows[0][1], paths=[x for _, x in rows])
+    return done(f"Your {'smallest' if least else 'biggest'} {kind or 'file'}s, in the folders Windows indexes (usually your own user folder):\n" + "\n".join(f"• {Path(x).name} · {Path(x).parent} · {_size(s)}" for s, x in rows), verified=True, path=rows[0][1], paths=[x for _, x in rows])
 
 
 def find(name, kind=None, n=8, index=_index, to_open=False, group=False, folders=None, days=None, said=""):
@@ -1144,11 +1200,21 @@ def last_in(folder, kind=None):
         return None
 
 
+def day_taken(path):
+    """The day a photo was taken as Windows' index has it, else when the file changed (seconds)."""
+    with contextlib.suppress(OSError, AttributeError, ValueError):
+        if got := ask_index("SELECT System.ItemDate FROM SystemIndex WHERE System.ItemPathDisplay = '" + str(path).replace("'", "''") + "'"):
+            return got[0].timestamp()
+    return os.path.getmtime(path)
+
+
 def _from_days(kind, start, end):
     """Paths from Windows' own file index, newest first, of the user folder: a photo has the day it was taken there, any other file the day it changed."""
     utc = lambda t: time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(t))  # noqa: E731
     home, ends = str(Path.home()).replace("\\", "/").replace("'", "''"), " OR ".join(f"System.FileExtension = '{e}'" for e in KINDS[kind].split())
-    return ask_index(f"SELECT System.ItemPathDisplay FROM SystemIndex WHERE scope='file:{home}' AND ({ends}) AND System.ItemDate >= '{utc(start)}' AND System.ItemDate < '{utc(end)}' ORDER BY System.ItemDate DESC")
+    got = ask_index(f"SELECT System.ItemPathDisplay FROM SystemIndex WHERE scope='file:{home}' AND ({ends}) AND System.ItemDate >= '{utc(start)}' AND System.ItemDate < '{utc(end)}' ORDER BY System.ItemDate DESC")
+    more = [p for p, at in _beside_index(KINDS[kind].split(), deep=2, within=4) if start <= at < end]
+    return sorted([*got, *more], key=lambda p: os.path.getmtime(p) if os.path.isfile(p) else 0, reverse=True) if more else got
 
 
 def dated(kind, start, end=None, shots=False):
@@ -1165,6 +1231,7 @@ def dated(kind, start, end=None, shots=False):
                     with contextlib.suppress(OSError):
                         if Path(x).suffix.lower() in exts and start <= (at_ := os.stat(os.path.join(at, x)).st_mtime) < end:
                             rows.append((os.path.join(at, x), at_))
+        _left["cut"] = time.monotonic() >= until
     seen, its = set(), []
     for p, _ in sorted(rows, key=lambda r: -r[1]):
         parts = [x.lower() for x in Path(p).parts]
@@ -1177,6 +1244,29 @@ def dated(kind, start, end=None, shots=False):
         return its, 0
     snaps = {p for p in its if re.search(r"\bscreen\s?(?:shot|clip)s?\b", " ".join(Path(p).parts[-2:]).replace("_", " "), re.I)}
     return [p for p in its if (p in snaps) == bool(shots)], 0 if shots else len(snaps)
+
+
+def longest(kind, n=5, least=False, ask=ask_index, info=None):
+    """The owner's longest videos or songs, by the length Windows' index keeps; each one's length read from the file itself."""
+    ends = " OR ".join(f"System.FileExtension = '{e}'" for e in KINDS[kind].split())
+    try:
+        paths = ask(f"SELECT TOP 60 System.ItemPathDisplay FROM SystemIndex WHERE scope='file:' AND System.Media.Duration > 0 AND ({ends}) ORDER BY System.Media.Duration {'ASC' if least else 'DESC'}")
+    except OSError as e:
+        return failed(f"I couldn't look for them: {e}.")
+    rows, shut, until = [], 0, time.monotonic() + 45
+    for x in paths:
+        if len(rows) < n and time.monotonic() < until and not _NOT_THE_OWNERS.search(x) and not secret(x) and Path(x).is_file():
+            try:
+                rows.append((float((info or av_info)(x)["seconds"]), x))
+            except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
+                shut += 1
+    if not rows and shut:  # ("I found no video" with one there, 2026-12-31)
+        return failed(f"I found {shut} {kind}{'s' * (shut != 1)}, but couldn't read how long {'they are' if shut != 1 else 'it is'}.")
+    if not rows:
+        return done(f"I found no {kind} in the folders Windows indexes, usually your own user folder.", verified=True)
+    long = lambda s: f"{int(s) // 3600}:{int(s) % 3600 // 60:02}:{int(s) % 60:02}" if s >= 3600 else f"{int(s) // 60}:{int(s) % 60:02}"  # noqa: E731
+    return done(f"Your {'shortest' if least else 'longest'} {kind}s, in the folders Windows indexes (usually your own user folder):\n" + "\n".join(f"• {Path(x).name} · {Path(x).parent} · {long(s)}" for s, x in sorted(rows, reverse=not least)),
+                verified=True, path=rows[0][1], paths=[x for _, x in rows])
 
 
 def newest(folder, kind=None, today=False, to_open=False, n=8, yesterday=False, week=False, span=None, said=""):
@@ -1198,7 +1288,8 @@ def newest(folder, kind=None, today=False, to_open=False, n=8, yesterday=False, 
         if Path(name).suffix.lower() not in _OPENS:
             return failed(f"The newest file in {p} is {name} ({when(at)}). I don't start programs or unknown files that way: say “open {name}” if you want it.")
         return done(f"Opened {name}, the newest {kind or 'file'} in {p} ({when(at)}).", path=str(p / name))
-    return done(f"The newest in {p}" + (" today" if today else " from yesterday" if yesterday else " from the last 7 days" if week else f" {said}" if span else "") + ":\n" + "\n".join(f"• {name} · {_size(size)} · {when(at)}" for at, name, size in rows[:n]) +
+    head = f"{len(rows)} {kind or 'file'}{'s' * (len(rows) != 1)} in {p}" if only or week or span else f"The newest in {p}"  # ("how many files did I download today")
+    return done(head + (" from today" if today else " from yesterday" if yesterday else " from the last 7 days" if week else f" {said}" if span else "") + ":\n" + "\n".join(f"• {name} · {_size(size)} · {when(at)}" for at, name, size in rows[:n]) +
                 (f"\n…and {len(rows) - n} more." if (only or week or span) and len(rows) > n else ""), verified=True, path=str(p))
 
 
@@ -3214,6 +3305,10 @@ if __name__ == "__main__":  # python -m core.files: everything in a throwaway fo
         _sql, _big = [], nd / "big.pdf"
         _big.write_bytes(b"x" * 99)
         _r = largest("PDF", ask=lambda q: _sql.append(q) or [str(nd / "Tax_2025.pdf"), str(_big), str(nd / "gone.pdf")])
+        _l = longest("video", ask=lambda q: _sql.append(q) or [str(_big), str(nd / "Tax_2025.pdf"), str(nd / "gone.mp4")], info=lambda x: {"seconds": 3725 if x == str(_big) else 61})
+        assert _l["text"].splitlines()[1].endswith("· 1:02:05") and _l["text"].splitlines()[2].endswith("· 1:01") and len(_l["paths"]) == 2 and "Media.Duration DESC" in _sql.pop(), _l
+        _s = largest("PDF", ask=lambda q: _sql.append(q) or [str(_big), str(nd / "Tax_2025.pdf")], least=True)
+        assert _s["paths"] == [str(nd / "Tax_2025.pdf"), str(_big)] and _s["text"].startswith("Your smallest PDFs") and _sql.pop().endswith("ASC"), _s
         _big.unlink()
         assert _r["paths"] == [str(_big), str(nd / "Tax_2025.pdf")] and _r["text"].startswith("Your biggest PDFs") and "System.FileExtension = '.pdf'" in _sql[0] and "found no file" in largest(ask=lambda q: [])["text"], _r
         assert find("the")["ok"] is False and "found no file" in find("tax", index=lambda w, e: [])["text"]
@@ -3313,6 +3408,35 @@ if __name__ == "__main__":  # python -m core.files: everything in a throwaway fo
             assert [Path(p_).name for p_ in dated("picture", 1e9 - 5, 1e9 + 5)[0]] == ["a.jpg"], "without the index: by when it changed"
         finally:
             _from_days, known_folder = index_, folder_
+        od = tmp / "onedrive"  # a folder Windows' index doesn't know: looked through as well (2026-12-31)
+        for n_ in ("Screenshots/shot 1.png", "trip/goa beach.jpg", "a/b/c/d/deep.jpg", "node_modules/x/icon.png", ".hid/h.png", "lamp notes.txt"):
+            (od / n_).parent.mkdir(parents=True, exist_ok=True)
+            (od / n_).write_bytes(b"x")
+        ask_, folder_ = ask_index, known_folder
+        try:
+            ask_index, known_folder = (lambda sql: []), (lambda n: od if n == "pictures" else od / "Screenshots" if n == "screenshots" else None)
+            _left["at"] = 0.0
+            assert _unindexed() == [od] and sorted(Path(p_).name for p_ in dated("picture", 1)[0]) == ["deep.jpg", "goa beach.jpg"] and not _left["cut"] and [Path(p_).name for p_ in dated("picture", 1, shots=True)[0]] == ["shot 1.png"], dated("picture", 1)
+            assert [Path(p_).name for p_ in _index(["beach"], [])] == ["goa beach.jpg"] and [Path(p_).name for p_ in _index(["lamp"], [])] == ["lamp notes.txt"] and not _index(["icon"], []) and _index(["trip"], ["folder"]) == []
+            assert _beside_index(["jpg"], within=-1) == [] and _left["cut"], "ended by its time: said so"
+            known_folder, _left["at"] = (lambda n: od if n == "desktop" else None), 0.0
+            assert [Path(p_).name for p_ in dated("picture", 1)[0]] == ["goa beach.jpg"], "on the desktop two folders down, no program's icons"
+            _shut = lambda sql: (_ for _ in ()).throw(OSError("down"))  # noqa: E731
+            ask_index, known_folder, _left["at"] = _shut, (lambda n: od if n == "pictures" else None), 0.0
+            assert _unindexed() == [] and not _left["at"], "an index that doesn't answer once is asked again"
+            os.utime(od / "trip/goa beach.jpg", (1e9, 1e9))
+            assert day_taken(od / "trip/goa beach.jpg") == 1e9
+            ask_index = lambda sql: [__import__("datetime").datetime.fromtimestamp(5e8)]  # noqa: E731
+            assert day_taken(od / "trip/goa beach.jpg") == 5e8, "the day it was taken, not the file's"
+            r_ = longest("video", ask=lambda sql: [str(od / "trip/goa beach.jpg")], info=lambda x: (_ for _ in ()).throw(FileNotFoundError("ffprobe")))
+            assert not r_["ok"] and "couldn't read how long it is" in r_["text"], r_
+            ask_index = lambda sql: [str(od / x) for x in os.listdir(od)]  # noqa: E731
+            known_folder = lambda n: od if n == "pictures" else None  # noqa: E731
+            _left["at"] = 0.0
+            assert _unindexed() == [] and _beside_index([]) == [], "Windows knows it: nothing is walked"
+        finally:
+            ask_index, known_folder = ask_, folder_
+            _left["at"] = 0.0
         day_, nm = time.strftime("%Y-%m-%d"), tmp / "names"  # a name changed, not replaced: added to, a word out of it (2026-12-29)
         nm.mkdir()
         for n_ in ("IMG_lake one.jpg", "IMG_lake two.jpg", "sea.jpg", "v1.final.pdf"):
@@ -3354,8 +3478,18 @@ if __name__ == "__main__":  # python -m core.files: everything in a throwaway fo
         assert not join_texts([sp / "1.csv", sp / "3.csv"])["ok"] and not join_texts([sp / "1.txt"])["ok"] and join_texts([sp / "1.txt", sp / "2.txt"])["ok"] and (sp / "Combined.txt").read_text(encoding="utf-8").split() == ["one", "two", "three"]
         assert "convert these word files to pdf" in remake([sp / "x.docx", sp / "y.docx"], "merge", None, roots=[str(tmp)])["text"] if [(sp / n_).write_bytes(b"PK") for n_ in ("x.docx", "y.docx")] else False
         fd = filling(tmp / "fd", least=2000)
+        in_ = sizes(tmp / "fd", folders=True)["text"].splitlines()
+        assert in_[0].startswith("The biggest folders in ") and len(in_) > 1 and in_[1].startswith("• Users"), in_
+        (tmp / "flat").mkdir()
+        (tmp / "flat" / "one.txt").write_text("x")
+        assert "no folder with files" in sizes(tmp / "flat", folders=True)["text"]
         assert fd["ok"] and fd["verified"] and [x.split(" · ")[0] for x in fd["text"].splitlines()[1:]] == ["• Users\\me\\Local\\Temp", "• Games\\one", "• page.sys"], fd
         assert "seconds and saw" in filling(tmp / "fd", least=2000, within=0.0001)["text"] or "stands out" in filling(tmp / "fd", least=2000, within=0.0001)["text"], "cut short: said so"
+        du_, shutil.disk_usage = shutil.disk_usage, lambda p: shutil._ntuple_diskusage(10 ** 6, 9, 10)
+        try:
+            assert "more than the drive holds" in filling(tmp / "fd", least=2000)["text"] and "and saw" not in filling(tmp / "fd", least=2000, within=0.0001)["text"], "368.9 GB seen on a drive with 245.9 used (2026-12-31)"
+        finally:
+            shutil.disk_usage = du_
         assert not filling("Q:\\nowhere")["ok"] and filling_apart("Q:\\nowhere") == filling("Q:\\nowhere"), "its own program says the same"
         assert sz.index("The biggest:") < sz.index("big.bin") and "sub" in sz and sizes(nd / "none")["ok"] is False, sz
         assert nl.index("setup.exe") < nl.index("pic.png") < nl.index("new.PDF") < nl.index("old.pdf") and ".env" not in nl and "crdownload" not in nl, nl
