@@ -18,6 +18,7 @@ Standard library only at import: verify() runs this very file from the copy, as 
 """
 import ast
 import filecmp
+import functools
 import hashlib
 import importlib
 import json
@@ -115,12 +116,17 @@ def cause(ev):
     return "owner" if _OWNERS.search(str(ev.get("error") or "")) else None
 
 
+@functools.lru_cache(maxsize=256)
+def _tree(p, _stamp):  # (reading all of core/ takes 9 s: once for the checks below)
+    return ast.parse(p.read_text(encoding="utf-8"))
+
+
 def twice_defined(root=ROOT):
     """["core/x.py:12 Class.name"] of each function, method or class core/ defines twice in one place: Python keeps the last and says nothing (2026-12-20
     to 22: a second Monday._warm ended the start-up warm-up and the watchdog, with every self-check passing). A decorated one (a property's setter) isn't."""
     out = []
     for p in sorted((root / "core").glob("*.py")):
-        tree = ast.parse(p.read_text(encoding="utf-8"))
+        tree = _tree(p, p.stat().st_mtime_ns)
         for home in [tree] + [n for n in ast.walk(tree) if isinstance(n, ast.ClassDef)]:
             seen = set()
             for n in home.body:
@@ -128,6 +134,24 @@ def twice_defined(root=ROOT):
                     if n.name in seen:
                         out.append(f"core/{p.name}:{n.lineno} {getattr(home, 'name', '')}{'.' if home is not tree else ''}{n.name}")
                     seen.add(n.name)
+    return out
+
+
+def query_gaps(root=ROOT):
+    """["core/x.py:12 2 gaps, 1 value"] of each database query in core/ given more or fewer values than it has “?”: found by counting, for a stand-in database takes
+    anything (2026-12-30: db.all(sql, (a, b)) passed its check and failed on the first real daily news). Only queries written out whole; “*values” can't be counted."""
+    out = []
+    for p in sorted((root / "core").glob("*.py")):
+        for c in ast.walk(_tree(p, p.stat().st_mtime_ns)):
+            if not (isinstance(c, ast.Call) and isinstance(c.func, ast.Attribute) and c.func.attr in ("all", "one", "execute") and c.args):
+                continue
+            q, given = c.args[0], c.args[1:]
+            if not (isinstance(q, ast.Constant) and isinstance(q.value, str) and re.match(r"\s*(?:select|insert|update|delete|with)\b", q.value, re.I)):
+                continue
+            if c.func.attr == "execute" and given:  # (sqlite's own: the values in one tuple or list)
+                given = given[0].elts if isinstance(given[0], (ast.Tuple, ast.List)) else [ast.Starred(None)]
+            if len(given) != q.value.count("?") and not any(isinstance(a, ast.Starred) for a in given):
+                out.append(f"core/{p.name}:{c.lineno} {q.value.count('?')} gaps, {len(given)} value{'s' * (len(given) != 1)}")
     return out
 
 
@@ -319,6 +343,15 @@ def checks(command):
     return [(m, a.split()) for m, a in re.findall(r"python -m core\.(\w+)((?:\s+--?[\w-]+)*)", command or "")]
 
 
+def check_env(before, root=ROOT):
+    """What the self-checks below run in: no provider's keys (new code runs here), but not marked as a hired agent's: four checks fail by that mark on healthy code, so from
+    2026-10-26 on every repair was thrown away, the right ones too (seen 2026-12-30). And the folder beside the code with Qt in it, which a check started alone doesn't find."""
+    from . import probes
+    env = {k: v for k, v in probes.worker_env().items() if k != "MONDAY_WORKER"}
+    return {**env, "PYTHONPATH": os.pathsep.join((str(root), str(Path(root).parent / "pylib"))), "PYTHONIOENCODING": "utf-8",
+            "MONDAY_DB": str(Path(before).parent / "build.db"), "MONDAY_VAULT": str(Path(before).parent / "vault")}
+
+
 async def verify(before, changed, added, gone, env_before, selfchecks, root=ROOT, say=None):
     """Whether an agent's edit may stay. -> (ok, [one line per check]). Code decides, in this order: nothing disappeared or was
     emptied; .env is as it was; no safety code was touched (PROTECTED); Monday still builds; every self-check Monday had before
@@ -335,8 +368,7 @@ async def verify(before, changed, added, gone, env_before, selfchecks, root=ROOT
         report.append(f"FAILED safety code: a repair may not change {', '.join(safety)} (that needs the owner)")
     if report:
         return False, report
-    env = {**probes.worker_env(), "PYTHONPATH": str(root), "PYTHONIOENCODING": "utf-8",
-           "MONDAY_DB": str(before.parent / "build.db"), "MONDAY_VAULT": str(before.parent / "vault")}
+    env = check_env(before, root)
 
     async def run(label, *cmd):
         if say:
@@ -546,6 +578,10 @@ if __name__ == "__main__":  # python -m core.repair: offline. (python <copy>/cor
         (root / "core" / "a.py").write_text("A = 1\nif __name__ == '__main__':\n    assert A == 1, 'A must stay 1'\n", encoding="utf-8")
         (root / "core" / "b.py").write_text("class B:\n    def a(self): pass\n    @property\n    def b(self): pass\n    @b.setter\n    def b(self, v): pass\n"
                                             "    def a(self): pass\n", encoding="utf-8")
+        (root / "core" / "q.py").write_text('def f(db, c, a, b):\n    db.all("SELECT ? WHERE x=?", (a, b))\n    db.all("SELECT ? WHERE x=?", a, b)\n    db.one("SELECT 1")\n'
+                                             '    c.execute("DELETE FROM t WHERE x=?", (a,))\n    c.execute("SELECT ?")\n    db.all("SELECT ?", *a)\n    c.execute("SELECT ?", a)\n', encoding="utf-8")
+        assert query_gaps(root) == ["core/q.py:2 2 gaps, 1 value", "core/q.py:6 1 gaps, 0 values"] and query_gaps() == [], (query_gaps(root), query_gaps())
+        (root / "core" / "q.py").unlink()
         assert twice_defined(root) == ["core/b.py:7 B.a"] and twice_defined() == [], ("Python keeps the last of two and says nothing", twice_defined(root), twice_defined())
         (root / "core" / "b.py").write_text("B = 2\n", encoding="utf-8")
         (root / "notes.md").write_text("keep me", encoding="utf-8")
@@ -573,6 +609,12 @@ if __name__ == "__main__":  # python -m core.repair: offline. (python <copy>/cor
         (root / "core" / "b.py").unlink()
         (root / "data" / "monday.db").write_text("db grew", encoding="utf-8")
         assert changes(before, root) == (["core/a.py"], ["core/c.py"], ["core/b.py", "notes.md"]), changes(before, root)
+        os.environ["GROQ_API_KEY"], env_ = "g", None
+        try:
+            env_ = check_env(before, root)
+        finally:
+            del os.environ["GROQ_API_KEY"]
+        assert "MONDAY_WORKER" not in env_ and "GROQ_API_KEY" not in env_ and env_["PYTHONPATH"].split(os.pathsep) == [str(root), str(root.parent / "pylib")], "healthy code passes, and no key gets in"
         ok, report = asyncio.run(verify(before, ["core/a.py"], ["core/c.py"], ["core/b.py", "notes.md"], mark, [("a", [])], root))
         assert not ok and report == ["FAILED files: 2 disappeared or were emptied (core/b.py, notes.md)"], report
         (root / ".env").write_text("KEY=other", encoding="utf-8")

@@ -383,7 +383,7 @@ async def settings(body: SettingsIn, request: Request):
             continue
         if field == "default_coding_agent" and v not in ("fastest", *router.CODING_AGENTS):
             raise HTTPException(400, f"{v} isn't a coding agent Monday can hand work to.")
-        if field == "stt_language" and not re.fullmatch(r"[a-z]{2,3}-[A-Z]{2}", v):
+        if field == "stt_language" and not re.fullmatch(r"[a-z]{2,3}-[A-Z]{2,3}", v):
             raise HTTPException(400, "The language you speak is a code like en-IN or hi-IN.")
         if field == "minutes_language" and not (v == "auto" or re.fullmatch(r"[a-z]{2,3}", v)):
             raise HTTPException(400, "The minutes' language is a code like hi, gu or en, or auto (each turn in its own).")

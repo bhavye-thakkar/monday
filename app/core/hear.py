@@ -154,11 +154,18 @@ VOICE_SAME = 0.25                   # a phrase with the wake phrase in it passes
 #                                     rejected) to 2026-11-21: that day the room and a video passed it eight times at .18-.42 while the owner's own commands
 #                                     scored .31-.50, and the owner said "yes do it" to .25 (four of the eight would have stopped here; the rest are Core's
 #                                     "said to me?" to stop, Monday._gesture_doubt)
+VOICE_NEAR = 0.18                   # from here up to VOICE_SAME the voice can't be told: what it says decides. The sentence goes on marked like the bare name's, so Core
+#                                     lets it in only when Jev is sure it was said to Monday (Monday._gesture_doubt); it is read on this PC and starts nothing early.
+#                                     2026-12-30, 13 days of the log: 19 of the 29 voices at .25-.30 were real requests, as many in a hundred as over .30, and most
+#                                     scores of all lay at .20-.25, dropped without a word; .15-.20 is the valley between the owner and the room (.10-.15)
 VOICE_GATE_MIN_S = 1.85             # a phrase shorter than this (under ~1 s of speech with the ear's 0.4 s before and 0.45 s after it) is too little voice to refuse on:
 #                                     a bare half-second "Monday" of theirs scored anywhere from .05 to .65
 VOICE_LOCKED = 0.45                 # the PC locked (docs/adr/0045): only the owner gets in, so the bar is the owner's own: 1.5 s of their speech .47-.82 (above), the
 #                                     room and a video .18-.42 (above); 2026-11-29, the real ear on Windows' voices: Zira's own sentence .87, David's against hers .30
 VOICE_LOCKED_MIN_S = 2.5            # ...over at least this much of the sentence (~1.6 s of speech), its phrases together: 1 s of the owner scored as low as .26
+LEARN_S, LEARN_CUT_S = 15.0, 3.0    # "learn my voice": this much of the owner talking where they really sit, in pieces as long as the phrases they are compared with later
+LEARN_SAME, LEARN_LEAST = 0.45, 4   # ...each piece this like the others together, and so many of them, or it isn't one voice. 2026-12-30: their voice came from one meeting's recording,
+#                                     and in daily use none of 60 phrases reached VOICE_LOCKED: the bars stay, the sample was the wrong one
 _WAKE_LEAD = r"(?:o\.?\s?k\.?|okay|okey|oh\s?kay|hey|hi|hello|yo)"
 _ROOM_AFTER = r"(?:\W+(?:is|was|are|were|will|would|has|had|and|or|the|next|last|this|to|till|until|through|morning|night|afternoon|evening)\b|'s\b)"
 FILLERS = re.compile(r"(?<![\w.])(?:u+m+|u+h+|e+r+m+|h+m+)\b[,.]?\s*", re.I)  # the sounds between words, not words ("mm" stays: 5 mm)
@@ -643,6 +650,7 @@ def has_words(text):
 NOISE_NO_SPEECH = 0.5        # at or over this, and less sure than SURE_LOGPROB, it is noise
 SURE_LOGPROB = -0.35
 LOOP_RATIO = 2.4             # compression ratio over this: the same phrase looping, Whisper's other way of making things up
+ANY_LANG = "any-ANY"          # "You speak: any language": Whisper hears which one it was (_indic)
 HINDI_DOUBT = 0.80            # an English reading under this may have been Hindi: read again in it (_indic). ponytail: not measured on the owner's voice yet; a few clips through --wav say
 DROP_CONFIDENCE = 0.15       # under this a reading is dropped, not shown as unclear
 STOCK = re.compile(r"^\W*(?:you|thank you|thanks|thanks for watching|thank you for watching|please subscribe|subscribe|bye|okay|ok|hmm|um|uh|ah|oh|"
@@ -790,6 +798,7 @@ class Sentence:
         self.voiceprint = None  # the owner's voice, when the ear is to wake only for it (Engine.same_voice)
         self.voice_due = None  # the name said alone, too short to tell whose voice: told with the phrase after it (2026-11-10: the owner pauses after "Monday")
         self.locked = self.mine = False  # the PC is locked: only the owner's voice gets in (docs/adr/0045); its voice was compared and is theirs
+        self.near = False  # a voice between VOICE_NEAR and VOICE_SAME: what it says decides (Core, Jev)
         self.refused = None  # why the voice gate said no ("other", "unsure", "unknown": same_voice), for what the window says
         self.vocab = (vocab or "").strip() or None
         self.reader, self.lang, self.read_by, self.note = reader, lang, set(), None  # read_by: who read its phrases
@@ -821,6 +830,8 @@ class Engine:
         self.awake_named = False  # ...and it was the bare name alone: that sentence is marked `named` as it is let in
         self.voice_due = None  # ...and its voice, still to be told with that sentence's first phrase (Sentence.voice_due)
         self.locked = False  # Core: the PC is locked (docs/adr/0045)
+        self.learn = None  # "learn my voice": the pieces of it so far [(voice, seconds)], else None
+        self.hushed = float("-inf")  # when Monday's own voice last stopped
         self.mic = mic_factory(self)
         threading.Thread(target=self._reader, name="ear-reader", daemon=True).start()
 
@@ -941,6 +952,8 @@ class Engine:
 
     def speaking(self, on):
         """Core: Monday's own voice started or stopped."""
+        if self.talking and not on:
+            self.hushed = time.monotonic()
         self.talking, self.barge_run, self.barged = bool(on), 0, False
 
     def _barge(self, p):
@@ -1062,6 +1075,8 @@ class Engine:
                 self.finishing = None
             emit(type="end", sid=s.sid)
             return
+        if self.learn is not None:
+            return self._learn(s, self.np.concatenate(job[2])) if k == "commit" else None
         audio = self.np.concatenate(job[2])  # (as heard, for Whisper: its level-sensitivity is what keeps a far-off talker out of the wake phrase. Brought up, the wake-check's TV
         #                                       at -25 dB was read as words: 26 of 28 wakes and a false one, 2026-11-07)
         text = None
@@ -1069,7 +1084,7 @@ class Engine:
             heard = None
             if not s.awake:  # the wake phrase first: this phrase is read here, and kept, shown or sent nowhere unless it holds it
                 like = None if s.locked else self._likeness(s, audio)
-                if like is not None and like < VOICE_SAME:  # another voice (a video's): same_voice would turn it away whatever it says, so it isn't read.
+                if like is not None and like < VOICE_NEAR:  # another voice (a video's): same_voice would turn it away whatever it says, so it isn't read.
                     s.n["room"] += 1  # (2026-12-24: read twice first, a playing video held four cores. Locked, it is read: its name gets "unlock first".)
                     return
                 heard = self.glance(audio, s.vocab, s.wake)  # a quick look (beam 1): most phrases are the room's (2026-10-27)
@@ -1095,7 +1110,7 @@ class Engine:
                     s.n["other"] = s.n.get("other", 0) + 1
                     self._locked_out(s)
                     return
-                s.voice_due = audio if s.voiceprint and len(audio) < self._least(s) else None
+                s.voice_due = audio if s.voiceprint and (len(audio) < self._least(s) or s.near and not rest) else None  # (a voice near the bar, too: told on more of it, with what follows)
                 # the name and more in one breath: those words are the sentence's reader's too, now that the phrase is known to be for
                 # Monday, in the owner's voice (2026-11-20: they were this PC's whoever read the rest, so "Monday, open WhatsApp" was
                 # always base.en's "Open watch the phone"). Its reading counts when it holds the name too: that says where the words begin
@@ -1113,12 +1128,12 @@ class Engine:
                         if again is not None:
                             rest = again
                 # "Monday." alone opens it as "okay Monday" does, marked (Jev is asked about what follows)
-                s.awake, s.named, s.heard_phrase = True, not rest and not led(heard, s.wake), True
+                s.awake, s.named, s.heard_phrase = True, s.near or not rest and not led(heard, s.wake), True
                 # which words woke it, and how: the wake phrase itself only, never what else was said. 2026-11-21: eight wakes in a day
                 # were the room's or a video's, and the log couldn't say which name, which look or how short a sound let them in
                 woke = wake_rx(s.wake).search(heard_name(heard, s.wake) or "")
                 own = bool(woke and re.search(_name_rx_str((s.wake,)), woke.group(0), re.I))  # Monday's own name, not one of the others
-                emit(type="wake", sid=s.sid, **({"named": True} if s.named else {}), **({"second": True} if second else {}),
+                emit(type="wake", sid=s.sid, **({"named": True} if s.named else {}), **({"second": True} if second or s.near else {}),
                      **({"own": True} if own else {}))  # (`second`: heard only on the second look; with `named`, the weakest wake there is.
                 # `own`: the name itself woke it. Only such a wake starts Wispr Flow (core/native.py Ear): 2026-11-26, 41 of 44 wakes in the
                 # log were "Buddy" / "Hey Buddy" heard in room talk on the second look, and the owner: "it starts the whisperflow everytime
@@ -1179,6 +1194,33 @@ class Engine:
         self._ahead(s, audio, said, s.words, self._steady(s, said))
         if s.told:  # (something of it runs now: its words show as they come, and Monday's answer waits for the end of them)
             emit(type="partial", sid=s.sid, text=fix_names(after_wake(said, s.wake) or "", s.vocab), committed=False)
+
+    def _learn(self, s, audio):
+        """A phrase while the owner lets Monday learn their voice: its voice is taken, its words are never read. Enough of them -> `voiceprint`: their middle, or None when it wasn't one voice."""
+        got = self.learn
+        if got is None or self.talking or time.monotonic() - len(audio) / RATE - 1.0 < self.hushed:  # (Monday's own voice, asking for it, is in this phrase)
+            return
+        if self.voices is None:
+            self.voices = Voices(self.np)
+        n = round(LEARN_CUT_S * RATE)
+        for c in (audio[i:i + n] for i in range(0, len(audio), n)):
+            if len(c) >= VOICE_GATE_MIN_S * RATE and (v := self.voices.of(c)):
+                got.append((v, len(c) / RATE))
+        secs = sum(t for _, t in got)
+        emit(type="learning", seconds=round(secs, 1))
+        if secs < LEARN_S:
+            return
+        self.learn, all_ = None, [v for v, _ in got]
+        def middle(vs):  # noqa: E306
+            m = self.np.mean(vs, axis=0)
+            return [round(float(x), 4) for x in m / (float(self.np.linalg.norm(m)) or 1.0)]
+        like = lambda v, vs: similar(v, middle([x for x in vs if x is not v]))  # noqa: E731  (against the others, never against itself)
+        kept = [v for v in all_ if like(v, all_) >= LEARN_SAME] if len(all_) >= LEARN_LEAST else []
+        ok = len(kept) >= max(LEARN_LEAST, 0.7 * len(all_))
+        mid = lambda xs: round(sorted(xs)[len(xs) // 2], 2) if xs else None  # noqa: E731
+        fits, was = mid([like(v, kept) for v in kept]) if ok else mid([like(v, all_) for v in all_] if len(all_) > 1 else []), mid([similar(v, s.voiceprint) for v in all_]) if s.voiceprint else None
+        emit(type="log", text=f"ear: the owner's voice from {len(all_)} pieces, {len(kept)} alike: {fits} to each other, {was} to the voice known before")
+        emit(type="voiceprint", vector=middle(kept) if ok else None, fits=fits, was=was)
 
     def _theirs(self, s, audio):
         """Is this sound clearly the owner's voice (VOICE_LOCKED: 1.5 s of theirs scored .47-.82, the room and videos .18-.42)?"""
@@ -1248,10 +1290,10 @@ class Engine:
         """A phrase said to Monday, read by the sentence's reader off this PC (CLOUD: Google's recognizer) -> its
         words, or None: the reader is this PC's, or it couldn't be asked, didn't answer or heard no words in speech the VAD heard
         (2026-10-20: a whole sentence came back empty from Google). Then this PC reads the phrase, and the sentence's note says why."""
-        if s.reader not in CLOUD:
+        if s.reader not in CLOUD or getattr(s, "near", False):  # (a clip to read is no sentence of the ear's)
             return None
         said = loud(audio, self.np)  # (one gain over the phrase: the built-in microphone's voice is at -48 dBFS)
-        text, why = google_read(said, s.lang)
+        text, why = google_read(said, "en-IN" if s.lang == ANY_LANG else s.lang)  # (Google is told one language)
         if text == "":
             text, why = None, f"{CLOUD[s.reader]} heard no words"
         if text is None:
@@ -1280,6 +1322,10 @@ class Engine:
         score, bar = similar(v, s.voiceprint), VOICE_LOCKED if s.locked else VOICE_SAME
         emit(type="log", text=f"ear: the {'sentence (the PC is locked)' if s.locked else 'wake phrase'}, voice {score:.2f} against the owner's ({bar} passes)")
         s.refused = None if score >= bar else "other"
+        s.near = bool(s.refused) and not s.locked and score >= VOICE_NEAR
+        if s.near:
+            s.refused, s.named = None, True
+            emit(type="voice", sid=s.sid, near=True)
         if score >= VOICE_LOCKED and not s.mine:  # (Core: while the PC is locked, only such a sentence gets in)
             s.mine = True
             emit(type="voice", sid=s.sid, mine=True)
@@ -1308,13 +1354,18 @@ class Engine:
 
     def _indic(self, s, audio, text):
         """Said in Hindi or Gujarati, and read here as doubtful English: read once more in that language, and kept only when that makes a command
-        (core/hinglish.py). An English sentence is never replaced, nor what Google read."""
-        if not self.fast or not str(s.lang or "").endswith("-IN") or self.sure >= HINDI_DOUBT or s.reader in s.read_by or hinglish.english(text):
+        (core/hinglish.py). An English sentence is never replaced, nor what Google read. Another language the owner chose (2026-12-30) is read in it, whatever it says;
+        with ANY_LANG the one Whisper hears, when it is sure enough that it isn't English."""
+        tongue = str(s.lang or "").split("-")[0]
+        theirs = tongue not in ("", "en", "hi", "gu")
+        if not self.fast or s.reader in s.read_by or not theirs and (not str(s.lang or "").endswith("-IN") or self.sure >= HINDI_DOUBT or hinglish.english(text)):
             return text
         try:
-            segs = self.fast.transcribe(audio, language="gu" if s.lang == "gu-IN" else "hi", beam_size=1, temperature=0.0, vad_filter=False,
-                                        condition_on_previous_text=False, without_timestamps=True)[0]
+            segs, info = self.fast.transcribe(audio, language=None if s.lang == ANY_LANG else tongue if theirs or tongue == "gu" else "hi", beam_size=1, temperature=0.0,
+                                              vad_filter=False, condition_on_previous_text=False, without_timestamps=True)
             said = " ".join(g.text.strip() for g in segs).strip()
+            if theirs:
+                return said if said and (s.lang != ANY_LANG or info.language != "en" and info.language_probability >= 0.7) else text
         except Exception as e:  # (the card is full or gone: the English reading stands)
             emit(type="log", text=f"ear: no second reading in Hindi: {str(e)[:120]}")
             return text
@@ -1537,6 +1588,8 @@ def serve():
             eng.cancel(cmd.get("sid"), cmd.get("why") or "")
         elif op == "read":  # a finished recording (a phone's), on a thread of its own: the microphone's sentences go on meanwhile
             threading.Thread(target=eng.read_clip, args=(cmd,), name="ear-clip", daemon=True).start()
+        elif op == "learn":  # "learn my voice": the phrases from now on are only listened to for their voice (Engine._learn)
+            eng.learn = [] if cmd.get("on") else None
         elif op == "awake":  # two claps or a snap heard by Core (2026-10-21): the ear's gate opens like after "okay Monday"
             eng.awake(cmd.get("seconds"))
         elif op == "quit":
@@ -1885,6 +1938,28 @@ if __name__ == "__main__":
         assert ahead("h9") == ["Monday, open Notepad and"] and not s.awake and [e["text"] for e in got if e.get("sid") == "h9" and e["type"] == "partial"][:1] \
             == ["open Notepad and right"], ("in one breath with the name: told before the phrase is over; the wake itself is still heard at its end", got)
         eng.cancel("h9")
+        # "learn my voice": the voice of what is said, never its words; Monday's own voice and too short a piece are left out; two people are no one's voice
+        read0, eng.read = eng.read, lambda *a, **k: (_ for _ in ()).throw(AssertionError("its words were read"))
+        for sid, scores, talk, want in (("l1", [0.6, 0.62, 0.58, 0.61, 0.6, 0.63, 0.6], False, True), ("l2", [0.9, -0.9, 0.9, -0.9, 0.9, -0.9, 0.9], False, False), ("l3", [0.6] * 7, True, None)):
+            eng.start(sid, "quick", voiceprint=[1.0, 0.0], wake="Monday")
+            eng.learn, eng.talking, n_ = [], talk, len(got)
+            for x in scores:
+                if eng.learn is not None:
+                    voice[0] = x
+                    eng._do(("partial", eng.cur, long))
+                    eng._do(("commit", eng.cur, [np.zeros(int(0.5 * RATE), np.float32)]))
+                    eng._do(("commit", eng.cur, long))
+            ev_ = [e for e in got[n_:] if e["type"] in ("learning", "voiceprint", "partial", "wake")]
+            assert (eng.learn is None and ev_[-1]["type"] == "voiceprint" and bool(ev_[-1]["vector"]) is want and {e["type"] for e in ev_} == {"learning", "voiceprint"}) if want is not None else not ev_, (sid, ev_)
+            if want:
+                assert abs(similar(ev_[-1]["vector"], [0.6, 0.8]) - 1) < 0.01 and ev_[-1]["fits"] > 0.99 and ev_[-1]["was"] == 0.6 and ev_[-2]["seconds"] >= LEARN_S, ev_[-1]
+            eng.cancel(sid)
+        eng.start("l4", "quick", wake="Monday")
+        eng.learn, n_ = [], len(got)
+        eng.speaking(True), eng.speaking(False), eng._do(("commit", eng.cur, long))
+        assert not eng.learn and len(got) == n_, "a phrase that began while Monday was still asking has Monday's voice in it"
+        eng.cancel("l4")
+        eng.learn, eng.talking, eng.read, eng.hushed = None, False, read0, float("-inf")
         # with Whisper small on the graphics card: every reading is careful and they come quicker, so the same words twice running are whole without an "and"
         voice[0], reader = 0.6, eng.read
         eng.fast = object()
@@ -1926,6 +2001,15 @@ if __name__ == "__main__":
             setattr(eng, "sure", sure), setattr(eng, "fast", fast), eng._indic(SimpleNamespace(lang=lang, reader=reader, read_by=set(read_by)), chunk, text))[2]
         assert said() == "क्रोम खोलो" and said("gu-IN") == "क्रोम खोलो" and tongues == ["hi", "gu"], tongues
         assert all(said(**k) == "Crome colo" for k in ({"lang": "en-US"}, {"sure": 0.95}, {"fast": None}, {"read_by": ["google"]})) and len(tongues) == 2, "nothing read again"
+        # another language the owner chose is read in it, sure or not; "any": the one Whisper hears, never an English sentence
+        back[0], heard = "abre el bloc de notas", SimpleNamespace(language="es", language_probability=0.9)
+        spanish = SimpleNamespace(transcribe=lambda audio, **k: tongues.append(k["language"]) or ([SimpleNamespace(text=back[0])], heard))
+        assert said("es-ES", 0.95, spanish) == back[0] and said(ANY_LANG, 0.95, spanish) == back[0] and tongues[2:] == ["es", None], tongues
+        heard.language_probability = 0.5
+        assert said(ANY_LANG, 0.4, spanish) == "Crome colo" and said("es-ES", 0.4, spanish, read_by=["google"]) == "Crome colo", "not sure which language, or Google read it: as it was"
+        heard.language, heard.language_probability = "en", 0.99
+        assert said(ANY_LANG, 0.4, spanish) == "Crome colo", "English stays the careful English reading"
+        del tongues[2:]
         back[0] = "आज मौसम अच्छा है"
         assert said() == "Crome colo" and said(text="open Chrome") == "open Chrome", "Hindi that is no command: the English words stand"
         eng.model = SimpleNamespace(transcribe=lambda audio, **k: ([SimpleNamespace(text=" open Chrome", no_speech_prob=0.0, avg_logprob=-0.1, compression_ratio=1.0),
@@ -2082,6 +2166,35 @@ if __name__ == "__main__":
             eng._do(("commit", s, [between]))
             eng._do(("final", s))
             assert lk(who) == ([("locked_out", "other")] if locked else [("final", None)]), (who, "the locked bar is the owner's own: the room's .35 isn't", lk(who))
+        was = eng.voices  # a voice that can't be told: let in as the bare name is, for Core to ask about, and read on this PC only (2026-12-30)
+        eng.voices = type("V", (), {"of": lambda self, a: [0.2, 0.98 ** 0.5]})()
+        for who, says, locked in (("ln", ["Monday, what time is it?"], False), ("ln2", ["Okay Monday.", "What time is it?"], False), ("ln3", ["Monday, what time is it?"], True)):
+            heard, eng.awake_until = iter(says), 0.0
+            got.clear()
+            sent.clear()
+            eng.start(who, "normal", None, "google", "en-IN", "Monday", voiceprint=[1.0, 0.0], locked=locked)
+            s = eng.cur
+            for part in says:
+                eng._do(("commit", s, [np.full(int(1.1 * RATE), 1.0, np.float32) if part == "Okay Monday." else long_(1.0)]))
+            assert (s.awake, s.named, s.near) == ((False, False, False) if locked else (True, True, True)) and not sent, (who, s.awake, s.named, s.near, sent, got)
+            assert any(e["type"] == "voice" and e.get("near") and not e.get("mine") for e in got) != locked, (who, got)
+            eng.cancel(None)
+        for who, more, new in (("ln4", [1.0, 0.0], False), ("ln5", [-1.0, 0.0], False), ("ln6", [0.2, 0.98 ** 0.5], True)):  # the name alone in such a voice: told with what follows, in the next sentence too
+            eng.voices = type("V", (), {"of": lambda self, a, more=more: [0.2, 0.98 ** 0.5] if len(a) < 3.5 * RATE else more})()
+            heard, eng.awake_until = iter(["Okay Monday.", "What time is it?"]), 0.0
+            sent.clear()
+            eng.start(who, "normal", None, "google", "en-IN", "Monday", voiceprint=[1.0, 0.0])
+            s = eng.cur
+            eng._do(("commit", s, [long_(1.0)]))
+            assert s.awake and s.near and s.voice_due is not None, (who, s.awake, s.near)
+            if new:
+                eng._do(("final", s))
+                eng.start(who + "b", "normal", None, "google", "en-IN", "Monday", voiceprint=[1.0, 0.0])
+                s = eng.cur
+            eng._do(("commit", s, [long_(1.0)]))
+            assert (s.awake, s.near, bool(sent)) == {"ln4": (True, False, True), "ln5": (False, False, False), "ln6": (True, True, False)}[who], (who, s.awake, s.near, sent)
+            eng.cancel(None)
+        eng.voices, eng.awake_until = was, 0.0
         heard, eng.awake_until = iter(["Monday, what time is it?"]), 0.0  # another voice, long enough to tell: not even read (2026-12-24)
         eng.start("lv", "normal", None, "google", "en-IN", "Monday", voiceprint=[1.0, 0.0])
         s = eng.cur

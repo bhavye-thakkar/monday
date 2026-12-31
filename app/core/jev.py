@@ -74,6 +74,7 @@ ASK_P = 0.7
 # to the kind of AI Jev names (router.policy). A plan of several steps waits for Jev JEV_PLAN_TIMEOUT_S (a timeout leaves the rules in
 # charge: TASK-2026-0454 lost Jev at 2,521 ms and became a web search instead of ChatGPT's own).
 PLAN_FITS_P = 0.5
+PLAN_ALONE_P = 0.6  # the same question without the live situation, before a plan is set aside (Monday.fitting): 2026-12-30, 34 wrong or half plans 0.01-0.35, the owner's right ones 0.60-0.91 that had 0.09-0.45
 JEV_PLAN_TIMEOUT_S = 5.0
 PLAN_FITS_Q = ("`plan` lists, step by step, what Monday's own rules would do for `request`. Done in that order, would those steps do everything "
                "`request` asks, in the place it means (inside the app, page or file it names rather than a web search, for example), and leave "
@@ -737,6 +738,17 @@ def answer_questions():
             # 2026-10-30: what that look is for: reading what the site says (its pages, whole, in Monday's Chrome: monday.read_sites) or
             # measuring how it is built (core/webfacts.py)
             "look": Choice(instructions="Assume `request` needs a look at a website. What for?", criteria=dict(SITE_LOOKS))}
+
+
+def common_questions(commands):
+    """Which of Monday's everyday commands (`commands`: router.COMMON) is `request`, in any language and any words (Monday.common)? 2026-12-30: 36 of 37 in 22 languages, 0.28 s.
+    asks: and is it asked for at all ("she paused the music" names one and wants none: asked 0.76-0.99, told 0.04-0.56, in seven languages)?"""
+    from typesafe_sdk import Choice, Noul
+    return {"asks": Noul(instructions="Does the owner want the assistant to do or tell something now with `request`, asked outright or hinted at (“too loud”, “enough music”)? No when they only tell what "
+                                      "happened, what somebody else does, did or said, or how they feel, and when they ask whether they should."),
+            "cmd": Choice(instructions="The owner says `request` to the assistant on their PC, in any language and any words. Which of these commands is it, exactly, with nothing added and nothing left out?",
+                          criteria={**commands, "more": "Another command or a question about this PC, its apps, files or settings; or one of these with more to it: a name, a time, an amount, a text, a second step, a “not”.",
+                                    "talk": "No command: talk, what happened or what somebody else said or did, a wish for advice or an opinion, or a question about the world."})}
 
 
 def site_questions(choices):

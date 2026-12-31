@@ -91,7 +91,7 @@ def near(q, names):
 WIN_PAGES = {"wifi": "network-wifi", "wi-fi": "network-wifi", "network": "network", "internet": "network", "vpn": "network-vpn", "hotspot": "network-mobilehotspot", "mobile hotspot": "network-mobilehotspot",
              "airplane mode": "network-airplanemode", "bluetooth": "bluetooth", "display": "display", "screen": "display", "brightness": "display", "night light": "nightlight", "sound": "sound", "audio": "sound",
              "volume mixer": "apps-volume", "notification": "notifications", "notifications": "notifications", "power": "powersleep", "battery": "powersleep", "sleep": "powersleep", "storage": "storagesense",
-             "printer": "printers", "printers": "printers", "mouse": "mousetouchpad", "touchpad": "devices-touchpad", "typing": "typing", "keyboard": "typing", "wallpaper": "personalization-background",
+             "printer": "printers", "printers": "printers", "mouse": "mousetouchpad", "mouse pointer": "easeofaccess-mousepointer", "text size": "easeofaccess-display", "touchpad": "devices-touchpad", "typing": "typing", "keyboard": "typing", "wallpaper": "personalization-background",
              "background": "personalization-background", "theme": "themes", "themes": "themes", "colour": "personalization-colors", "color": "personalization-colors", "colours": "personalization-colors",
              "colors": "personalization-colors", "lock screen": "lockscreen", "taskbar": "taskbar", "default apps": "defaultapps", "default app": "defaultapps", "startup": "startupapps", "startup apps": "startupapps",
              "installed apps": "appsfeatures", "apps": "appsfeatures", "date and time": "dateandtime", "time": "dateandtime", "language": "regionlanguage", "windows update": "windowsupdate",

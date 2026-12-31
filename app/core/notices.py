@@ -117,7 +117,7 @@ class Notices:
             return None
         asked = self.db.one("SELECT source, created_at FROM messages WHERE id=?", meta["reply_to"]) if meta.get("reply_to") else None
         if asked and not str(asked.get("source") or "").startswith("phone") and not meta.get("followup") and not meta.get("to_phone") and not worth_notifying(
-                kind, True, False, (m.get("created_at") or 0) - (asked.get("created_at") or 0)):
+                kind, asked.get("source") != "routine", False, (m.get("created_at") or 0) - (asked.get("created_at") or 0)):
             return None
         return f"m{m.get('id')}", "message", meta.get("bot") or "Monday", text, m.get("task_id")
 
@@ -141,7 +141,7 @@ class Notices:
 
 
 def _selfcheck():
-    rows = {1: {"source": "phone:Test", "created_at": 100.0}, 2: {"source": "desktop", "created_at": 100.0}, "last": 1000.0}
+    rows = {1: {"source": "phone:Test", "created_at": 100.0}, 2: {"source": "desktop", "created_at": 100.0}, 3: {"source": "routine", "created_at": 100.0}, "last": 1000.0}
 
     class DB:
         def one(self, q, *a):
@@ -160,6 +160,8 @@ def _selfcheck():
             ("TASK_FAILED", {"goes_on": True, "task": {"id": "T1", "title": "Make it", "error": "Its AI dropped."}}, None),  # (it carries on by itself)
             ("TASK_COMPLETED", {"task": {"id": "T1", "title": "READY", "source": TEST}}, None),
             ("MESSAGE_CREATED", msg(meta={"reply_to": 1}), ("m9", "message", "Monday", "It is 9.")),          # asked from the phone: always
+            ("MESSAGE_CREATED", msg(meta={"reply_to": 3}), ("m9", "message", "Monday", "It is 9.")),          # a waiting command's answer ("every day at 8 tell me …"): nobody sits there for it
+            ("MESSAGE_CREATED", msg(meta={"reply_to": 3, "quiet": True}), None),
             ("MESSAGE_CREATED", msg(meta={"reply_to": 2}), None),                                              # asked here, answered at once
             ("MESSAGE_CREATED", msg(meta={"reply_to": 2}, created_at=130.0), ("m9", "message", "Monday", "It is 9.")),  # …30 s later
             ("MESSAGE_CREATED", msg(meta={"bot": "News"}), ("m9", "message", "News", "It is 9.")),             # asked by no one

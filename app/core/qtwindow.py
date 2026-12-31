@@ -56,7 +56,7 @@ POLL_S = 3.0              # the mic line and the rail's state, read again this o
 LOCKED_SAY = {  # said while the PC is locked to a voice not told to be the owner's (docs/adr/0045), by why (core/hear.py same_voice)
     "other": "This PC is locked. Unlock it first to use me.",
     "unsure": "This PC is locked, and I couldn't tell that was you. Say it a little longer, or unlock it first.",
-    "unknown": "This PC is locked, and I don't know your voice yet. Unlock it first, and teach me your voice in Settings."}
+    "unknown": "This PC is locked, and I don't know your voice yet. Unlock it first, then say “learn my voice”."}
 LOCKED_SAY_S = 30.0       # ...at most this often: a TV saying the name over and over doesn't make Monday talk over it
 LOOK_VOICE_WAIT_MS = 12000  # a look's explanation not heard within this: its marks come at reading pace instead (the voice failed or is slow)
 REFRESH_S = 10.0          # a page's numbers, at most this often when events say they changed
@@ -3752,10 +3752,12 @@ class SettingsScreen(Screen):
               "your voice stays on this PC. With any of them, the words still go to Jev and the AI that answers you, like what you type.")
         m.row("Microphone", label("This computer's default", 13, 400, TEXT_2), "Monday listens with the input your OS uses; change it there.")
         self.speak_lang = dropdown([("en-IN", "English (India)"), ("en-US", "English (US)"), ("en-GB", "English (UK)"), ("hi-IN", "Hindi"), ("gu-IN", "Gujarati"), ("mr-IN", "Marathi"), ("ta-IN", "Tamil"), ("te-IN", "Telugu"),
-                                    ("bn-IN", "Bengali"), ("kn-IN", "Kannada"), ("es-ES", "Spanish"), ("fr-FR", "French"), ("de-DE", "German")], "en-IN", "The language you speak to Monday in")
+                                    ("bn-IN", "Bengali"), ("kn-IN", "Kannada"), ("ml-IN", "Malayalam"), ("pa-IN", "Punjabi"), ("ur-IN", "Urdu"), ("es-ES", "Spanish"), ("fr-FR", "French"), ("de-DE", "German"), ("it-IT", "Italian"),
+                                    ("pt-BR", "Portuguese"), ("nl-NL", "Dutch"), ("pl-PL", "Polish"), ("tr-TR", "Turkish"), ("ru-RU", "Russian"), ("ar-EG", "Arabic"), ("id-ID", "Indonesian"),
+                                    ("zh-CN", "Chinese"), ("ja-JP", "Japanese"), ("ko-KR", "Korean"), ("any-ANY", "Any language")], "en-IN", "The language you speak to Monday in")
         self.speak_lang.activated.connect(lambda _i: self._set("stt_language", self.speak_lang.currentData(), None))
-        m.row("You speak", self.speak_lang, "Google reads your words in this language. Whisper on this PC reads English, and Hindi or Gujarati commands when the graphics card reads for it; "
-              "MOM hears every language by itself. “Chrome kholo”, “gaana bajao” and “kal subah 7 baje yaad dilana…” work typed too.")
+        m.row("You speak", self.speak_lang, "Google reads your words in this language, and so does Whisper on this PC when the graphics card reads for it. With “Any language” Whisper hears which one it is. "
+              "MOM hears every language by itself. Typed, or from the phone, any language works without choosing: “Chrome kholo”, “abre el bloc de notas”.")
         self.words_box = field("Buddi, Taiga, …", "Words Monday should know", width=240)
         know = Button("Save", "save", height=26)
         know.clicked.connect(self._save_words)
@@ -3787,7 +3789,10 @@ class SettingsScreen(Screen):
               "Ollama's cloud; no word is changed, and it takes up to six seconds more.")
         self.only_me = K.Toggle("Only my voice wakes Monday: on or off", True)
         self.only_me.toggled.connect(lambda on: self._voice({"only_me": on}))
-        self.only_me_row = m.row("Only my voice wakes Monday", self.only_me, "Once it knows your voice: name yourself “Me” in a MOM's Speakers. Then the room saying its name doesn't wake it.")
+        self.only_me_row = m.row("Only my voice wakes Monday", self.only_me, "Once it knows your voice: “Learn my voice” below, or name yourself “Me” in a MOM's Speakers. Then the room saying its name doesn't wake it. A voice that is only close to yours has to be clearly talking to Monday.")
+        self.learn_voice = Button("Learn my voice", "secondary", name="Learn my voice")
+        self.learn_voice.clicked.connect(lambda: self.win.command("learn my voice", done=lambda _m, err: self.voice_note.say(not_sent(err) if err else "Now talk for about 20 seconds: my answer is in Chat.", "red" if err else "green")))
+        m.row("Teach Monday your voice", self.learn_voice, "Talk for about 20 seconds from where you usually sit. It helps Monday hear that it's you, also at the locked PC. The words are never read.")
         self.forget_voice = Button("Forget my voice", "secondary", name="Forget my voice")
         self.forget_voice.clicked.connect(self._forget_voice)
         self.forget_row = m.row("Your voice", self.forget_voice, "A voice vector on this PC, never the audio.")

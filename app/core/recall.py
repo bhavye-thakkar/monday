@@ -366,8 +366,8 @@ _NTH = {"first": 1, "second": 2, "third": 3, "fourth": 4, "fifth": 5, "last": 0}
 _KINDS = {"note": "notes", "meeting": "meetings", "minutes": "meetings", "file": "files", "document": "files", "doc": "files", "pdf": "files"}
 
 
-_MADE = re.compile(r"^(?:please\s+)?(?:open|show|bring\s+up)\s+(?:me\s+)?(?:(?:my|the|your|that)\s+)?(?:(?P<last>last|latest|newest|most\s+recent)\s+)?(?P<k>research|report|document|whiteboard|board)(?:\s+(?:document|report|doc|file|page))?"
-                   r"(?P<by>\s+(?:that\s+)?you\s+(?:made|did|wrote|drew|created)(?:\s+(?:for\s+)?me)?)?(?:\s+(?:on|about|of)\s+(?P<q>\S.*?))?(?:\s+again)?[.!?]*$", re.I)
+_MADE = re.compile(r"^(?:please\s+)?(?:open|show|bring\s+up)\s+(?:me\s+)?(?:(?:my|the|your|that)\s+)?(?:(?P<last>last|latest|newest|most\s+recent)\s+)?(?P<k>research|report|document|whiteboard|board|presentation|slides?|slide\s?show|spreadsheet|excel|pdf|word)(?:\s+(?:document|report|doc|file|page|sheet))?"
+                   r"(?P<by>\s+(?:that\s+)?(?:you|monday)(?:'ve|\s+have|\s+has)?\s+(?:just\s+)?(?:made|did|done|written|wrote|drew|drawn|created)(?:\s+(?:for\s+)?me)?)?(?:\s+(?:on|about|of)\s+(?P<q>\S.*?))?(?:\s+again)?[.!?]*$", re.I)
 
 
 _MADE_SAYS = re.compile(r"^(?:please\s+)?(?:(?:summari[sz]e|sum\s+up|recap|read(?:\s+out)?(?:\s+me)?|tell\s+me\s+about|remind\s+me\s+(?:of|about))\s+(?:my|the|your|our)\s+(?:last|latest|newest|most\s+recent)\s+(?:research|report)(?:\s+(?:document|report|doc|file))?(?:\s+(?:(?:to|for)\s+me|again|out\s+loud|aloud))*|"
@@ -398,9 +398,11 @@ def made(text):
     """Something Monday made, asked for again (2026-12-28: "open my last research" looked for a program of that name) -> {"kind": "board" | "doc", "q": its subject or None}, None. A document
     only by "you made": "open the last document" is the one the owner had open."""
     m = _MADE.fullmatch(" ".join(str(text or "").split()))
-    if not m or not (m["last"] or m["q"] or m["by"]) or m["k"].lower() == "document" and not m["by"]:
+    k = m and m["k"].lower()
+    if not m or not (m["last"] or m["q"] or m["by"]) or k not in ("research", "report", "whiteboard", "board") and not m["by"]:
         return None
-    return {"kind": "board" if "board" in m["k"].lower() else "doc", "q": m["q"]}
+    ends = next((e for w, e in (("slide", ".pptx .ppt"), ("presentation", ".pptx .ppt"), ("spreadsheet", ".xlsx .xls .csv"), ("excel", ".xlsx .xls .csv"), ("pdf", ".pdf"), ("word", ".docx .doc")) if k.startswith(w)), None)
+    return {"kind": "board" if "board" in k else "doc", "q": m["q"], **({"ends": ends} if ends else {})}
 
 
 def pick(text, places):

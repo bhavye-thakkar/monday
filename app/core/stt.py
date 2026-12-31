@@ -159,6 +159,7 @@ class Local:
         self.is_locked = lambda: False     # Core's: the PC is locked, and the ear lets in only the owner's voice (docs/adr/0045)
         self.on_ahead = lambda sid, text: None  # Core's hook (Monday.ahead): a part of a sentence still being said is whole ("open Notepad and")
         self.on_pause = lambda sid, text: None  # Core's hook: the owner paused, and the words so far are read for good
+        self.on_learn = lambda t, ev: None  # Core's hook: how far "learn my voice" is, and the voice it came to (hear.Engine._learn)
         self.on_locked_out = lambda: None  # Core's hook: a voice that isn't the owner's asked while the PC is locked
         self.mine_sids = collections.OrderedDict()  # sid -> True: the ear compared this sentence's voice and it is the owner's
         self.sid, self.cur, self.queues, self.gone = None, None, {}, set()
@@ -248,6 +249,13 @@ class Local:
         if self.proc is not None and self.proc.returncode is None:
             self._send({"op": "speaking", "on": bool(on)})
 
+    def learn(self, on):
+        """"Learn my voice": from now on the ear listens to what is said only for its voice (hear.Engine._learn). -> False: no ear is running."""
+        alive = self.proc is not None and self.proc.returncode is None
+        if alive:
+            self._send({"op": "learn", "on": bool(on)})
+        return alive
+
     def awake(self, seconds):
         """Core heard the owner's name another way (two claps, a snap; Monday.gesture_awake, 2026-10-21): the ear lets the open sentence,
         or the next one within `seconds`, through its own wake gate (hear.Engine.awake). Nothing to tell when the engine isn't running."""
@@ -290,6 +298,9 @@ class Local:
             self.log("ear: the microphone is back")
             self.on_microphone()
             return
+        if t in ("learning", "voiceprint"):
+            self.on_learn(t, ev)
+            return
         if sid is None:
             return
         if t == "error" and ev.get("code") == "audio-capture":  # no microphone, muted or blocked: the ear keeps trying (2026-10-27)
@@ -308,6 +319,8 @@ class Local:
                 self.woke.popitem(last=False)
         if t == "voice":  # the ear compared this sentence's voice with the owner's: theirs (Core lets in only that while the PC is locked)
             self.mine_sids[sid] = bool(ev.get("mine"))
+            if ev.get("near"):  # ...or it can't be told: what it says decides, as after the bare name (hear.VOICE_NEAR)
+                self.woke[sid] = "name"
             while len(self.mine_sids) > QUEUE_MAX:
                 self.mine_sids.popitem(last=False)
             return
@@ -662,6 +675,10 @@ if __name__ == "__main__":  # python -m core.stt: the session bookkeeping, again
             ("the name alone opens the ear too (2026-10-22), and the words say so (2026-10-27)", loc.status()["wake"], loc.summary()[1])
         loc._on({"type": "wake", "sid": "nm1", "named": True})  # 2026-10-22: let in by the bare name alone: Core asks Jev about it
         assert loc.heard_wake("nm1") and loc.named_wake("nm1") and not loc.named_wake("wake1") and not loc.named_wake(None)
+        loc._on({"type": "wake", "sid": "nv1"})  # “okay Monday”, then a sentence in a voice that can't be told: asked about too (2026-12-30)
+        assert not loc.named_wake("nv1")
+        loc._on({"type": "voice", "sid": "nv1", "near": True})
+        assert loc.heard_wake("nv1") and loc.named_wake("nv1") and not loc.mine("nv1")
         back = []  # 2026-10-27: a lasting microphone refusal is remembered; the ear tries again by itself and says when it is back
         loc.on_microphone = lambda: back.append(1)
         assert await loc.start("lost1")

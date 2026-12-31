@@ -50,8 +50,16 @@ def next_occurrence(s, after):
     """The next time on this computer's clock strictly after `after` (epoch s), or None (a single time already past)."""
     if s["type"] == "once":
         return s["at"] if s["at"] > after else None
-    if s["type"] == "every":  # (a reminder's only, core/remind.py: "every 2 hours")
-        return after + s["seconds"]
+    if s["type"] == "every":  # (a reminder's only, core/remind.py: "every 2 hours", with `until` (epoch s) "… until 8 pm", with `from` and `to` "every hour from 9 to 5")
+        if not s.get("from"):
+            at = after + s["seconds"]
+            return None if s.get("until") and at > s["until"] else at
+        for k in range(2):
+            first, last = (datetime.fromtimestamp(after).replace(hour=int(x[:2]), minute=int(x[3:]), second=0, microsecond=0) + timedelta(days=k) for x in (s["from"], s["to"]))
+            n = max(0, (after - first.timestamp()) // s["seconds"] + 1)
+            if (at := first.timestamp() + n * s["seconds"]) <= last.timestamp():
+                return at
+        return None
     hour, minute = map(int, s["time"].split(":"))
     if s["type"] == "monthly":  # (a reminder's only: "every month on the 5th", with `month` "every year on 3 march"; a month too short for the day: its last one)
         base = datetime.fromtimestamp(after)
@@ -75,7 +83,7 @@ def schedule_words(s):
         return "Once, " + time.strftime("%a %d %b %H:%M", time.localtime(s["at"]))
     if s["type"] == "every":
         n, unit = (s["seconds"] // 3600, "hour") if s["seconds"] % 3600 == 0 else (s["seconds"] // 60, "minute")
-        return f"Every {unit}" if n == 1 else f"Every {n} {unit}s"
+        return (f"Every {unit}" if n == 1 else f"Every {n} {unit}s") + (f" from {s['from']} to {s['to']}" if s.get("from") else f" until {time.strftime('%H:%M', time.localtime(s['until']))}" if s.get("until") else "")
     if s["type"] == "monthly":
         n = s["day"]
         nth = "last day" if n == 31 else f"{n}{'th' if 10 < n < 20 else {1: 'st', 2: 'nd', 3: 'rd'}.get(n % 10, 'th')}"
@@ -349,6 +357,11 @@ if __name__ == "__main__":
                           "schedule": {"type": "daily", "time": "08:30", "weekdays": [1, 2, 3, 4, 5]}})
         assert brief["minutes"] == 15 and brief["next_at"] == datetime(2026, 10, 19, 8, 30).timestamp(), brief
         assert schedule_words(brief["schedule"]) == "Weekdays at 08:30" and schedule_words({"type": "daily", "time": "07:00", "weekdays": [1, 3]}) == "Mon, Wed at 07:00"
+        hours_ = {"type": "every", "seconds": 3600, "from": "09:00", "to": "17:00"}
+        nx_ = lambda s, h, mi=0: (t := next_occurrence(s, datetime(2026, 10, 23, h, mi).timestamp())) and time.strftime("%d %H:%M", time.localtime(t))
+        assert [nx_(hours_, 7), nx_(hours_, 9), nx_(hours_, 12, 37), nx_(hours_, 16, 59), nx_(hours_, 17), nx_(hours_, 23)] == ["23 09:00", "23 10:00", "23 13:00", "23 17:00", "24 09:00", "24 09:00"], "every hour, in its hours only"
+        end_ = {"type": "every", "seconds": 7200, "until": datetime(2026, 10, 23, 20, 0).timestamp()}
+        assert nx_(end_, 18) == "23 20:00" and nx_(end_, 19) is None and schedule_words(end_) == "Every 2 hours until 20:00" and schedule_words(hours_) == "Every hour from 09:00 to 17:00", "ends when it was told to"
         assert next_occurrence(brief["schedule"], datetime(2026, 10, 23, 9, 0).timestamp()) == datetime(2026, 10, 26, 8, 30).timestamp(), "Friday after: Monday"
         once = R.create({"name": "Pay rent", "prompt": "Remind me to pay rent", "bot": "Forge", "schedule": {"type": "once", "at": clock[0] + 600}})
         assert R.due() == [], "nothing due yet"

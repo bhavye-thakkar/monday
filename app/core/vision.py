@@ -383,7 +383,7 @@ class Eyes:
         except Exception:
             pass
 
-    async def look(self, image=None):
+    async def look(self, image=None, ask=True):
         """"What is this?": what the camera (or the photo) shows, said in one sentence. -> {ok, text, verified, things}. The nets load while
         the camera opens and warms up (measured 2026-10-10: 6.4 s one after the other from cold)."""
         try:
@@ -400,7 +400,7 @@ class Eyes:
         text = f"This is {kind}: {said}." if kind else say(named, people)  # words on it: what it is and what it says (2026-10-20)
         sure = bool(kind) or any(t.get("known") or t["score"] >= (NAME_SURE if t.get("by") == "namer" else SURE_MIN) for t in named)
         who = None
-        if not sure and self.cloud is not None:  # OpenCV can't name it for sure (its 80 kinds and 1000 names miss most things held up)
+        if not sure and ask and self.cloud is not None:  # OpenCV can't name it for sure (its 80 kinds and 1000 names miss most things held up)
             phrase, who = await self.cloud(rgb)
             if phrase:
                 text = f"It looks like {phrase}." + (" I can also see you." if people and "person" not in phrase.lower() else "")

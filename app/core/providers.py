@@ -11,6 +11,8 @@ Two kinds, one interface (pick_model, stream):
 Chat always has Ollama behind it as the fallback.
 """
 import asyncio
+import collections
+import contextlib
 import json
 import re
 import shutil
@@ -611,7 +613,58 @@ def plain_error(error, most=160):
 _NOT_AN_ANSWER = re.compile(r"^aihorde/|guard", re.I)
 
 
+# Gemini's small model answers in 0.5-1 s, or not at all: on 2026-12-30 five of ten short questions hung, and each was answered within 2 s when asked again
+AGAIN_S, AGAIN_MOST, AGAIN_A_MINUTE = 1.5, 3, 8  # no word in this long (a second more for every 8,000 characters to read): asked again, so often; not when this many were asked in the last minute (its free limit is 15)
+_asked_at = collections.deque(maxlen=AGAIN_A_MINUTE)
+
+
+async def _first_to_begin(make, every, most=AGAIN_MOST):
+    """The same question put again every `every` s while none has begun to answer: the pieces of the first that begins, and the others are left. A refusal ends it (HTTP 4xx
+    comes again); an overloaded service (5xx) is asked again at once. Raises the last failure when none begins."""
+    async def begin(g):
+        return await anext(g, None)
+    waiting, why, asked = {}, None, 0
+    try:
+        while waiting or asked < most:
+            if asked < most and (not asked or len(_asked_at) < AGAIN_A_MINUTE or time.monotonic() - _asked_at[0] > 60):
+                g = make()
+                waiting[asyncio.ensure_future(begin(g))], asked = g, asked + 1
+                _asked_at.append(time.monotonic())
+            elif not waiting:
+                break
+            done, _ = await asyncio.wait(waiting, timeout=every if asked < most else None, return_when=asyncio.FIRST_COMPLETED)
+            for t in done:
+                g = waiting.pop(t)
+                try:
+                    piece = t.result()
+                except Exception as e:
+                    why, asked = e, most if re.search(r"HTTP 4\d\d", str(e)) else asked
+                    continue
+                for other in waiting:
+                    other.cancel()
+                async with contextlib.aclosing(g):  # (left in the middle, it is closed at once)
+                    if piece is not None:
+                        yield piece
+                        async for piece in g:
+                            yield piece
+                return
+        raise why or RuntimeError("no answer")
+    finally:
+        for t in waiting:
+            t.cancel()
+        await asyncio.gather(*waiting, return_exceptions=True)
+
+
 async def stream(provider, model, messages, timeout=180, info=None, research=False, json_mode=False):
+    """Yield text pieces of one streamed reply (_stream); Gemini's small model is asked again while it says nothing (_first_to_begin)."""
+    ask = lambda: _stream(provider, model, messages, timeout, info, research, json_mode)  # noqa: E731
+    pieces = _first_to_begin(ask, AGAIN_S + sum(len(str(m.get("content") or "")) for m in messages) / 8000) if provider == "gemini_api" and "-lite" in model else ask()
+    async with contextlib.aclosing(pieces):
+        async for piece in pieces:
+            yield piece
+
+
+async def _stream(provider, model, messages, timeout=180, info=None, research=False, json_mode=False):
     """Yield text pieces of one streamed reply. `messages` are Ollama-style dicts (system/user/assistant). `info`, when
     given, receives what the provider reports about the reply (a CLI: its model, token usage and cost). `research`: a
     CLI with web search may use it (Gemini, Grok). `json_mode` requests the provider's JSON response format when it has one;
@@ -729,6 +782,54 @@ if __name__ == "__main__":  # python -m core.providers  -> offline self-check
         assert _ck("OPENAI_API_KEY", "pasted\nwrong “key”")[0] is False and len(_asked) == _n
     finally:
         httpx.AsyncClient = _real_client
+    # Gemini's small model hangs now and then (2026-12-30): asked again while it says nothing, the first that begins is the answer, the others are left
+    async def _hangs():
+        begun, left, closed = [], [], []
+
+        def make(*ways):
+            async def one(way):
+                try:
+                    if way == "hang":
+                        await asyncio.sleep(30)
+                    if isinstance(way, Exception):
+                        raise way
+                    for p in way:
+                        yield p
+                except asyncio.CancelledError:
+                    left.append(way)
+                    raise
+                finally:
+                    closed.append(way)
+            it = iter(ways)
+            return lambda: begun.append(1) or one(next(it))
+        said = lambda *ways: _all(_first_to_begin(make(*ways), 0.05))  # noqa: E731
+
+        async def _all(g):
+            return "".join([p async for p in g])
+        _asked_at.clear()
+        t0 = time.monotonic()
+        assert await said(["a", "b"]) == "ab" and len(begun) == 1, "it answers: asked once"
+        assert await said("hang", ["c", "d"]) == "cd" and len(begun) == 3 and left == ["hang"], (begun, left)
+        assert await said(RuntimeError("Gemini HTTP 503: busy"), ["e"]) == "e" and time.monotonic() - t0 < 5
+        g, closed[:] = _first_to_begin(make(["h", "i"]), 0.05), []
+        assert await anext(g) == "h" and not closed
+        await g.aclose()
+        assert closed == [["h", "i"]], "stopped in the middle: its connection is closed at once"
+        begun.clear()
+        try:
+            await said(RuntimeError("Gemini HTTP 429: quota"), ["f"])
+            raise AssertionError("a refusal is said, not asked again")
+        except RuntimeError as e:
+            assert "429" in str(e) and len(begun) == 1
+        _asked_at.extend([time.monotonic()] * AGAIN_A_MINUTE)
+        begun.clear()
+        try:
+            await asyncio.wait_for(said("hang", ["g"]), 0.4)
+            raise AssertionError("many asked this minute: the free limit isn't used up by asking again")
+        except asyncio.TimeoutError:
+            assert len(begun) == 1, begun
+        _asked_at.clear()
+    asyncio.run(_hangs())
     # Gemini is the owner's CLI and its Google sign-in: no key, read-only, the conversation as one prompt
     assert PROVIDERS["gemini"]["style"] == "cli" and key_for("gemini") is None and ALIASES["gemini pro"] == ("gemini", "pro")
     assert asyncio.run(pick_model("gemini")) == "flash" and asyncio.run(pick_model("gemini", "pro")) == "pro"

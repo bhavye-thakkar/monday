@@ -80,7 +80,9 @@ _WEEKDAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday",
 _MONTH = r"(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sept?(?:ember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)"
 # days gone by, as `since` reads them: "last week", "sunday", "3 days ago", "december", "diwali", "2024"
 SOON = rf"(?:today|yesterday|(?:the\s+)?day\s+before\s+yesterday|(?:this|last|past|the)\s+(?:week(?:end)?|month|year)|(?:the\s+)?(?:last|past)\s+\d+\s+(?:day|week|month)s?|\d+\s+(?:day|week|month)s?\s+ago|(?:last\s+|this\s+)?(?:{'|'.join(_WEEKDAYS)}))"
-GONE = rf"(?:{SOON}|{remind.SOME_DAY}|(?:last\s+|this\s+)?{_MONTH}(?:\s+(?:of\s+)?20\d\d)?|20\d\d)"
+_PART = r"(?:this\s+(?:morning|afternoon|evening)|last\s+night|yesterday\s+(?:morning|afternoon|evening|night))"  # (not in SOON: "show my photos this evening" may be for later)
+_HOURS = {"morning": (4, 12), "afternoon": (12, 17), "evening": (17, 24), "night": (18, 30)}  # (a night ends at six)
+GONE = rf"(?:{_PART}|{SOON}|{remind.SOME_DAY}|(?:last\s+|this\s+)?{_MONTH}(?:\s+(?:of\s+)?20\d\d)?|20\d\d)"
 
 
 def since(when, now=None):
@@ -97,6 +99,10 @@ def since(when, now=None):
         return d.timestamp(), day(d.year, d.month, d.day + 1)
     if m := re.search(r"(\d+)\s+(day|week|month)", when):
         return now - int(m[1]) * {"day": 1, "week": 7, "month": 30}[m[2]] * 86400, None
+    if re.fullmatch(_PART, when):
+        a, b = _HOURS[when.split()[1]]
+        start = lambda h: time.mktime((t.tm_year, t.tm_mon, t.tm_mday - (not when.startswith("this")), h, 0, 0, 0, 0, -1))  # noqa: E731
+        return start(a), start(b)
     monday = day(t.tm_year, t.tm_mon, t.tm_mday - t.tm_wday)
     return {"today": (today, None), "yesterday": (day(t.tm_year, t.tm_mon, t.tm_mday - 1), today), "this week": (monday, None),
             "last week": (day(t.tm_year, t.tm_mon, t.tm_mday - t.tm_wday - 7), monday), "this month": (day(t.tm_year, t.tm_mon, 1), None),
@@ -1032,6 +1038,10 @@ def _selfcheck():
     d = lambda t: time.strftime("%Y-%m-%d", time.localtime(t))  # noqa: E731
     assert [[x and d(x) for x in since(w, _t)] for _t in (time.mktime((2026, 12, 29, 18, 0, 0, 0, 0, -1)),) for w in ("sunday", "last tuesday", "last weekend", "day before yesterday", "december", "last december", "may", "2024", "christmas", "31 june")] == [
         ["2026-12-27", "2026-12-28"], ["2026-12-22", "2026-12-23"], ["2026-12-26", "2026-12-28"], ["2026-12-27", "2026-12-28"], ["2026-12-01", "2027-01-01"], ["2025-12-01", "2026-01-01"], ["2026-05-01", "2026-06-01"], ["2024-01-01", "2025-01-01"], ["2026-12-25", "2026-12-26"], [None, None]]
+    dh = lambda x: time.strftime("%Y-%m-%d %H", time.localtime(x))  # noqa: E731
+    at_ = time.mktime((2026, 12, 31, 2, 0, 0, 0, 0, -1))
+    assert [dh(x) for x in since("last night", at_)] == [dh(x) for x in since("yesterday night", at_ + 8 * 3600)] == ["2026-12-30 18", "2026-12-31 06"] and [dh(x) for x in since("this morning", at_)] == ["2026-12-31 04", "2026-12-31 12"]
+    assert [dh(x) for x in since("yesterday evening", at_)] == ["2026-12-30 17", "2026-12-31 00"]
     assert [d(x) for x in since("last week", now)] == ["2026-12-14", "2026-12-21"] and d(since("last month", now)[0]) == "2026-11-01" and since("the last 3 days", now)[0] == now - 3 * 86400
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
         t, db = Path(td), str(Path(td) / "chats.db")

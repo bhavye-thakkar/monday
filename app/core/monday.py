@@ -194,6 +194,9 @@ READABLE = files.readable   # the attachments whose text a model can read: Jev i
 EYES_TTL_S = 600.0  # what Ollama said its models can see, trusted this long
 HELD_TIMEOUT_S = 25  # a model that can see, naming what is held up to the camera (name_held): at most this long
 SEE_TIMEOUT_S = 40   # a model that can see, explaining the screen (see, executor._explain_screen): at most this long
+COMMON_SURE, COMMON_ASKED = 0.6, 0.7  # Jev's pick of an everyday command (common), and that something is asked for at all; that it does all of it and no more is jev.PLAN_ALONE_P: 2026-12-30 the right ones 0.62-0.92, “mute this tab” as “mute the sound” 0.02
+TOLD = 0.3  # ... below it nothing is: 130 of the owner's real requests to the screen agent scored 0.31 and up but for one sentence of a video, told stories 0.04-0.18
+ENGLISH_TIMEOUT_S = 5.0  # a request in another language put into English (in_english): at most this long, else as it was
 PLAIN_TIMEOUT_S = 3.0  # the fast model putting an action's words plainly (plain_words, ADR-0013): at most this long, else as it was
 HELD_PROMPT = ("This is a webcam picture. What is the person holding up or showing to the camera? Answer with a short noun phrase only, "
                "like 'a blue water bottle'. If nothing is held up, name what is closest to the camera. If you can't tell, answer 'unclear'.")
@@ -486,6 +489,9 @@ WARM_TIMEOUT_S = 30.0
 WARM_EVERY_S = 120.0             # the chat AI is woken (warm) at most this often: when Monday hears its name, or the talk key opens the ear
 RACE_AGAIN_S = 5.0               # neither of the two AIs asked at once has said a word in this long: the second is asked once more, on a new connection (_race)
 CHAT_HEDGE_S = 5.0               # the owner's pick has this long to say its first word before a free AI is asked beside it (chat, _hedge_pair)
+BY_HAND = "I know a voice already, and it is what lets you in when the PC is locked, so I change it only by hand: type that to me, or use the buttons in Settings, Voice."
+LEARN_WAIT_S = 75                # "learn my voice": how long Monday waits for the owner's fifteen seconds
+STILL_AT_IT_S = 180              # a task on the screen that takes longer than this says so, once
 REPLAY_MAX_S = 2700              # a recording's replay, or one repair of it, is stopped after this long (an agent's own turn ends at 30 min: workers.ACP_MAX_S)
 THINK_HEDGE_S = 10.0             # a quick job's AI (think_text) not done in this long: a free AI over the web is asked beside it (_turns short)
 HEDGE_S = 12.0                   # a written answer not done in this long: another AI is asked beside it, the first good one is the answer (write_answer)
@@ -985,6 +991,7 @@ class Monday:
         self.health = probes.Health(self.db.path.parent)
         self.metrics = probes.Metrics()
         self.jev = JevService()
+        self._english = {}  # the owner's requests in other languages -> their English (in_english)
         self._know_keys()
         self.goals = goals.Goals(self)  # the owner's goals: planned, advanced step by step, checked in on (core/goals.py)
         self.watched = []  # the owner's own coding agents' sessions, as the notch shows them (_watch_loop, core/watch.py)
@@ -1112,6 +1119,7 @@ class Monday:
         # the owner's voice gates the wake phrase (only_me); on a locked PC it gates every way in, only_me or not (docs/adr/0045, _lock_watch)
         self.ear.voiceprint = lambda: self.db.setting("my_voiceprint") if self.voice_settings().get("only_me", True) or computer.locked() else None
         self.ear.is_locked = computer.locked
+        self.learning = False  # "learn my voice" is under way (learn_my_voice)
         from . import vision
         self.vision = vision.Eyes(self.db.path.parent)  # this PC's camera through OpenCV (core/vision.py): opened only when asked
         self.vision.jev = self.jev  # Jev's second look at the owner's taught things (its image pack; Settings' switch)
@@ -3891,6 +3899,8 @@ class Monday:
             # the PC is locked: only a sentence the ear heard in the owner's voice (docs/adr/0045); the ear has the rest told to unlock first, and
             # this is Core's own check behind it. Nothing of it is stored, run or answered
             return {"message": None, "ignored": LOCKED_VOICE, "locked": True}
+        if spoken and getattr(self, "learning", False):
+            return {"message": None, "ignored": "I'm learning your voice, so nothing you say now is an order."}
         by_gesture = None  # what a clap or a snap let in (its answer is shown, not said)
         if utterance:  # the end of a spoken sentence: its first clause may already have run (Monday.early)
             self._early_closed[utterance] = True
@@ -4107,9 +4117,11 @@ class Monday:
         """The files a question may mean (router.about_file), last changed first -> ([paths], None), or ([], why not). Found by name only: none is read here.
         A secret is never one of them, by the rule of the phone's Files page."""
         if a.get("picked"):  # “this file”: the one selected in their folder window; none there: the chat's (they may mean one attached before)
-            path, _ask = await asyncio.to_thread(files.picked, "file")
+            path, ask = await asyncio.to_thread(files.picked, "file")
+            if a.get("kind") == "picture" and path and path.suffix.lower() not in files.KINDS["picture"].split():
+                path, ask = None, f"“{path.name}” is selected, and that isn't a picture. Click the picture once, then say it again."
             if not path:
-                return [], None
+                return [], (ask.replace("Which file?", "Which picture?") if a.get("kind") == "picture" else None)
             paths, said = [path], None
         elif a.get("name"):
             r = await asyncio.to_thread(files.find, a["name"], a.get("kind"))
@@ -4139,8 +4151,9 @@ class Monday:
         where = [f"{Path(p).name}, in {Path(p).parent}" for p in paths]
         text = f"I found {where[0]}. Shall I read it?" if len(paths) == 1 else \
             "I found more than one it could be, last changed first:\n" + "\n".join(f"{i}. {x}" for i, x in enumerate(where, 1)) + "\nWhich one shall I read?"
-        return self.reply(f"{text} Its words then go to the AIs I ask for the answer, usually on the internet.", meta={"question": "file", "from_file": True,
-                          "speak": f"I found {Path(paths[0]).stem}. Shall I read it, and send its words to the AI?" if len(paths) == 1 else "I found more than one. Which one shall I read?"})
+        pic = len(paths) == 1 and Path(paths[0]).suffix.lower() in files.KINDS["picture"].split()  # (an AI that can see gets the picture itself)
+        return self.reply(f"{text} {'The picture and its words then go' if pic else 'Its words then go'} to the AIs I ask for the answer, usually on the internet.", meta={"question": "file", "from_file": True,
+                          "speak": f"I found {Path(paths[0]).stem}. Shall I read it, and send {'it' if pic else 'its words'} to the AI?" if len(paths) == 1 else "I found more than one. Which one shall I read?"})
 
     def take_file(self, msg, path, d):
         """The owner's yes to ask_to_read: that file comes with their question, as if they had attached it -> [its row]; `found` says in the answer which it was."""
@@ -4194,6 +4207,10 @@ class Monday:
             computer_agent = self.db.setting("default_computer_agent", "hermes")
             text = await self.right_site(text, msg["id"], dry)
             d = router.route(text, projects, coder, self.name, computer_agent, words=self.learn.words())  # (the owner's words learned: ADR-0013)
+            if spoken != "room" and not router.exact(d) and router.foreign(text):  # any other language: said in English, it goes the way of a Hinglish command
+                d = await self.in_english(d, text, projects, coder, computer_agent)
+            if d["rule"] == "fallback" and spoken != "room" and not files and (say := self.offered(text, msg["id"])):
+                d = router.route(say, projects, coder, self.name, computer_agent, words=self.learn.words())
             hand = self.at_hand(text, msg["id"], files) if spoken != "room" and not dry and d["intent"] in ("CHAT", "TASK", "TOOL", "CLARIFY") else None
             d = {**d, **hand} if hand else d
             if files or not hand:
@@ -4234,7 +4251,7 @@ class Monday:
                 d = {**d, "intent": "REMIND", "agent": None, "rule": f"remind:{it['op']}", "steps": None, "op": it["op"], "remind": it}
             if d["intent"] in ("CHAT", "TASK", "TOOL", "CLARIFY") and spoken != "room" and not dry and (post := self.mail_next(text, msg["id"], d["intent"])):  # "the next one", "reply to it saying thanks", right after a mail
                 d = {**d, "intent": "MAIL", "agent": None, "rule": f"mail:{post['op']}", "steps": None, "tool": None, "op": post["op"], "mail": post}
-            if d["intent"] in ("CHAT", "TASK", "CLARIFY", "RESEARCH") and spoken != "room" and not dry and not files and not more and (w := await self.when_next(d.get("hinglish") or text)):  # "let me know when Chrome closes"
+            if (d["intent"] in ("CHAT", "TASK", "CLARIFY", "RESEARCH", "CALENDAR") or d["rule"] == "google:task_create") and spoken != "room" and not dry and not files and not more and (w := await self.when_next(d.get("hinglish") or text)):  # "let me know when Chrome closes"
                 d = {**d, "agent": None, "tool": None, "steps": None, **w}
             if (d["intent"] in ("CHAT", "TASK", "CLARIFY") or str(d.get("rule")).startswith("jev:") and (router.this_text(router._name_lead(self.name).sub("", (d.get("hinglish") or text).strip(), count=1)) or {}).get("kind") in ("aloud", "reply", "solve")) \
                     and spoken != "room" and not dry and not files and not more and (new := await self.this_next(d.get("hinglish") or text, msg["id"], prev, by=(msg.get("meta") or {}).get("answers"), typed=not spoken)):  # "translate this": the text selected in another program
@@ -4358,7 +4375,7 @@ class Monday:
                 # "Instance for Whatsapp" search instead); one that points back ("search for it", "open it") still answers it
                 own = bool(offered) and router.exact(d) and not any(router._PRONOUN.match(str(v)) for s in d.get("steps") or []
                                                                     for v in (s.get("args") or {}).values())
-                d = router.policy(d, j, projects, coder, computer_agent, apps=ctx.get("apps"), mcp=ctx.get("mcp"), mcp_servers=self.mcp.names())
+                d, j = await self.fitting(d, j, ctx, lambda j, d=d: router.policy(d, j, projects, coder, computer_agent, apps=ctx.get("apps"), mcp=ctx.get("mcp"), mcp_servers=self.mcp.names()))
                 answer = router.offer_answer(j) if offered and not own else None  # the owner's answer to that question, in any words, as Jev read it
                 if answer == "yes" and offered.get("route"):  # (a "yes" to a clarifying question answers nothing: the thing itself does)
                     d = {**offered["route"], "jev": d.get("jev"), "answered": "yes"}
@@ -4368,10 +4385,11 @@ class Monday:
                     word = router.app_named(d) if j.get("intent") == "computer" else None  # the apps list is read only when an app may be what was meant
                     if word:
                         d = router.app_over_name(d, j, await self._app_installed(word), coder, computer_agent)
-                if d["intent"] == "TASK" and d.get("agent") in router.COMPUTER_AGENTS and str(d.get("rule", "")).startswith("jev:") \
-                        and d["rule"] != "jev:plan" and not d.get("redo") and not d.get("ambiguous"):  # an action Jev read in words the rules
-                    # couldn't: plainly put (not a plan Jev set aside: put plainly, it is that plan again)
-                    d = await self._plain(d, j, text, projects, coder, computer_agent, ctx, learn=not dry)
+                loose = d["intent"] == "CHAT" and d["rule"] == "fallback" and j.get("intent") in ("computer", "browser", "system_info") and not d.get("talk") and spoken != "room" and not files
+                if (d["intent"] == "TASK" and d.get("agent") in router.COMPUTER_AGENTS and str(d.get("rule", "")).startswith("jev:") or loose) and not (d.get("redo") and Monday.redo_clear(j)):
+                    # an action Jev read in words the rules couldn't: plainly put (a plan Jev set aside is that plan again when put plainly, and words
+                    # it wasn't sure of ("give me a fresh tab", 0.47) or calls unclear or a redo ("make it a bit darker") may be talk: there only its own pick counts)
+                    d = await self._plain(d, j, text, projects, coder, computer_agent, ctx, learn=not dry, only=loose or d["rule"] == "jev:plan" or bool(d.get("ambiguous") or d.get("redo")))
                 last = self.last_request(msg["id"])
                 inferred = d["intent"] == "CHAT" or (d["intent"] == "TASK" and str(d.get("rule", "")).startswith("jev:"))
                 if d.get("redo") and Monday.redo_clear(j) and inferred and last and last.get("agent") in (*router.CODING_AGENTS, *router.COMPUTER_AGENTS):
@@ -4397,7 +4415,7 @@ class Monday:
                     if d["intent"] == "TASK" and prev.get("request") and prev["request"] != d["request"]:
                         # an agent gets what the follow-up follows (2026-11-29, TASK-2026-0641: "Yes write it in claude code's app" reached
                         # the agent alone, which answered "it has nothing to refer to"; with_context fills only a TOOL step's pronoun)
-                        d["prompt"] = f"The owner's previous message: {prev['request']}{NOW_THEY_SAY}{d.get('prompt') or d['request']}"
+                        d["prompt"] = f"The owner's previous message: {prev['request']}{NOW_THEY_SAY}{d.get('prompt') or d['request']}{self.made_note()}"
             if not (picked or (named and named[0] not in router.CODING_AGENTS) or whose or how is not None or work or d.get("reflex")):  # the shared context engine (core/context.py, docs/adr/0026): what "this",
                 rest = getattr(self.context_manager, "_rest", None)  # (a dry run's slow resolver must not rest it for the owner's next requests)
                 d = await self.context_manager.resolve(text, d, j, msg) or d  # "the prompt", "add X" refer to; the route stands for a request of its own
@@ -4443,6 +4461,8 @@ class Monday:
                 parts = [{"text": c, "depends": i == 0 or ((live.get(f"depends_{i}") or {}).get("noul", 1.0) >= 0.5)} for i, c in enumerate(clauses)]
                 if any(not p["depends"] for p in parts[1:]):  # a part that stands alone: one task each, side by side (the leases keep the screen tasks apart)
                     d["parts"] = parts
+            if about and (there or no_file) and d["intent"] in ("TOOL", "TASK") and str(d.get("rule")).startswith("jev:") and router.reads_only(text):
+                d = {**d, "intent": "CHAT", "agent": "chat", "rule": "file:words", "tool": None, "steps": None, "prompt": d["request"]}  # (Jev had opened the camera for "translate this photo", 2026-12-30)
             d["at"] = time.time()
             d["message_id"], d["conv"] = msg["id"], self.conv()
             self.db.mark(msg["id"], route_end=ms())
@@ -4461,7 +4481,7 @@ class Monday:
             return self._dispatched_as(d, msg, files)
         if there and d["intent"] == "CHAT":
             return self.ask_to_read(d, there)
-        if about and d["intent"] == "CHAT" and about.get("kind") != "document":  # (no such file: said, never guessed at; "the design document" may be anything)
+        if about and no_file and d["intent"] == "CHAT" and about.get("kind") != "document":  # (no such file: said, never guessed at; "the design document" may be anything)
             return self.reply(f"{no_file} You can also attach it here.")
         if d["intent"] == "CHAT" and not files and spoken != "room" and (got := await self.recall_first(d, text)):
             return await self.cmd_recall({"q": text, "chat": d}, source, got)
@@ -4652,20 +4672,74 @@ class Monday:
         out = re.sub(r"<think>.*?</think>", "", out or "", flags=re.S)
         return next((ln.strip().strip('"“”') for ln in out.splitlines() if ln.strip()), None)
 
-    async def _plain(self, d, j, text, projects, coder, computer_agent, ctx, learn=True):
-        """An action Jev read in words the rules couldn't (ADR-0013, the owner: "it should be dynamic"): the fast model's plain words,
+    async def fitting(self, d, j, ctx, policy):
+        """(The policy's route, Jev's answers). A plan the policy sets aside for a low `plan_fits` is asked about once more by itself: the agents, apps and tasks around the
+        request pull the number down ("copy the last screenshot to clipboard" 0.30, alone 0.84), and every plan lost so is half a minute with an agent."""
+        r = policy(j)
+        if r.get("plan_fits") is not None and r.get("overrode") and ctx.get("plan") \
+                and (alone := (await self.jev.plan_fits(d["request"], ctx["plan"])).get("fits") or 0) >= jevmod.PLAN_ALONE_P:
+            j = {**j, "live": {**(j.get("live") or {}), "plan_fits": {"noul": alone}}}
+            r = policy(j)
+        return r, j
+
+    async def common(self, text):
+        """The everyday command (router.COMMON) the owner means by words no rule reads, in any language ("it's way too loud", "сделай громче"), as Jev picks it and only when it
+        does all of what they asked and no more (plan_fits). "": it is only told, nothing is asked for; "talk": Jev is sure it is talk or a question about the world; None: none of these."""
+        r = await self.jev.ask({"request": text[:300]}, jevmod.common_questions(router.COMMON))
+        got, asks = (r.get("answers") or {}).get("cmd") or {}, ((r.get("answers") or {}).get("asks") or {}).get("noul")
+        if asks is not None and asks < COMMON_ASKED:  # (told, not asked: put into English, "il a fermé la fenêtre" came back as the order "Close the window")
+            return "" if asks < TOLD else None
+        if got.get("choice") in (None, "more") or (got.get("confidence") or 0) < (0.8 if got["choice"] == "talk" else COMMON_SURE):
+            return None
+        if got["choice"] == "talk":
+            return "talk"
+        steps = router.route(got["choice"], []).get("steps")  # (the time, the battery: none, they are only told)
+        return None if steps and ((await self.jev.plan_fits(text, router.plan_words(steps))).get("fits") or 0) < jevmod.PLAN_ALONE_P else got["choice"]
+
+    async def in_english(self, d, text, projects, coder, computer_agent):
+        """A request no rule could read, in another language (the owner, 2026-12-30: "all the languages"): the everyday command Jev hears in it (common), else its English by a fast AI,
+        routed. Kept when that is an exact command of Monday's (router.english_ok), as Hinglish is ("hinglish": the English), and Jev still decides; anything else goes on in their words."""
+        en = self._english.get(text)
+        if en is None and (self.health.known("internet", probes.INTERNET_TTL_S) or {}).get("status") != "offline":  # (offline, only this PC's slow models are left)
+            en = await self.common(text)
+            if en in ("", "talk"):
+                return {**d, "talk": True}
+        if en is None and (self.health.known("internet", probes.INTERNET_TTL_S) or {}).get("status") != "offline":
+            try:
+                en = await asyncio.wait_for(self.think_text(router.ENGLISH_PROMPT, text[:500], timeout=ENGLISH_TIMEOUT_S), ENGLISH_TIMEOUT_S)
+            except asyncio.TimeoutError:
+                return d
+            en = next((ln.strip() for ln in re.sub(r"<think>.*?</think>", "", en or "", flags=re.S).splitlines() if ln.strip()), "")
+        if not en:
+            return d
+        d2 = router.route(en, projects, coder, self.name, computer_agent, words=self.learn.words())
+        if not router.english_ok(text, en, d2):
+            return {**d, "english": en}  # (what policy() leaves alone or answers it knows by its English: "no abras chrome", "¿debería cerrar chrome?")
+        if len(self._english) > 200:
+            self._english.clear()
+        self._english[text] = en  # (said again, it is known at once)
+        return {**d2, "hinglish": en}
+
+    async def _plain(self, d, j, text, projects, coder, computer_agent, ctx, learn=True, only=False):
+        """An action Jev read in words the rules couldn't (ADR-0013, the owner: "it should be dynamic"): the everyday command it picks (common), else the fast model's plain words,
         routed again, are kept when they make an exact command that Jev's reading still agrees with (the policy), and what they taught is
-        learned (core/learn.py words: read before the rules next time, forgotten when its task fails). Otherwise the route as it was."""
-        plain = await self.plain_words(text)
-        if not plain or plain.strip().lower() == text.strip().lower() or not router.plain_ok(text, plain):
+        learned (core/learn.py words: read before the rules next time, forgotten when its task fails). Otherwise the route as it was. only: nothing but the pick."""
+        pick = None if d.get("english") else await self.common(text)  # (in another language it was asked already)
+        if pick == "" and d["intent"] == "TASK":  # ("he said close the window, it's cold": no agent starts on a story)
+            return {**d, "intent": "CHAT", "agent": "chat", "rule": "jev:told", "steps": None}
+        pick = None if pick == "talk" else pick
+        plain = pick or (None if only else await self.plain_words(text))
+        if not plain or plain.strip().lower() == text.strip().lower() or not pick and not router.plain_ok(text, plain):
             return d
         d2 = router.route(plain, projects, coder, self.name, computer_agent, words=self.learn.words())
         if not router.exact(d2):
             return d
+        if pick:  # (what Jev said of the plan before it isn't about this one, which common() asked about; nor is an "it" unclear any more: "make it a bit darker")
+            j = {**j, "ambiguous": 0.0, "live": {k: v for k, v in (j.get("live") or {}).items() if k != "plan_fits"}}
         d2 = router.policy(d2, j, projects, coder, computer_agent, apps=ctx.get("apps"))
-        if d2.get("intent") != "TOOL":
+        if d2.get("intent") != "TOOL" and not (pick and router.exact(d2)):  # (a pick may be the time or the battery: no tool)
             return d
-        if not learn:
+        if not learn or pick:  # (a pick teaches no words: "too loud" isn't short for "volume down")
             return {**d2, "plain": plain}
         pairs = self.learn.learn_words(router.taught(text, plain), f"“{text[:60]}” put plainly as “{plain[:60]}” made a command of mine")
         return {**d2, "plain": plain, "taught": [p[0] for p in pairs]}
@@ -5092,7 +5166,7 @@ class Monday:
                     return self.reply(remindmod.chance(d["chance"]))
                 self.reply(remindmod.time_there(d["place"], remindmod.zones_of(d["place"])) if d.get("place") else time.strftime("It's %H:%M on %A, %d %B %Y.").replace(" 0", " "))
             elif intent == "SYSTEM" and d.get("power"):
-                self.reply(await asyncio.to_thread(computer.charger_text if d["power"] == "charger" else computer.uptime_text))
+                self.reply(await asyncio.to_thread({"charger": computer.charger_text, "state": computer.state_text, "downloads": computer.downloads_text}.get(d["power"], computer.uptime_text)))
             elif intent == "SYSTEM" and d.get("sound"):
                 from . import audio
                 self.reply(await asyncio.to_thread(audio.told, d["sound"], bool(getattr(self, "mic_off", False))))
@@ -5251,6 +5325,8 @@ class Monday:
             self.recorder.tasks.append(tid)
         self.refresh_state()
         run.exec_task = self.spawn(self.execute(run))
+        if (agent == "hermes" or agent == "computer" and not (route or {}).get("steps")) and not str((route or {}).get("rule") or "").startswith("replay"):
+            self.spawn(Monday.still_at_it(self, run))
         return task
 
     def set_status(self, run, status, started=False):
@@ -5261,6 +5337,12 @@ class Monday:
         self.db.update("tasks", "id", run.task_id, **cols)
         self.emit("TASK_STARTED" if started else "TASK_PROGRESS", {"task": self.task_view(run.task_id)}, run.task_id)
         self.refresh_state()
+
+    async def still_at_it(self, run):
+        """One line when an agent works on the screen for long: those that end well do so within about two minutes (90 % of 46), and one clicked on for fourteen without a word (2026-12-30)."""
+        await asyncio.sleep(STILL_AT_IT_S)
+        if self.runs.get(run.task_id) is run and run.status == "RUNNING" and not run.stopping:  # (one that waits for the owner's yes has asked already)
+            run.announce(f"I'm still at it after {STILL_AT_IT_S // 60} minutes, longer than this usually takes. Say “stop” to end it, or let me carry on.")
 
     async def worker_ready(self, agent):
         if agent == "claude_code":
@@ -7304,6 +7386,11 @@ class Monday:
         def said(state, text, speak=None):
             self.receipt(None, f"unlock.{op or 'words'}", state, {"request": "unlock the PC", "how": text})
             self.reply(text, meta={"speak": speak or text})
+
+        def steps():  # (all that is missing, in order: the owner heard of one step where three were, from their phone, 2026-12-30)
+            return "\n" + "\n".join(f"{i}. {x}" for i, x in enumerate([
+                *([] if unlock.password(env) else [f"In the file {env}, add a line {unlock.NAME}= with the password your lock screen asks for behind it (the PIN, if it asks for a PIN). Don't send it to me here."]),
+                "Say “set up unlocking” to me.", "Press Yes when Windows asks."], 1))
         if op not in ("on", "off", "now"):
             on = await asyncio.to_thread(unlock.set_up) is not None
             return said("refused", router.UNLOCK_WORDS + (" It is set up." if on else " It isn't set up yet."), "I unlock the PC only when unlock my PC is all you say. " + ("It is set up." if on else "It isn't set up yet."))
@@ -7311,7 +7398,8 @@ class Monday:
             return said("refused", "I unlock this PC only when you ask me yourself.")
         if op != "now":
             if phone or await asyncio.to_thread(computer.locked):
-                return said("refused", "That needs you at the PC, with it open: Windows asks for your yes on its screen.")
+                return said("refused", "That has to be done at the PC, with it open: Windows asks for your yes on its screen." + steps(), "That needs you at the PC, with it open. The steps are in my answer.") if op == "on" else \
+                    said("refused", "That needs you at the PC, with it open: Windows asks for your yes on its screen.")
             if op == "on" and not unlock.python():
                 return said("failed", "I can't set that up: the Python I run on isn't in Program Files, and only from there may a helper of Windows' own account run safely.")
             if op == "on" and not unlock.password(env):
@@ -7339,7 +7427,7 @@ class Monday:
                     self._unlock_wrong = await asyncio.to_thread(unlock.run) != unlock.READY
                 return said("done", "Your PC isn't locked." + ("" if there is not None else " To let me unlock it when it is, say “set up unlocking”."))
             if there is None:
-                return said("blocked", "I can't unlock it yet: that has to be set up once while the PC is open. Unlock it yourself this time, then say “set up unlocking”.")
+                return said("blocked", "I can't open it yet: that has to be set up once, at the PC with it open. This time you have to unlock it yourself." + steps(), "I can't open it yet. It has to be set up once, at the PC. The steps are in my answer.")
             code = await asyncio.to_thread(unlock.run)
             self._unlock_wrong = code in (unlock.NOT_TAKEN, unlock.AGAIN)
         old = "" if there else (f" My helper isn't the one this version of me brings (core/unlock.py was changed {time.strftime('%d %B, %H:%M', time.localtime(Path(unlock.__file__).stat().st_mtime))}). "
@@ -7451,7 +7539,7 @@ class Monday:
         gone = None  # (all 16 it had ever made were moved or deleted since, 2026-12-28: said, not looked for among the programs)
         for m in self.db.all("SELECT meta FROM messages WHERE role='monday' AND meta LIKE '%\"document\": {%' ORDER BY id DESC LIMIT 300"):
             doc = (m["meta"] or {}).get("document") or {}
-            if doc.get("path") and has(str(doc.get("name"))):
+            if doc.get("path") and has(str(doc.get("name"))) and (not want.get("ends") or Path(doc["path"]).suffix.lower() in want["ends"].split()):
                 if Path(doc["path"]).is_file():
                     return {"kind": "files", "go": doc["path"], "where": f"“{doc.get('name')}”", "made": True}
                 gone = gone or doc
@@ -7476,6 +7564,17 @@ class Monday:
         rows = [f for f in (said["meta"] or {}).get("attachments") or [] if f.get("id") and f.get("name") and not f.get("asked")]
         d = rows and router.on_files(text, [f["name"] for f in rows], attached=True)
         return router.given_files(d, rows) if d else None
+
+    def made_note(self):
+        """Which file Monday made or found last, for an agent that is handed what follows it (2026-12-30: one looked for "the screenshot we just took" in Windows' own folder for ten minutes)."""
+        last = self.db.setting("last_made") or {}
+        its = [p for p in last.get("it") or [] if os.path.isfile(p)] if time.time() - last.get("at", 0) <= 600 else []
+        return f"\n\nNote: the file{'s' * (len(its) > 1)} Monday made or found a moment ago: {', '.join(its[:5])}" if its else ""
+
+    def offered(self, text, mid):
+        """The words of a command Monday's own last answer here offered, picked up in short (router.offered). Never out of an AI's answer: those may repeat what a page said."""
+        last = self.db.one(f"SELECT text, meta, created_at FROM messages WHERE role='monday' AND kind IN ('text', 'completion', 'error') AND id < ? AND {bots.CONV_SQL} = ? ORDER BY id DESC LIMIT 1", mid, self.conv())
+        return router.offered(text, last["text"]) if last and time.time() - last["created_at"] <= 900 and not (last["meta"] or {}).get("model") else None
 
     def files_undone(self, text, mid):
         """“Undo that”, “put them back” -> the step that puts back what Monday last did with files, only when that was the last thing done here: else it is a key for the program in front."""
@@ -8869,6 +8968,43 @@ class Monday:
             words = await self.punctuate(words)
         return {"text": words, "how": await self.computer.insert(words)}
 
+    async def learn_my_voice(self):
+        """"Learn my voice": the ear listens to about fifteen seconds of the owner talking where they really sit, for their voice alone (hear.Engine._learn). The sample stays on this PC, the words
+        are never read, and what is said meanwhile is no order (`learning`, command). A voice it knows already is replaced only by hand: that voice opens the locked PC (docs/adr/0045, 0072),
+        and unlocked the ear lets in voices that are only close to it."""
+        ear = self.ear
+        cant = ("Say that at the PC itself: I learn your voice through its microphone." if not FROM_OWNER.get() else "The PC is locked. Unlock it first, then I can learn your voice." if computer.locked()
+                else "A meeting is being recorded. Ask me again when it is over." if self.minutes.on else "I'm listening already: just talk to me." if self.learning
+                else BY_HAND if self.db.setting("my_voiceprint") is not None and self.was_spoken({"message_id": _command.get()})
+                else "My microphone is off. Turn it on with Ctrl+M in my window, then say it again." if self.mic_off or self.asleep else "Your microphone is muted in Windows, so I can't hear you. “Unmute my microphone” turns it on." if ear.muted else None)
+        if cant or not ear.learn(True):
+            return self.reply(cant or "My ear isn't running yet. Try again in a few seconds.")
+        done, heard = asyncio.get_running_loop().create_future(), [0.0]
+        def on_learn(t, ev):  # noqa: E306
+            if t == "learning":
+                heard[0] = ev.get("seconds") or 0.0
+            elif not done.done():
+                done.set_result(ev)
+        self.learning, ear.on_learn = True, on_learn
+        async def wait():  # noqa: E306
+            try:
+                ev = await asyncio.wait_for(done, LEARN_WAIT_S)
+            except asyncio.TimeoutError:
+                ear.learn(False)
+                return self.reply(f"I heard {heard[0]:.0f} of the 15 seconds I need, so nothing has changed. Say “learn my voice” to try again.")
+            finally:
+                self.learning, ear.on_learn = False, lambda t, ev: None
+            v = ev.get("vector")
+            if not v:
+                return self.reply("That didn't sound like one voice to me: maybe someone else spoke, or it was too noisy. Nothing has changed. Say “learn my voice” to try again.")
+            self.db.set_setting("my_voiceprint", v)
+            self.receipt(None, "voice.learn", "success", {"fits": ev.get("fits"), "was": ev.get("was")})
+            was = ev.get("was")
+            self.reply("I know your voice now." + (f" What you just said matched my old sample only {max(0, round(was * 100))}%, and matches itself {round(ev['fits'] * 100)}%." if was is not None and was + 0.05 < ev["fits"] else "")
+                       + " Only a sample of the voice is kept, on this PC. “Forget my voice” deletes it.")
+        self.reply("Talk to me for about 20 seconds, from where you usually sit and as loud as usual. Say anything, like what you did today. I listen only to your voice: I don't read the words, and nothing you say now is an order.")
+        self.spawn(wait())
+
     async def cmd_voice(self, d, files=()):
         op, cur = d["op"], self.voice_settings()
         if op in ("ear_off", "ear_on"):  # its own microphone is the window's switch (Ctrl+M): asked for there, and said only as far as it went (2026-12-27)
@@ -8891,6 +9027,17 @@ class Monday:
             if op != "stop_speaking":
                 await self.media_reflex(op)
             return
+        if op == "learn_voice":
+            return await self.learn_my_voice()
+        if op == "forget_voice":
+            if not FROM_OWNER.get():
+                return self.reply("I forget your voice only when you ask at the PC itself.", meta={"quiet": True})
+            if self.was_spoken({"message_id": _command.get()}):
+                return self.reply(BY_HAND)
+            had = self.db.setting("my_voiceprint") is not None
+            self.db.c.execute("DELETE FROM settings WHERE key='my_voiceprint'")
+            self.receipt(None, "voice.forget", "success", {"had": had})
+            return self.reply("Your voice is forgotten: my name in anyone's voice wakes me now. “Learn my voice” teaches me again." if had else "I don't know your voice yet. “Learn my voice” teaches me.")
         if op == "again":  # "say that again" (2026-12-25): the window says the answer that stands there. Never as a new message: the chat's AI would read it, the camera's too (chat_rows)
             last = self.db.one("SELECT kind, text, meta FROM messages WHERE role='monday' AND kind IN ('text', 'completion', 'error', 'options', 'permission') AND source IS NOT ? AND id > ? "
                                f"AND NOT COALESCE(json_extract(meta, '$.quiet'), 0) AND {bots.CONV_SQL} = ? ORDER BY id DESC LIMIT 1", TEST, 0 if self.conv() else self.chat_since(), self.conv())
@@ -9563,6 +9710,8 @@ class Monday:
             return ("For this PC's power, say “shut down my computer”, “restart my computer”, “shut down my computer in 10 minutes”, “cancel "
                     "the shutdown”, “lock my computer”, “sign out of Windows”" + (" or “hibernate the pc”" if sup["hibernate"][0] else "") +
                     ". Each one that closes your apps asks you first." + ("" if sup["sleep"][0] else f" No sleep here: {sup['sleep'][1]}"))
+        if topic == "screen_off":
+            return "I left the screen on: on this PC Windows puts everything to sleep together with the screen, and then I couldn't hear you or finish anything. I can make it as dark as it goes: say “minimum brightness”. Or say “lock my computer”."
         if topic == "switch_model":
             models = [m["name"] for m in (await self.health.ollama()).get("models") or []]
             return ("Say “use <model>” (for example “use qwen3:4b”), “use local”, “use cloud”, “use fastest” or “use automatic”. "
@@ -10174,7 +10323,7 @@ class Monday:
         at = next((p["url"] for p in found["pages"] if p["access"] == "ok"), None)
         if not at or found.get("by") != "page" or not research._NEWS_ASKED.search(request) or research._ALL_NEWS.search(request):
             return []
-        rows = self.db.all("SELECT text FROM messages WHERE role != 'user' AND kind = 'text' AND created_at > ? AND instr(text, ?) > 0 ORDER BY id DESC LIMIT 6", (time.time() - TOLD_DAYS * 86400, f"]({at})"))
+        rows = self.db.all("SELECT text FROM messages WHERE role != 'user' AND kind = 'text' AND created_at > ? AND instr(text, ?) > 0 ORDER BY id DESC LIMIT 6", time.time() - TOLD_DAYS * 86400, f"]({at})")
         return [s for r in rows for s in research.stories(r["text"])]
 
     async def site_answer(self, request, found, kind="strong", progress=None):
@@ -10363,7 +10512,7 @@ class Monday:
                 if eyes:  # the model that can see gets the pictures themselves, and the other files' words
                     rest = [f for f in files if f not in pics]
                     seen = {"role": "user", "content": said + "".join(f"\n\n[Attached picture “{f['name']}”: shown to you]" for f in pics)
-                            + ("\n\n" + ATTACHED(rest) if rest else ""),
+                            + ("\n\n" + await asyncio.to_thread(ATTACHED, rest) if rest else ""),
                             "images": await asyncio.to_thread(lambda: [picture_b64(f["path"]) for f in pics])}
             if question:  # one question for one AI: the conversation up to it (not the answer it already got)
                 at = max((i for i, x in enumerate(msgs) if x["role"] == "user" and x["content"] == question), default=None)
@@ -11883,6 +12032,22 @@ if __name__ == "__main__":  # python -m core.monday: the pure rules here (the re
     finally:
         computer.locked = _keep_locked
 
+    async def _fitting_check():  # a plan set aside is asked about once more, alone
+        asked = []
+
+        async def plan_fits(text, plan):
+            asked.append(text)
+            return {"fits": {"copy the last screenshot to clipboard": 0.84, "copy the last screenshot and send it to Asha": 0.03}.get(text)}
+        f = _ty.SimpleNamespace(jev=_ty.SimpleNamespace(plan_fits=plan_fits))
+        plan = router.route("copy the last screenshot", [])
+        for said, live, kind, n in (("copy the last screenshot to clipboard", 0.3, "TOOL", 1), ("copy the last screenshot and send it to Asha", 0.3, "TASK", 2), ("copy my last screenshot", 0.8, "TOOL", 2),
+                                    ("copy that screenshot of mine", 0.3, "TASK", 3)):  # (the last: Jev gave no answer the second time)
+            d = {**plan, "request": said}
+            j = {"status": "ok", "intent": "computer", "confidence": 0.95, "tool": "computer", "model_class": "computer_agent", "complexity": 1.0, "destructive": 0.05, "live": {"plan_fits": {"noul": live}}}
+            r, _j = await Monday.fitting(f, d, j, {"plan": router.plan_words(plan["steps"])}, lambda j, d=d: router.policy(d, j, [], computer_agent="hermes"))
+            assert (r["intent"], len(asked)) == (kind, n), (said, r, asked)
+    asyncio.run(_fitting_check())
+
     async def _plain_check():  # ADR-0013: an action Jev read in words the rules couldn't, put plainly by the fast model, its lessons kept
         store = {}
         f = _ty.SimpleNamespace(name="Monday", learn=learn.Learn(store.get, store.__setitem__))
@@ -11892,6 +12057,19 @@ if __name__ == "__main__":  # python -m core.monday: the pure rules here (the re
         async def plain_words(text):
             return said.get(text)
         f.plain_words = plain_words
+        picks = {"it's way too loud in here": ("turn the volume down", 0.95, 0.8), "mute this tab": ("mute the sound", 0.97, 0.02), "how are you": ("talk", 0.99, None), "skip this one": ("next song", 0.3, 0.9), "she paused the music for me": ("pause the music", 0.95, 0.85),
+                 "will my laptop last till lunch": ("how much battery is left", 0.9, None)}
+
+        async def ask(state, _q, **_k):
+            c, p, _f = picks.get(state["request"], ("more", 0.9, None))
+            return {"answers": {"cmd": {"choice": c, "confidence": p}, "asks": {"noul": 0.08 if "she paused" in state["request"] else 0.9}}}
+
+        async def plan_fits(text, plan):
+            assert plan, text
+            return {"fits": picks[text][2]}
+        f.jev = _ty.SimpleNamespace(ask=ask, plan_fits=plan_fits)
+        f.common = lambda t: Monday.common(f, t)
+        assert [await f.common(t) for t in (*picks, "find the invoice")] == ["turn the volume down", None, "talk", None, "", "how much battery is left", None], "picked: sure, and all of what was asked; talk is told apart"
         jev = {"status": "ok", "intent": "computer", "confidence": 0.95, "tool": "computer", "tool_confidence": 0.9}
         out = {}
         for t in said:
@@ -11901,8 +12079,54 @@ if __name__ == "__main__":  # python -m core.monday: the pure rules here (the re
         assert v["intent"] == "TOOL" and [s["action"] for s in v["steps"]] == ["volume"] and v["plain"] and v["taught"] == ["volum"], v
         y = out["plz put on sum lofi beats on yt"]
         assert y["intent"] == "TOOL" and y["steps"][0]["action"] == "play" and f.learn.words() == {"volum": "volume", "yt": "youtube"}, (y, f.learn.words())
+        d = router.policy(router.route("it's way too loud in here", []), jev, [], computer_agent="hermes")
+        v = await Monday._plain(f, d, jev, "it's way too loud in here", [], "claude_code", "hermes", {})
+        assert v["intent"] == "TOOL" and v["steps"][0]["args"]["op"] == "down" and "taught" not in v, v
+        aside = {**jev, "ambiguous": 0.9, "live": {"plan_fits": {"noul": 0.1}}}
+        v = await Monday._plain(f, d, aside, "it's way too loud in here", [], "claude_code", "hermes", {}, only=True)
+        assert v["intent"] == "TOOL", ("the plan Jev set aside says nothing about its pick", v)
+        v = await Monday._plain(f, d, jev, "will my laptop last till lunch", [], "claude_code", "hermes", {}, only=True)
+        assert v["intent"] == "SYSTEM", ("a pick without a tool", v)
+        said["she paused the music for me"] = "pause the music"
+        v = await Monday._plain(f, {**d, "intent": "TASK", "agent": "hermes"}, jev, "she paused the music for me", [], "claude_code", "hermes", {})
+        assert (v["intent"], v["rule"]) == ("CHAT", "jev:told"), ("a story starts no agent and is no command", v)
+        said["skip this one"] = "open notepad"
+        assert await Monday._plain(f, d, jev, "skip this one", [], "claude_code", "hermes", {}, only=True) is d, "only Jev's pick: nothing is put plainly"
         assert out["wht is love"].get("plain") is None and out["opn ntpd"].get("plain") is None, "no command made, or not the owner's words: as it was"
     asyncio.run(_plain_check())
+
+    async def _english_check():  # any other language (2026-12-30): put into English once, routed as a command; what makes none stays in their words
+        asked, says = [], {"abre el bloc de notas": "open Notepad", "¿quién pintó esto?": "Who painted this?", "escribe hola en el bloc de notas": "write hello in Notepad", "сделай громче": "<think>x</think>\nturn the volume up", "no abras el chrome": "do not open Chrome", "¿debería cerrar chrome?": "Should I close Chrome?"}
+
+        async def think_text(_system, user, timeout=0, quick=False):
+            asked.append(user)
+            return says.get(user)
+        net = {"status": "online"}
+        picked = {"apaga el ordenador": "shut down the pc", "estoy cansado de esto": ""}
+
+        async def common(text):
+            return picked.get(text)
+        f = _ty.SimpleNamespace(name="Monday", learn=learn.Learn({}.get, {}.__setitem__), _english={}, common=common, think_text=think_text, health=_ty.SimpleNamespace(known=lambda *_a: net))
+        to = lambda t: Monday.in_english(f, router.route(t, []), t, [], "claude_code", "hermes")  # noqa: E731
+        for t, want in (("abre el bloc de notas", ("TOOL", "open")), ("сделай громче", ("TOOL", "volume")), ("abre el bloc de notas", ("TOOL", "open"))):
+            v = await to(t)
+            assert (v["intent"], v["steps"][0]["action"]) == want and v["hinglish"], v
+        assert asked == ["abre el bloc de notas", "сделай громче"], ("said again: known, no AI asked", asked)
+        for t in ("¿quién pintó esto?", "escribe hola en el bloc de notas", "cierra eso"):  # a question, a translated text to type, no answer
+            v = await to(t)
+            assert v["intent"] in ("CHAT", "TASK") and "hinglish" not in v and v["request"] == t, v
+        v = await to("apaga el ordenador")
+        assert v["steps"][0]["action"] == "shutdown" and v["hinglish"] == "shut down the pc" and "apaga el ordenador" not in asked, ("an everyday command: Jev's pick, no AI asked", v)
+        reads = {"status": "ok", "intent": "computer", "confidence": 0.95, "tool": "computer", "tool_confidence": 0.9}
+        v, w = [router.policy(await to(t), reads, [], computer_agent="hermes") for t in ("no abras el chrome", "¿debería cerrar chrome?")]
+        assert v["intent"] == "REMIND" and v["remind"].get("left"), ("what they say not to do is left, in any language", v)
+        assert w["intent"] == "CHAT" and w["request"] == "¿debería cerrar chrome?", ("advice is asked for: answered, in their words", w)
+        assert router.policy(await to("estoy cansado de esto"), reads, [], computer_agent="hermes")["intent"] == "CHAT" and "estoy cansado de esto" not in asked, "talk is answered, by no agent and with no wait"
+        for t, chats in (("should I close Chrome?", True), ("is it safe to delete this file?", True), ("close that chrome thing for me", False)):
+            assert (router.policy(router.route(t, []), reads, [], computer_agent="hermes")["intent"] == "CHAT") == chats, t
+        net["status"], n = "offline", len(asked)
+        assert "hinglish" not in await to("сделай скриншот") and len(asked) == n, "offline: no slow model of this PC is waited for"
+    asyncio.run(_english_check())
     # a terminal for the owner (sign-in, an agent, a hand-off) on each OS (probes.console)
     assert probes.console_argv(["claude", "/login"], "C:/x", "win32") == ["cmd.exe", "/k", "claude", "/login"]
     mac = probes.console_argv(["claude", "/login"], "/Users/me/my app", "darwin")
@@ -11949,6 +12173,9 @@ if __name__ == "__main__":  # python -m core.monday: the pure rules here (the re
                 assert asyncio.run(Monday.file_asked(_me, {"picked": True})) == ([str(_lease)], None)
                 sel_[0] = _env
                 assert asyncio.run(Monday.file_asked(_me, {"picked": True}))[0] == [], "never a file with keys"
+                assert asyncio.run(Monday.file_asked(_me, {"picked": True, "kind": "picture"})) == ([], "“.env” is selected, and that isn't a picture. Click the picture once, then say it again.")
+                sel_.clear()
+                assert asyncio.run(Monday.file_asked(_me, {"picked": True, "kind": "picture"})) == ([], "Which picture?"), "said, not the camera"
             finally:
                 files.picked = picked_
             assert asyncio.run(Monday.file_asked(_me, {"name": "env"})) == ([], ".env is where Monday doesn't read: keys, credentials, databases and programs' own folders.") and asyncio.run(Monday.file_asked(_me, {"name": "x"})) == ([], "I found no PDF with “x” in its name.")
@@ -13177,8 +13404,8 @@ if __name__ == "__main__":  # python -m core.monday: the pure rules here (the re
         tok = FROM_OWNER.set(True)
         try:  # the whole waits and its beginning had started: only the rest is left to do; all of it had: said, not done twice
             await m.cmd_remind({**router.route("open Notepad and play lofi at 11:59 pm", []), "at": 0}, {"id": 1, "source": "voice", "meta": {"utterance": "u8"}})
-            assert "had started already" in m.said[-1][0] and [r["text"] for r in remindmod.pending(m.db)][-1] == "play lofi", (m.said[-1], remindmod.pending(m.db))
-            assert m.reminded and m.reminded["id"] == remindmod.pending(m.db)[-1]["id"], ("cancel it reaches it", m.reminded)
+            assert "had started already" in m.said[-1][0] and max(remindmod.pending(m.db), key=lambda r: r["id"])["text"] == "play lofi", (m.said[-1], remindmod.pending(m.db))  # (the newest: after 23:45 the ones “in 10 minutes” come later)
+            assert m.reminded and m.reminded["id"] == max(r["id"] for r in remindmod.pending(m.db)), ("cancel it reaches it", m.reminded)
             await m.cmd_remind({**router.route("play lofi every day at 11:58 pm", []), "at": 0}, {"id": 1, "source": "voice", "meta": {"utterance": "u9"}})
             assert m.said[-1][0].startswith("I'll do this") and m.db.one("SELECT text FROM reminders ORDER BY id DESC LIMIT 1")["text"] == "play lofi", m.said[-1]
             n = len(remindmod.pending(m.db))
@@ -13553,6 +13780,43 @@ if __name__ == "__main__":  # python -m core.monday: the pure rules here (the re
             finally:
                 globals()["RESTORE_FILE"] = keep
     asyncio.run(rewind_checks())
+    async def learn_checks():  # "learn my voice": the new sample is kept only when it was one voice; not from a phone, not on a locked PC
+        keep, FROM_OWNER_ = globals()["LEARN_WAIT_S"], FROM_OWNER.set(True)
+        locked0, computer.locked = computer.locked, lambda: False
+        try:
+            for ev, owner, want, kept, aloud in ((*c, False) if len(c) == 4 else c for c in (({"vector": [0.6, 0.8], "fits": 0.71, "was": 0.31}, True, "matched my old sample only 31%, and matches itself 71%", [0.6, 0.8]), ({"vector": [0.6, 0.8], "fits": 0.71, "was": None}, True, "I know your voice now. Only a sample", [0.6, 0.8]),
+                                          ({"vector": None, "fits": 0.2, "was": 0.1}, True, "one voice", [1.0, 0.0]), (None, True, "I heard 6 of the 15 seconds", [1.0, 0.0]), (None, False, "at the PC itself", [1.0, 0.0]), (None, True, "only by hand", [1.0, 0.0], True))):
+                FROM_OWNER.set(owner)
+                globals()["LEARN_WAIT_S"] = 0.05
+                said, sent, kv, bg = [], [], {"my_voiceprint": [1.0, 0.0]}, []
+                ear = types.SimpleNamespace(muted=False, learn=lambda on: sent.append(on) or True, on_learn=None)
+                m = types.SimpleNamespace(ear=ear, minutes=types.SimpleNamespace(on=False), learning=False, mic_off=False, asleep=False, reply=lambda t, **k: said.append(t), receipt=lambda *a, **k: None, was_spoken=lambda r: aloud,
+                                          db=types.SimpleNamespace(set_setting=kv.__setitem__, setting=lambda k, d=None: kv.get(k, d)), spawn=lambda c: bg.append(asyncio.ensure_future(c)))
+                await Monday.learn_my_voice(m)
+                if bg:
+                    assert m.learning and (await Monday.command(m, "open notepad", timing={"stt_speech": 1.0}))["message"] is None, "what is said meanwhile is no order"
+                    ear.on_learn("learning", {"seconds": 6.2})
+                    if ev:
+                        ear.on_learn("voiceprint", ev)
+                    await bg[0]
+                assert want in said[-1] and kv["my_voiceprint"] == kept and not m.learning and sent == ([] if not owner or aloud else [True] if ev else [True, False]), (want, said, kv, sent)
+        finally:
+            computer.locked, globals()["LEARN_WAIT_S"] = locked0, keep
+            FROM_OWNER.reset(FROM_OWNER_)
+    asyncio.run(learn_checks())
+    async def still_checks():  # an agent that works on the screen for long says so once; one that ended, was stopped or waits for a yes says nothing
+        keep, said = globals()["STILL_AT_IT_S"], []
+        globals()["STILL_AT_IT_S"] = 0
+        try:
+            m = types.SimpleNamespace(runs={})
+            for tid, status, stopping, there in (("T1", "RUNNING", False, True), ("T2", "RUNNING", True, True), ("T3", "WAITING_FOR_PERMISSION", False, True), ("T4", "RUNNING", False, False)):
+                run = types.SimpleNamespace(task_id=tid, status=status, stopping=stopping, announce=lambda t, tid=tid: said.append((tid, t)))
+                m.runs = {tid: run} if there else {}
+                await Monday.still_at_it(m, run)
+        finally:
+            globals()["STILL_AT_IT_S"] = keep
+        assert [t for t, _ in said] == ["T1"] and "Say “stop”" in said[0][1], said
+    asyncio.run(still_checks())
     async def routine_checks():  # OpenMausBot's routines in Monday: a due one starts as a request in its bot's name; its receipt follows it
         with tempfile.TemporaryDirectory() as d:
             sent, events = [], []
@@ -14556,13 +14820,16 @@ if __name__ == "__main__":  # python -m core.monday: the pure rules here (the re
     async def _writes(system, user, kind, **kw):
         _asked.append(user)
         return "New trains to Bihar were announced. [source](L2)\n\nA lion was seen near Mount Datar. [source](L3)", "ai"
-    _nm = types.SimpleNamespace(name="Monday", write_answer=_writes, db=types.SimpleNamespace(all=lambda q, p: [{"text": _day1}] if p[1] == "](https://ex.test/)" else []))
+    _ndb = DB(Path(tempfile.mkdtemp(prefix="monday-news-")) / "t.db")  # (the real one: a stand-in took the values as a pair, the database doesn't, and the first real daily news failed on it, 2026-12-30)
+    _ndb.insert("messages", role="monday", kind="text", text=_day1, created_at=time.time() - 86400)
+    _nm = types.SimpleNamespace(name="Monday", write_answer=_writes, db=_ndb)
     _nm.told_stories = lambda f, r: Monday.told_stories(_nm, f, r)
     _got = asyncio.run(Monday.site_answer(_nm, "go to ex.test and tell me the news", _pg))[0]
     assert "lion" in _got and "Bihar" not in _got and "2 stories on this page I had already told you" in _got and "- Rain floods the old streets of Surat." in _asked[0], _got
     for _r in ("go to ex.test and tell me all the news", "go to ex.test and summarize it"):
         _got = asyncio.run(Monday.site_answer(_nm, _r, _pg))[0]
         assert "Bihar" in _got and "already told" not in _got and "already told" not in _asked[-1], (_r, _got)
+    assert not any(_inst(_O(t)).get("missing") for t in ("bluetooth settings", "wifi settings", "gmail compose", "youtube history")), "Windows' own pages and a site's: no apps, so nothing to ask (2026-12-30)"
     assert _inst(_O("netflix"))["missing"] == {"name": "netflix", "near": None, "url": "https://www.netflix.com"}, "not installed: asked, not opened"
     _r = _inst(_O("music player"), _J("a0", 0.9), {"apps": ["Spotify"]})
     assert _r["steps"][0]["args"]["target"] == "Spotify" and _r["steps"][0]["label"] == "Open Spotify" and "missing" not in _r, "Jev's pick opens"
@@ -15555,6 +15822,7 @@ if __name__ == "__main__":  # python -m core.monday: the pure rules here (the re
             _its.write_bytes(b"x")
             db.set_setting("last_made", {"it": [str(_its)], "at": time.time()})
             _h = m.at_hand("make it brighter", 10 ** 9)
+            assert str(_its) in m.made_note() and ask_of(f"The owner's previous message: a{NOW_THEY_SAY}crop it{m.made_note()}") == "crop it", m.made_note()
             assert _h["steps"][0]["args"]["path"] == str(_its) and _h["rule"] == "files:hand" and m.at_hand("send it to my phone", 10 ** 9) and not m.at_hand("make it louder", 10 ** 9) and not m.at_hand("what is this", 10 ** 9), _h
             assert "path" not in m.at_hand("make it brighter", 10 ** 9, [{"id": "f1", "name": "x.jpg"}])["steps"][0]["args"]  # (one attached now: that one)
             db.set_setting("last_made", {"it": [str(_its)], "at": db.one("SELECT MAX(created_at) AS t FROM messages WHERE role='user'")["t"] - 1})
@@ -15595,6 +15863,7 @@ if __name__ == "__main__":  # python -m core.monday: the pure rules here (the re
             assert m.made_before("open my last research")["go"].endswith("Solar panels.docx") and m.made_before("open my last research")["made"] and router.reflex({"intent": "TOOL", "rule": "recall:made"}) and m.made_before("Monday, open the research on tea")["go"].endswith("Tea in India.docx"), "the newest that is still there, or the one about it"
             await m.cmd_recall({"open": m.made_before("open the document you made about gone")}, "desktop")
             assert "“Gone.docx”, but it isn't in your" in said[-1][0] and "made" not in m.made_before("open the report on gone"), said[-1]
+            assert m.made_before("open the document you just made")["go"].endswith("Solar panels.docx") and m.made_before("open the word document Monday made")["go"].endswith("Solar panels.docx") and m.made_before("open the presentation you made") is None and m.made_before("open the presentation") is None
             assert m.made_before("open the research on cars") is None and m.made_before("open Spotify") is None and m.made_before("open the whiteboard about photosynthesis")["go"] == "w1"
             assert m.made_before("summarize my last research") is None, "nothing long enough to tell"
             db.insert("messages", role="monday", kind="text", text="Tea grows in Assam.", created_at=time.time(), meta={"document": {"name": "Tea prices.docx", "path": str(d / "none.docx")}, "answer": "# Tea\nTea grows in Assam.\nThe price of a kilo is 300 rupees.\nIt rains a lot there."})
@@ -15667,6 +15936,11 @@ if __name__ == "__main__":  # python -m core.monday: the pure rules here (the re
             assert len(ran) == 1 and "Your PC is open." in said and "Your PC isn't locked." in said, ("asked twice at once: typed once", said, ran)
             assert "Other accounts" in (await ask(locked=True, open=True))[0] and "Other accounts" not in (await ask(open=False))[0]
             assert "isn't the one this version" in (await ask(made=False))[0] and "set up once" in (await ask(made=None))[0] and not ran
+            assert "1. Say “set up unlocking”" in said[-1] and "2. Press Yes" in said[-1], ("the password is there: two steps", said)
+            (d / ".env").write_text("", "utf-8")
+            assert f"1. In the file {d / '.env'}, add a line {unlock.NAME}=" in (await ask())[0] and "3. Press Yes" in said[-1] and "3. Press Yes" in (await ask("on", **{"from": "phone:Pixel"}))[0] and not ran, said
+            (d / ".env").write_text(f"{unlock.NAME}=Kite7-Lamp3\n", "utf-8")
+            box.update({"from": "desktop"})
             assert (await ask(locked=False))[0].startswith("Your PC isn't locked. To let me") and not ran
             assert (await ask("on", code=unlock.READY))[0].startswith("Unlocking is set up.") and ran and "got no yes" in (await ask("on", yes=None))[0] and not ran and "installed nothing" in (await ask("on", yes=unlock.OPEN_ENV))[0]
             assert "didn't open" in (await ask("on", yes=True, code=unlock.NOT_TAKEN))[0] and (await ask("off"))[0].startswith("Unlocking is off")

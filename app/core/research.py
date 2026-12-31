@@ -419,6 +419,43 @@ async def money(n, a, b, c=None):
     return f"{_sum(n, a)} {MONEY[a].rstrip('s') if n == 1 else MONEY[a]} = {_sum(n * one, b)} {MONEY[b]}, at the European Central Bank's rate of {day.tm_mday} {time.strftime('%B', day)}: 1 {a} = {one:g} {b}. A bank or card adds its own fee."
 
 
+# The weather (2026-12-30: a whole web search was made for "will it rain tomorrow"). Open-Meteo's forecast: no key, and only the place's name leaves this PC.
+PLACES, FORECAST = "https://geocoding-api.open-meteo.com/v1/search", "https://api.open-meteo.com/v1/forecast"
+_SKY = ((0, "clear sky"), (1, "mostly clear"), (2, "partly cloudy"), (3, "cloudy"), (48, "fog"), (57, "drizzle"), (67, "rain"), (77, "snow"), (82, "rain showers"), (86, "snow showers"), (99, "thunderstorms"))
+_SAID_FOR = {"goa": "Panjim", "kashmir": "Srinagar", "kerala": "Kochi", "bombay": "Mumbai", "bangalore": "Bengaluru", "madras": "Chennai", "calcutta": "Kolkata", "trivandrum": "Thiruvananthapuram"}  # (a state, or an old name: "goa" was Genoa, "bangalore" a street in Karachi)
+
+
+async def weather(place, day=0, days=1, ask=None, home=None, c=None):
+    """The forecast for `place`, `days` days from `day` (0: today) on, or None when there's no such place. `ask`: "rain" or "raining" (now) puts that answer first.
+    A big place in the owner's own country (`home`) comes before a namesake. Raises httpx.HTTPError, KeyError, IndexError, TypeError or ValueError when it didn't come."""
+    async with contextlib.nullcontext(c) if c else client() as c:
+        r = await c.get(PLACES, params={"name": _SAID_FOR.get(place.lower(), place), "count": 10, "language": "en"})
+        r.raise_for_status()
+        its = r.json().get("results") or []
+        if not its:
+            return None
+        p = next((x for x in its if x.get("country_code") == home and (x.get("population") or 0) >= 100_000), its[0])
+        r = await c.get(FORECAST, params={"latitude": p["latitude"], "longitude": p["longitude"], "timezone": "auto", "forecast_days": 8, "current": "temperature_2m,apparent_temperature,weather_code", "hourly": "precipitation_probability",
+                                          "daily": "weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max"})
+        r.raise_for_status()
+        d = r.json()
+    sky = lambda n: next(w for top, w in _SKY if n <= top)  # noqa: E731
+    name, now, by = ", ".join(dict.fromkeys(x for x in (p["name"], p.get("admin1"), p.get("country")) if x)), d["current"], d["daily"]
+    called = lambda i: ("Today", "Tomorrow")[i] if i < 2 else time.strftime("%A", time.strptime(by["time"][i], "%Y-%m-%d"))  # noqa: E731
+    rain = lambda i: by["precipitation_probability_max"][i]  # noqa: E731
+    lines = [f"{called(i)}: {round(by['temperature_2m_min'][i])} to {round(by['temperature_2m_max'][i])} °C, {sky(by['weather_code'][i])}" + (f", {rain(i)}% chance of rain" if rain(i) is not None else "") + "."
+             for i in range(day, min(day + days, len(by["time"])))]
+    left = [n for t, n in zip(d["hourly"]["time"], d["hourly"]["precipitation_probability"]) if n is not None and now["time"][:13] <= t[:13] and t[:10] == by["time"][0]]
+    chance = max(left, default=None) if day == 0 else rain(day)  # (today: only the hours to come, not this morning's rain)
+    if ask == "rain" and days == 1 and chance is not None:
+        lines.insert(0, f"{'Probably yes' if chance >= 60 else 'Maybe' if chance >= 30 else 'Probably not'}, in {name}" + (f": {chance}% for the rest of today." if day == 0 else "."))
+    elif ask == "raining":
+        lines.insert(0, f"{'Yes' if now['weather_code'] > 48 else 'No'}: {sky(now['weather_code'])} in {name} right now, {round(now['temperature_2m'])} °C.")
+    else:
+        lines.insert(0, f"{name}: {round(now['temperature_2m'])} °C now, feels like {round(now['apparent_temperature'])}, {sky(now['weather_code'])}." if day == 0 else f"{name}:")
+    return "\n".join(lines)
+
+
 def client():
     return httpx.AsyncClient(headers={"User-Agent": UA, "Accept-Language": "en-US,en;q=0.9"}, follow_redirects=True,
                              verify=probes.tls(), timeout=httpx.Timeout(SEARCH_S, connect=4))
@@ -1301,6 +1338,21 @@ if __name__ == "__main__":
             return httpx.Response(200, json={"date": "2026-12-23", "rates": {params["symbols"]: 92.85}}, request=httpx.Request("GET", url))
     assert asyncio.run(money(100, "USD", "INR", _Bank())).startswith("100 US dollars = 9,285 Indian rupees, at the European Central Bank's rate of 23 December: 1 USD = 92.85 INR.")
     assert asyncio.run(money(1, "USD", "INR", _Bank())).startswith("1 US dollar = 92.85 Indian rupees,")
+
+    def sky_(req):  # (Open-Meteo's two answers, shortened)
+        if "geocoding" in req.url.host:
+            its_ = {"Nowhereville": [], "Kota": [{"name": "Kota", "country": "Japan", "country_code": "JP", "latitude": 1, "longitude": 1, "population": 200_000},
+                                                 {"name": "Kota", "admin1": "Rajasthan", "country": "India", "country_code": "IN", "latitude": 2, "longitude": 2, "population": 1_001_694}]}[req.url.params["name"]]
+            return httpx.Response(200, json={"results": its_} if its_ else {})
+        assert req.url.params["latitude"] == "2", "the owner's own country first"
+        return httpx.Response(200, json={"current": {"time": "2026-12-30T18:15", "temperature_2m": 21.6, "apparent_temperature": 20.4, "weather_code": 2},
+                                         "hourly": {"time": ["2026-12-30T09:00", "2026-12-30T18:00", "2026-12-30T21:00", "2026-12-31T01:00"], "precipitation_probability": [90, 2, 4, 80]},
+                                         "daily": {"time": ["2026-12-30", "2026-12-31", "2027-01-01"], "weather_code": [0, 63, 95], "temperature_2m_max": [29.2, 27, 26], "temperature_2m_min": [14.4, 15, -0.3],
+                                                   "precipitation_probability_max": [5, 70, None]}})
+    sun_ = lambda *a_, **k_: asyncio.run(weather(*a_, home="IN", c=httpx.AsyncClient(verify=False, transport=httpx.MockTransport(sky_)), **k_))  # noqa: E731
+    assert sun_("Kota") == "Kota, Rajasthan, India: 22 °C now, feels like 20, partly cloudy.\nToday: 14 to 29 °C, clear sky, 5% chance of rain.", sun_("Kota")
+    assert sun_("Kota", 1, ask="rain").startswith("Probably yes, in Kota, Rajasthan, India.\nTomorrow: 15 to 27 °C, rain, 70% chance")         and sun_("Kota", ask="rain").startswith("Probably not, in Kota, Rajasthan, India: 4% for the rest of today."), "this morning's rain is over"
+    assert sun_("Kota", ask="raining").startswith("No: partly cloudy") and sun_("Kota", 1, 7).endswith("Friday: 0 to 26 °C, thunderstorms.") and sun_("Nowhereville") is None
     assert not any(reckon(x) for x in ("what is gst", "gst on 45000", "18% gst on the flat", "how much tax on 12 lakh", "tax on 45000 at 6 pm", "what is 9% plus 9% gst", "what are 5% and 18% gst", "30% tax for 2024-25", "30% tax on 2024-25", "what is 9% plus 9% gst on 45000", "gst on 45000 at 9% plus 9%", "45000 plus 9% plus 9% gst")), "no rate or no amount said: the chat's"
     for _q, _a in {"2 acres in square feet": "2 acres is 87,120 square feet.", "convert 1200 sq ft to sq m": "1200 sq ft is about 111.48 square metres.", "how many square feet in 500 square yards": "500 square yards is 4,500 square feet.",
                    "how many guntha in an acre": "An acre is 40 guntha.", "convert 5 miles to km": "5 miles is about 8.05 km.", "how much is 70 kg in pounds": "70 kg is about 154.32 pounds.", "what is 5 feet 8 inches in cm": "5 feet 8 inches is 172.72 cm.",

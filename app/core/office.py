@@ -323,6 +323,43 @@ def build(kind, blocks, path, visible=True, cursor=None, front=None):
         pythoncom.CoUninitialize()
 
 
+def blank(kind, front=None, visible=True):
+    """An empty Word document, Excel workbook or PowerPoint deck, open for the owner -> (its name, its window or None). Started like any app, Office shows a start page
+    where nothing can be written or pasted ("open a new Word document" looked for a program of that name, 2026-12-30). Raises OfficeError."""
+    import pythoncom
+    import pywintypes
+    from win32com.client import DispatchEx
+    can, why = available(kind)
+    if not can:
+        raise OfficeError(why)
+    pythoncom.CoInitialize()
+    try:
+        app = DispatchEx(KINDS[kind][2])
+        if visible or kind != "powerpoint":  # (PowerPoint can't be told to hide)
+            app.Visible = visible
+        if kind == "powerpoint":
+            d = app.Presentations.Add(WithWindow=visible)
+            d.Slides.Add(1, 1)  # ppLayoutTitle
+        else:
+            d = app.Documents.Add() if kind == "word" else app.Workbooks.Add()
+        if kind == "excel" and visible:
+            app.UserControl = True  # it stays open for the owner when Monday lets go
+        name = d.Name
+        if not visible:
+            d.Close(*([] if kind == "powerpoint" else [False]))
+            if not (app.Presentations if kind == "powerpoint" else app.Documents if kind == "word" else app.Workbooks).Count:
+                app.Quit()
+            return name, None
+        hwnd = _window({"word": "OpusApp", "powerpoint": "PPTFrameClass", "excel": "XLMAIN"}[kind], name)
+        if hwnd and front:
+            front(hwnd)
+        return name, hwnd
+    except pywintypes.com_error as e:
+        raise OfficeError(f"{KINDS[kind][1]} refused: {e.excepinfo[2] if e.excepinfo and e.excepinfo[2] else e.strerror}") from e
+    finally:
+        pythoncom.CoUninitialize()
+
+
 OFFICE_OPENS = {".doc": "word", ".docx": "word", ".rtf": "word", ".odt": "word", ".xls": "excel", ".xlsx": "excel", ".ods": "excel", ".csv": "excel", ".ppt": "powerpoint", ".pptx": "powerpoint"}
 
 
@@ -377,6 +414,43 @@ def convert(path, out):
         pythoncom.CoUninitialize()
         if tmp:
             shutil.rmtree(tmp, ignore_errors=True)
+
+
+def join_books(paths, out):
+    """Several Excel files as one workbook, each with all its sheets, by Excel itself, out of sight: theirs opened read only, macros off, never saved. The sheets' names, in order. Raises when Excel can't."""
+    import pythoncom
+    from win32com.client import DispatchEx
+    ok, why = available("excel")
+    if not ok:
+        raise OSError(why)
+    pythoncom.CoInitialize()
+    app = new = d = None
+    try:
+        app = DispatchEx("Excel.Application")
+        app.AutomationSecurity, app.DisplayAlerts = 3, 0
+        new = app.Workbooks.Add(-4167)  # (one empty sheet; it stays last and goes at the end)
+        for p in paths:
+            d = app.Workbooks.Open(str(p), 0, True, 5, "?")
+            n, alone = new.Sheets.Count, d.Sheets.Count == 1
+            d.Sheets.Copy(new.Sheets(n))  # all at once: a sum over two of its sheets stays inside the new file
+            d.Close(False)
+            d = None
+            if alone:
+                with contextlib.suppress(Exception):  # (a name that is taken: Excel's own stays)
+                    new.Sheets(n).Name = re.sub(r"[\\/*?:\[\]']", " ", Path(p).stem)[:31].strip()
+        new.Sheets(new.Sheets.Count).Delete()
+        new.Sheets(1).Activate()
+        names = [new.Sheets(i + 1).Name for i in range(new.Sheets.Count)]
+        new.SaveAs(str(out), 51)
+        return names
+    finally:
+        for b in (d, new):
+            with contextlib.suppress(Exception):
+                b.Close(False)
+        with contextlib.suppress(Exception):
+            app.Quit()
+        app = new = d = b = None
+        pythoncom.CoUninitialize()
 
 
 def _window(cls, name, wait=3.0):
@@ -659,6 +733,7 @@ if __name__ == "__main__":
                 continue
             p = target(out, f"Monday live {kind}", KINDS[kind][0])
             t0 = time.perf_counter()
+            assert kind == "pdf" or re.match(r"(?:Document|Book|Presentation)\d", blank(kind, visible=False)[0]), kind
             r = build(kind, with_pictures(b, [{"path": photo, "caption": "A photo. Photo: Monday, CC0."}]) if kind == "word" else b, p, visible=False)
             print(f"{kind}: {r['count']} {r['unit']}, {p.stat().st_size} bytes in {time.perf_counter() - t0:.1f}s"
                   + (f", {r['pictures']} picture" if kind == "word" else ""))
