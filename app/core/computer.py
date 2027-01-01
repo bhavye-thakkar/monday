@@ -25,7 +25,7 @@ import tempfile
 import time
 import urllib.parse
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import psutil
@@ -190,9 +190,12 @@ _BT_THING = r"(?:mouse|keyboard|head\s?phones?|head\s?set|ear\s?phones?|ear\s?bu
 _NET = r"(?:(?:my|the|our|this)\s+)?(?:internet|net|wi-?\s?fi|network|connection|download)(?:\s+connection)?"
 _PC_FACTS = [(k, re.compile(rx, re.I)) for k, rx in (
     ("browser", r"^(?:what(?:'s|\s+is)\s+(?:my|the)\s+default\s+(?:web\s+)?browser|(?:which|what)\s+browser\s+is\s+(?:(?:my|the|set\s+as)\s+)*default(?:\s+one)?)(?:\s+(?:here|on\s+this\s+(?:pc|laptop|computer)))?$"),
-    ("update", r"^(?:(?:is|are)\s+there\s+(?:an?\s+|any\s+)?(?:new\s+)?windows\s+updates?(?:\s+(?:waiting|available|pending))?|do\s+i\s+have\s+(?:any\s+)?(?:windows\s+updates?|(?:pending|waiting)\s+updates)|is\s+(?:windows|my\s+(?:pc|laptop|computer))\s+up\s?-?to\s?-?date|when\s+(?:did\s+(?:windows|my\s+(?:pc|laptop|computer))\s+last\s+update|was\s+(?:the|my)\s+last\s+windows\s+update))$"),
+    ("update", r"^(?:(?:is|are)\s+there\s+(?:an?\s+|any\s+)?(?:new\s+)?windows\s+updates?(?:\s+(?:waiting|available|pending))?|do\s+i\s+have\s+(?:any\s+)?(?:windows\s+updates?|(?:pending|waiting)\s+updates)|is\s+(?:(?:my\s+)?windows|my\s+(?:pc|laptop|computer))\s+up\s?-?to\s?-?date|when\s+(?:did\s+(?:windows|my\s+(?:pc|laptop|computer))\s+last\s+update|was\s+(?:the|my)\s+last\s+windows\s+update))$"),
     ("me", r"^what(?:'s|\s+is)\s+(?:my|the)\s+(?:windows\s+)?user\s?name$"),
     ("printer", r"^(?:(?:which|what)\s+printers?\s+(?:do\s+i\s+have|(?:is|are)\s+(?:connected|installed|there|(?:(?:my|the)\s+)?default))|what(?:'s|\s+is)\s+my\s+(?:default\s+)?printer(?:\s+called)?)$"),
+    ("plugged", r"^(?:(?:do\s+i|does\s+(?:my|this)\s+(?:pc|laptop|computer))\s+have\s+(?:an?|any)\s+(?:web\s?cam(?:era)?|camera|mic(?:rophone)?|printer)s?(?:\s+(?:connected|plugged\s+in|installed|(?:here|on\s+(?:this|my)\s+(?:pc|laptop|computer))))?|"
+                r"(?:what|which)\s+(?:web\s?cam(?:era)?s?|cameras?|mic(?:rophone)?s?|usb\s+(?:devices?|things?))\s+(?:do\s+i\s+have|(?:is|are)\s+(?:connected|plugged\s+in|there))(?:\s+(?:to|on)\s+(?:this|my)\s+(?:pc|laptop|computer))?|"
+                r"is\s+(?:my|the|an?y?)\s+(?:web\s?cam(?:era)?|camera|mic(?:rophone)?)\s+(?:still\s+)?(?:connected|plugged\s+in)|is\s+(?:my|the)\s+printer\s+(?:still\s+)?(?:online|offline|on|connected|ready|reachable))(?:\s+(?:right\s+)?now)?$"),
     ("keys", r"^(?:(?:which|what)\s+(?:language|layout)\s+is\s+my\s+keyboard(?:\s+(?:in|on|set\s+to))?|(?:which|what)\s+keyboard\s+(?:language|layout)\s+(?:am\s+i\s+using|do\s+i\s+have|is\s+(?:on|active|set))|what(?:'s|\s+is)\s+my\s+keyboard(?:'s)?\s+(?:language|layout))$"),
     ("night", r"^is\s+(?:(?:the|my|windows)\s+)*night\s?light\s+(?:on|off|enabled|active)(?:\s+now)?$"),
     ("new", r"^(?:(?:which|what)\s+(?:(?:new\s+)?(?:apps?|programs?|software)\s+)?(?:did|have)\s+i\s+(?:(?:recently|last|just)\s+)?install(?:ed)?(?:\s+(?:recently|lately|last))?|(?:show|list|tell)\s+(?:me\s+)?(?:the\s+|my\s+)?(?:recently|last|newly)\s+installed\s+(?:apps?|programs?|software))$"),
@@ -218,6 +221,11 @@ _PC_FACTS = [(k, re.compile(rx, re.I)) for k, rx in (
     ("touch", r"^(?:do|does|is|has)\b(?!.*\b(?:working|broken|on|off)\b).*\btouch\s?-?screen\b"), ("screens", r"\bhow\s+many\s+(?:\w+\s+)?(?:monitors|screens|displays)\b(?!.*\b(?:can|could|support)\b)"),
     ("name", r"^(?!.*\b(?:rename|change|set|give)\b)(?:.*\b(?:pc|laptop|computer|machine)(?:'s)?\s+name\b|.*\bname\s+of\s+(?:my|this|the)\s+(?:pc|laptop|computer|machine)\b|.*\b(?:pc|laptop|computer)\s+called\b|.*\bhost\s?name\b)"),
     ("all", rf"^{_THE_PC}.*\bspec(?:s|ifications?)\b"),
+    ("ontime", r"^(?:(?:for\s+)?how\s+(?:long|many\s+hours|much\s+time)\s+(?:(?:was|has|did|is)\s+{0}\s+(?:been\s+)?(?:turned\s+on|switched\s+on|on|running|run|up|awake|stay\s+on)|(?:was\s+i|have\s+i\s+been)\s+on\s+{0})|"
+               r"(?:when|(?:at\s+)?what\s+time)\s+(?:did\s+(?:i|{0})\s+(?:first\s+)?(?:(?:turn|switch)\s+(?:on|off)|start(?:\s+up)?|shut\s+down)(?:\s+{0})?|was\s+{0}\s+(?:first\s+)?(?:(?:turned|switched)\s+(?:on|off)|started|shut\s+down)))\s+"
+               r"(?:today|yesterday|this\s+morning)$|^(?:what(?:'s|\s+is|\s+was)|show(?:\s+me)?|how\s+(?:much|high)\s+(?:is|was))\s+my\s+screen\s?time(?:\s+(?:for\s+|of\s+)?(?:today|yesterday))?$".format(r"(?:my|the|this)\s+(?:pc|laptop|computer)")),
+    ("slept", r"^(?:when\s+(?:did\s+{0}\s+(?:last\s+)?(?:go\s+(?:in)?to\s+sleep|fall\s+asleep|sleep|wake(?:\s+up)?)(?:\s+last)?|(?:was|has)\s+{0}\s+(?:last\s+)?(?:been\s+)?(?:asleep|sleeping|woken(?:\s+up)?))|"
+              r"(?:for\s+)?how\s+long\s+(?:did\s+{0}\s+sleep|(?:was|has)\s+{0}\s+(?:been\s+)?(?:asleep|sleeping))|did\s+{0}\s+(?:go\s+to\s+)?sleep)(?:\s+(?:for|last\s+night|today|tonight|this\s+morning|yesterday))?$".format(r"(?:my|the|this)\s+(?:pc|laptop|computer|windows)")),
     ("up", r"\buptime\b|\bhow\s+long\s+(?:has|have|is)\b.*\b(?:pc|laptop|computer|windows|system|machine)\b.*\b(?:on|up|running)\b|"
            rf"^{_THE_PC}.*\b(?:when|last)\b.*\b(?:pc|laptop|computer|windows|system|machine)\s+(?:(?:last|was|get|got|been|did|has|had)\s+)*(?:re)?(?:start|boot)(?:ed)?\b|^when\s+(?:did\s+i\s+last\s+(?:restart|reboot|shut\s+down|turn\s+(?:on|off))(?:\s+(?:my|this|the)\s+(?:pc|laptop|computer))?|was\s+(?:my|the)\s+last\s+(?:restart|reboot|shut\s?down)|did\s+i\s+(?:(?:start|turn\s+on|switch\s+on|boot(?:\s+up)?)\s+(?:my|this|the)\s+(?:pc|laptop|computer)|(?:turn|switch)\s+(?:my|this|the)\s+(?:pc|laptop|computer)\s+on)(?:\s+(?:today|this\s+morning))?)$"),
     ("windows", r"\bwindows\b.*\b(?:version|edition|build)\b|\b(?:version|edition|build)\b.*\bwindows\b|\boperating\s+system\b|\b(?:which|what)\s+os\b|"
@@ -287,6 +295,41 @@ def paired():
     return None if r.returncode else [(n.strip(), on == "True", int(b) if b.isdigit() else None) for on, b, n in got if n.strip()]
 
 
+_THING = re.compile(r"\b(?:(?P<camera>web\s?cam(?:era)?|camera)|(?P<microphone>mic(?:rophone)?)|(?P<printer>printer)|(?P<usb>usb))s?\b", re.I)
+_THING_ASK = {"camera": "PNPClass='Camera' OR (PNPClass='Image' AND Service='usbvideo')", "microphone": "PNPClass='AudioEndpoint' AND DeviceID LIKE '%{0.0.1.%'", "usb": r"DeviceID LIKE 'USB\\%' AND PNPClass<>'USB'"}
+
+
+def plugged(kind):
+    """The names of the cameras, microphones or USB devices that are there, or [(printer, is the default, Windows calls it offline)], as Windows says it (about 2 s); None when it says nothing."""
+    ps = "$ErrorActionPreference='Stop'; [Console]::OutputEncoding = [Text.Encoding]::UTF8; " + (
+        "Get-CimInstance Win32_Printer | ForEach-Object { \"$($_.Default)|$($_.WorkOffline)|$($_.PortName)|$($_.Name)\" }" if kind == "printer" else
+        f"Get-CimInstance Win32_PnPEntity -Filter \"{_THING_ASK[kind]}\" | Where-Object Present | ForEach-Object {{ $_.Name }}")
+    try:
+        r = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps], capture_output=True, timeout=20, creationflags=0x08000000)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    rows = [x.strip() for x in r.stdout.decode("utf-8", "replace").splitlines() if x.strip()]
+    if r.returncode:
+        return None
+    return list(dict.fromkeys(rows)) if kind != "printer" else [(n, d == "True", off == "True") for d, off, port, n in (x.split("|", 3) for x in rows if x.count("|") >= 3) if not re.match(r"(?:nul|portprompt|file|shrfax|xps\w*):", port, re.I)]
+
+
+def plugged_words(asked, got=None):
+    """"do I have a camera", "is my printer online": what Windows lists. That a printer isn't called offline is no proof it would print, so that is how it is said."""
+    kind = next(k for k, v in _THING.search(asked).groupdict().items() if v)
+    got = plugged(kind) if got is None else got
+    if got is None:
+        return f"Windows didn't say which {'USB devices' if kind == 'usb' else kind + 's'} are there."
+    if kind == "printer":
+        if not got:
+            return "Windows has no printer, only the ones that save a file (a PDF, for example)."
+        n, _, off = next((x for x in got if x[1]), got[0])
+        rest = ", ".join(x[0] for x in got if x[0] != n)
+        return (f"Windows calls {n} offline: it is switched off or not reachable right now." if off else f"Windows has {n} and doesn't call it offline. Whether it prints shows only when you print.") + (f" It also has {rest}." if rest else "")
+    name = "USB device" if kind == "usb" else kind
+    return f"No {name} is connected, as far as Windows sees." if not got else f"One {name} is connected: {got[0]}." if len(got) == 1 else f"{len(got)} {name}s are connected: {', '.join(got)}."
+
+
 def used_words(asked, got=None):
     """Who has the microphone open, by Windows' own list of its programs. The camera has no such list: since Windows 11 24H2 its record is a file only administrators may read, and the old
     one in the registry stopped (2026-12-29: here it says October), so that is said instead of a "nobody" that can't be known."""
@@ -334,7 +377,9 @@ def loud_words(got=None):
 _AN_APP = r"(?!(?:my|the|this|that|a|an|it|windows|monday)\b)[\w .+&'-]{2,30}?"
 _APP_ASKED = re.compile(rf"^(?:(?:which|what)\s+version\s+of\s+(?P<a>{_AN_APP})\s+(?:do\s+i\s+have|am\s+i\s+(?:on|using|running)|is\s+(?:installed|this))(?:\s+installed)?|(?:which|what)\s+(?P<b>{_AN_APP})\s+version\s+(?:do\s+i\s+have|am\s+i\s+(?:on|using|running)|is\s+(?:installed|this))|"
                         rf"what(?:'s|\s+is)\s+my\s+(?P<c>{_AN_APP})\s+version|when\s+(?:did\s+i\s+install\s+(?P<d>{_AN_APP})|was\s+(?P<e>{_AN_APP})\s+installed)|"
-                        rf"how\s+much\s+(?:disk\s+)?(?:space|storage|room)\s+(?:does|is)\s+(?P<f>{_AN_APP})\s+(?:take|taking|use|using)(?:\s+up)?)$", re.I)
+                        rf"how\s+much\s+(?:disk\s+)?(?:space|storage|room)\s+(?:does|is)\s+(?P<f>{_AN_APP})\s+(?:take|taking|use|using)(?:\s+up)?|"
+                        rf"(?:how\s+(?:big|large)\s+is|what(?:'s|\s+is)\s+the\s+size\s+of)\s+(?:the\s+)?(?P<g>{_AN_APP})\s+(?:app|program|on\s+(?:my|this)\s+(?:pc|laptop|computer))|"
+                        rf"(?:where|(?:in\s+)?(?:which|what)\s+folder)\s+(?:is\s+(?:the\s+)?(?P<h>{_AN_APP})(?:\s+(?:app|program))?\s+installed(?:\s+in)?|did\s+i\s+install\s+(?:the\s+)?(?P<i>{_AN_APP})(?:\s+(?:app|program))?(?:\s+in)?))$", re.I)
 
 
 def fact_kind(asked):
@@ -557,13 +602,26 @@ def installed_app(said, programs=_programs, store=_store_apps):
     return (said.strip().title(), min(kept, key=lambda x: len(x[0]))[1], "", 0) if kept else None
 
 
+def app_folder(name, programs=_programs):
+    """The folder that program is installed in, by Windows' own list: the one it names, else the one its icon is taken from; None when it names none that is there."""
+    for x in programs():
+        if str(x.get("DisplayName") or "").strip() == name:
+            for at in (str(x.get("InstallLocation") or "").strip(' "'), os.path.dirname(re.sub(r",-?\d+$", "", str(x.get("DisplayIcon") or "").strip()).strip('"'))):
+                if len(at) > 3 and os.path.isdir(at) and not re.search(r"\\(?:Installer|Package Cache)(?:\\|$)", at, re.I):  # (a whole drive, or an installer's store of icons, is not the program's folder)
+                    return os.path.normpath(at)
+    return None
+
+
 def program_words(asked):
-    """Its version, the day it came or the room it takes, by Windows' own list; None when no such program is installed."""
+    """Its version, the day it came, the room it takes or where it is, by Windows' own list; None when no such program is installed."""
     m = _APP_ASKED.match(asked.strip(" ?.!"))
-    got = m and installed_app(next(x for x in (m["a"], m["b"], m["c"], m["d"], m["e"], m["f"]) if x))
+    got = m and installed_app(next(x for x in m.groups() if x))
     if not got:
         return None
     name, version, day, kb = got
+    if m["h"] or m["i"]:  # (2027-01-01: a chat AI named the folder such a program usually has)
+        at = app_folder(name)
+        return f"{name} is installed in {at}." if at else f"Windows' list doesn't say where {name} is installed. Apps from the Microsoft Store are in a folder Windows keeps closed."
     if m["a"] or m["b"] or m["c"]:
         return f"{name}: version {version}." if version else f"Windows names no version for {name}."
     if m["d"] or m["e"]:
@@ -725,9 +783,9 @@ def pc_fact(asked, gpu=None):
         import psutil
         return "\n".join([f"• {n}: {f()}" for n, f in (("Model", model), ("Windows", windows), ("Processor", cpu), ("Graphics", cards), ("Screen", screen))]
                          + [f"• Memory: {psutil.virtual_memory().total / 2**30:.0f} GB."])
-    return {"up": up, "windows": windows, "cpu": cpu, "gpu": cards, "screen": screen, "model": model, "heat": heat, "startup": startup, "age": age, "users": lambda: used_words(asked), "loud": loud_words,
+    return {"up": up, "ontime": lambda: on_words(_system_log("Kernel-General", "12 or EventID=13") + _system_log("Kernel-Power", 42) + _system_log("Power-Troubleshooter", 1), asked), "slept": lambda: slept_words(_system_log("Power-Troubleshooter", 1, n=1)), "windows": windows, "cpu": cpu, "gpu": cards, "screen": screen, "model": model, "heat": heat, "startup": startup, "age": age, "users": lambda: used_words(asked), "loud": loud_words,
             "speed": lambda: speed_words(net_speed()), "paired": lambda: paired_words(paired()), "guard": lambda: guard_words(asked, guard()), "wear": lambda: wear_words(battery_wear()), "disk": disk, "touch": touch, "screens": screens, "name": name,
-            "browser": lambda: f"Windows opens links in {b.title()}." if (b := default_browser_name()) else "Windows doesn't say which browser is your default.", "new": lambda: installed_words(installed_last()), "printer": printer, "keys": keys, "night": night, "update": update, "app": lambda: program_words(asked), "me": lambda: f"You're signed in to Windows as {os.environ.get('USERNAME') or 'someone Windows gives no name for'}, on the PC called {os.environ.get('COMPUTERNAME') or 'nothing'}."}[want]()
+            "browser": lambda: f"Windows opens links in {b.title()}." if (b := default_browser_name()) else "Windows doesn't say which browser is your default.", "new": lambda: installed_words(installed_last()), "printer": printer, "plugged": lambda: plugged_words(asked), "keys": keys, "night": night, "update": update, "app": lambda: program_words(asked), "me": lambda: f"You're signed in to Windows as {os.environ.get('USERNAME') or 'someone Windows gives no name for'}, on the PC called {os.environ.get('COMPUTERNAME') or 'nothing'}."}[want]()
 
 
 def placed(op, rect, work):
@@ -1220,13 +1278,72 @@ def _known_as(g):
     return _ITS_NAME.get(bare.lower(), bare.capitalize()) + (" with its helpers" if g.get("helpers") else "")
 
 
+def _system_log(who, event, more="", n=200):
+    """Windows' own System log as it prints it, the newest entry first; "" when it doesn't say. Read only."""
+    q = f"*[System[Provider[@Name='Microsoft-Windows-{who}'] and (EventID={event}){more}]]"
+    try:
+        return subprocess.run(["wevtutil", "qe", "System", f"/q:{q}", f"/c:{n}", "/rd:true", "/f:xml"], capture_output=True, timeout=10, creationflags=0x08000000).stdout.decode("utf-8", "replace")
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return ""
+
+
+def _long(m):
+    """65 minutes -> “1 hour and 5 minutes”."""
+    return " and ".join(f"{n} {w}{'s' if n != 1 else ''}" for n, w in ((m // 60, "hour"), (m % 60, "minute")) if n) or "less than a minute"
+
+
+def on_words(log, asked, now=None):
+    """“How long was my PC on yesterday?” (2027-01-01): between the starts and wake-ups (12, 1) and the shutdowns and sleeps (13, 42) Windows wrote down, for today or yesterday."""
+    now = datetime.fromtimestamp(now or time.time())
+    day = "yesterday" if re.search(r"\byesterday\b", asked, re.I) else "today"
+    start = datetime(now.year, now.month, now.day) - timedelta(days=day == "yesterday")
+    end = min(now, start + timedelta(days=1))
+    rows = sorted((datetime.fromisoformat(t + "+00:00").astimezone().replace(tzinfo=None), i in ("1", "12")) for i, t in re.findall(r"<EventID[^>]*>(1|12|13|42)</EventID>.*?SystemTime='([^']{19})", log, re.S))
+    spans, up, since = [], None, start
+    for t, on in rows:
+        if t >= end:
+            break
+        if t > start and on != up:
+            if on:
+                since = t
+            else:
+                spans.append((since, t))
+        up = on
+    if up is None:
+        return f"Windows' log doesn't say how long this PC was on {day}."
+    if up:
+        spans.append((since, end))
+    if not spans:
+        return f"This PC wasn't on at all {day}."
+    at = lambda t: "midnight" if t in (start, start + timedelta(days=1)) else f"{t:%H:%M}"  # noqa: E731
+    total, whole = sum((b - a).total_seconds() for a, b in spans), []
+    for a, b in spans:  # (a restart is no break)
+        if whole and (a - whole[-1][1]).total_seconds() < 120:
+            whole[-1][1] = b
+        else:
+            whole.append([a, b])
+    said = [f"from {at(a)} to {at(b)}" for a, b in whole]
+    if up and day == "today":
+        said[-1] = f"since {at(whole[-1][0])}"
+    return ("Windows doesn't count screen time. " if re.search(r"\bscreen\s?time\b", asked, re.I) else "") + f"This PC {'was' if day == 'yesterday' else 'has been'} on for {_long(int(total) // 60)} {day}, " + \
+        (" and ".join(filter(None, (", ".join(said[:-1]), said[-1]))) if len(said) <= 6 else f"in {len(said)} stretches between {at(whole[0][0])} and {at(whole[-1][1])}") + "."
+
+
+def slept_words(log, now=None):
+    """“When did my PC last sleep?”, “how long did it sleep?” (2027-01-01: a chat AI answered, which can't know): from the newest entry Windows wrote at a wake-up (Power-Troubleshooter 1)."""
+    got = re.search(r"Name='SleepTime'>([^<]{19})[^<]*<.*?Name='WakeTime'>([^<]{19})", log, re.S)
+    if not got:
+        return "Windows' log names no sleep of this PC."
+    a, b = (datetime.fromisoformat(x + "+00:00").astimezone() for x in got.groups())
+    today = datetime.fromtimestamp(now or time.time()).date()
+    day = lambda d: "today" if d == today else "yesterday" if (today - d).days == 1 else f"on {d:%A, %d %B}"  # noqa: E731
+    long = _long(max(1, int((b - a).total_seconds()) // 60))
+    return f"This PC last slept from {a:%H:%M} {day(a.date())}" + (f" to {b:%H:%M}" if a.date() == b.date() else f" to {b:%H:%M} {day(b.date())}") + f": {long}."
+
+
 def power_changes(hours=24):
     """When mains power came (True) and went (False), the newest first -> [(time, came)]. [] when Windows doesn't say."""
-    q = f"*[System[Provider[@Name='Microsoft-Windows-Kernel-Power'] and (EventID=105) and TimeCreated[timediff(@SystemTime) <= {hours * 3600000}]]]"
-    try:
-        out = subprocess.run(["wevtutil", "qe", "System", f"/q:{q}", "/c:200", "/rd:true", "/f:xml"], capture_output=True, timeout=10, creationflags=0x08000000).stdout.decode("utf-8", "replace")
-    except (OSError, ValueError, subprocess.SubprocessError):
-        return []
+    out = _system_log("Kernel-Power", 105, f" and TimeCreated[timediff(@SystemTime) <= {hours * 3600000}]")
     return [(datetime.fromisoformat(t[:19] + "+00:00").timestamp(), on == "true") for t, on in re.findall(r"SystemTime='([^']+)'.*?Name='AcOnline'>(true|false)<", out, re.S)]
 
 
@@ -4643,6 +4760,11 @@ if __name__ == "__main__":  # python -m core.computer [--live]
     _s = lambda exe, p: type("S", (), {"exe": exe, "pid": 0, "peak": lambda self: p})()  # noqa: E731
     assert loud_now(lambda: [_s("spotify.exe", 0.4), _s("chrome.exe", 0.0)], 2, 0) == {"spotify.exe": 0} and loud_words({}).startswith("No program") and loud_words({"chrome.exe": 0}).startswith("Chrome is making the sound. In a browser")
     assert [fact_kind(x) for x in ("is there a windows update", "are there any windows updates", "is my pc up to date", "when did windows last update")] == ["update"] * 4 and not fact_kind("is my report up to date") and not fact_kind("update windows")
+    assert [fact_kind(x) for x in ("do i have a camera", "what microphones do i have", "is my webcam connected", "is my printer online", "do i have a printer", "what usb devices are connected", "does this laptop have a camera")] == ["plugged"] * 7
+    assert not any(fact_kind(x) == "plugged" for x in ("do i have a camera app", "is my camera working", "is my printer out of ink", "which camera should i buy", "do i have a printer cable somewhere", "is my camera in use", "which printer do i have", "how do i connect a camera", "is the camera on"))
+    assert plugged_words("is my printer online", [("Lamp 200", True, True), ("Kite 7", False, False)]) == "Windows calls Lamp 200 offline: it is switched off or not reachable right now. It also has Kite 7."
+    assert "doesn't call it offline" in plugged_words("is my printer online", [("Lamp 200", True, False)]) and plugged_words("do i have a printer", []).startswith("Windows has no printer,")
+    assert plugged_words("do i have a camera", ["Kite Cam"]) == "One camera is connected: Kite Cam." and plugged_words("what usb devices are connected", ["A", "B"]) == "2 USB devices are connected: A, B." and plugged_words("do i have a mic", []).startswith("No microphone")
     assert pc_fact("what's my username").startswith("You're signed in to Windows as ") and not fact_kind("what's my name")
     assert pc_fact("which printer do I have").startswith("Windows ") and pc_fact("what's my keyboard layout").startswith("The keyboard is on ") and "ight light" in pc_fact("is night light on")
     _list = lambda: iter([{"DisplayName": "Kite Lamp Helper", "DisplayVersion": "9"}, {"DisplayName": "Kite Lamp", "DisplayVersion": "2.1", "InstallDate": "20261229", "EstimatedSize": 2048}, {"DisplayName": "Hidden Kite", "SystemComponent": 1}])  # noqa: E731
@@ -4652,10 +4774,15 @@ if __name__ == "__main__":  # python -m core.computer [--live]
     assert installed_app("lamp", two_, lambda: [])[1] == "4.1" and installed_app("lamp launcher", two_, lambda: [])[1] == "3", "the program, not its launcher"
     assert installed_app("lamp", lambda: [], lambda: [("Kite.1Clamps", "8.1")]) is None and installed_app("kitebird", lambda: [], lambda: [("99.KiteBirdDesktop", "2.0")])[1] == "2.0", "whole words of its name"
     assert installed_app("moss tern", lambda: [], lambda: [("12.MossTernDesktop", "3.0")]) == ("Moss Tern", "3.0", "", 0) and installed_app("", _list) is None
+    _at = lambda **k: app_folder("Kite Lamp", lambda: [{"DisplayName": "Kite Lamp Helper", "InstallLocation": os.sep}, {"DisplayName": "Kite Lamp ", **k}])  # noqa: E731
+    _here = os.path.dirname(os.path.abspath(__file__)) if os.path.isdir(os.path.dirname(os.path.abspath(__file__))) else os.getcwd()
+    assert _at(InstallLocation=f'"{_here}"') == _at(DisplayIcon=f'"{os.path.join(_here, "kite.exe")}",0') == os.path.normpath(_here) and _at() is None and _at(InstallLocation="Q:\\no\\such") is None and _at(InstallLocation=os.path.splitdrive(_here)[0] + os.sep) is None
     _was, globals()["installed_app"] = installed_app, lambda x: ("Kite Lamp", "2.1", "20261229", 2048) if x == "kite lamp" else None
     try:
         assert [program_words(x) for x in ("which version of kite lamp do I have?", "when did I install kite lamp", "how much space does kite lamp take up", "when was kite lamp installed")] == \
             ["Kite Lamp: version 2.1.", _day := "Kite Lamp was installed or last updated on 29 December 2026, by Windows' own list.", "Kite Lamp takes about 2 MB, by Windows' own list.", _day]
+        assert [program_words(x) for x in ("how big is the kite lamp app", "how big is kite lamp on my laptop")] == ["Kite Lamp takes about 2 MB, by Windows' own list."] * 2 and program_words("where is kite lamp installed").startswith("Windows' list doesn't say where Kite Lamp is")
+        assert all(fact_kind(x) == "app" for x in ("where is the kite lamp app installed", "where did i install kite lamp", "which folder is kite lamp installed in")) and not any(fact_kind(x) for x in ("how big is kite lamp", "where is kite lamp", "how big is the sun", "how big is the moss app", "where is the heater installed"))
         assert fact_kind("what's my kite lamp version") == "app" and not any(fact_kind(x) for x in ("which version of the bible do I have", "how much space does a piano take", "when did I install the shelf", "how much space does kite take"))
     finally:
         globals()["installed_app"] = _was
@@ -5701,6 +5828,22 @@ if __name__ == "__main__":  # python -m core.computer [--live]
     assert charger_words(_bat(60, True), [(_day - 23 * 3600, True)], True, _day).startswith("Power has been arriving since 22:43 yesterday.") and "since" not in charger_words(_bat(60, False), [(_day, True)], None, _day)
     assert charger_words(None, []) == "Windows reports no battery on this PC."
     assert uptime_text(_day - 2 * 86400 - 3 * 3600 - 300, _day) == "Windows last started fresh on Wednesday, 23 December at 18:38: 2 days and 3 hours ago.", uptime_text(_day - 2 * 86400 - 3 * 3600 - 300, _day)
+    _slog = lambda a, b: f"<Data Name='SleepTime'>{datetime.fromtimestamp(a).astimezone(timezone.utc):%Y-%m-%dT%H:%M:%S}.376Z</Data><Data Name='SleepDuration'>9</Data><Data Name='WakeTime'>{datetime.fromtimestamp(b).astimezone(timezone.utc):%Y-%m-%dT%H:%M:%S}.1Z</Data>"  # noqa: E731
+    _noon = datetime(2026, 12, 25, 12).timestamp()
+    assert slept_words(_slog(_noon - 13 * 3600, _noon - 3600), _noon) == "This PC last slept from 23:00 yesterday to 11:00 today: 12 hours.", slept_words(_slog(_noon - 13 * 3600, _noon - 3600), _noon)
+    assert slept_words(_slog(_noon - 7260, _noon - 3600), _noon) == "This PC last slept from 09:59 today to 11:00: 1 hour and 1 minute." and "on Tuesday, 22 December" in slept_words(_slog(_noon - 3 * 86400, _noon - 3 * 86400 + 60), _noon)
+    assert slept_words("") == "Windows' log names no sleep of this PC."
+    _olog = lambda *rows: "".join(f"<Event><System><EventID>{i}</EventID><TimeCreated SystemTime='{datetime.fromtimestamp(_noon + h * 3600).astimezone(timezone.utc):%Y-%m-%dT%H:%M:%S}.1Z'/></System></Event>" for i, h in rows)  # noqa: E731
+    _two = _olog((1, -2), (42, -13), (12, -14.99), (13, -15), (1, -25), (42, -40))  # asleep till 11:00 yesterday, a restart at 21:00, asleep from 23:00 till 10:00 today
+    assert on_words(_two, "how long was my pc on yesterday", _noon) == "This PC was on for 11 hours and 59 minutes yesterday, from 11:00 to 23:00.", on_words(_two, "how long was my pc on yesterday", _noon)
+    assert on_words(_two, "how long has my pc been on today", _noon) == "This PC has been on for 2 hours today, since 10:00." and on_words("", "today", _noon).startswith("Windows' log doesn't say")
+    _late = _olog((1, -14), (42, -10), (1, -9), (42, -40))  # past midnight, one hour asleep in the night
+    assert on_words(_late, "today", _noon) == "This PC has been on for 11 hours today, from midnight to 02:00 and since 03:00." and on_words(_late, "yesterday", _noon) == "This PC was on for 2 hours yesterday, from 22:00 to midnight."
+    assert on_words(_olog((1, -1), (42, -50)), "yesterday", _noon) == "This PC wasn't on at all yesterday." and on_words(_olog((1, -1)), "yesterday", _noon).startswith("Windows' log doesn't say")
+    assert on_words(_two, "what's my screen time today", _noon).startswith("Windows doesn't count screen time. This PC has been on for 2 hours today")
+    assert all(fact_kind(x) == "ontime" for x in ("what's my screen time today", "show my screen time","how long was my pc on yesterday", "how many hours was my laptop on today", "how long have i been on my laptop today", "when did i turn on my pc this morning", "what time did i shut down my pc yesterday", "when was my computer turned off yesterday"))
+    assert fact_kind("how long has my pc been on") == "up" and all(fact_kind(x) != "ontime" for x in ("when did i start the research today", "turn off my pc today", "how long was i on the phone today"))
+    assert all(fact_kind(x) == "slept" for x in ("when did my pc last sleep", "when did my laptop wake up", "how long did my pc sleep last night", "when was my computer last asleep")) and fact_kind("how long should i sleep") != "slept" != fact_kind("put my pc to sleep")
     if WIN:
         _pchg = power_changes()
         assert isinstance(_pchg, list) and _pchg == sorted(_pchg, reverse=True) and charging() in (True, False, None), _pchg

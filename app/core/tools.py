@@ -93,7 +93,7 @@ TOOLS = {
               "on where it stops (a language model), find one by its words and open it in the notch. Google Keep only when you name Keep.",
               "capabilities": {"create": "adds a note", "append": "adds to the end of a note", "find": SAFE,
                                "checklist": "turns a note's lines into checkboxes, or back", "delete": "deletes your last note (it can be brought back)", "restore": "brings back the note deleted last", "continue": "writes more of a note (a model)", "list": "adds to your shopping, to-do or other list, or ticks off",
-                               "open": SAFE}},
+                               "rename": "gives a note another name", "open": SAFE}},
     "office": {"label": "Documents (Office)", "description": "Word, PowerPoint and Excel files made on this PC (core/office.py): a model writes "
                "them, from the web's sources when online, and Office builds them in front of you with Monday's cursor on each slide; "
                "PDFs through Word. Saved as a new file in your Documents (never over one), counted, and left open.",

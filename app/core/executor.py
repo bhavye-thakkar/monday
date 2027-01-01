@@ -20,6 +20,7 @@ import tempfile
 import time
 import types
 import uuid
+from datetime import timedelta
 from pathlib import Path
 
 import urllib.parse
@@ -513,8 +514,13 @@ def _for_undo(core, s, r):
     """The last thing done with files, for “undo that”: {what, pairs: [[where it was, where it is], …], made: a folder made for them, at}. Only on this PC, only the last one."""
     pairs, act = r.pop("pairs", None), s["action"]
     its = [r["path"]] if r.get("path") else [p[1] for p in pairs or [] if p[1]]
-    if r.get("ok") and its and ((s["tool"], act) in (("computer", "screenshot"), ("computer", "photo")) or s["tool"] == "filesystem" and act in ("rename", "move", "copy", "zip", "remake", "find") and not s["args"].get("open")):
-        core.db.set_setting("last_made", {"it": its, "at": time.time()})  # ("make it brighter", "send it to my phone", said next: Monday.at_hand)
+    listed = r.pop("listed", None) or act == "find" and r.get("paths") or []
+    if listed and (r.pop("top", None) or act == "newest" and not s["args"].get("last_n")):  # ("what's the biggest file in my downloads", then "open it")
+        its = listed[:1]
+    if not listed and its and its[0] in (was := (core.db.setting("last_made") or {}).get("list") or []):  # (one of a list: "how big is the third one", then "delete the second one")
+        listed = was
+    if r.get("ok") and its and ((s["tool"], act) in (("computer", "screenshot"), ("computer", "photo")) or s["tool"] == "filesystem" and act in ("rename", "move", "copy", "zip", "remake", "find", "newest", "size", "delete")):
+        core.db.set_setting("last_made", {"it": its, "at": time.time(), **({"list": listed} if len(listed) > 1 else {}), **({"open": True} if s["args"].get("open") else {})})  # ("make it brighter", "send it to my phone", said next: Monday.at_hand)
     if act == "remake" and r.get("ok") and len(its) > 1:
         r["its"] = its  # ("split this pdf and send it to my phone": all of them)
     if r.pop("same", None):  # (nothing was made: the file is theirs, never one to take back)
@@ -1340,7 +1346,7 @@ async def _play_in(core, run, s):
 
 # What tells the owner's clipboard or notes. ponytail: a list they name ("what's on my shopping list") and what is added from the phone aren't held back
 PERSONAL_STEPS = {("browser", "search"): lambda a: router.picked(a.get("query")) in ("clipboard", "selection"), ("browser", "open_url"): lambda a: a.get("of"), ("computer", "type"): lambda a: a.get("of") in ("clipboard", "selection"),
-                  ("computer", "clipboard"): lambda a: a.get("op", "get") in ("get", "history", "restore", "link", "phone"), **{("notes", x): lambda a: True for x in ("find", "delete", "restore")}}
+                  ("computer", "clipboard"): lambda a: a.get("op", "get") in ("get", "history", "restore", "link", "phone"), **{("notes", x): lambda a: True for x in ("find", "delete", "restore", "rename")}}
 
 
 def phone_right(core, run, right):
@@ -1467,6 +1473,25 @@ async def _picked(core, c, run, of):
     return text.strip(), name, None
 
 
+COPY_IT_S = 300  # an answer older than this is no longer what "copy it" means
+
+
+async def _answer_meant(core, c, run):
+    """“Copy it” right after Monday answered a question, with nothing selected in the program in front: that answer, as plain words. Else "": Ctrl+C does it, as it does in a folder window, where a file may be selected (2027-01-01)."""
+    from . import computer as pc
+    asked, said = _that(core, run)
+    if not said or not asked or not (router.is_question(asked) or router.route(asked, [])["intent"] == "CHAT"):  # ("open chrome", "Opened Chrome.": nothing to copy there)
+        return ""
+    at = core.db.one("SELECT created_at FROM messages WHERE role='monday' AND id < ? AND text != '' ORDER BY id DESC LIMIT 1", (run.route or {}).get("message_id") or 1 << 62)
+    w = c.front()
+    if not at or time.time() - at["created_at"] > COPY_IT_S or w and (w.process or "").lower() == "explorer.exe":
+        return ""
+    with contextlib.suppress(asyncio.TimeoutError):
+        if w and (((await asyncio.wait_for(asyncio.to_thread(pc.selected_text, w.hwnd), 4)) or {}).get("text") or "").strip():
+            return ""
+    return office.plain_text(office.outline(said)).strip()
+
+
 async def page_ref(core):
     """The page in front as words that still say which one it was tomorrow: "Lake house, https://…" -> (words, None), or (None, why not)."""
     from . import mcphub
@@ -1483,7 +1508,7 @@ def _page_title(w):
     return re.sub(r"\s+[-–—]\s+[^-–—]*$", "", w.title).translate(str.maketrans("[]", "()")).strip() if w else ""
 
 
-async def words_to_phone(core, c, of, said=""):
+async def words_to_phone(core, c, of, said="", name=None):
     """The link of the page in front, the selected text or what was copied (`of`; "this": what is selected, else the page) into the chat, told on the phone (notices, meta.to_phone)."""
     from . import clips, mcphub
     from . import computer as pc
@@ -1491,7 +1516,7 @@ async def words_to_phone(core, c, of, said=""):
         return failed("No phone is paired with Monday yet. You can pair yours in Monday's Settings, Phone.")
     w, text, name = c.front(), "", "what you copied"
     if of == "answer":
-        text, name = said, "my last answer"
+        text, name = said, name or "my last answer"
         if not text.strip():
             return dict(NO_ANSWER_YET)
     elif of == "clipboard":
@@ -1713,6 +1738,8 @@ async def _act(core, run, s, previous):
             return await c.speed(a["speed"])
         if action == "key" and a.get("full") is not None and (w := c.front()):
             return await c.full_screen(w, a["full"])
+        if action == "key" and a.get("it") and not previous and (said := await _answer_meant(core, c, run)):
+            return await c.clipboard("set", said)
         if action == "key":
             return await (_print(core, c, a) if a.get("printed") else c.keys(a["keys"], **({"times": a["times"]} if a.get("times") else {})))
         if action == "scroll":
@@ -1991,11 +2018,14 @@ async def _act(core, run, s, previous):
                 return files.failed(f"{it.name} is where I don't look: keys and passwords.")
             o = await c.open_path(str(it), editor=a.get("app"))
             return {**o, "text": f"Opened {it.name}" + (f" in {a['app']}." if a.get("app") else "."), "path": str(it), "newest": True} if o["ok"] else o
+        if action == "find" and a.get("facts") in ("opened", "maker", "origin"):
+            r = await asyncio.to_thread(files.find, a["name"], to_open=True)
+            return await asyncio.to_thread(files.about, r["path"], a["facts"]) if r["ok"] else r
         if action == "find" and a.get("facts") in ("came", "inside"):  # ("when did I download lease.pdf", "what's inside lease.zip": the file by its name, then what is known of a selected one)
             r = await asyncio.to_thread(files.find, a["name"], to_open=True)
             return await asyncio.to_thread(files.inside_zip if a["facts"] == "inside" else files.facts, r["path"]) if r["ok"] else r
         if action in ("find", "recent") and not a.get("many"):
-            r = await (asyncio.to_thread(files.longest, a["kind"], least=bool(a.get("least"))) if a.get("largest") == "length" else asyncio.to_thread(files.largest, a.get("kind"), least=bool(a.get("least"))) if a.get("largest") else asyncio.to_thread(files.find, a.get("name"), a.get("kind"), to_open=bool(a.get("open")), **({"group": True} if a.get("theirs") == "many" else {}), **({"days": a["days"], "said": a["said"]} if a.get("days") else {})) if action == "find" else
+            r = await (asyncio.to_thread(files.longest, a["kind"], least=bool(a.get("least"))) if a.get("largest") == "length" else asyncio.to_thread(files.largest, a.get("kind"), least=bool(a.get("least")), over=a.get("over") or 0) if a.get("largest") else asyncio.to_thread(files.find, a.get("name"), a.get("kind"), to_open=bool(a.get("open")), **({"group": True} if a.get("theirs") == "many" else {}), **({"days": a["days"], "said": a["said"]} if a.get("days") else {})) if action == "find" else
                        asyncio.to_thread(files.recent, a.get("kind"), a.get("day"), bool(a.get("open")), changed=bool(a.get("changed"))))
             if not (r["ok"] and a.get("open")) or not r["text"].startswith("Opened "):
                 return r
@@ -2048,7 +2078,9 @@ async def _act(core, run, s, previous):
                 return await asyncio.to_thread(files.about, path, a["facts"])
             return await asyncio.to_thread({"words": files.count_words, "inside": files.inside_zip, "rows": files.rows}.get(a["facts"], files.facts), path)
         if action == "size":
-            got = await asyncio.to_thread(files.filling_apart if a.get("drive") else files.twins if a.get("twins") else (lambda p: files.sizes(p, folders=True)) if a.get("folders") else files.sizes, path)
+            got = await asyncio.to_thread(files.filling_apart if a.get("drive") else files.twins if a.get("twins") else (lambda p: files.sizes(p, folders=bool(a.get("folders")), over=a.get("over") or 0, kind=a.get("kind"))), path)
+            if got.get("listed") and re.search(r"\b(?:biggest|largest|heaviest)\b", (run.route or {}).get("request") or run.prompt or "", re.I):
+                got["top"] = True
             return {**got, "text": got["text"] + await asyncio.to_thread(files.goes_at_once, files.known_folder("downloads"))} if a.get("free") and got["ok"] else got
         if action == "send" and a.get("it"):  # "take a screenshot and send it to my phone": the file of the step before
             it = next((r["path"] for r in reversed(previous or []) if r.get("path")), None)
@@ -2403,7 +2435,7 @@ async def _of_days(core, run, c, a):
         r = await _show_folder(c, folder) or await asyncio.to_thread(files.arrange, select=these[:200])
     except Exception as e:  # (Explorer's own answer)
         r = failed(f"Windows' folder window didn't take it: {getattr(e, 'strerror', None) or e}.")
-    return {**r, "ok": True, "text": f"{text}\n" + (f"The {len(these[:200]):,} in {Path(folder).name} are selected in the folder window." if r["ok"] else r["text"]), "verified": True}
+    return {**r, "ok": True, "text": f"{text}\n" + (f"The {len(these[:200]):,} in {Path(folder).name} are selected in the folder window." if r["ok"] else r["text"]), "verified": True, "listed": [str(x) for x in its[:50]]}
 
 
 PRINT_WAIT_S, PRINT_READY_S = 15.0, 1.5  # a file's own program gets this long to come up, and this long to be ready for Ctrl+P
@@ -2473,6 +2505,9 @@ async def _vision(core, s):
             return failed(f"I found no {'screenshot' if shot else 'photo'} of yours on this PC.")
         r = await core.vision.look(image=str(p), **({"ask": False} if shot else {}))
         return {**r, "text": f"{Path(p).name}: {r['text']}"} if r["ok"] else r
+    if s["action"] == "look" and a.get("path"):  # “what does it say”, right after one was made or found; only a picture of the camera roll goes to the model that names things
+        r = await core.vision.look(image=str(a["path"]), ask=Path(a["path"]).parent == files.known_folder("camera roll"))
+        return {**r, "text": f"{Path(a['path']).name}: {r['text']}"} if r["ok"] else r
     if s["action"] == "look":
         p = (await asyncio.to_thread(files.picked, "file"))[0] if a.get("or_picked") and not a.get("image") else None  # “what does this photo say”: the one selected in the folder in front
         if p and p.suffix.lower() in files.KINDS["picture"].split():
@@ -2957,9 +2992,23 @@ async def _notes(core, run, s):
     def show(row):
         db.set_setting("notes_last", row["id"])
         core.emit("UI_NAVIGATE", {"page": "note", "id": row["id"]}, tid, persist=False)
+        listed("note", [row])
 
     def name(row):
         return row["title"] or notes.title_of(row["body"])
+
+    def listed(kind, rows, **k):  # what "the second one", "delete it" mean next (router.on_listed); one of the notes just listed: the list stays, "it" is that one
+        rows, was = [[r["id"], name(r)] for r in rows] if kind == "note" else rows, db.setting("last_listed") or {}
+        if kind == was.get("kind") == "note" and len(rows) == 1 < len(was["rows"]) and rows[0] in was["rows"] and time.time() - was["at"] <= 600:
+            k, rows = {"it": rows}, was["rows"]
+        db.set_setting("last_listed", {"kind": kind, "rows": rows, "at": time.time(), **k})
+
+    def one(nid):  # that very note, never another in its place
+        try:
+            r = notes.get(db, nid)
+        except KeyError:
+            return None
+        return None if r["deleted"] else r
 
     target = lambda: notes.resolve(db, a.get("query"), route.get("note"), db.setting("notes_last"))  # noqa: E731
     try:
@@ -2999,9 +3048,13 @@ async def _notes(core, run, s):
         if act == "list":  # the owner's shopping, to-do … list: the live note of that name, made with its first item
             if a["name"] == "My list":  # no kind said: the list changed last, else the to-do list
                 mine = [r for r in notes.list_(db) if re.fullmatch(r"[\w-]+ list", (r["title"] or "").strip(), re.I)]
+                if a["op"] == "all":
+                    n_ = [(r["title"].strip().lower(), sum(not done for *_, done in notes.boxes(notes.get(db, r["id"])["body"]))) for r in mine]
+                    said = "; ".join(f"your {t}, with {n or 'no'} thing{'' if n == 1 else 's'} on it" for t, n in n_)
+                    return {"ok": True, "verified": True, "text": f"You have {len(n_)} list{'' if len(n_) == 1 else 's'}: {said}." if n_ else "You have no lists yet. Say “add tea to my shopping list” and I start one."}
                 a = {**a, "name": max(mine, key=lambda r: r["updated_at"])["title"].strip() if mine else "To-do list"}
                 if a.get("whole") and a["name"].lower() == "to-do list":  # ("call mom and dad": one thing there)
-                    a["items"] = [a["whole"]]
+                    a["items"] = router.todo_items(a["whole"])
             title, op, words = a["name"], a["op"], a.get("items") or (_listed(_that(core, run)[1]) if a.get("content") else [])
             if a.get("content") and not words:
                 return {"ok": False, "verified": False, "text": f"My last answer lists nothing I could add. Say what to put on it, like “add milk to my {title.lower()}”."}
@@ -3022,21 +3075,60 @@ async def _notes(core, run, s):
                 be = lambda x: "are" if len(x) > 1 else "is"  # noqa: E731
                 said = " ".join(filter(None, (f"Yes, {both(on_)} {be(on_)} on {my}." if on_ else "", f"{both(off_)} {be(off_)} crossed off already on {my}." if off_ else "", f"{'No, ' if not on_ else ''}{both(no_)} {be(no_)} not on {my}." if no_ else "")))
                 return {"ok": True, "verified": True, "text": said[:1].upper() + said[1:], **({"note": row["id"]} if row else {})}
-            if op in ("add", "off"):
-                body, did = notes.on_list(body, words, done=op == "off")
+            if op == "move":  # written on the other list first, then taken off this one: never on neither
+                on_, _, no_ = notes.is_on(body, words)
+                if not on_:
+                    return failed(f"I didn't find {both(no_)} on {my}, so I moved nothing.")
+                there = next((r for r in notes.list_(db) if (r["title"] or "").strip().lower() == a["to"].lower()), None)
+                new = notes.on_list(notes.get(db, there["id"])["body"] if there else "", on_)[0]
+                there = notes.update(db, there["id"], {"body": new}) if there else notes.create(db, a["to"], new, source="monday")
+                changed(there, "update")
+                gone = {i for i, w, done in notes.boxes(body) if w in on_ and not done}
+                changed(notes.update(db, row["id"], {"body": "\n".join(ln for i, ln in enumerate(body.splitlines()) if i not in gone) + "\n"}), "update")
+                show(there)
+                return {"ok": True, "verified": True, "note": there["id"], "text": f"Moved {both(on_)} from {my} to your {a['to'].lower()}." + (f" I didn't find {both(no_)} on {my}." if no_ else "")}
+            if op == "phone":
+                left = [w for _, w, done in notes.boxes(body) if not done]
+                return await words_to_phone(core, None, "answer", f"{title}:\n" + "\n".join(f"- {w}" for w in left), my) if left else failed(f"Nothing is on {my}, so I sent nothing.")
+            if op in ("sort", "copy"):
+                left = [w for _, w, done in notes.boxes(body) if not done]
+                if not left:
+                    return failed(f"Nothing is on {my}, so there is nothing to {op}.")
+                if op == "copy":
+                    from .computer import set_clipboard
+                    await asyncio.to_thread(set_clipboard, "\r\n".join(left))
+                    return done(f"Copied {my}, {len(left)} thing{'' if len(left) == 1 else 's'}, one per line. Paste it where you want it (Ctrl+V).", verified=True)
+                new = notes.in_order(body)
+                if new is None:
+                    return failed(f"{my.capitalize()} has things under other things, so I left its order as it is.")
+                if new != body:
+                    row = notes.update(db, row["id"], {"body": new})
+                    changed(row, "update")
+                show(row)
+                left = [w for _, w, done in notes.boxes(new) if not done]
+                listed("todo", left, name=title)
+                return {"ok": True, "verified": True, "note": row["id"], "text": f"{'Sorted ' + my if new != body else my.capitalize() + ' was in order already'}: {both(left)}."}
+            if op in ("add", "off", "change"):
+                body, did = notes.on_list(body, words, done=op == "off") if op != "change" else (body, [])
+                if op == "change":
+                    body, *did = notes.reword(body, a["pairs"])
+                    did = did if did[0] else []
                 if did:
                     row = notes.update(db, row["id"], {"body": body}) if row else notes.create(db, title, body, source="monday")
                     changed(row, "update")
             if row:
                 show(row)
             left = [w for _, w, done in notes.boxes(body) if not done]
+            listed("todo", left, name=title, **({"it": did[-1:]} if did and (op == "change" or op == "add" and len(did) == 1) else {}))  # ("change it to buy bread", "remove it": what was just put on it)
             on = f"On {my}: {both(left)}." if left else f"Nothing is left on {my}." if row else f"{my.capitalize()} is empty. Say “add … to my {title.lower()}”."
             said = {"add": f"Added {both(did)} to {my}. {len(left)} thing{'s' if len(left) != 1 else ''} on it." if did else f"{both(words)} is on {my} already.",
-                    "off": f"Crossed {both(did)} off {my}. {on}" if did else f"I didn't find {both(words)} on {my}. {on}", "show": on}[op]
+                    "off": f"Crossed {both(did)} off {my}. {on}" if did else f"I didn't find {both(words)} on {my}. {on}", "show": on,
+                    "change": "" if op != "change" else f"Changed “{did[0]}” to “{did[1]}”. {on}" if did else f"I didn't find “{max((p[0] for p in a['pairs']), key=len)}” on {my}. {on}"}[op]
+            said = re.sub(rf"(?<=[.] )On {re.escape(my)}:", "On it now:", said) if op == "change" and did else said
             said = re.sub(rf"(?<=[.] )On {re.escape(my)}:", "Still on it:", said)
             said = re.sub(rf"(?<=[.] )Nothing is left on {re.escape(my)}[.]", "Nothing is left on it.", said)
             said = said[:1].upper() + said[1:]
-            return {"ok": op != "off" or bool(did), "verified": True, "text": said, **({"note": row["id"]} if row else {})}
+            return {"ok": op not in ("off", "change") or bool(did), "verified": True, "text": said, **({"note": row["id"]} if row else {})}
         if act == "append":
             row = target()
             if not row:
@@ -3048,19 +3140,30 @@ async def _notes(core, run, s):
             changed(row, "update")
             show(row)
             return {"ok": True, "verified": True, "text": f"Added it to “{name(row)}”.", "note": row["id"]}
-        if act in ("delete", "restore"):  # (2026-12-24: into the notes' own bin, and out of it again; nothing is really deleted)
-            row = notes.last(db) if act == "delete" else notes.last_deleted(db)
+        if act == "rename":
+            row = one(a["note"]) if "note" in a else notes.last(db) if a.get("last") else notes.resolve(db, None, None, db.setting("notes_last"))  # (one that isn't there never becomes another; "this note": the one touched last)
             if not row:
-                return {"ok": False, "verified": False, "text": "There's no note to delete." if act == "delete" else "No deleted note is left to bring back."}
-            called = "your last note" if looks_secret(name(row)) else f"the note “{name(row)}”"
+                return failed("That note is gone already." if "note" in a else "There's no note to rename yet.")
+            was = "that note" if looks_secret(name(row)) else f"the note “{name(row)}”"
+            title = a["title"].strip()[:1].upper() + a["title"].strip()[1:]
+            row = notes.update(db, row["id"], {"title": title})
+            changed(row, "update")
+            listed("note", [row])
+            return {"ok": True, "verified": name(row) == title, "text": f"Renamed {was} to “{name(row)}”.", "note": row["id"]}
+        if act in ("delete", "restore"):  # (2026-12-24: into the notes' own bin, and out of it again; nothing is really deleted)
+            row = one(a["note"]) if a.get("note") else notes.last(db) if act == "delete" else notes.last_deleted(db)
+            if not row:
+                return {"ok": False, "verified": False, "text": ("That note is gone already." if a.get("note") else "There's no note to delete.") if act == "delete" else "No deleted note is left to bring back."}
+            called = ("that" if a.get("note") else "your last") + " note" if looks_secret(name(row)) else f"the note “{name(row)}”"
             got = (notes.delete if act == "delete" else notes.restore)(db, row["id"])
+            listed("note", [row])
             changed(got, act)
             if act == "restore":
                 show(got)
             return {"ok": True, "verified": bool(got["deleted"]) == (act == "delete"), "note": row["id"],
                     "text": f"Deleted {called}. Say “bring that note back” if you still need it." if act == "delete" else f"{called[:1].upper()}{called[1:]} is back in your notes."}
-        if act == "find" and a.get("last"):
-            row = notes.last(db)
+        if act == "find" and (a.get("last") or a.get("note")):
+            row = one(a["note"]) if a.get("note") else notes.last(db)
             if not row:
                 return {"ok": False, "verified": False, "text": "There's no note yet. Say “make a note: …” first."}
             show(row)
@@ -3080,6 +3183,7 @@ async def _notes(core, run, s):
                 return {"ok": True, "verified": True, "notes": [], "text": f"You made no notes {day if day in ('today', 'yesterday') or not day.endswith('day') else 'on ' + day.capitalize()}."}
             if rows:
                 show(rows[0])
+                listed("note", rows[:notes.FIND_MAX])
             said = notes.words_for(rows, q)
             hit = (rows[0].get("snippet") or "") if len(rows) == 1 else ""
             if hit and not looks_secret(hit) and not re.search(r"\b(?:pass\s*(?:word|code|phrase)s?|pins?|otp|cvv|keys?|secrets?|tokens?)\b", f"{rows[0]['title']} {hit}", re.I):  # one note: what it says, too
@@ -3117,6 +3221,23 @@ async def _notes(core, run, s):
 def mcphub_words(t):
     from .mcphub import CATEGORIES
     return CATEGORIES.get(t.get("category"), ("?",))[0]
+
+
+def own_day(db, sp, now=None):
+    """What the owner has set with Monday itself for that time (google.span): reminders, alarms, commands that wait, and what is still open on their to-do list (no day is said there).
+    "" when there is nothing, or it is over."""
+    now = now or time.time()
+    if sp[1].timestamp() <= now:
+        return ""
+    due = remind.rings_in(remind.pending(db), sp[0].timestamp(), sp[1].timestamp())
+    rows = [remind.line(r, max(now, sp[0].timestamp()) if sp[1] - sp[0] <= timedelta(days=1) else now) for r in due]  # (one day: it is named above them)
+    todo = next((r for r in notes.list_(db) if (r["title"] or "").strip().lower() == "to-do list"), None)
+    left = [w for _, w, off in notes.boxes(notes.get(db, todo["id"])["body"]) if not off] if todo else []
+    if bool(due) != bool(left):  # ("I did the first one", "cancel the second one": only when one kind was read out)
+        db.set_setting("last_listed", {"kind": "remind", "rows": [[r["id"], r["kind"]] for r in due], "at": now} if due else {"kind": "todo", "name": "To-do list", "rows": left, "at": now})
+    day = sp[2][:1].upper() + sp[2][1:]
+    return "\n".join(filter(None, (f"{day}: {rows[0]}." if len(rows) == 1 else "\n".join([f"{day}:", *(f"- {x}" for x in rows)]) if rows else "",
+                                   f"On your to-do list: {' and '.join(filter(None, (', '.join(left[:-1]), left[-1])))}." if left else "")))
 
 
 async def _google(core, run, s):
@@ -3189,7 +3310,11 @@ async def _google(core, run, s):
                     return {"ok": True, "verified": True, "text": "Nothing on your calendar in the next 30 days."}
                 e = evs[0]
                 return {"ok": True, "verified": True, "text": f"Next: {e.get('summary') or '(no title)'}, {google._when_text(e)}."}
-            return await g.agenda(*sp)
+            own = None if re.search(r"\b(?:google|calendar|meetings?|events?|appointments?)\b", run.prompt or "", re.I) else own_day(core.db, sp, now)  # (asked about their day, not about the calendar alone)
+            if own is not None and not (g.account() or {}).get("refresh_token"):
+                return {"ok": True, "verified": True, "text": (own or f"Nothing is set for {sp[2]}: no reminders, and nothing open on your to-do list.") + "\nNo calendar is connected, so I can't see meetings."}
+            r = await g.agenda(*sp)
+            return {**r, "text": f"{r['text']}\n{own}"} if own and r.get("ok") else r
         if act == "calendar_create":
             import datetime as dt
             try:
@@ -5013,12 +5138,53 @@ if __name__ == "__main__":  # python -m core.executor  -> offline check of the p
         assert _find("the groceries") == "Found it: “Groceries”: milk and rice" and "sk-" not in _find("key"), _find("the groceries")
         notes.create(_nd, title="Router at home", body="wifi password is Oak55")
         assert _find("my router") == "Found it: “Router at home”.", "told where it is, never what it holds"
-        _bin = lambda act: asyncio.run(_notes(_nc, types.SimpleNamespace(), {"tool": "notes", "action": act, "args": {}}))  # noqa: E731
+        _bin = lambda act, **k: asyncio.run(_notes(_nc, types.SimpleNamespace(), {"tool": "notes", "action": act, "args": k}))  # noqa: E731
         _key, _n1 = notes.last(_nd), notes.create(_nd, title="To throw away", body="gone")
         assert _bin("delete")["text"].startswith("Deleted the note “To throw away”.") and notes.last(_nd)["id"] == _key["id"], "only the last one"
         assert _bin("restore")["note"] == _n1["id"] == notes.last(_nd)["id"] and not _bin("restore")["ok"]
         _n2 = notes.create(_nd, title="", body="sk-abcdefghijklmnopqrstuvwxyz123456")
         assert "sk-" not in _bin("delete")["text"] and notes.last_deleted(_nd)["id"] == _n2["id"], "a name that is a key isn't said either"
+        _two = [notes.create(_nc.db, t, b)["id"] for t, b in (("Garden ideas", "Roses by the wall."), ("Trip plan", "Train at nine."))]  # the very note, and what was listed last (2027-01-01)
+        _last = lambda: {k: v for k, v in _nc.db.setting("last_listed").items() if k != "at"}  # noqa: E731
+        assert "Roses by the wall." in _bin("find", note=_two[0])["text"] and _last() == {"kind": "note", "rows": [[_two[0], "Garden ideas"]]}, _last()
+        _bin("find", query="train")
+        _all = _bin("find")
+        assert _last()["rows"] == [[i, notes.get(_nc.db, i)["title"] or notes.title_of(notes.get(_nc.db, i)["body"])] for i in _all["notes"][:notes.FIND_MAX]] and len(_last()["rows"]) > 1, _last()
+        assert _bin("find", note=_two[0])["ok"] and len(_last()["rows"]) > 1 and _last()["it"] == [[_two[0], "Garden ideas"]], "one of them opened: the list stays"
+        assert _bin("delete", note=_two[0])["text"].startswith("Deleted the note “Garden ideas”") and not _bin("delete", note=_two[0])["ok"] and not _bin("find", note=_two[0])["ok"] and not notes.get(_nc.db, _two[1])["deleted"], "gone already: never another one"
+        _bin("list", name="Errand list", op="add", items=["go to the bank", "buy milk"])
+        _re = lambda *p: _bin("list", name="Errand list", op="change", pairs=[list(x) for x in p])  # noqa: E731
+        assert _re(("go", "the bank to go to the post office"), ("go to the bank", "go to the post office"), ("go to the bank to go", "the post office"))["text"] == "Changed “go to the bank” to “go to the post office”. On it now: go to the post office and buy milk."
+        assert _re(("milk", "bread"))["text"].endswith("On it now: go to the post office and buy bread.") and not (_no := _re(("roses", "tulips")))["ok"] and _no["text"].startswith("I didn't find “roses” on your errand list."), _no
+        assert _last()["rows"] == ["go to the post office", "buy bread"] and "it" not in _last(), "nothing was changed: no “it”"
+        _bin("list", name="Errand list", op="add", items=["call ravi"])
+        assert _last()["it"] == ["call ravi"] and len(_last()["rows"]) == 3 and router.on_listed("remove it", _nc.db.setting("last_listed"))["steps"][0]["args"]["items"] == ["call ravi"]
+        _er = notes.titled(_nc.db, "errand list")[0]["id"]
+        assert _bin("rename", note=_er, title="Old errands")["text"] == "Renamed the note “Errand list” to “Old errands”." and notes.get(_nc.db, _er)["title"] == "Old errands" and _last()["rows"] == [[_er, "Old errands"]], _last()
+        assert _bin("rename", title="old errands again")["note"] == _er and notes.get(_nc.db, _er)["title"] == "Old errands again", "this note: the one touched last"
+        _bin("delete", note=_er)
+        assert not _bin("rename", note=_er, title="x")["ok"] and not _bin("rename", note="", title="x")["ok"] and not _bin("rename", note="-", title="x")["ok"]
+        _bin("list", name="Packing list", op="add", items=["socks", "tickets"])
+        assert _last() == {"kind": "todo", "rows": ["socks", "tickets"], "name": "Packing list"}, _last()
+        for _i in (_two[1], notes.titled(_nc.db, "packing list")[0]["id"]):
+            _bin("delete", note=_i)
+        import datetime as _dt  # their day, as far as Monday itself knows it (2027-01-01)
+        _noon = _dt.datetime(2027, 1, 4, 12).astimezone()
+        _of = lambda says: own_day(_nc.db, google.span(says, _noon), _noon.timestamp())  # noqa: E731
+        assert _of("today") == _of("tomorrow") == ""
+        for _h, _t, _e in ((18, "water the roses", None), (20, "lock the door", {"type": "daily", "time": "20:00"})):
+            remind.add(_nc.db, {"kind": "reminder", "what": _t, "at": _noon.replace(hour=_h).timestamp(), "every": _e}, _noon.timestamp())
+        assert re.fullmatch(r"Today:\n- “water the roses” .*18:00\n- “lock the door” .*20:00.*", _of("today")), _of("today")
+        assert _last()["kind"] == "remind" and len(_last()["rows"]) == 2, "only reminders were read out"
+        _bin("list", name="To-do list", op="add", items=["buy milk", "pay rent"])
+        _bin("list", name="To-do list", op="off", items=["pay rent"])
+        assert re.fullmatch(r"Tomorrow: “lock the door” at 20:00.*\.\nOn your to-do list: buy milk\.", _of("tomorrow")) and _of("yesterday") == "", _of("tomorrow")
+        _day = lambda says, **acc: asyncio.run(_google(types.SimpleNamespace(db=_nc.db, google=types.SimpleNamespace(account=lambda: acc, agenda=_ag)), types.SimpleNamespace(prompt=says, action=lambda t: None, route={}), router.google_steps(says)[0]))["text"]  # noqa: E731
+
+        async def _ag(*sp):
+            return {"ok": True, "verified": True, "text": f"Nothing on your calendar {sp[2]}."}
+        assert _day("what do I have to do today").endswith("On your to-do list: buy milk.\nNo calendar is connected, so I can't see meetings.") and "buy milk" not in _day("what's on my calendar today")
+        assert _day("what's my plan for today", refresh_token="x").startswith("Nothing on your calendar today.\n") and _day("show my meetings today", refresh_token="x") == "Nothing on your calendar today."
         _nd.c.close()
     assert switched_off(_hands_off, {"tool": "notes", "action": "create"}) is None and switched_off(_hands_off, {"tool": "mcp", "action": "call"}) is None, "not this PC's"
     # ...but its own Chrome through its own connector is, and so is a coding agent's work (2026-12-23)
@@ -5081,7 +5247,7 @@ if __name__ == "__main__":  # python -m core.executor  -> offline check of the p
             return {"refresh_token": "x"}
 
     class AnyVision:  # the camera and the models are core.vision's own self-check
-        async def look(self, image=None):
+        async def look(self, image=None, ask=True):
             return {"ok": True, "text": "look", "verified": True}
 
         async def remember(self, name, image=None):
@@ -5444,6 +5610,10 @@ if __name__ == "__main__":  # python -m core.executor  -> offline check of the p
                 sent_, two_ = [], {"ok": True, "pairs": [["C:/x/a.pdf", "C:/x/a page 1.pdf"], ["C:/x/a.pdf", "C:/x/a page 2.pdf"]]}
                 _for_undo(types.SimpleNamespace(db=types.SimpleNamespace(set_setting=lambda k, v: sent_.append((k, v)), setting=lambda k, d=None: d)), {"tool": "filesystem", "action": "remake", "args": {"how": "split"}}, two_)
                 assert two_["its"] == ["C:/x/a page 1.pdf", "C:/x/a page 2.pdf"] == sent_[0][1]["it"] and len(sent_[1][1]["pairs"]) == 2, (two_, sent_)
+                kv_, of_ = {}, lambda act, r_, **a: (_for_undo(types.SimpleNamespace(db=types.SimpleNamespace(set_setting=kv_.__setitem__, setting=kv_.get)), {"tool": "filesystem", "action": act, "args": a}, {"ok": True, **r_}), {k: v for k, v in kv_["last_made"].items() if k != "at"})[1]  # a list, one of it, another one (2027-01-01)
+                assert of_("size", {"path": "C:/x", "listed": ["C:/x/a", "C:/x/b"]}) == {"it": ["C:/x"], "list": ["C:/x/a", "C:/x/b"]} and of_("size", {"path": "C:/x", "listed": ["C:/x/a", "C:/x/b"], "top": True})["it"] == ["C:/x/a"], kv_
+                assert of_("size", {"path": "C:/x/b"}) == {"it": ["C:/x/b"], "list": ["C:/x/a", "C:/x/b"]} == of_("delete", {"path": "C:/x/b"}) and of_("find", {"path": "C:/x/a"}, open=True) == {"it": ["C:/x/a"], "list": ["C:/x/a", "C:/x/b"], "open": True}, kv_
+                assert of_("newest", {"path": "C:/y", "listed": ["C:/y/n", "C:/y/o"]}) == {"it": ["C:/y/n"], "list": ["C:/y/n", "C:/y/o"]} and of_("find", {"path": "C:/z/q"}) == {"it": ["C:/z/q"]}, kv_
                 big_ = here_ / "dl" / "pick"  # “the biggest file in my downloads”, empty folders, how the folder window shows its files (2026-12-29)
                 (big_ / "hollow").mkdir(parents=True)
                 for n_, k_ in (("a.txt", 5), ("b.pdf", 50)):
@@ -5631,6 +5801,15 @@ if __name__ == "__main__":  # python -m core.executor  -> offline check of the p
                 finally:
                     files.picked = was_picked_
                 assert saw_ == ["ab12_trip.png", None, None, None] and r_["text"] == "seen", (saw_, r_)
+                asked_ = []
+
+                async def look_ask_(image=None, ask=True):
+                    asked_.append((Path(image).name, ask))
+                    return {"ok": True, "verified": True, "text": "seen"}
+                roll_ = files.known_folder("camera roll") or here_ / "roll"
+                for p_ in (here_ / "Screenshot 7.png", Path(roll_) / "me.jpg"):  # (right after one was made: a screenshot goes to no model that names things)
+                    r_ = asyncio.run(_vision(types.SimpleNamespace(vision=types.SimpleNamespace(look=look_ask_)), router.hand_over(router.on_files("what does it say", [str(p_)]), [str(p_)])["steps"][0]))
+                assert asked_ == [("Screenshot 7.png", False), ("me.jpg", files.known_folder("camera roll") is not None)] and r_["text"] == "me.jpg: seen", (asked_, r_)
                 assert "Attach it again" in asyncio.run(_act(with_, run, fs_("remake", how="rotate", given=["gone"]), []))["text"]
                 if files.ffmpeg():  # a video through the whole step (2026-12-29): the new file beside it, “undo that” knows it, and Stop leaves nothing half made
                     import subprocess as _sp
@@ -5839,6 +6018,12 @@ if __name__ == "__main__":  # python -m core.executor  -> offline check of the p
         assert look_(name="cv")["text"] == "I found one file" and not _opened
         r = look_(name="cv", open=True)
         assert _opened == ["D:/cv.pdf"] and r["ok"] and r["newest"] and r["verified"], r
+        files.find, about_ = lambda name, kind=None, to_open=False: files.done("x", path="D:/" + name) if name == "cv.pdf" else files.failed("I found no file"), files.about
+        try:
+            files.about = lambda path, what: files.done(f"{path} {what}")
+            assert look_(name="cv.pdf", facts="opened")["text"] == "D:/cv.pdf opened" and look_(name="no.pdf", facts="maker")["text"] == "I found no file", "a named file's facts: that file, or it isn't there"
+        finally:
+            files.about = about_
         files.find = lambda name, kind, to_open=False: files.failed("I found no file")
         assert look_(name="cv", open=True)["ok"] is False and len(_opened) == 1
         recent_, files.recent = files.recent, lambda kind=None, day=None, to_open=False, n=8, **_: files.done("Opened a.docx, the one you had open last." if to_open else "One file", path="D:/a.docx", paths=["D:/a.docx"])
@@ -6391,7 +6576,7 @@ if __name__ == "__main__":  # python -m core.executor  -> offline check of the p
         async def keys(self, keys, w=None):
             self.picked.append((w.process, "+".join(keys)))
             return done("pressed", verified=True)
-    assert {(t_, a_) for (t_, a_), f_ in PERSONAL_STEPS.items() if f_({"op": "restore"})} == {("computer", "clipboard"), ("notes", "find"), ("notes", "delete"), ("notes", "restore")}
+    assert {(t_, a_) for (t_, a_), f_ in PERSONAL_STEPS.items() if f_({"op": "restore"})} == {("computer", "clipboard"), ("notes", "find"), ("notes", "delete"), ("notes", "restore"), ("notes", "rename")}
     _gl = lambda *urls: [x["url"] for x in result_links([{"role": "Hyperlink", "name": "x", "value": u} for u in urls])]  # noqa: E731
     assert _gl("https://www.google.com/search?q=a&tbm=isch", "https://www.google.com/", "https://accounts.google.com/x", "https://support.google.com/websearch/answer/1", "https://www.google.com/aclk?sa=l",
                "https://www.google.com/chrome/", "https://support.google.com/chrome/answer/2", "https://play.google.com/store/apps", "https://www.bing.com/ck/a?p=1") == \
@@ -6545,6 +6730,29 @@ if __name__ == "__main__":  # python -m core.executor  -> offline check of the p
             assert _go9("this")["ok"] and _told9[-1][0].endswith("Meet at nine") and _go9("selection")["ok"] and len(_told9) == 5
             _r9 = asyncio.run(words_to_phone(_core9, _c9, "answer", "Rain is water.")), asyncio.run(words_to_phone(_core9, _c9, "answer", " ")), asyncio.run(words_to_phone(_core9, _c9, "answer", "The password: Kite7-Lamp3"))
             assert [x["ok"] for x in _r9] == [True, False, False] and _told9.pop()[0].endswith("Rain is water.") and "no answer of mine" in _r9[1]["text"] and len(_told9) == 5, _r9
+            _say9, _put9 = ["what's 12 times 45", "It is **540**.", time.time() - 20], []
+
+            async def _clip9(op, text):
+                _put9.append(text)
+                return {"ok": True, "text": text}
+
+            async def _keys9(keys, **k):
+                _put9.append("+".join(keys))
+                return {"ok": True, "text": "pressed"}
+            _w9 = _mt.SimpleNamespace(hwnd=7, title="Lake house", process="brave.exe")
+            _core8 = _mt.SimpleNamespace(computer=_mt.SimpleNamespace(front=lambda: _w9, clipboard=_clip9, keys=_keys9), chrome=_mt.SimpleNamespace(ctx=None), db=_mt.SimpleNamespace(
+                one=lambda *a: {"id": 1, "created_at": _say9[2], "steps": None}, all=lambda *a: [{"role": who, "text": _say9[i], "meta": None, "task_id": None} for i, who in ((1, "monday"), (0, "user"))]))
+            _copy9 = lambda before=None: asyncio.run(_act(_core8, _mt.SimpleNamespace(route={}, prompt="", log=lambda *a: None), {"tool": "computer", "action": "key", "args": {"keys": ["ctrl", "c"], "it": True}}, before)) and _put9.pop()  # noqa: E731
+            assert _copy9() == "ctrl+c", "some text is selected: that is meant"
+            _sel9, _on9["sel"] = _on9["sel"], None
+            assert _copy9() == "It is 540." and _copy9([{"ok": True}]) == "ctrl+c", "nothing selected: the answer; after another step: what that selected"
+            _w9.process = "explorer.exe"
+            assert _copy9() == "ctrl+c", "a file may be selected in a folder window"
+            _w9.process, _say9[2] = "brave.exe", time.time() - 900
+            assert _copy9() == "ctrl+c", "answered too long ago"
+            _say9[:] = ["open chrome", "Opened Chrome.", time.time() - 5]
+            assert _copy9() == "ctrl+c", "nothing was asked"
+            _on9["sel"] = _sel9
 
             async def _made9(core, run, s, previous):
                 return s["tool"], s["args"]["kind"], s["args"]["content"], s["args"]["topic"]
@@ -6628,11 +6836,27 @@ if __name__ == "__main__":  # python -m core.executor  -> offline check of the p
                                  ("add milk, eggs and bread to my shopping list", "Added milk, eggs and bread to your shopping list. 3 things on it."),
                                  ("add milk to my grocery list", "Milk is on your shopping list already."), ("take milk off my shopping list", "Crossed milk off your shopping list. Still on it: eggs and bread."),
                                  ("take tea off my shopping list", "I didn't find tea on your shopping list. Still on it: eggs and bread."), ("what's on my shopping list", "On your shopping list: eggs and bread."),
+                                 ("sort my shopping list", "Sorted your shopping list: bread and eggs."), ("sort my shopping list", "Your shopping list was in order already: bread and eggs."),
+                                 ("put milk back on my shopping list", "Added milk to your shopping list. 3 things on it."), ("sort my packing list", "Nothing is on your packing list, so there is nothing to sort."),
                                  ("clear my shopping list", "Your shopping list is empty now; the old one is in your notes' archive."), ("add a to-do: call the bank", "Added Call the bank to your to-do list. 1 thing on it."),
-                                 ("show my to-dos", "On your to-do list: Call the bank.")):
+                                 ("show my to-dos", "On your to-do list: Call the bank."), ("add bread and soap to my shopping list", "Added bread and soap to your shopping list. 2 things on it."),
+                                 ("move soap and tea from my shopping list to my to-do list", "Moved soap from your shopping list to your to-do list. I didn't find tea on your shopping list."),
+                                 ("what's on my shopping list", "On your shopping list: bread."), ("show my to-dos", "On your to-do list: Call the bank and soap."),
+                                 ("move soap from my shopping list to my packing list", "I didn't find soap on your shopping list, so I moved nothing."),
+                                 ("show my lists", "You have 2 lists: your shopping list, with 1 thing on it; your to-do list, with 2 things on it."),
+                                 ("send my packing list to my phone", "Nothing is on your packing list, so I sent nothing."), ("send my shopping list to my phone", "No phone is paired with Monday yet. You can pair yours in Monday's Settings, Phone."),
+                                 ("take bread off my shopping list", "Crossed bread off your shopping list. Nothing is left on it."), ("take soap off my to-do list", "Crossed soap off your to-do list. Still on it: Call the bank.")):
                 s_ = router.google_steps(said_)[0]
                 r_ = await (_google if s_["tool"] == "google" else _notes)(core_, types.SimpleNamespace(route=None, task_id=None, prompt=said_, action=lambda *_: None), s_)
                 assert r_["text"] == want_, (said_, r_["text"])
+            from . import computer as pc_l_
+            put_l_, was_l_ = [], pc_l_.set_clipboard
+            pc_l_.set_clipboard = put_l_.append
+            try:
+                r_ = await _notes(core_, types.SimpleNamespace(route=None, task_id=None, prompt="", action=lambda *_: None), router.google_steps("copy my to-do list")[0])
+            finally:
+                pc_l_.set_clipboard = was_l_
+            assert put_l_ == ["Call the bank"] and r_["text"].startswith("Copied your to-do list, 1 thing,"), (put_l_, r_["text"])
             assert len(notes.list_(db_, archived=True)) == 1, "an emptied list is kept in the archive"
 
             async def that_(said_):  # "that" is what was said last here (2026-12-24)

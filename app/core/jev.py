@@ -84,6 +84,19 @@ AGENT_PLAN_Q = ("`plan` is the to-do an agent wrote, step by step, before starti
                 "everything `request` asks and nothing it doesn't, in the place it means, and leave nothing out?")
 
 
+# "and in Surat", right after the weather in Pune (router.same_again makes the question, 2027-01-01): 18 that meant it 0.85-0.99, 24 that didn't ("and the news", "in Hindi", "and my ram") 0.02-0.76
+AGAIN_P = 0.8
+AGAIN_Q = ("`before` is a question someone asked; `now` is what they said right after the answer. Do they want `again` answered, the same question asked about the other place, day, name or amount "
+           "that `now` names? No when `now` turns to another subject (the news, food, sport, traffic), says how or where they want the answer (in Hindi, in detail, on the phone), or names no such place, "
+           "day, name or amount, so that `again` makes no sense.")
+
+
+SCREEN_P = 0.7  # (measured on 39 invented sentences, 2027-01-01: 16 of 18 about the screen above it, none of the others but "when will you be finished", which router.screen_on keeps out)
+SCREEN_Q = ("An assistant has just described what is on someone's computer screen: a window, a progress bar, a list, a message. `now` is what they say next. Can it only be answered by looking at that screen again? "
+            "Yes for when something on it will finish, whether it is done yet, how many are left, who sent it, what a button, tab, name or line on it is, or what to click there. "
+            "No for saying the answer again, shorter, simpler or in another language, whether the answer is right, what the assistant thinks, what a word means, thanks, a command, or any other subject: the weather, the time, a date, a person, the assistant itself.")
+
+
 def plan_questions():
     """Asked of an agent's to-do (state: `request`, `plan`; docs/adr/0029): the same Noul as the rules' plan_fits."""
     from typesafe_sdk import Noul
@@ -1227,6 +1240,18 @@ class JevService:
         r = await self.ask({"request": request[:600], "plan": "\n".join(f"{i}. {s}" for i, s in enumerate(plan[:12], 1))[:1200]},
                            plan_questions(), budget=JEV_PLAN_TIMEOUT_S)
         return {**r, "fits": ((r.get("answers") or {}).get("plan_fits") or {}).get("noul")}
+
+    async def again(self, before, now, again):
+        """True when `again`, the question `before` with what `now` names in it, is what they mean (AGAIN_Q). Never raises; False when Jev decided nothing."""
+        from typesafe_sdk import Noul
+        r = await self.ask({"before": before[:300], "now": now[:200], "again": again[:300]}, {"again": Noul(instructions=AGAIN_Q)}, budget=JEV_TIMEOUT_S)
+        return (((r.get("answers") or {}).get("again") or {}).get("noul") or 0) >= AGAIN_P
+
+    async def of_screen(self, now):
+        """True when `now`, said right after Monday described the screen, needs another look at it (SCREEN_Q). Never raises; False when Jev decided nothing."""
+        from typesafe_sdk import Noul
+        r = await self.ask({"now": now[:200]}, {"screen": Noul(instructions=SCREEN_Q)}, budget=JEV_TIMEOUT_S)
+        return (((r.get("answers") or {}).get("screen") or {}).get("noul") or 0) >= SCREEN_P
 
     async def todo(self, text):
         """The workspace's + box: ask() plus the flat `who`, `who_confidence` and `money`. Never raises; anything but ok means Jev

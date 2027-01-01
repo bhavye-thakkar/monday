@@ -750,7 +750,11 @@ _UNFINISHED = re.compile(r"\.(?:crdownload|part|partial|tmp|download|opdownload)
 SIZE_S = 20.0  # a folder is measured this long at most; what was counted until then is said as "more than"
 
 
-def sizes(folder, n=5, folders=False):
+def _over(n):
+    return _size(n).replace(".0 ", " ")
+
+
+def sizes(folder, n=5, folders=False, over=0, kind=None):
     """How much a folder holds, with everything inside it, and its biggest files (2026-12-24: such questions went to the agent), or its biggest `folders`."""
     p, rows, total, until = Path(folder), [], 0, time.monotonic() + SIZE_S
     if not p.is_dir():
@@ -781,8 +785,19 @@ def sizes(folder, n=5, folders=False):
             return done(f"{p} has no folder with files in it.", verified=True, path=str(p))
         return done(f"The biggest folders in {p}{' I got to in ' + str(round(SIZE_S)) + ' seconds' if part else ''}:\n" + "\n".join(f"• {k} · {_size(s)}" for k, s in sorted(held.items(), key=lambda x: -x[1])[:n]),
                     verified=not part, path=str(p))
-    top = [f"• {os.path.relpath(x, p)} · {_size(s)}" for s, x in sorted(rows, reverse=True)[:n]]
-    return done(f"{p} holds {'more than ' if part else ''}{_size(total)} in {len(rows):,} file{'s' if len(rows) != 1 else ''}. The biggest{' I got to in ' + str(round(SIZE_S)) + ' seconds' if part else ''}:\n" + "\n".join(top), verified=True, path=str(p))
+    rows, what, ends = sorted(rows, reverse=True), kind or "file", tuple(KINDS.get(kind, "").split())
+    if ends:
+        rows = [x for x in rows if x[1].lower().endswith(ends)]
+    if over:  # "files bigger than 1 GB in my downloads"
+        big, yet = [x for x in rows if x[0] > over], f", as far as I got in {round(SIZE_S)} seconds" if part else ""
+        if not big:
+            return done(f"No {what} in {p} is bigger than {_over(over)}{yet}." + (f" The biggest is {os.path.relpath(rows[0][1], p)}, {_size(rows[0][0])}." if rows else ""), verified=not part, path=str(p))
+        return done(f"{len(big)} {what}{'s' if len(big) != 1 else ''} in {p} {'are' if len(big) != 1 else 'is'} bigger than {_over(over)}{yet}:\n" + "\n".join(f"• {os.path.relpath(x, p)} · {_size(s)}" for s, x in big[:8])
+                    + (f"\n… and {len(big) - 8} more." if len(big) > 8 else ""), verified=not part, path=str(p), listed=[x for _, x in big[:8]])
+    top = [f"• {os.path.relpath(x, p)} · {_size(s)}" for s, x in rows[:n]]
+    if ends:  # "show big photos in my pictures"
+        return done(f"The biggest {what}s in {p}{', as far as I got in ' + str(round(SIZE_S)) + ' seconds' if part else ''}:\n" + "\n".join(top) if top else f"I found no {what} in {p}.", verified=not part, path=str(p), listed=[x for _, x in rows[:n]])
+    return done(f"{p} holds {'more than ' if part else ''}{_size(total)} in {len(rows):,} file{'s' if len(rows) != 1 else ''}. The biggest{' I got to in ' + str(round(SIZE_S)) + ' seconds' if part else ''}:\n" + "\n".join(top), verified=True, path=str(p), listed=[x for _, x in rows[:n]])  # (listed: "open the second one", executor._for_undo)
 
 
 def _shown(x):
@@ -1056,11 +1071,12 @@ def _folders_named(words, roots=None, within=1.5):
     return list(dict.fromkeys(got))
 
 
-def largest(kind=None, n=8, ask=ask_index, least=False):
+def largest(kind=None, n=8, ask=ask_index, least=False, over=0):
     """The owner's biggest files, by Windows' own index and in the folders it leaves out (2026-12-30: "which files are the biggest" got an agent). `least`: the smallest. Names and sizes only."""
     ends = " OR ".join(f"System.FileExtension = '{e}'" for e in KINDS.get(kind, "").split())
     try:
         paths = ask(f"SELECT TOP 100 System.ItemPathDisplay FROM SystemIndex WHERE scope='file:' AND System.ItemType <> 'Directory'{f' AND ({ends})' if ends else ''} ORDER BY System.Size {'ASC' if least else 'DESC'}")
+        cut = over and len(paths) >= 100 and os.path.isfile(paths[-1]) and os.path.getsize(paths[-1]) > over  # (`over` isn't asked of the index: it doesn't know every file's size, and left out one of 400 MB)
         paths = dict.fromkeys([*paths, *(p for p, _ in (_beside_index(KINDS.get(kind, "").split()) if ask is ask_index else ()))])
     except OSError as e:
         return failed(f"I couldn't look for them: {e}.")
@@ -1069,6 +1085,13 @@ def largest(kind=None, n=8, ask=ask_index, least=False):
         with contextlib.suppress(OSError):  # (the index can be behind: a file that is gone isn't named)
             if not _NOT_THE_OWNERS.search(x) and not secret(x) and Path(x).is_file():
                 rows.append((os.stat(x).st_size, x))
+    if over:  # "find files bigger than 1 GB"
+        rows = sorted((r for r in rows if r[0] > over), reverse=True)
+        where = "in the folders Windows indexes (usually your own user folder)"
+        if not rows:
+            return done(f"I found no {kind or 'file'} bigger than {_over(over)} {where}.", verified=True)
+        return done(f"{'At least ' if cut else ''}{len(rows)} {kind or 'file'}{'s are' if len(rows) != 1 else ' is'} bigger than {_over(over)}, {where}:\n" + "\n".join(f"• {Path(x).name} · {Path(x).parent} · {_size(s)}" for s, x in rows[:n])
+                    + (f"\n… and {len(rows) - n} more." if len(rows) > n else ""), verified=True, path=rows[0][1], paths=[x for _, x in rows[:n]])
     rows = sorted(rows, reverse=not least)[:n]
     if not rows:
         return done(f"I found no {kind or 'file'} in the folders Windows indexes, usually your own user folder.", verified=True)
@@ -1290,7 +1313,7 @@ def newest(folder, kind=None, today=False, to_open=False, n=8, yesterday=False, 
         return done(f"Opened {name}, the newest {kind or 'file'} in {p} ({when(at)}).", path=str(p / name))
     head = f"{len(rows)} {kind or 'file'}{'s' * (len(rows) != 1)} in {p}" if only or week or span else f"The newest in {p}"  # ("how many files did I download today")
     return done(head + (" from today" if today else " from yesterday" if yesterday else " from the last 7 days" if week else f" {said}" if span else "") + ":\n" + "\n".join(f"• {name} · {_size(size)} · {when(at)}" for at, name, size in rows[:n]) +
-                (f"\n…and {len(rows) - n} more." if (only or week or span) and len(rows) > n else ""), verified=True, path=str(p))
+                (f"\n…and {len(rows) - n} more." if (only or week or span) and len(rows) > n else ""), verified=True, path=str(p), listed=[str(p / r[1]) for r in rows[:n]])
 
 
 def read(path):
@@ -1876,10 +1899,19 @@ def av_made(plan, ff=None):
         q = _free(q)
         os.rename(tmp, q)
         return done(f"Made {q.name}, the picture at {clock(plan['at'])}{' (its middle: say another time if you want another)' if plan['middle'] else ''}: {w} x {h}, in {q.parent}.", verified=True, path=str(q))
-    try:
-        got = av_info(tmp, ff) if tmp.is_file() and tmp.stat().st_size else {"seconds": 0, "video": None, "audio": None}
-    except (OSError, ValueError, subprocess.SubprocessError):
-        got = {"seconds": 0, "video": None, "audio": None}
+    got = {"seconds": 0, "video": None, "audio": None}
+    for again in (True, False):
+        try:
+            got = av_info(tmp, ff) if tmp.is_file() and tmp.stat().st_size else got
+        except subprocess.TimeoutExpired:  # (2027-01-01: on a busy PC a good file was called broken and thrown away)
+            if again:
+                continue
+            q = _free(q)
+            os.rename(tmp, q)
+            return done(f"Made {q.name}, but I couldn't check that it's whole: this PC is very busy right now. Play it before you rely on it; the original is still there.", verified=False, path=str(q))
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+        break
     whole = abs(got["seconds"] - plan["seconds"]) <= max(1.0, plan["seconds"] * 0.02) and (bool(got["video"]), bool(got["audio"])) == plan["has"]
     size = tmp.stat().st_size if tmp.is_file() else 0
     why = f"what came out of {q.name} wasn't whole, so I threw it away" if not whole else "it wouldn't get any smaller than it is" if plan["how"] == "smaller" and size >= plan["size"] else None
@@ -2851,6 +2883,11 @@ if __name__ == "__main__":  # python -m core.files: everything in a throwaway fo
             try:
                 def av_info(*a):
                     raise subprocess.TimeoutExpired("ffprobe", 30)
+                slow_ = av__ / "slow.part.mp4"
+                slow_.write_bytes(b"x" * 9)
+                kept_ = av_made({"tmp": str(slow_), "to": str(av__ / "slow made.mp4"), "how": "mute", "seconds": 2, "has": (True, False), "most": None, "size": 9})
+                assert kept_["ok"] and not kept_["verified"] and "couldn't check" in kept_["text"] and Path(kept_["path"]).read_bytes() == b"x" * 9 and not slow_.exists(), kept_
+                Path(kept_["path"]).unlink()
                 assert all("very busy" in x_["text"] and not x_["ok"] for x_ in (av_join([av__ / "tour one.mp4", av__ / "tour 10.mp4"], roots=[tmp]), av_plan(av__ / "tour one.mp4", "mute", roots=[tmp]))), "no clip is called damaged for that"
             finally:
                 av_info = info_
@@ -3309,6 +3346,17 @@ if __name__ == "__main__":  # python -m core.files: everything in a throwaway fo
         assert _l["text"].splitlines()[1].endswith("· 1:02:05") and _l["text"].splitlines()[2].endswith("· 1:01") and len(_l["paths"]) == 2 and "Media.Duration DESC" in _sql.pop(), _l
         _s = largest("PDF", ask=lambda q: _sql.append(q) or [str(_big), str(nd / "Tax_2025.pdf")], least=True)
         assert _s["paths"] == [str(nd / "Tax_2025.pdf"), str(_big)] and _s["text"].startswith("Your smallest PDFs") and _sql.pop().endswith("ASC"), _s
+        _ov = lambda over, **k: largest("PDF", ask=lambda q: [str(nd / "Tax_2025.pdf"), str(_big)], over=over, **k)  # noqa: E731
+        assert _ov(98)["text"].startswith("1 PDF is bigger than 98 B, in") and _ov(98)["paths"] == [str(_big)] and _ov(99)["text"].startswith("I found no PDF bigger than 99 B") and _over(1024 ** 3) == "1 GB" and _over(1536 * 1024 ** 2) == "1.5 GB"
+        _sk = sizes(nd, kind="video"), sizes(nd)
+        assert _sk[0]["ok"] and "listed" in _sk[0] and "I found no video in" in _sk[0]["text"] and _sk[1]["listed"], _sk
+        (nd / "zz clip.mp4").write_bytes(b"v" * 7)
+        _sk = sizes(nd, kind="video")
+        (nd / "zz clip.mp4").unlink()
+        assert "The biggest videos in" in _sk["text"] and [Path(x).name for x in _sk["listed"]] == ["zz clip.mp4"], _sk
+        _sv = sizes(nd, over=98), sizes(nd, over=10 ** 9)
+        assert _sv[0]["text"].splitlines()[0].endswith("bigger than 98 B:") and str(_big) in _sv[0]["listed"] and _sv[1]["text"].startswith("No file in") and sizes(nd, over=98, kind="PDF")["text"].startswith("1 PDF in") and sizes(nd, over=9, kind="video")["text"].endswith("is bigger than 9 B.") and "The biggest is" in _sv[1]["text"] and "listed" not in _sv[1], _sv
+        assert largest("PDF", ask=lambda q: [str(_big)] * 100, over=98)["text"].startswith("At least 1 PDF is bigger")
         _big.unlink()
         assert _r["paths"] == [str(_big), str(nd / "Tax_2025.pdf")] and _r["text"].startswith("Your biggest PDFs") and "System.FileExtension = '.pdf'" in _sql[0] and "found no file" in largest(ask=lambda q: [])["text"], _r
         assert find("the")["ok"] is False and "found no file" in find("tax", index=lambda w, e: [])["text"]

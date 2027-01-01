@@ -333,7 +333,7 @@ def _told(v, indian, fine=6):
 
 
 # Units (2026-12-25): "2 acres in square feet" was a free AI's guess at arithmetic. (kind, how it is said, how many of the kind's first, its name in the answer). What isn't the same
-# everywhere (a bigha, a gallon) stays the chat's.
+# everywhere (a bigha, a gallon) stays the chat's; a cup says which one it is (2027-01-01).
 _SQ = r"(?:sq\.?|square)\s*"
 _UNITS = [(kind, re.compile(said, re.I), Fraction(n), Fraction(off), name) for kind, said, n, off, name in (
     ("length", r"m|met(?:er|re)s?", "1", 0, "metres"), ("length", r"kms?|kilomet(?:er|re)s?", "1000", 0, "km"), ("length", r"cms?|centimet(?:er|re)s?", "0.01", 0, "cm"), ("length", r"mm|millimet(?:er|re)s?", "0.001", 0, "mm"),
@@ -342,6 +342,7 @@ _UNITS = [(kind, re.compile(said, re.I), Fraction(n), Fraction(off), name) for k
     ("area", r"acres?", "4046.8564224", 0, "acres"), ("area", r"hectares?", "10000", 0, "hectares"), ("area", r"gunthas?", "101.17141056", 0, "guntha"),
     ("weight", r"kgs?|kilos?|kilograms?", "1", 0, "kg"), ("weight", r"g|gms?|grams?", "0.001", 0, "grams"), ("weight", r"lbs?|pounds?", "0.45359237", 0, "pounds"), ("weight", r"oz|ounces?", "0.028349523125", 0, "ounces"),
     ("weight", r"quintals?", "100", 0, "quintals"), ("weight", r"tonnes?", "1000", 0, "tonnes"),
+    ("volume", r"l|lit(?:er|re)s?", "1", 0, "litres"), ("volume", r"ml|millilit(?:er|re)s?", "0.001", 0, "ml"), ("volume", r"tsps?|tea\s?spoons?", "0.005", 0, "teaspoons"), ("volume", r"tbsps?|table\s?spoons?", "0.015", 0, "tablespoons"), ("volume", r"cups?", "0.24", 0, "cups"),
     ("heat", r"c|celsius|centigrade", "1", 0, "°C"), ("heat", r"f|fahrenheit", "5/9", "-160/9", "°F"))]
 _UNIT = r"(?:degrees?\s+|°\s*)?(?P<%s>" + "|".join(u[1].pattern for u in _UNITS) + ")"
 _MANY = r"(?P<said>(?P<n>\d[\d,]*(?:\.\d+)?|\.\d+|an?|one)\s*(?P<k>k\b|thousand|lakhs?|lacs?|crores?|million)?\s*" + _UNIT % "a" + r"(?:\s*(?P<i>\d\d?(?:\.\d+)?)(?:\s*(?:inch|inches|in(?=\s+(?:in|to)\b)|\"))?)?)"
@@ -368,7 +369,7 @@ def convert(text):
         return None
     v = ((many(m["n"], m["k"]) + (Fraction(m["i"]) / 12 if m["i"] else 0)) * a[2] + a[3] - b[3]) / b[2]
     said = m["said"].strip()
-    return f"{said[0].upper()}{said[1:]} is {_told(v, bool(re.search(r'lakh|lac|crore|[0-9],[0-9][0-9],[0-9]{3}', said, re.I)), 3)} {b[4]}."
+    return f"{said[0].upper()}{said[1:]} is {_told(v, bool(re.search(r'lakh|lac|crore|[0-9],[0-9][0-9],[0-9]{3}', said, re.I)), 3)} {b[4]}." + (" That's with 240 ml to a cup; some recipes take 250." if "cups" in (a[4], b[4]) else "")
 
 
 def reckon(text):
@@ -1361,7 +1362,8 @@ if __name__ == "__main__":
                    "5 feet 8 in cm": "5 feet 8 is 172.72 cm.", "what is 98.6 fahrenheit in celsius": "98.6 fahrenheit is 37 °C.", "100 degrees celsius to fahrenheit": "100 degrees celsius is 212 °F.",
                    "how many sq ft are there in 2.5 lakh sq m": "2.5 lakh sq m is about 26,90,977.6 square feet.", "200 gaj to sq ft": "200 gaj is 1,800 square feet.", "1125 grams in kg": "1125 grams is 1.125 kg.", "૫ km in miles": "૫ km is about 3.11 miles.", "3 acres is how many hectares": "3 acres is about 1.21 hectares.",
                    "what's the emi on 20 lakh at 8.5% for 20 years": "That's about ₹17,356 a month: ₹21,65,552 of interest on top of the ₹20,00,000, at the same rate all the way.",
-                   "5 miles to kg": None, "what is 5 in hindi": None, "how many people are in india": None, "how many feet does a spider have": None, "3 bigha in square feet": None, "emi on 20 lakh": None, "5 kg 3 in pounds": None,
+                   "convert 2 litres to ml": "2 litres is 2,000 ml.", "750 ml in litres": "750 ml is 0.75 litres.", "how many teaspoons in a tablespoon": "A tablespoon is 3 teaspoons.", "convert 3 cups to ml": "3 cups is 720 ml. That's with 240 ml to a cup; some recipes take 250.",
+                   "how many cups in a litre": "A litre is about 4.17 cups. That's with 240 ml to a cup; some recipes take 250.", "2 cups in grams": None, "how many litres in a gallon": None, "how many cups did india win": None, "5 miles to kg": None, "what is 5 in hindi": None, "how many people are in india": None, "how many feet does a spider have": None, "3 bigha in square feet": None, "emi on 20 lakh": None, "5 kg 3 in pounds": None,
                    "open 5 in chrome": None, "how many miles to mumbai": None, "how many kilometres is it to surat": None, "5 feet to 6 feet": None}.items():
         assert reckon(_q) == _a, (_q, reckon(_q), _a)
     for _q, _a in {"what is 18 percent gst on 45000": "18 percent gst on 45000 is 8,100.", "4.9% stamp duty on 45 lakh": "4.9% stamp duty on 45 lakh is 2,20,500.", "45000 plus 18% gst": "45000 plus 18% gst is 53,100.",

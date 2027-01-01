@@ -131,6 +131,32 @@ def on_list(md, words, done=False):
     return md, did
 
 
+def in_order(md):
+    """The list with its items from A to Z, those ticked off after the open ones; every other line stays where it is. None: items under items, whose order says what belongs to what."""
+    lines, rows = str(md or "").splitlines(), boxes(md)
+    if any(_ITEM.match(lines[i])["indent"] for i, *_ in rows):
+        return None
+    was = list(lines)
+    for (i, *_), (j, *_) in zip(rows, sorted(rows, key=lambda r: (r[2], r[1].lower()))):
+        lines[i] = was[j]
+    return "\n".join(lines) + "\n"
+
+
+def reword(md, pairs):
+    """One open item of a list said anew. `pairs`: each way to read "go to the bank to go to the post office" as (what is there, what it becomes); the item called exactly so comes first, then
+    the longest words found in one. -> (the text, the item as it was, as it is now), or (md, None, None)."""
+    rows = [r for r in boxes(md) if not r[2]]
+    for old, new in sorted(pairs, key=lambda p: (all(r[1].lower() != p[0].lower() for r in rows), -len(p[0]))):
+        for i, was, _ in sorted(rows, key=lambda r: r[1].lower() != old.lower()):
+            now = re.sub(rf"(?<!\w){re.escape(old)}(?!\w)", lambda _: new, was, count=1, flags=re.I)
+            if now != was:
+                lines = md.splitlines()
+                head, _, tail = lines[i].rpartition(was)
+                lines[i] = head + now + tail
+                return "\n".join(lines) + "\n", was, now
+    return md, None, None
+
+
 def is_on(md, words):
     """(the words that are open on a list as they stand there, those that are ticked off, those that aren't on it)"""
     rows, open_, off, no = boxes(md), [], [], []
@@ -337,6 +363,13 @@ def find(db, q, limit=FIND_MAX):
     return sorted(rows, key=score, reverse=True)[:limit]
 
 
+def titled(db, q):
+    """The notes called `q`, else those with all its words in their title: only what is surely meant may be opened or deleted by its name (2027-01-01)."""
+    words = lambda x: re.findall(r"\w+", str(x or "").casefold())  # noqa: E731
+    said, rows = words(q), list_(db, archived=None, limit=LIST_MAX)
+    return said and ([r for r in rows if words(r["title"]) == said] or [r for r in rows if set(said) <= set(words(r["title"]))]) or []
+
+
 def of_day(db, day, now=None, limit=FIND_MAX):
     """The notes made or changed on that day ("yesterday", "monday": the last one, "this week", "last month"), newest first."""
     from datetime import datetime, timedelta
@@ -424,6 +457,14 @@ if __name__ == "__main__":  # python -m core.notes: the rows on a temporary data
     from .db import DB
 
     from datetime import datetime as _dt
+    with tempfile.TemporaryDirectory() as _d:  # by its name (2027-01-01)
+        _db = DB(Path(_d) / "n.db")
+        _a, _b, _c = (create(_db, t, "roses")["id"] for t in ("Garden ideas", "Garden ideas for May", "Trip"))
+        assert [r["id"] for r in titled(_db, "garden ideas")] == [_a] and {r["id"] for r in titled(_db, "ideas garden")} == {_a, _b} and [r["id"] for r in titled(_db, "garden may")] == [_b]
+        assert titled(_db, "roses") == titled(_db, "garden shed") == titled(_db, " ?") == [], "its name, not what stands in it"
+        delete(_db, _a)
+        assert {r["id"] for r in titled(_db, "garden ideas")} == {_b}
+        _db.c.close()
     with tempfile.TemporaryDirectory() as _d:  # notes of a day (2026-12-26 is a Saturday)
         _db = DB(Path(_d) / "n.db")
         _at = lambda *x: _dt(2026, *x).timestamp()  # noqa: E731
@@ -491,6 +532,7 @@ if __name__ == "__main__":  # python -m core.notes: the rows on a temporary data
         _md, _did = on_list("", ["milk", "2 l of juice"])
         assert _md == "- [ ] milk\n- [ ] 2 l of juice\n" and _did == ["milk", "2 l of juice"], repr(_md)
         assert on_list(_md, ["Milk"]) == (_md, []) and on_list(_md, ["juice", "bread"], done=True) == ("- [ ] milk\n- [x] 2 l of juice\n", ["2 l of juice"])
+        assert in_order("Shop\n- [ ] tea\n- [x] bread\n- [ ] Eggs\nend\n") == "Shop\n- [ ] Eggs\n- [ ] tea\n- [x] bread\nend\n" and in_order("- [ ] b\n  - [ ] under b\n- [ ] a\n") is None
         assert on_list("- [x] milk\n", ["milk", "eggs"])[0] == "- [ ] milk\n- [ ] eggs\n", "bought before: open again, not twice there"
         assert words_for([], "x") == "I found no note about x." and words_for(list_(db)).startswith("2 notes:")
         assert words_for(find(db, "harness")) == "Found it: “Untitled”."

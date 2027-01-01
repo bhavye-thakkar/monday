@@ -25,7 +25,7 @@ import types
 import urllib.parse
 import uuid
 from collections import Counter, OrderedDict
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 import httpx
@@ -2755,7 +2755,7 @@ class Monday:
             if not one and len(ids) > 1:  # (“all of them” is for reading: a mail comes from one)
                 return self.ask_work("mail", [(a, a) for a in ids], "You have more than one mail address. From which one shall I write?", "From which mail address shall I write?",
                                      None if told else "I remember it. Say “use my other mail” to change it.", d=d, once=bool(told))
-            return await self.write_mail(m["to"], m["say"], one, m.get("subject"), m.get("body") or "", note=m.get("note"))
+            return await self.write_mail((one or next(iter(ids), "me")) if m["to"].lower() == "me" else m["to"], m["say"], one, m.get("subject"), m.get("body") or "", note=m.get("note"))
         if m["op"] == "reply" and m.get("it"):
             return await self.answer_mail(m["say"], told)
         if m["op"] == "forward" and m.get("it"):
@@ -2873,7 +2873,7 @@ class Monday:
         if off := executor.switched_off(self, {"tool": "browser", "action": "open_url", "args": {}}):
             return self.reply(off)
         name, address, where = to, to if "@" in to else None, None
-        if not address:
+        if not address and name != "me":  # ("me" in a note is anybody: "send me the plan, asha@…" gave a stranger's address)
             address, where = await asyncio.to_thread(recall.address_of, self.db, name)
         sent_on, reply = bool(body), bool(subject)
         if say:
@@ -2894,7 +2894,7 @@ class Monday:
         files = f" {note}" if note else " Its files don't go along: for those, press Forward on the mail itself." if sent_on and str(subject).lower().startswith("fw") and self.mail.now.last.get("attachments") else ""
         if not r["ok"]:
             return self.reply(f"I couldn't open your {'browser' if gmail else 'mail program'} for it: {r['text']}{shown_}", meta={"from_file": True, "ui": "mail"})
-        whom = f"to {address}" + (f" (from {where})" if where else "") if address else f"but I don't know {name + ("'" if name.endswith("s") else "'s")} address: type the name in “To”, and {'Gmail' if gmail else 'your mail'} suggests it"
+        whom = f"to {address}" + (f" (from {where})" if where else "") if address else "but I don't know your own address: type it in “To”" if name == "me" else f"but I don't know {name + ("'" if name.endswith("s") else "'s")} address: type the name in “To”, and {'Gmail' if gmail else 'your mail'} suggests it"
         there = ("the browser" if gmail else "the mail program") + " on your PC" if self._came_from().startswith("phone:") else "your browser" if gmail else "your mail program"
         self.mail.now.wrote = {"to": to, "account": account, "subject": subject, "body": body, "reply": reply} if say else None
         text = f"{'The changed mail is open' if was else 'Your mail is written' if body else 'A new mail is open'} in {there}, {f'from {on or account}, ' if on or account else ''}{whom}. " + (
@@ -2931,6 +2931,10 @@ class Monday:
                 how = "I see no download running in your Downloads folder." if met and d["of"]["of"] == "download" else how
                 d = {"op": "cant", "kind": "when", "why": how + (" So there is nothing to wait for." if met else "")}
         words = remindmod.answer(self.db, d) + (f" (“{clause}” had started already.)" if left else "")
+        if d.get("rows"):
+            self.db.set_setting("last_listed", {"kind": "remind", "rows": d["rows"], "at": time.time()})  # ("cancel the second one")
+        elif d["op"] in ("cancel", "move") and (was := self.db.setting("last_listed") or {}).get("kind") == "remind" and time.time() - was["at"] <= 600:
+            self.db.set_setting("last_listed", {**was, "at": time.time()})  # (one of them done: the next by its number)
         self.reminded = {"id": d["id"], "kind": d["kind"], "conv": self.conv(), "mid": msg["id"]} if msg and d.get("id") and d["op"] in ("set", "move") else None
         now = d.get("first")
         if now and clause:  # (by voice it, or its beginning, may have started at the "and" already)
@@ -4121,7 +4125,7 @@ class Monday:
         """The files a question may mean (router.about_file), last changed first -> ([paths], None), or ([], why not). Found by name only: none is read here.
         A secret is never one of them, by the rule of the phone's Files page."""
         if a.get("picked"):  # “this file”: the one selected in their folder window; none there: the chat's (they may mean one attached before)
-            path, ask = await asyncio.to_thread(files.picked, "file")
+            path, ask = (Path(a["path"]), None) if a.get("path") else await asyncio.to_thread(files.picked, "file")  # (path: "translate it", the one Monday just named)
             if a.get("kind") == "picture" and path and path.suffix.lower() not in files.KINDS["picture"].split():
                 path, ask = None, f"“{path.name}” is selected, and that isn't a picture. Click the picture once, then say it again."
             if not path:
@@ -4166,6 +4170,7 @@ class Monday:
         self.db.insert("files", **row)
         got = [{**row, "asked": d["request"], "found": f"I read {p.name}, in {p.parent}."}]
         self._tag(msg, attachments=got)
+        self.db.set_setting("last_made", {"it": [str(p)], "at": time.time()})  # ("send it to my phone", after an answer from it)
         return got
 
     async def _route(self, msg, files, source, spoken=False, earlier=None, dry=False, more=None):
@@ -4211,11 +4216,17 @@ class Monday:
             computer_agent = self.db.setting("default_computer_agent", "hermes")
             text = await self.right_site(text, msg["id"], dry)
             d = router.route(text, projects, coder, self.name, computer_agent, words=self.learn.words())  # (the owner's words learned: ADR-0013)
-            if spoken != "room" and not router.exact(d) and router.foreign(text):  # any other language: said in English, it goes the way of a Hinglish command
+            read = lambda t: router.route(t, projects, coder, self.name, computer_agent)  # noqa: E731
+            its = next((x for x in (hinglish.english(text), text) if x and router.of_last(x, self.name)), None)  # ("open it", "usko mere phone par bhejo")
+            if spoken != "room" and not dry and not files and not more and (its or not router.exact(d)) and (same := await self.same_again(its or text, read)):  # "and in Delhi", right after the weather in Mumbai
+                d = same
+            if spoken != "room" and not router.exact(d) and router.foreign(text) and (dry or not self.at_hand(text, msg["id"], files)):  # any other language: said in English, it goes the way of a Hinglish command
                 d = await self.in_english(d, text, projects, coder, computer_agent)
+                if d.get("english") and not dry and not files and not more and (same := await self.same_again(d["english"], read)):  # ("¿y en Delhi?")
+                    d = same
             if d["rule"] == "fallback" and spoken != "room" and not files and (say := self.offered(text, msg["id"])):
                 d = router.route(say, projects, coder, self.name, computer_agent, words=self.learn.words())
-            hand = self.at_hand(text, msg["id"], files) if spoken != "room" and not dry and d["intent"] in ("CHAT", "TASK", "TOOL", "CLARIFY") else None
+            hand = (self.at_hand(text, msg["id"], files) or (d.get("hinglish") or d.get("english")) and self.at_hand(d.get("hinglish") or d["english"], msg["id"], files)) if spoken != "room" and not dry and (d["intent"] in ("CHAT", "TASK", "TOOL", "CLARIFY") or d["intent"] == "STOP" and (not self.runs or router.OF_A_LIST.search(text))) else None  # (STOP: "cancel the second one", a bare "cancel it" only while nothing runs)
             d = {**d, **hand} if hand else d
             if files or not hand:
                 d = router.given_files(d, files or router.remakes(d) and self.attached_last(msg["id"]))  # "make this photo smaller" with a photo attached: that one, not the one selected in a folder
@@ -4269,9 +4280,13 @@ class Monday:
                     d["rule"] = "recall:made"
             if d["intent"] in ("CHAT", "TASK", "TOOL", "CLARIFY") and spoken != "room" and not dry and not files and not more and (put := self.files_undone(d.get("hinglish") or text, msg["id"])):  # "undo that", right after files were moved
                 d = {**d, "intent": "TOOL", "tool": "filesystem", "agent": None, "rule": "undo:files", "steps": [put]}
+            if spoken != "room" and not dry and not files and not more and (not router.exact(d) or d["intent"] == "BOARD"):  # "explain it on the whiteboard", right after an answer
+                d = self.board_it(d, text, msg["id"], read)
+            if not hand and spoken != "room" and not dry and not files and not more:
+                d = self.note_by_name(d, text)
             d = router.page_ask(d, prev, text)  # "the top 10 news from this", after "go to X": of X
-            about = router.about_file(text, projects) if not files and not d.get("project") and d["intent"] in ("CHAT", "TASK") else None
-            if about and about.get("picked") and self.attached_here(msg["id"]):  # (“this file” is the one they attached a moment ago)
+            about = d["about"] if isinstance(d.get("about"), dict) else (router.about_file(text, projects) if not files and not d.get("project") and d["intent"] in ("CHAT", "TASK") else None)
+            if about and about.get("picked") and not about.get("path") and self.attached_here(msg["id"]):  # (“this file” is the one they attached a moment ago)
                 about = None
             there, no_file = await self.file_asked(about) if about else ([], None)  # "what does the lease pdf say about the deposit" (2026-12-24)
             if spoken != "room" and not dry and feedback.CORRECTION.match(text.strip()):  # the owner saying the last result was wrong: evidence (2026-11-12)
@@ -4465,7 +4480,7 @@ class Monday:
                 parts = [{"text": c, "depends": i == 0 or ((live.get(f"depends_{i}") or {}).get("noul", 1.0) >= 0.5)} for i, c in enumerate(clauses)]
                 if any(not p["depends"] for p in parts[1:]):  # a part that stands alone: one task each, side by side (the leases keep the screen tasks apart)
                     d["parts"] = parts
-            if about and (there or no_file) and d["intent"] in ("TOOL", "TASK") and str(d.get("rule")).startswith("jev:") and router.reads_only(text):
+            if about and (there or no_file) and d["intent"] in ("TOOL", "TASK") and str(d.get("rule")).startswith("jev:") and (about.get("path") or router.reads_only(text)):
                 d = {**d, "intent": "CHAT", "agent": "chat", "rule": "file:words", "tool": None, "steps": None, "prompt": d["request"]}  # (Jev had opened the camera for "translate this photo", 2026-12-30)
             d["at"] = time.time()
             d["message_id"], d["conv"] = msg["id"], self.conv()
@@ -4595,7 +4610,7 @@ class Monday:
             return not router.named(told, self.name)  # (2026-12-31: "my name is …" is said in any video, and what is kept answers aloud)
         if d.get("rule") in ("sleep", "wake"):
             return self.name.lower() not in told.lower()  # ("good night" is said to anyone, and it switched the microphone off)
-        exact = router.exact(d) and d.get("rule") not in ("voice:again", "minutes:ask", "minutes:met", "day") if not str(d.get("rule", "")).startswith("jev:") else \
+        exact = router.exact(d) and not d.get("told_then") and d.get("rule") not in ("voice:again", "minutes:ask", "minutes:met", "day") if not str(d.get("rule", "")).startswith("jev:") else \
             bool(was) and router.exact({"intent": "TASK", "rule": was}) and was != "fallback"
         return not exact and not router.named(said or d.get("request") or "", self.name)
 
@@ -4732,7 +4747,7 @@ class Monday:
         """An action Jev read in words the rules couldn't (ADR-0013, the owner: "it should be dynamic"): the everyday command it picks (common), else the fast model's plain words,
         routed again, are kept when they make an exact command that Jev's reading still agrees with (the policy), and what they taught is
         learned (core/learn.py words: read before the rules next time, forgotten when its task fails). Otherwise the route as it was. only: nothing but the pick."""
-        pick = None if d.get("english") else await self.common(text)  # (in another language it was asked already)
+        pick = router.bare_app(text, self.name) or (None if d.get("english") else await self.common(text))  # (in another language it was asked already)
         if pick == "" and d["intent"] == "TASK":  # ("he said close the window, it's cold": no agent starts on a story)
             return {**d, "intent": "CHAT", "agent": "chat", "rule": "jev:told", "steps": None}
         pick = None if pick == "talk" else pick
@@ -5106,7 +5121,7 @@ class Monday:
                 self.offer = {"at": time.time(), "question": question, "route": None}  # the next reply is read by the live `offer` question
                 self.receipt(None, "clarify.asked", "asked", {"request": d["request"][:200]})
                 self.evidence("clarification", message_id=msg["id"], rule=d.get("rule"), words=question)
-                return self.reply(question, meta={"speak": "Which one do you mean?", "question": "clarify"})
+                return self.reply(question, meta={"speak": question if d.get("rule") == "half" else "Which one do you mean?", "question": "clarify"})
             elif intent == "DECLINED":  # "no" to Monday's question about an app that isn't installed (offer_for): nothing is done
                 self.reply({"file:no": "Okay, I read nothing.", "depth:no": "Okay, I leave it."}.get(d.get("rule"), "Okay, nothing opened."), meta={"speak": "Okay."})
             elif intent == "STOP" and self._is_test(msg["id"]) and (self._owners_work() or self.marked):
@@ -5114,7 +5129,7 @@ class Monday:
             elif intent == "STOP":
                 await self.cmd_stop(d)
             elif intent == "STATUS":
-                self.reply(self.about_me(d["about"]) if d.get("about") else self.status_text(d.get("target_agent")))
+                self.reply(self.about_me(d["about"], spoken=bool(spoken)) if d.get("about") else self.status_text(d.get("target_agent")))
             elif intent == "CHANGES":
                 await self.cmd_changes(d)
             elif intent == "MODEL":
@@ -5164,6 +5179,8 @@ class Monday:
                     return self.reply(remindmod.time_until(d["until"], weeks=bool(d.get("weeks"))))
                 if d.get("between"):
                     return self.reply(remindmod.time_between(d["between"]))
+                if d.get("since"):
+                    return self.reply(remindmod.years_since(d["since"], born=d.get("born")))
                 if d.get("days"):
                     return self.reply(remindmod.days_between(*d["days"], weeks=bool(d.get("weeks"))))
                 if d.get("places"):
@@ -6675,10 +6692,28 @@ class Monday:
             self.reply(f"Graphify update failed for {project['name']}: {r.get('output', '')[-300:]}", kind="error")
 
     # -- command handlers ----------------------------------------------------------------------
-    def about_me(self, what):
-        """What the owner asks about Monday itself (router._ABOUT_ME): from its own state, no AI asked."""
+    def about_me(self, what, spoken=False):
+        """What the owner asks about Monday itself (router._ABOUT_ME): from its own state, no AI asked. spoken: they said it out loud."""
         if what == "version":
             return f"I'm Monday {VERSION}."
+        if what == "ear":  # ("can you hear me", 2027-01-01: a chat AI said yes whatever the microphone did)
+            if spoken:
+                return "Yes, I heard you."
+            if self.minutes.on:
+                return "I'm taking the minutes of a meeting: what I hear now is written down, not carried out."
+            st = self.ear.status()
+            if st["stage"] == "unavailable":
+                return f"No. {st['detail']}"
+            if st["stage"] == "blocked":
+                return "No: the microphone is muted in Windows." if st["microphone"].startswith("muted") else f"No: Windows has the microphone {st['microphone']}."
+            if st.get("microphone_lost"):
+                return f"No, I lost the microphone: {st['microphone_lost']}"
+            if st["stage"] == "closed":
+                return "Not now: my microphone is off. Ctrl+M in my window turns it on."
+            if st["engine"]["running"] and not st["engine"]["model"]:
+                return "Not yet: my ear is still starting."
+            return ("My microphone is open, but no sound has come from it yet." if st["stage"] == "open" else "Yes, my microphone is on and sound comes in.") + \
+                (f" I act on what starts with {st['wake']}." if st.get("wake") else "")
         if what == "recording":
             mom = self.minutes
             if not mom.on:
@@ -6692,6 +6727,14 @@ class Monday:
         if what == "phone":
             return self.phone_text()
         at_ = lambda x: re.sub(r"^(?=\d)", "at ", remindmod.say_time(x, time.time()))  # noqa: E731
+        if what == "up":
+            return f"I started {at_(self.started_at)}, {remindmod.say_length(max(60, 60 * round((time.time() - self.started_at) / 60)))} ago."
+        if what == "newest":  # (the update channel as it was read last: after each start, then every few hours)
+            st = self.update_state
+            return f"{st['detail']} I looked {at_(st['checked_at'])}." if st else f"I'm Monday {VERSION}. I haven't looked for a newer one yet: I do that a little after each start."
+        if what == "updated":  # (the code on this disk, never the version's number alone: that stays the same through many changes)
+            at = max((p.stat().st_mtime for p in Path(__file__).parent.glob("*.py")), default=None)
+            return f"I'm Monday {VERSION}." + (f" My own code on this PC last changed {at_(at)}" + (", after I started: the change runs from my next start." if at > self.started_at else ".") if at else "")
         if what == "spoke":
             r = self.db.one("SELECT created_at FROM messages WHERE id < ? AND " + THEIRS_SQL + " ORDER BY id DESC LIMIT 1", _command.get() or 1 << 60)
             return f"Before this, you last wrote or spoke to me {at_(r['created_at'])}." if r else "This is the first thing you've asked me."
@@ -7600,14 +7643,54 @@ class Monday:
         said = self.db.one(f"SELECT created_at, meta FROM messages WHERE role='user' AND id < ? AND {bots.CONV_SQL} = ? ORDER BY id DESC LIMIT 1", mid, self.conv())
         if not said or time.time() - said["created_at"] > 1800:
             return None
+        last = self.db.setting("last_listed") or {}
+        if last.get("rows") and (last["kind"] != "note" or executor.phone_has(self.db, self._came_from(), "personal") is not False) and time.time() - last["at"] <= 600 and said["created_at"] <= last["at"] and (d := router.on_listed(router._name_lead(self.name).sub("", text.strip(), count=1), last)):  # ("cancel the second one", after the reminders)
+            return d
         last = self.db.setting("last_made") or {}
-        if last.get("it") and time.time() - last["at"] <= 600 and said["created_at"] <= last["at"]:
-            paths = [p for p in last["it"] if os.path.isfile(p)]
-            d = paths and router.on_files(text, paths)
+        if (last.get("it") or last.get("list")) and time.time() - last["at"] <= 600 and said["created_at"] <= last["at"]:
+            c, paths = router.which_listed(router._name_lead(self.name).sub("", text.strip(), count=1), last.get("it") or [], last.get("list") or [])  # ("open the second one", after a list)
+            paths = [p for p in paths if os.path.isfile(p)]
+            d = paths and not (last.get("open") and router._IN_ITS_APP.match(c)) and router.on_files(c, paths)
             return router.hand_over(d, paths, self._came_from().startswith("phone:")) if d else None
         rows = [f for f in (said["meta"] or {}).get("attachments") or [] if f.get("id") and f.get("name") and not f.get("asked")]
         d = rows and router.on_files(text, [f["name"] for f in rows], attached=True)
         return router.given_files(d, rows) if d else None
+
+    async def same_again(self, text, read):
+        """“And in Delhi”, “what about tomorrow”, “aur Pune ka” -> the question before with that in it (router.same_again), when it was asked here within ten minutes and Jev says that is meant
+        (a day, a number or “there” needs no asking); “when will it finish?” after “what's on my screen” -> another look at the screen with that question; else None (2027-01-01)."""
+        b, c = self._before(), router._name_lead(self.name).sub("", text.strip(), count=1)
+        if not b or time.time() - b.get("at", 0) >= 600 or (b.get("conv") or "") != (self.conv() or ""):
+            return None
+        if same := router.same_again(c, b.get("request"), read):
+            return same if same["sure"] or self.jev_on() and await self.jev.again(b["request"], c, same["request"]) else None
+        return {**read("what's on my screen"), "request": text, "prompt": text, "rule": "screen:more"} if router.screen_on(c, b) and not self.runs and self.jev_on() and await self.jev.of_screen(c) else None  # (a task of Monday's is running: “it” is that one)
+
+    def board_it(self, d, text, mid, read):
+        """“Explain it on the whiteboard” -> a board on what was last asked about (2027-01-01: one on “that” searched the web for the word); nothing was: asked. Else `d` as it is."""
+        if not router._BOARD_IT.match(router._name_lead(self.name).sub("", text.strip(), count=1)):
+            return d
+        rows = self.db.all(f"SELECT text FROM messages WHERE role='user' AND id < ? AND created_at > ? AND {bots.CONV_SQL} = ? ORDER BY id DESC LIMIT 6", mid, time.time() - 1800, self.conv())
+        what = next((x for r in rows if (x := router.asked_about(r["text"] or "", read))), None)
+        if not what:
+            return {**d, "intent": "CLARIFY", "agent": None, "steps": None, "rule": "board:what", "clarify": "Draw what on the whiteboard? Say it like “draw how tea is made on the whiteboard”."}
+        return {**d, "intent": "BOARD", "agent": None, "tool": None, "steps": None, "rule": "board:draw", "op": "draw", "what": what}
+
+    def note_by_name(self, d, text):
+        """“Open my garden ideas note”, “delete the note trip plan” -> that note, when there is one called so; several: asked which. Else `d` as it is (2027-01-01: a program of that name was looked for)."""
+        from . import notes as notebook
+        said = router._name_lead(self.name).sub("", text.strip(), count=1)
+        new = router.note_renamed(said) or (None, None)
+        m = (new[0], False) if new[0] else router.note_named(said) if d["intent"] in ("CHAT", "TASK", "TOOL", "CLARIFY") and (d.get("tool") != "notes" or d.get("rule") == "notes:find") else None
+        rows = notebook.titled(self.db, m[0]) if m and executor.phone_has(self.db, self._came_from(), "personal") is not False else []  # (a phone that may not see the notes hears no title)
+        if len(rows) > 1:
+            self.db.set_setting("last_listed", {"kind": "note", "rows": [[r["id"], r["title"]] for r in rows[:notebook.FIND_MAX]], "at": time.time()})
+            return {**d, "intent": "CLARIFY", "agent": None, "steps": None, "rule": "note:which", "clarify": f"{notebook.words_for(rows, m[0])} Which one? Say it like “{'delete' if m[1] else f'rename the first one to {new[1]}' if new[1] else 'open'}{'' if new[1] else ' the first one'}”."}
+        if new[0] and not rows:  # (an agent went to look for a note to rename on the screen)
+            if executor.phone_has(self.db, self._came_from(), "personal") is False:
+                return {**d, **router.a_note(["-", new[0]], new=new[1])}  # (the executor tells it that it may not)
+            return {**d, "intent": "CLARIFY", "agent": None, "steps": None, "rule": "note:which", "clarify": f"I found no note called “{new[0]}”. Say “show my notes” to hear which there are."}
+        return {**d, **router.a_note([rows[0]["id"], rows[0]["title"]], m[1], new[1])} if rows else d
 
     def made_note(self):
         """Which file Monday made or found last, for an agent that is handed what follows it (2026-12-30: one looked for "the screenshot we just took" in Windows' own folder for ten minutes)."""
@@ -8077,17 +8160,29 @@ class Monday:
         if d.get("op") == "edit":
             return await self.edit_board(d)
         if d.get("op") != "draw":
-            self.emit("UI_NAVIGATE", {"page": "whiteboard"}, persist=False)
+            n, rows = self.board_named(d.get("of"))
+            if d.get("of") and not n:
+                return self.reply(self.no_board(d["of"], rows))
+            self.emit("UI_NAVIGATE", {"page": "whiteboard", **({"id": n["id"]} if d.get("of") else {})}, persist=False)
             return self.reply("Your whiteboard is open in Monday's window.", meta={"quiet": True})
         return self.reply((await self.draw_board(d["what"], depth=d.get("depth")))["text"], meta={"quiet": True})
+
+    def board_named(self, of=None):
+        """(the whiteboard named, the one drawn on last when none is; every whiteboard, newest first)."""
+        from . import board
+        rows, words = self.db.all("SELECT id, title FROM notes WHERE folder=? AND deleted_at IS NULL ORDER BY updated_at DESC", board.FOLDER), recall.terms(of) if of else []
+        return next((n for n in rows if all(w in (n["title"] or "").lower() for w in words)), None) if words or not of else None, rows
+
+    @staticmethod
+    def no_board(of, rows):
+        return f"You have no whiteboard about “{of}”." if of and rows else "You have no whiteboard yet. Say “make a whiteboard about …” and I'll draw one."
 
     async def edit_board(self, d):
         """One thing on a whiteboard changed as said, by code and at once (board.change); what asks for more ("add the costs") is drawn into that board by an AI, as the page's Draw does."""
         from . import board, notes
-        rows, words = self.db.all("SELECT id, title FROM notes WHERE folder=? AND deleted_at IS NULL ORDER BY updated_at DESC", board.FOLDER), recall.terms(d["of"]) if d.get("of") else []
-        n = next((n for n in rows if all(w in (n["title"] or "").lower() for w in words)), None) if words or not d.get("of") else None
+        n, rows = self.board_named(d.get("of"))
         if not n:
-            return self.reply(f"You have no whiteboard about “{d['of']}”." if d.get("of") and rows else "You have no whiteboard yet. Say “make a whiteboard about …” and I'll draw one.")
+            return self.reply(self.no_board(d.get("of"), rows))
         if n["id"] in self.boards_drawn:
             return self.reply(f"I'm still drawing “{n['title']}”. Say it again once it's done.")
         self.emit("UI_NAVIGATE", {"page": "whiteboard", "id": n["id"]}, persist=False)
@@ -8336,6 +8431,13 @@ class Monday:
             return self.reply(M.found_words(M.find(self.db, d.get("q") or ""), d.get("q") or ""), meta={"answer": True})
         if op == "pending":
             return self.reply(M.pending_words(self.db), meta={"answer": True})
+        if op == "show":  # (the record's own summary, no AI asked; the whole of it is on the page)
+            from . import chat as words
+            m = M.pick(self.db, d.get("when") or "", current=here)
+            if not m:
+                return self.reply("There's no saved MOM yet.", meta={"quiet": True})
+            self.emit("UI_NAVIGATE", {"page": "minutes", "source": source}, persist=False)
+            return self.reply(words.plain(M.output(self.db, m["id"], "summary", "concise")) + "\n\nThe rest is in MOM.", meta={"answer": True, "speak": f"Here is “{m['title']}”."})
         if op == "met":  # (past meetings are what was recorded here; the calendar holds the coming ones)
             a, b = chatsmod.since(d.get("since"))
             its = self.db.all("SELECT title, started_at, seconds FROM meetings WHERE started_at >= ? AND started_at < ? ORDER BY started_at DESC", a or 0, b or time.time())
@@ -8360,7 +8462,7 @@ class Monday:
             if m["status"] in ("recording", "paused", "processing"):  # ponytail: kept in memory only; a restart meanwhile leaves that MOM unfinished anyway
                 if d["to"] not in [x["to"] for x, _ in self.mail_minutes.get(m["id"], [])]:
                     self.mail_minutes.setdefault(m["id"], []).append((d, contextvars.copy_context()))
-                return self.reply(f"“{m['title']}” isn't written up yet. As soon as it is, I put it into a mail to {d['to']} for you to look over and send.")
+                return self.reply(f"“{m['title']}” isn't written up yet. As soon as it is, I put it into a mail to {'you' if d['to'] == 'me' else d['to']} for you to look over and send.")
             if m["status"] != "complete":  # (its record says "Not written: no model answered")
                 return self.reply(f"“{m['title']}” isn't finished: {m.get('error') or 'its MOM was never written.'} Press Finish in MOM, then ask me again.")
             return await self.mail_meeting(m, d, source)
@@ -9802,25 +9904,35 @@ class Monday:
 
     @staticmethod
     def day_files(day):
-        return files.recent(day=day)  # (in _dispatch "files" are the request's attachments: "what did I do today" ended in an error there until 2026-12-31)
+        return files.recent(day=day) if day in ("today", "yesterday") else {"text": ""}  # (in _dispatch "files" are the request's attachments: "what did I do today" ended in an error there until 2026-12-31)
 
     def day_text(self, day, opened, now=None):
         """The owner's day as this PC knows it: what they asked, meetings, notes, files opened (`opened`: files.recent's answer). Routines and tests aren't
         theirs. (2026-12-24: "what did I do today" showed the last task's log.)"""
         y, m, d = time.localtime(now)[:3]
         start, end = (time.mktime((y, m, d + k - (day == "yesterday"), 0, 0, 0, 0, 0, -1)) for k in (0, 1))
+        long = day not in ("today", "yesterday")  # “this year” (2026-12-31: a chat AI said it had no record)
+        if long:
+            start, to = chatsmod.since(day, now)
+            end = to or end
         mine = "(source IS NULL OR source = 'desktop' OR source LIKE 'phone:%')"
         rows = lambda q: self.db.all(q, start, end)  # noqa: E731
         some = lambda xs, n=6: ", ".join(xs[:n]) + (f" and {len(xs) - n} more" if len(xs) > n else "")  # noqa: E731
-        said = rows(f"SELECT id FROM messages WHERE {THEIRS_SQL} AND created_at >= ? AND created_at < ?")
+        said = rows(f"SELECT created_at AS t FROM messages WHERE {THEIRS_SQL} AND created_at >= ? AND created_at < ?")
         tasks = rows(f"SELECT title, status FROM tasks WHERE {mine} AND created_at >= ? AND created_at < ? ORDER BY created_at")
         met = [r["title"] or "Untitled" for r in rows("SELECT title FROM meetings WHERE started_at >= ? AND started_at < ? ORDER BY started_at")]
         wrote = [r["title"] or "Untitled" for r in rows("SELECT title FROM notes WHERE deleted_at IS NULL AND updated_at >= ? AND updated_at < ? ORDER BY updated_at DESC")]
         seen = [x[2:].split(" · ")[0] for x in opened["text"].splitlines() if x.startswith("• ")]
-        out = [f"You sent me {len(said)} message{'s' * (len(said) != 1)}." if said else "",
+        most = Counter(date.fromtimestamp(x["t"]) for x in said).most_common(1)[0] if long and said else None
+        most = f", most of them on {most[0].day} {most[0]:%B} ({most[1]:,})" if most and most[1] < len(said) else ""
+        first = self.db.one(f"SELECT created_at AS t FROM messages WHERE {THEIRS_SQL} ORDER BY id LIMIT 1") if long else None
+        out = [f"You sent me {len(said):,} message{'s' * (len(said) != 1)}{most}." if said else "",
+               f"{len(tasks):,} task{'s' * (len(tasks) != 1)} ({ended_words(t['status'] for t in tasks)}). The last ones: {', '.join(list(dict.fromkeys(t['title'] for t in reversed(tasks)))[:4])}." if tasks and long else
                f"Tasks: {some([t['title'] for t in tasks])} ({ended_words(t['status'] for t in tasks)})." if tasks else "",
                f"Meetings: {some(met)}." if met else "", f"Notes: {some(wrote)}." if wrote else "", f"Files opened: {some(seen)}." if seen else ""]
         out = [x for x in out if x]
+        if out and first and first["t"] > start + 86400:
+            out.append(f"What I know starts on {(b := date.fromtimestamp(first["t"])).day} {b:%B %Y}.")
         return f"{day.capitalize()}, as far as I can see on this PC:\n" + "\n".join(f"• {x}" for x in out) if out else f"I know of nothing you did here {day}: no message to me, no meeting, no note and no file opened."
 
     def logs_text(self, tid=None):
@@ -12306,7 +12418,8 @@ if __name__ == "__main__":  # python -m core.monday: the pure rules here (the re
         _lease, _env, _kept, _which = Path(_fd) / "lease 2025.txt", Path(_fd) / ".env", [], executor.which_file
         _lease.write_text("The deposit is 40,000 rupees.", encoding="utf-8")
         _env.write_text("KEY=1", encoding="utf-8")
-        _me = types.SimpleNamespace(db=types.SimpleNamespace(insert=lambda table, **k: _kept.append((table, k["name"]))))
+        _named = []
+        _me = types.SimpleNamespace(db=types.SimpleNamespace(insert=lambda table, **k: _kept.append((table, k["name"])), set_setting=lambda k, v: _named.append((k, v["it"]))))
 
         async def _find(core, a):
             return {"last": (str(_lease), "x")}[a["folder"]]
@@ -12339,6 +12452,7 @@ if __name__ == "__main__":  # python -m core.monday: the pure rules here (the re
             Monday.ask_to_read(_me, _q, [str(_lease), str(_old)])
             assert "1. lease 2025.txt" in _said[1][0] and "2. old lease.txt" in _said[1][0] and "Which one" in _said[1][0]
             _got = Monday.take_file(_me, {"id": 1}, str(_lease), _q)
+            assert _named == [("last_made", [str(_lease)])], "then \u201csend it to my phone\u201d is that file"
             _frow = [{"attachments": json.dumps(_got)}]
             assert not file_said(_frow, "what's 2+2?")[1] and not file_said(_frow, "what time is it in Tokyo?")[1], "the owner's yes was for one question"
             assert all("40,000" in file_said(_frow, q)[1] for q in ("what is the notice period in it?", "does the lease allow pets?", "what else does it say?", "who signed it?", "summarise it", "explain it in Hindi", "is it registered?"))
@@ -12459,6 +12573,17 @@ if __name__ == "__main__":  # python -m core.monday: the pure rules here (the re
             _tell = lambda x: Monday.about_me(_own, x)  # noqa: E731  (2026-12-26: what Monday says about itself is its own state)
             assert _tell("version") == f"I'm Monday {VERSION}." and _tell("recording").startswith("I'm not recording") and _tell("watched").startswith("No phone is watching") and _tell("camera").startswith("I'm not using it")
             _own.components, _own.phone_text, _own.model_label = {"internet": {"status": "offline"}}, lambda: "Yes, Test phone is connected.", lambda x: x
+            _st = {"stage": "speech", "microphone": "allowed", "engine": {"running": True, "model": "x"}, "wake": None, "detail": None}
+            for _w, _x in (({}, "Yes, my microphone is on"), ({"stage": "closed"}, "Not now: my microphone is off"), ({"stage": "blocked", "microphone": "muted in Windows"}, "No: the microphone is muted in Windows."),
+                           ({"stage": "open", "engine": {"running": True, "model": None}}, "Not yet: my ear"), ({"stage": "unavailable", "detail": "No ear here."}, "No. No ear here."), ({"stage": "blocked", "microphone": "off for apps"}, "No: Windows has the microphone off for apps.")):
+                _own.ear = types.SimpleNamespace(status=lambda _w=_w: {**_st, **_w})
+                assert _tell("ear").startswith(_x), (_w, _tell("ear"))
+            assert Monday.about_me(_own, "ear", spoken=True) == "Yes, I heard you."
+            _own.started_at, _own.update_state = time.time() - 7200, None
+            assert "haven't looked" in _tell("newest")
+            _own.update_state = {"detail": "Monday 9.9.9 is the newest.", "checked_at": time.time() - 60}
+            assert _tell("newest").startswith("Monday 9.9.9 is the newest. I looked "), _tell("newest")
+            assert _tell("up").endswith("2 hours ago.") and _tell("updated").startswith(f"I'm Monday {VERSION}. My own code on this PC last changed "), (_tell("up"), _tell("updated"))
             assert "no internet" in _tell("online") and "Test phone" in _tell("phone") and _tell("focus").startswith("Focus mode is ") and _tell("ai").startswith("You have me on "), (_tell("focus"), _tell("ai"))
             _own.minutes = types.SimpleNamespace(on=True, state="paused", seconds=754.2)
             _own.remote, _own.vision = types.SimpleNamespace(watching=lambda: {"phones": [{"name": "Test phone", "since": time.time()}]}), types.SimpleNamespace(cap=1)
@@ -12497,6 +12622,17 @@ if __name__ == "__main__":  # python -m core.monday: the pure rules here (the re
             assert "by desktop (1 done)" in day_ and "Files opened: lease.pdf." in day_ and f"by {TEST}" not in day_ and "yesterday" not in day_, day_
             assert "from yesterday (1 failed)" in Monday.day_text(me, "yesterday", {"text": "none"}, now=t) and "by desktop" not in Monday.day_text(me, "yesterday", {"text": "none"}, now=t)
             assert Monday.day_text(me, "yesterday", {"text": "none"}, now=t - 9 * 86400).startswith("I know of nothing you did here yesterday")
+            _noon = time.mktime((2031, 6, 18, 12, 0, 0, 0, 0, -1))  # (a year of its own: the 18th is a Wednesday)
+            for k_, (back_, n_) in enumerate(((0, 1), (1, 3), (40, 2))):
+                for i_ in range(n_):
+                    db2.insert("messages", role="user", kind="text", text="x", created_at=_noon - back_ * 86400 + i_)
+                db2.insert("tasks", id=f"TASK-2031-000{k_}", title=f"job {k_}", prompt="x", agent="hermes", status="COMPLETED", created_at=_noon - back_ * 86400, route={}, source=None)
+            _year = Monday.day_text(me, "this year", {"text": ""}, now=_noon + 60)
+            assert "You sent me 6 messages, most of them on 17 June (3)." in _year and "3 tasks (3 done). The last ones: job 0, job 1, job 2." in _year, _year
+            _week = Monday.day_text(me, "this week", {"text": ""}, now=_noon + 60)
+            assert "You sent me 4 messages" in _week and "2 tasks" in _week and "job 2" not in _week and Monday.day_text(me, "last year", {"text": ""}, now=_noon).startswith("I know of nothing you did here last year"), _week
+            db2.c.execute("DELETE FROM messages WHERE created_at > ?", (_noon - 60 * 86400,))
+            db2.c.execute("DELETE FROM tasks WHERE id LIKE 'TASK-2031-%'")
             assert Monday.did_text(me, "yesterday", True) == "1 task failed yesterday:\n• from yesterday: no reason kept" and Monday.did_text(me, "today", True) == "No task failed today.", Monday.did_text(me, "yesterday", True)
             for x_, at_ in (("dim the lamp", t - 86400), ("my wifi password is Kite7Lamp3Moss9!", t - 86400)):
                 db2.insert("messages", role="user", kind="text", text=x_, created_at=at_, source="desktop")
@@ -12611,6 +12747,53 @@ if __name__ == "__main__":  # python -m core.monday: the pure rules here (the re
         finally:
             media.playing_now = was
     asyncio.run(after_answer_check())
+
+    async def same_again_check():  # (2027-01-01) right after the weather in Pune: what Jev says is the same question is asked again, "and the news" is not; a board on what was last asked about
+        read, asked = lambda t: router.route(t, []), []  # noqa: E731
+
+        async def again(before, now, new):
+            asked.append(now)
+            return "surat" in now
+        m = types.SimpleNamespace(name="Monday", conv=lambda: "", jev_on=lambda: True, _before=lambda: {"request": "what's the weather in Pune", "at": time.time() - 60}, jev=types.SimpleNamespace(again=again),
+                                  db=types.SimpleNamespace(all=lambda sql, *a: [{"text": "make it shorter"}, {"text": "explain how tea is made"}]))
+        got = [(d := await Monday.same_again(m, x, read)) and d["request"] for x in ("and in surat", "Monday, and the news", "what about tomorrow")]
+        assert got == ["what's the weather in surat", None, "what's the weather in Pune tomorrow"] and asked == ["and in surat", "and the news"], (got, asked)
+        m._before = lambda: {"request": "what's the weather in Pune", "at": time.time() - 700}
+        assert await Monday.same_again(m, "what about tomorrow", read) is None, "asked too long ago"
+
+        async def of_screen(now):
+            asked.append(now)
+            return "finish" in now
+        m.jev.of_screen, look, m.runs = of_screen, read("explain what's on my screen right now"), {}
+        asked.clear()
+        m._before = lambda: {**look, "at": time.time() - 30}
+        d = await Monday.same_again(m, "Monday, when will it finish?", read)
+        assert d["request"] == d["prompt"] == "Monday, when will it finish?" and router.explicit(d) and [(s["action"], s["args"]) for s in d["steps"]] == [("read_screen", {"what": "screen"})], d
+        m._before = lambda: {**d, "at": time.time() - 30}
+        assert (await Monday.same_again(m, "did the second one finish", read))["rule"] == "screen:more", "and asked on from there"
+        assert [await Monday.same_again(m, x, read) for x in ("explain it more simply", "when will you finish", "thanks")] == [None] * 3 and asked == ["when will it finish?", "did the second one finish", "explain it more simply"], asked
+        m._before = lambda: {**read("how big is my downloads folder"), "at": time.time() - 30}
+        assert [(d := await Monday.same_again(m, x, read)) and d["request"] for x in ("open it", "show me the folder", "what's in it")] == ["open my downloads folder"] * 2 + [None]
+        m._before = lambda: {**read("what's my ip address"), "at": time.time() - 30}
+        d = await Monday.same_again(m, "Monday, send it to my phone", read)
+        assert [(s["action"], s["args"]) for s in d["steps"]] == [("clipboard", {"op": "phone", "of": "answer"})], d
+        assert router.of_last(hinglish.english("usko mere phone par bhejo")) and router.of_last("Monday, open it") and not router.of_last("open notepad") and not router.of_last("send this to my phone")
+        m._before = lambda: {**read("open notepad"), "at": time.time() - 30}
+        assert await Monday.same_again(m, "send it to my phone", read) is None, "nothing was answered"
+        m._before = lambda: {**look, "at": time.time() - 30}
+        assert await Monday.same_again(m, "open it", read) is None and asked.pop() == "open it", "no folder was asked about"
+        m.runs = {"t1": 1}
+        assert await Monday.same_again(m, "when will it finish", read) is None and len(asked) == 3, "Monday is working on something: that is meant"
+        m.runs = {}
+        m._before = lambda: {**look, "at": time.time() - 700}
+        assert await Monday.same_again(m, "when will it finish", read) is None, "looked at too long ago"
+        m._before = lambda: {**read("what's the weather in Pune"), "at": time.time() - 30}
+        assert await Monday.same_again(m, "when will it finish", read) is None and len(asked) == 3, "no screen was described"
+        d = Monday.board_it(m, read("explain it on the whiteboard"), "explain it on the whiteboard", 9, read)
+        assert (d["intent"], d["op"], d["what"]) == ("BOARD", "draw", "how tea is made"), d
+        m.db.all = lambda sql, *a: []
+        assert Monday.board_it(m, read("draw that on the whiteboard"), "draw that on the whiteboard", 9, read)["rule"] == "board:what", "nothing was asked about: asked back"
+    asyncio.run(same_again_check())
 
     async def site_check():  # (2026-12-20) an address that doesn't exist, a letter or two from one the owner uses; only then
         said, names = [], {"researchengine.netlify.app": True, "researchengine.nellify.app": False, "bbc.com": True, "bbd.com": True, "gone.app": False}
@@ -15821,6 +16004,14 @@ if __name__ == "__main__":  # python -m core.monday: the pure rules here (the re
             await m.write_mail("ravi@example.com", None, "asha@office.example")
             mailmod.open_own = real
             assert opened[-1].startswith("mailto:ravi@example.com?") and "your mail program" in said[-1][0], (opened[-1], said[-1])
+            # a mail to themselves: their own address, or an empty “To”, never one that stands beside the word "me" in something they wrote
+            for who, what in (("user", "send me the plan, moss@stranger.example"), ("monday", "Will do."), ("user", "thanks")):
+                db.insert("messages", role=who, kind="text", text=what, created_at=time.time())
+            assert recall.address_of(db, "me")[0] == "moss@stranger.example", "what the check is about"
+            await m.write_mail("me", None, "asha@example.com", "Minutes", "All of it")
+            assert "stranger" not in opened[-1] and "your own address" in said[-1][0], (opened[-1], said[-1])
+            await m.cmd_mail({"mail": {"op": "write", "to": "me", "say": None, "account": "asha@example.com"}})
+            assert "to=asha@example.com" in opened[-1], opened[-1]
         finally:
             FROM_OWNER.reset(tok)
     asyncio.run(_mail_check())
@@ -16028,6 +16219,39 @@ if __name__ == "__main__":  # python -m core.monday: the pure rules here (the re
             assert "path" not in m.at_hand("make it brighter", 10 ** 9, [{"id": "f1", "name": "x.jpg"}])["steps"][0]["args"]  # (one attached now: that one)
             db.set_setting("last_made", {"it": [str(_its)], "at": db.one("SELECT MAX(created_at) AS t FROM messages WHERE role='user'")["t"] - 1})
             assert m.at_hand("make it brighter", 10 ** 9) is None, "something else was said since"
+            db.set_setting("last_listed", {"kind": "remind", "rows": [[7, "reminder"], [9, "alarm"]], "at": time.time()})  # one of the reminders, notes, to-dos just listed (2027-01-01)
+            assert m.at_hand("Monday, cancel the second one", 10 ** 9)["remind"]["id"] == 9 and m.at_hand("open the second one", 10 ** 9) is None
+            db.set_setting("last_listed", {})
+            from . import notes as notebook
+            _ids = [notebook.create(db, t, "roses")["id"] for t in ("Garden ideas", "Garden ideas for May", "Trip plan")]
+            _by = lambda t: m.note_by_name({"intent": "CHAT", "rule": "fallback"}, t)  # noqa: E731
+            assert m.note_by_name({"intent": "TOOL", "tool": "notes", "rule": "notes:find", "steps": []}, "read the note called trip plan")["steps"][0]["args"] == {"note": _ids[2]}
+            assert _by("rename my note trip plan to Goa")["steps"][0]["args"] == {"note": _ids[2], "title": "Goa"} and _by("rename my delivery note to parcels")["clarify"].startswith("I found no note called “delivery”")
+            assert "rename the first one to roses" in _by("rename my garden note to roses")["clarify"]
+            db.set_setting("last_listed", {})
+            assert _by("open my trip plan note")["steps"][0]["args"] == {"note": _ids[2]} and _by("delete the note garden ideas")["steps"][0]["args"] == {"note": _ids[0]} and _by("open my delivery note") == {"intent": "CHAT", "rule": "fallback"}
+            _real, executor.phone_has = executor.phone_has, lambda db_, source, right: False if right == "personal" else True  # a phone that may not see the notes
+            try:
+                assert _by("delete my garden note") == {"intent": "CHAT", "rule": "fallback"} and _by("rename my garden note to roses")["steps"][0]["args"]["note"] == "-"
+                db.set_setting("last_listed", {"kind": "note", "rows": [[_ids[2], "Trip plan"]], "at": time.time()})
+                assert m.at_hand("open the first one", 10 ** 9) is None
+                db.set_setting("last_listed", {"kind": "todo", "name": "To-do list", "rows": ["buy milk"], "at": time.time()})
+                assert m.at_hand("remove the first one", 10 ** 9)["steps"][0]["args"]["items"] == ["buy milk"], "its lists a phone may see"
+            finally:
+                executor.phone_has = _real
+            assert "Which one?" in _by("delete my garden note")["clarify"] and m.at_hand("delete the first one", 10 ** 9)["steps"][0]["args"]["note"] == db.setting("last_listed")["rows"][0][0]
+            db.set_setting("last_listed", {})
+            _two = Path(d) / "made two.pdf"  # asked about it, and about one of a list (2027-01-01)
+            _two.write_bytes(b"x")
+            db.set_setting("last_made", {"it": [str(_its)], "list": [str(_its), str(_two)], "at": time.time()})
+            assert m.at_hand("Monday, when did I download it?", 10 ** 9)["steps"][0]["args"]["path"] == str(_its) and m.at_hand("delete the second one", 10 ** 9)["steps"][0]["args"]["path"] == str(_two)
+            _h = m.at_hand("summarize the second one", 10 ** 9)
+            assert (_h["intent"], _h["about"]["path"]) == ("CHAT", str(_two)) and m.at_hand("delete them", 10 ** 9)["steps"][0]["args"]["paths"] == [str(_its), str(_two)] and m.at_hand("open the third one", 10 ** 9) is None, _h
+            _h = await m.file_asked(_h["about"])
+            assert _h == ([str(_two)], None) or not _h[0] and _h[1].startswith("made two.pdf is where Monday doesn't read"), ("that one, not what is selected in a folder; and by the same door: AppData, where this check's files are, is never read", _h)
+            db.set_setting("last_made", {"it": [str(_its)], "open": True, "at": time.time()})
+            assert m.at_hand("copy it", 10 ** 9) is None and m.at_hand("delete it", 10 ** 9), "opened: what is copied is what shows in its program"
+            _two.unlink()
             _its.unlink()
             db.set_setting("last_made", None)
             db.set_setting("last_files", None)
@@ -16079,6 +16303,13 @@ if __name__ == "__main__":  # python -m core.monday: the pure rules here (the re
             m.draw_board = lambda what, nid=None, depth=None: asyncio.sleep(0, m._draw.append((what, nid)) or {"text": "Drawn."})
             _on = lambda: [i.get("text") for i in _bd.of_body(db.one("SELECT body FROM notes WHERE id='w1'")["body"])["items"] if i["kind"] != "arrow"]  # noqa: E731
             _say = lambda x: Monday.edit_board(m, router.route(x, []))  # noqa: E731
+            _went, _emit = [], m.emit
+            m.emit = lambda t_, data, **k_: _went.append(data) if t_ == "UI_NAVIGATE" else _emit(t_, data, **k_)
+            await Monday.cmd_board(m, router.route("show me the whiteboard about photosynthesis", [])), await Monday.cmd_board(m, router.route("open my whiteboard", []))
+            assert _went == [{"page": "whiteboard", "id": "w1"}, {"page": "whiteboard"}] and not m._draw, _went
+            await Monday.cmd_board(m, router.route("open the whiteboard about volcanoes", []))
+            assert len(_went) == 2 and said[-1][0] == "You have no whiteboard about “volcanoes”.", said[-1]
+            m.emit = _emit
             await _say("put a box about sunlight on the whiteboard")
             assert _on() == ["Leaf", "Water", "Sunlight"] and said[-1][0].startswith("On “Photosynthesis”: I put a box “Sunlight”"), (said[-1], _on())
             await _say("remove the box about water from the whiteboard"), await _say("change leaf to green leaf on the whiteboard")
