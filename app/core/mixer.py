@@ -24,7 +24,7 @@ from concurrent.futures import ThreadPoolExecutor
 from ctypes import byref, c_float, c_int32, c_uint32, c_void_p, c_wchar_p
 from pathlib import Path
 
-from .audio import AudioError, _check, _com, _enumerator, _guid, _release, available
+from .audio import AudioError, _check, _com, _enumerator, _guid, _release, available, devices
 
 BARS, READ_S, REOPEN_S = 9, 0.066, 5.0  # readings kept; how often one is taken; the device is opened again this often (the default can change)
 KEEP_S = 30 * 24 * 3600                 # a muted program that never came back is forgotten after this long
@@ -35,6 +35,29 @@ HUSHED = Path(__file__).resolve().parent.parent / "data" / "hushed.json"
 IID_MANAGER2, IID_CONTROL2 = _guid("77AA99A0-1BD6-484F-8BC7-2C654C9A9B6F"), _guid("BFB7FF88-7239-4FC9-8FA2-07C950BE9C6D")
 IID_VOLUME, IID_METER = _guid("87CE5498-68D6-44E5-9215-6DA47EF883D8"), _guid("C02216F6-8C67-4B5B-9D00-D008E73E0064")
 IID_ENDPOINT = _guid("5CDF2C82-841E-4546-9722-0CF74078229A")  # IAudioEndpointVolume (endpointvolume.h): the speakers' own volume and mute
+
+
+# IPolicyConfig, what Windows' own sound page switches with; Microsoft doesn't document it. ponytail: a Windows without it gives an error that is told, never a wrong device.
+CLSID_POLICY, IID_POLICY = _guid("870AF99C-171D-4F9E-AF0D-E63DF40C2BC9"), _guid("F8679F50-850A-41CF-9C72-430F290290C8")
+# (by the name Windows shows: "Headphones (…)", "Speakers (…)"; a name of the owner's own is found by its own words)
+OUTPUTS = {"headphones": r"head-?\s?(?:phone|set)|ear-?\s?(?:phone|bud)|\bbuds?\b|airpods?|hands-?\s?free", "speakers": r"speaker", "screen": r"hdmi|display|\btv\b|television|monitor"}
+
+
+def outputs():
+    """What Windows can play through now: [{"id", "name", "default"}]."""
+    return devices()["system"]
+
+
+def use_output(dev_id):
+    """Every app's sound comes out of this one from now on, as chosen in Windows' sound page: only on the owner's own word (2027-01-01)."""
+    ole, p = ctypes.windll.ole32, c_void_p()
+    ole.CoInitializeEx(None, 0)  # (this thread's; already initialized is fine)
+    _check(ole.CoCreateInstance(byref(CLSID_POLICY), None, 23, byref(IID_POLICY), byref(p)), "Windows' sound output can't be changed from here")
+    try:
+        for role in (0, 1, 2):  # SetDefaultEndpoint: for programs, for music, for calls
+            _check(_com(p, 13, dev_id, role, types=(c_wchar_p, c_uint32)), "The sound output didn't change")
+    finally:
+        _release(p)
 
 
 def _device(flow, role):

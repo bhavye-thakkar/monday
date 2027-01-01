@@ -92,13 +92,15 @@ _ABOUT_ME = re.compile(r"^(?:(?P<recording>(?:are\s+you|am\s+i|is\s+(?:(?:the|th
                        r"(?P<online>are\s+you\s+(?:still\s+)?(?:online|offline|connected(?:\s+to\s+the\s+(?:internet|web|net))?))|(?P<phone>(?:did|has)\s+my\s+phone\s+(?:connect(?:ed)?|paired?|linked|reach(?:ed)?\s+you)(?:\s+(?:to\s+you|yet))?)|"
                        r"(?P<focus>is\s+(?:the\s+|my\s+)?focus(?:\s+(?:mode|timer))?\s+(?:still\s+)?(?:on|off|running|active)|am\s+i\s+in\s+focus(?:\s+mode)?|how\s+(?:long|much\s+(?:time|longer))\s+(?:is\s+)?(?:left\s+)?(?:on|in|of|for)\s+(?:the\s+|my\s+)?focus(?:\s+(?:mode|timer|session))?)|"
                        r"(?P<ai>(?:what|which)\s+(?:ai|(?:(?:ai|chat|language)\s+)?models?|llm)\s+(?:are\s+you(?:\s+(?:using|on|running(?:\s+on)?))?|do\s+you\s+(?:use|run\s+on)|is\s+(?:answering|this)))|"
-                       r"(?P<asked>what\s+(?:did\s+i\s+(?:just\s+|last\s+)?ask\s+you(?:\s+(?:just\s+now|last|before(?:\s+(?:this|that))?|a\s+moment\s+ago))?|was\s+(?:the|my)\s+last\s+(?:thing|question|command|request)(?:\s+(?:that\s+)?i\s+(?:just\s+)?(?:asked|told|gave)\s+you)?))|"
+                       r"(?P<asked>what\s+(?:did\s+i\s+(?:just\s+|last\s+)?ask\s+you(?:\s+(?:just\s+now|last|before(?:\s+(?:this|that))?|a\s+moment\s+ago))?|was\s+(?:the|my)\s+last\s+(?:thing|question|command|request)(?:\s+(?:that\s+)?i\s+(?:just\s+)?(?:asked|told|gave|said)(?:\s+(?:to\s+)?you)?)?))|"
                        r"(?P<research>(?:is|has)\s+(?:my|the|that|your)\s+(?:research|whiteboard)\s+(?:been\s+)?(?:still\s+)?(?:done|ready|finished|complete[d]?|going|running)(?:\s+yet)?|(?:did|have)\s+you\s+(?:already\s+)?(?:finish(?:ed)?|complete[d]?|done|do)\s+(?:with\s+)?(?:my|the|that)\s+(?:research|report|whiteboard)(?:\s+yet)?|"
                        r"are\s+you\s+(?:still\s+)?(?:done|finished|busy|working|ready)\s+(?:with|on)\s+(?:my|the|that)\s+(?:research|report|whiteboard)(?:\s+yet)?|how(?:'s|\s+is)\s+(?:my|the|that|your)\s+(?:research|whiteboard)\s+(?:going|coming(?:\s+along)?|doing)|what(?:'s|\s+is)\s+the\s+status\s+of\s+(?:my|the|that|your)\s+(?:research|whiteboard))|"
                        r"(?P<spoke>when\s+(?:did\s+(?:i\s+last\s+(?:use|ask|(?:talk|speak|write)\s+(?:to|with))\s+(?:you|monday)|we\s+last\s+(?:talk|speak|chat))|was\s+the\s+last\s+time\s+(?:i\s+(?:used|asked|(?:talked|spoke|wrote)\s+(?:to|with))\s+(?:you|monday)|we\s+(?:talked|spoke|chatted))))|"
                        r"(?P<ear>are\s+you\s+(?:still\s+|even\s+|always\s+)?(?:listening(?:\s+to\s+me)?|hearing\s+me|deaf)|(?:(?:can|do|did)\s+you\s+)?(?:still\s+|even\s+)?hear\s+me(?:\s+(?:well|clearly|properly|ok(?:ay)?|at\s+all))?|why\s+(?:can(?:'t|not)|don't|didn't|won't)\s+you\s+hear\s+me|why\s+aren't\s+you\s+(?:listening(?:\s+to\s+me)?|hearing\s+me))|"
                        r"(?P<up>(?:how\s+long|since\s+when)\s+have\s+you\s+been\s+(?:running|up|on|online|awake)|when\s+(?:did\s+you\s+(?:last\s+)?(?:restart|start(?:\s+up)?)|were\s+you\s+(?:last\s+)?(?:re)?started|was\s+your\s+last\s+(?:re)?start))|"
                        r"(?P<newest>are\s+you\s+(?:still\s+)?(?:up\s?-?to\s?-?date|(?:on\s+|running\s+)?the\s+(?:latest|newest)(?:\s+version)?)|do\s+you\s+(?:need|have)\s+(?:an?|any)\s+updates?|is\s+there\s+(?:an?\s+newer|an?\s+new|any\s+newer|any\s+new)\s+(?:version\s+of\s+)?(?:you|monday)|is\s+there\s+(?:an?|any)\s+new(?:er)?\s+version(?:\s+(?:available|out))?)|"
+                       r"(?P<new>(?:(?:show|tell)\s+me\s+)?(?:what(?:'s|\s+is|s)\s+new\s+(?:in|with|about)\s+(?:you|monday|this\s+version|(?:the|your)\s+(?:last|latest|new|newest)\s+(?:version|update))|(?:what\s+are\s+)?your\s+(?:new(?:est)?|latest|last)\s+(?:features|abilities|skills|changes)|"
+                       r"what\s+new\s+(?:things?|stuff|features?)\s+(?:can\s+you\s+(?:now\s+)?do|do\s+you\s+have)|what\s+can\s+you\s+do\s+(?:now\s+)?that\s+you\s+could(?:n't|\s+not)(?:\s+do)?\s+(?:before|yesterday|last\s+(?:week|month))|(?:(?:do\s+you\s+have|got)\s+)?any\s+new\s+features|what(?:\s+has|'s)?\s+changed\s+(?:in|with|about)\s+you))|"
                        r"(?P<updated>when\s+(?:were\s+you\s+(?:last\s+)?(?:updated|changed)|did\s+you\s+(?:last\s+)?(?:update|get\s+(?:an\s+update|updated))|was\s+your\s+last\s+update))|"
                        r"(?P<last>what\s+did\s+you\s+(?:just\s+|last\s+)?do(?:\s+(?:just\s+now|last|a\s+moment\s+ago))?|what\s+have\s+you\s+just\s+done|what(?:'s|\s+is|\s+was)\s+(?:the\s+(?:very\s+)?last\s+thing\s+(?:that\s+)?you\s+did|your\s+last\s+(?:task|action))))(?:\s+(?:(?:right\s+)?now|at\s+the\s+moment))?$", re.I)
 _CHANGES = re.compile(r"\b(?:what\s+(?:has\s+)?changed|show\s+(?:me\s+)?(?:what\s+changed|the\s+changes|changes|the\s+diff|diff))\b", re.I)
@@ -391,7 +393,8 @@ _SHOT_ME = re.compile(r"^send\s+me\s+(?:(?:a\s+(?:photo|picture|pic)\s+of\s+)?(?
 # "pause the music on my pc", as it is said from the phone (2026-12-30: an agent was started for it, and "play music on my pc" looked for a song called "on my pc"); not "type …": those words may be meant
 _ON_MY_PC = re.compile(r"^(?P<x>(?:pause|resume|play|stop|skip|mute|unmute|turn|switch|increase|decrease|raise|lower|reduce|open|close|start|launch|minimi[sz]e|maximi[sz]e|go\s+to|what(?:'s|\s+is|\s+song\s+is)\s+playing)\b.*?)\s+(?:on|of|in|from)\s+(?:my|the|this)\s+(?:pc|laptop|computer)$", re.I)
 _SOUND_ASK = re.compile(r"^(?:is\s+(?:my|the)\s+mic(?:rophone)?\s+(?:working|on|ok(?:ay)?|connected|(?P<muted>muted|on\s+mute)|fine)|(?:check|test)\s+(?:my|the)\s+mic(?:rophone)?|"
-                        r"(?:which|what)\s+(?:mic(?:rophone)?|(?P<out>speakers?|headphones?|(?:audio|sound|output)\s+(?:device|output)))\s+(?:am\s+i\s+using|(?:is|are)\s+(?:in\s+use|being\s+used|connected|on)))(?:\s+now)?$", re.I)
+                        r"(?:which|what)\s+(?:mic(?:rophone)?|(?P<out>speakers?|headphones?|(?:audio|sound|output)\s+(?:device|output)))\s+(?:am\s+i\s+using|(?:is|are)\s+(?:in\s+use|being\s+used|connected|on))|"
+                        r"(?P<out2>what(?:'s|\s+is)\s+(?:my|the)\s+(?:sound|audio)\s+(?:output|device)|where\s+(?:does|is)\s+(?:the|my)\s+(?:sound|audio)\s+(?:come|coming|go|going|play|playing)(?:\s+(?:out|from|to|out\s+of))?))(?:\s+now)?$", re.I)
 # (which programs start with Windows is Windows' own list, never a chat AI's guess: 2026-12-24)
 _AT_STARTUP = (r"(?:(?:what|which)\s+(?:apps?\s+|programs?\s+|things\s+)?(?:start|run|open|launch|load)s?\s+(?:up\s+)?(?:automatically\s+)?|(?:show|list)\s+(?:me\s+)?(?:the\s+|my\s+|all\s+)*(?:apps?|programs?)\s+that\s+"
                r"(?:start|run|open|launch|load)s?\s+(?:up\s+)?(?:automatically\s+)?)(?:with\s+windows|(?:at|on)\s+(?:start-?\s?up|boot|log\s?in|sign-?\s?in)|(?:when|once)\s+(?:i\s+(?:sign\s+in|log\s+in|"
@@ -722,7 +725,7 @@ _APP_VOLUME = [re.compile(x, re.I) for x in (
     rf"^make\s+{_APP_SOUND}\s+(?:a\s+(?:bit|little)\s+)?(?P<l>louder|quieter|softer)$")]
 _APP_VOLUME.append(re.compile(r"^(?P<m>mute|unmute)\s+(?P<app>youtube|(?:(?:the|this|that|my)\s+)?(?:video|tab))$", re.I))  # (its browser's own sound: Computer.app_volume, 2026-12-30)
 _BIT = r"(?:\s+(?:a\s+(?:bit|little|tad)|a\s+little\s+bit|slightly|some))?"  # ("turn the volume down a bit", "make it a bit louder": 2026-10-29)
-_LOUD = r"(?:(?:the|this|that|my)\s+)?(?:volume|sound|audio|music|song|track|video|movie|podcast)"  # ("make the music quieter" went to a screen agent: 2026-12-23)
+_LOUD = r"(?:(?:the|this|that|my)\s+)?(?:volume|sound|audio|music|song|track|video|movie|podcast|speakers?|head\s?-?phones?|ear\s?-?(?:phones?|buds))"  # (speakers, headphones: where the sound is now, 2027-01-01)  ("make the music quieter" went to a screen agent: 2026-12-23)
 _SOUND = r"(?:(?:the|my)\s+)?(?:sound|audio|volume)"
 _BRIGHT = r"(?:(?:the|my|this)\s+)?(?:(?:screen|display|laptop|monitor)(?:'?s)?\s+)?brightness(?:\s+of\s+(?:the|my|this)\s+(?:screen|display|laptop))?"
 # "It's too loud", "my screen is too bright": the other way, a step (an agent was sent for it, 2026-12-30). "It's too bright" alone can be a photo or a lamp: not ours
@@ -736,6 +739,13 @@ _BRIGHTNESS = re.compile(  # the laptop's own screen (Computer.brightness, 2026-
     rf"(?P<end>max(?:imum)?|full|half|min(?:imum)?))|(?P<end2>full|half|max(?:imum)?|min(?:imum)?)\s+brightness|(?:turn\s+)?{_BRIGHT}\s+(?P<d2>up|down){_BIT}|"
     rf"(?:make\s+)?(?:(?:the|my|this)\s+)?(?:screen|display){_BIT}\s+(?P<d3>brighter|dimmer|darker){_BIT}|(?P<d4>brighten|dim)\s+(?:(?:the|my|this)\s+)?(?:screen|display){_BIT})$", re.I)
 # The microphone in Windows, for every app ("your microphone" is Monday's own ear: Ctrl+M)
+# Where the sound comes out (2027-01-01: "play sound through my headphones" played a track called so; the rest went to an agent).
+_EARSET = r"(?:(?:wireless|bluetooth|wired)\s+)?(?:head-?\s?(?:phones?|sets?)|ear-?\s?(?:phones?|buds?|pods?)|airpods?|buds)"
+_LOUDSP = r"(?:(?:laptop|pc|computer|built-?\s?in|internal|external)(?:'?s)?\s+)?speakers?"
+_OUTPUT = re.compile(rf"^(?:(?:switch|change|move|send|put|route|set|play|bring)\s+(?:all\s+)?(?:(?:the|my|this)\s+)?(?:sound|audio)(?:\s+(?:output|device))?\s+(?:back\s+|over\s+)?(?:to|on|onto|through|from|via|into|out\s+of)\s+(?:(?:my|the)\s+)?"
+                     rf"(?:(?P<h>{_EARSET})|(?P<s>{_LOUDSP})|(?P<t>hdmi|tv|television|monitor))|(?:use|switch\s+(?:back\s+|over\s+)?to)\s+(?:(?:my|the)\s+)?(?:(?P<h2>{_EARSET})|(?P<s2>{_LOUDSP}))(?:\s+(?:instead|for\s+(?:the\s+)?(?:sound|audio)))?|"
+                     r"(?:switch|change)\s+(?:(?:the|my)\s+)?(?:sound|audio)\s+(?:output|device)s?)$", re.I)
+_PLAY_ON = re.compile(rf"^play\s+(?P<q>\S.*?)\s+(?:on|through|from|over|via)\s+(?:(?:my|the)\s+)?(?:(?P<h>{_EARSET})|(?P<s>{_LOUDSP}))$", re.I)
 _MICX = r"(?:(?:my|the|this)\s+)?(?:(?:pc|laptop|computer|windows|system)(?:'?s)?\s+)?mic(?:rophone)?"
 _MIC = re.compile(rf"^(?:(mute|unmute|enable|disable|close(?=\s+(?:(?:the|my)\s+)?mic))\s+{_MICX}|(?:turn|switch)\s+(?:back\s+)?(on|off)\s+{_MICX}|(?:(?:turn|switch)\s+)?{_MICX}\s+(?:back\s+)?(on|off|mute|unmute))(?:\s+again)?$", re.I)
 _HOW_LOUD = re.compile(rf"^(?:what(?:'s|\s+is)\s+(?:(?P<v>(?:the\s+|my\s+)?(?:(?:current|system|laptop|pc)(?:'s)?\s+)?volume(?:\s+level)?)|{_BRIGHT}(?:\s+level)?)|"
@@ -747,7 +757,7 @@ _VOLUME = re.compile(rf"^(?:turn\s+{_SOUND}\s+(?:back\s+)?(?P<s1>on|off)|turn\s+
                      rf"(?P<d4>increase|decrease|reduce|raise|lower)\s+{_LOUD}{_BIT}|(?:(?:set|put|change|make|bring|keep|increase|decrease|reduce|raise|lower|turn)\s+(?:(?:up|down)\s+)?)?(?:(?:the|my)\s+)?(?:(?:(?:music|speakers?|system|laptop|pc)(?:'s)?\s+)?volume|sound(?=\s+(?:up\s+|down\s+)?(?:to|at)\b)|(?:music|audio|speakers?)(?=\s+(?:up\s+|down\s+)?to\b))\s+(?:(?:(?:up|down)\s+)?(?:to|at)\s+)?"
                      rf"(?:(?P<lvl>\d{{1,3}})(?:\s*%|\s+percent)?|(?:the\s+)?(?P<end>max(?:imum)?|full|half|min(?:imum)?))|(?P<end2>full|max(?:imum)?|half|min(?:imum)?)\s+volume|"
                      rf"(?:(?P<d6>increase|raise|turn\s+up|decrease|reduce|lower|turn\s+down)\s+{_SOUND}|(?:turn\s+)?{_SOUND}\s+(?P<d7>up|down))\s+(?:by\s+)?(?P<by>\d{{1,3}})(?:\s*%|\s+percent)?|"
-                     rf"(?P<mute>mute|unmute)(?:\s+(?:it|what(?:ever)?(?:'?s|\s+is)\s+playing|(?:(?:the|my|this)\s+)?(?:sound|audio|volume|computer|pc|laptop|speakers?)))?|(?P<hush>silence\s+{_THIS_PC}|make\s+{_THIS_PC}\s+(?:silent|mute)|(?:put|set|turn|switch)\s+{_THIS_PC}\s+(?:on|in|to|into)\s+(?:silent|mute)(?:\s+mode)?)|(?:make\s+(?:it|{_THIS_PC}|{_LOUD}){_BIT}\s+|play\s+(?:(?:it|this|that)\s+)?|(?:speak|talk|make\s+your\s+voice){_BIT}\s+)?(?P<d5>louder|quieter|softer){_BIT}|(?P<d8>speak\s+up|i\s+can(?:'?t|not)\s+hear\s+you))$", re.I)
+                     rf"(?P<mute>mute|unmute)(?:\s+(?:it|what(?:ever)?(?:'?s|\s+is)\s+playing|(?:(?:the|my|this)\s+)?(?:sound|audio|volume|computer|pc|laptop|speakers?|head\s?-?phones?)))?|(?P<hush>silence\s+{_THIS_PC}|make\s+{_THIS_PC}\s+(?:silent|mute)|(?:put|set|turn|switch)\s+{_THIS_PC}\s+(?:on|in|to|into)\s+(?:silent|mute)(?:\s+mode)?)|(?:make\s+(?:it|{_THIS_PC}|{_LOUD}){_BIT}\s+|play\s+(?:(?:it|this|that)\s+)?|(?:speak|talk|make\s+your\s+voice){_BIT}\s+)?(?P<d5>louder|quieter|softer){_BIT}|(?P<d8>speak\s+up|i\s+can(?:'?t|not)\s+hear\s+you))$", re.I)
 # Media: the transport controls on whatever is playing (core/media.py checks each against Windows' media sessions), and a named
 # song in Spotify. A pronoun ("pause it") is filled from the previous command when Jev reads a follow-up (with_context).
 _MEDIA_APPS = rf"spotify|youtube(?:\s+music)?|vlc|media\s+player|{_BROWSER_WORDS}"  # browsers: what Windows registers (docs/adr/0035)
@@ -2440,6 +2450,7 @@ _FACTS_SAY = {"maker": "tell the owner who made {}", "program": "tell the owner 
               "opens": "tell the owner which program opens {}", "name": "copy the name of {}", "pixels": "look at {} and tell the owner how many pixels it has", "length": "look at {} and tell the owner how long it is", "inside": "look inside the zip file the owner has selected and tell them which files are in it, and how many", "rows": "count the rows and columns in {} and tell the owner how many there are", "total": "add up the sizes of the files the owner has selected and tell them the total size", "names": "copy the file names of the files the owner has selected to the clipboard", "same": "compare the two files the owner has selected: are they the same, and what is different"}
 
 
+_BT_KIND = r"(?:(?:wireless|bluetooth)\s+)?(?:head\s?-?phones?|headset|ear\s?-?(?:phones?|buds|pods)|air\s?pods|speakers?|mouse|keyboard|game\s?pad|controller)"
 # What only Windows' own page can show or switch: the page is opened, and where to look is said (2026-12-29: an agent went looking, or a chat AI guessed). page, label, what Jev is told, what is said with it
 _PAGE_FOR = {
     "wifikey": ("wifi settings", "Open Windows' Wi-Fi settings", "open the Windows page where the owner can see their Wi-Fi password", "Click your network's properties there, then View next to the security key. I never read passwords myself."),
@@ -2451,6 +2462,7 @@ _PAGE_FOR = {
     "night": ("night light settings", "Open Windows' night light settings", "turn night light on or off, which makes the screen warmer and less blue: open the Windows page with its switch", "Windows gives programs no switch for it: turn it on or off there."),
     "saver": ("power settings", "Open Windows' power settings", "turn battery saver (energy saver) on or off: open the Windows page with its switch", "Its switch is there, under “Energy saver”."),
     "wifis": ("wifi settings", "Open Windows' Wi-Fi settings", "show the Wi-Fi networks this PC can join: open the Windows page for them", "Click “Show available networks” there, then the one you want."),
+    "pair": ("bluetooth settings", "Open Windows' Bluetooth settings", "connect or disconnect Bluetooth headphones, a speaker, a mouse or another device: open the Windows page for it", "Click Connect (or Disconnect) beside it there; a new one goes through “Add device”. Windows gives programs no button for it."),
     "hotspot": ("mobile hotspot settings", "Open Windows' mobile hotspot settings", "turn the mobile hotspot on or off: open the Windows page with its switch", "The switch is there, with the network's name and password."),
     "plane": ("airplane mode settings", "Open Windows' airplane mode settings", "turn airplane mode on or off: open the Windows page with its switch", "The switch is there. While it's on, I'm without internet too."),
     "quiet": ("notification settings", "Open Windows' notification settings", "turn notifications on this PC on or off: open the Windows page with that switch", "The switch at the top is for all of them, and “Do not disturb” is right below it."),
@@ -2472,7 +2484,8 @@ _PAGE_ASKED = tuple((k, re.compile(rx, re.I)) for k, rx in (
     ("night", rf"^{_ON_OFF}\s+(?:the\s+)?(?:night\s?light|blue\s+light\s+filter)$|^(?:turn|switch)\s+(?:the\s+)?(?:night\s?light|blue\s+light\s+filter)\s+(?:on|off)$|"
               r"^make\s+(?:the|my)\s+screen\s+(?:warmer|less\s+blue)$|^(?:reduce|lower|cut|less)\s+(?:the\s+)?blue\s+light(?:\s+(?:on|from|of)\s+(?:the|my)\s+screen)?$"),
     ("saver", rf"^{_ON_OFF}\s+(?:the\s+|my\s+)?(?:battery|power|energy)[\s-]?sav(?:er|ing)(?:\s+mode)?$|^(?:turn|switch)\s+(?:the\s+|my\s+)?(?:battery|power|energy)[\s-]?sav(?:er|ing)(?:\s+mode)?\s+(?:on|off)$"),
-    ("wifis", r"^(?:connect|join)\s+(?:(?:me|this\s+pc|my\s+(?:pc|laptop))\s+)?(?:to\s+)?(?:(?:the|my|an?|another|a\s+different|other|some)\s+)?(?:(?:home|office|work|other|new)\s+)?(?:wi-?\s?fi|network)(?:\s+network)?$|^(?:change|switch)\s+(?:my\s+|the\s+)?wi-?\s?fi(?:\s+network)?$|"
+    ("pair", rf"^(?:(?:re)?connect|pair|disconnect|unpair)\s+(?:(?:to|with|from)\s+)?(?:(?:my|the|an?|another)\s+)?(?:new\s+)?(?:{_BT_KIND}|(?:bluetooth\s+)(?:device|{_BT_KIND})|(?:(?:bluetooth|new)\s+)device)(?:\s+(?:(?:to|with|from)\s+(?:my|the|this)\s+(?:pc|laptop|computer)|(?:over|by|via|through|with)\s+bluetooth))?$|^(?:pair|add)\s+(?:an?\s+)?(?:new\s+)?(?:bluetooth\s+)?device$"),
+    ("wifis", r"^(?:connect|join)\s+(?:to\s+)?(?:(?:my|the)\s+)?(?:(?:phone|mobile)(?:'s)?\s+)?hot\s?spot$|^(?:connect|join)\s+(?:(?:me|this\s+pc|my\s+(?:pc|laptop))\s+)?(?:to\s+)?(?:(?:the|my|an?|another|a\s+different|other|some)\s+)?(?:(?:home|office|work|other|new)\s+)?(?:wi-?\s?fi|network)(?:\s+network)?$|^(?:change|switch)\s+(?:my\s+|the\s+)?wi-?\s?fi(?:\s+network)?$|"
               r"^(?:show|list|see|find)\s+(?:me\s+)?(?:all\s+)?(?:(?:the|available|nearby|other)\s+)*wi-?\s?fi(?:\s+networks?|s)(?:\s+(?:near\s+me|around(?:\s+me)?|here|nearby))?$"),
     ("hotspot", rf"^{_ON_OFF}\s+(?:the\s+|my\s+)?(?:(?:mobile|wi-?\s?fi|pc|laptop)\s+)?hot\s?spot$|^(?:turn|switch)\s+(?:the\s+|my\s+)?(?:(?:mobile|wi-?\s?fi|pc|laptop)\s+)?hot\s?spot\s+(?:on|off)$|^share\s+(?:my|the)\s+(?:internet|wi-?\s?fi)\s+(?:with|from)\s+(?:my|this)\s+(?:phone|pc|laptop)$"),
     ("plane", rf"^{_ON_OFF}\s+(?:the\s+)?(?:air\s?plane|aero\s?plane|flight)\s+mode$|^(?:turn|switch)\s+(?:the\s+)?(?:air\s?plane|aero\s?plane|flight)\s+mode\s+(?:on|off)$"),
@@ -3077,7 +3090,7 @@ _CLIP_ONE = re.compile(rf"^(?:(?:what\s+was|what'?s|find|show(?:\s+me)?|get(?:\s
                        r"(?:\s+(?:last|earlier|today|before))?$", re.I)
 _CLIP_BACK = re.compile(rf"^(?:put|copy|get|bring)\s+(?:back\s+)?(?:(?:what|the\s+(?:thing|text|one))\s+(?:that\s+)?i\s+(?:had\s+)?copied\s+before(?:\s+(?:this|that|it))?|the\s+(?:last\s+)?(?P<k>{_CLIP_KINDS})\s+(?:that\s+)?i\s+copied(?:\s+(?:earlier|before))?)"
                         r"(?:\s+back)?(?:\s+again)?(?:\s+(?:on|to|onto|in)\s+(?:the|my)\s+clipboard)?$", re.I)
-_PASTE_BEFORE = re.compile(r"^paste\s+(?:(?:what|the\s+(?:thing|text|one))\s+(?:that\s+)?i\s+(?:had\s+)?copied\s+(?:just\s+)?(?:before|earlier)(?:\s+(?:this|that|it))?|"
+_PASTE_BEFORE = re.compile(r"^paste\s+(?:(?:what|the\s+(?:thing|text|one))\s+(?:that\s+)?i\s+(?:had\s+)?copied\s+(?:just\s+)?before(?:\s+(?:this|that|it))?|"
                            r"(?:the|my)\s+(?:second[\s-]+(?:last|to\s+last)|last\s+but\s+one|previous)\s+(?:thing|text|one|copy|clip)(?:\s+(?:that\s+)?i(?:'ve|\s+have)?\s+copied)?)(?:\s+(?:here|again))?$", re.I)
 _CLIP_CLEAR = re.compile(r"^(?:clear|empty|wipe)(?:\s+out)?\s+(?:my|the)\s+clipboard$", re.I)
 _CLIP_SET = re.compile(r"^(?:copy|put)\s+(?:[\"“](?P<q>.+?)[\"”]|(?P<text>.+?))\s+(?:to|on|onto|into)\s+(?:the|my)\s+clipboard$", re.I)
@@ -3087,7 +3100,7 @@ _CLIP_LINK = re.compile(r"^(?:copy|get(?:\s+me)?|grab)\s+(?:(?:the\s+)?(?:link|u
 _CLIP_THING = re.compile(r"^(?:the|this|that|my|these|those|all(?:\s+the)?)\s+(?:[\w'-]+\s+){0,3}(?:paragraph|sentence|line|word|link|url|address|number|title|name|table|code|image|picture|"
                          r"photo|page|email|message|list|file|path|post|comment|answer|reply)s?(?:\s+(?:from|in|on|of|at)\s+.+)?$", re.I)
 _CLIP_PICKED = re.compile(r"it|this|that|(?:(?:the|this|that|my)\s+)?(?:selected\s+)?(?:text|selection)|what(?:'s|\s+is|\s+i(?:'ve|\s+have)?)\s+selected", re.I)
-_EDIT_KEYS = re.compile(r"^(?P<op>copy|cut|paste|select\s+all|undo|redo)(?:\s+(?:it|this|that|the\s+text|the\s+selection|everything|all(?:\s+the\s+text)?|that\s+text|(?:the\s+last\s+thing|what)\s+i\s+(?:just\s+)?copied|(?:my|the)\s+last\s+copied\s+(?:text|thing)))?(?:(?<=\w)\s+(?:right\s+)?here)?$", re.I)
+_EDIT_KEYS = re.compile(r"^(?P<op>copy|cut|paste|select\s+all|undo|redo)(?:\s+(?:it|this|that|the\s+text|the\s+selection|everything|all(?:\s+the\s+text)?|that\s+text|(?:the\s+last\s+thing|what)\s+i\s+(?:just\s+)?copied(?:\s+earlier)?|(?:my|the)\s+last\s+copied\s+(?:text|thing)))?(?:(?<=\w)\s+(?:right\s+)?here)?$", re.I)
 _MY_FOLDER = re.compile(r"^show\s+(?:me\s+)?my\s+(?P<x>downloads|documents|pictures|videos|screenshots|photos)$", re.I)
 _EDIT_COMBO = {"copy": ["ctrl", "c"], "cut": ["ctrl", "x"], "paste": ["ctrl", "v"], "select all": ["ctrl", "a"], "undo": ["ctrl", "z"],
                "redo": ["ctrl", "y"]}
@@ -3815,6 +3828,10 @@ def parse_step(c, projects=(), first=True):
         op, n = ("set", 50) if end == "half" else (op, n)
         return step("computer", "brightness", f"Set the brightness to {n}%" if op == "set" else {"max": "Brightness to the top", "min": "Brightness to the bottom", "up": "Make the screen brighter",
                                                                                              "down": "Make the screen darker"}[op], op=op, level=n)
+    m = _OUTPUT.match(c)
+    if m:
+        to = "headphones" if m["h"] or m["h2"] else "speakers" if m["s"] or m["s2"] else "screen" if m["t"] else None
+        return step("computer", "volume", f"Play the sound through the {to}" if to else "Switch the sound to the other output", op="output", to=to)
     m = _MIC.match(c)
     if m:
         op = next(x for x in m.groups() if x).lower()
@@ -5088,6 +5105,9 @@ def parse_plan(text, projects=()):
         text = "take a screenshot and send it to my phone"
     if m := _SHOT_INTO.match(_clause(text)):  # (an agent went to paste it by hand, 2026-12-30)
         text = f"take a screenshot and copy it and then open a {'new ' if m['n'] else ''}{m['x']} page and paste it"
+    elif (m := _PLAY_ON.match(_clause(text))) and not _OUTPUT.match(_clause(text)):  # ("play lofi on my headphones" searched for a track "lofi on my headphones")
+        to = f"switch the sound to {'headphones' if m['h'] else 'speakers'}"
+        text = to if re.fullmatch(r"it|this|that|(?:this|that|the)\s+(?:song|track|video|music)", m["q"], re.I) else f"{to} and play {m['q']}"
     elif _PASTE_BEFORE.match(_clause(text)):  # (2027-01-01: the newest copy was pasted, not the one before it)
         text = "put back what I copied before and paste it"
     elif m := _OPEN_IT_WITH.match(_clause(text)):
@@ -5827,6 +5847,10 @@ _AGAIN_DAY = (r"(?:day\s+before\s+yesterday|day\s+after\s+tomorrow|yesterday|tod
               r"(?:on\s+)?(?:mon|tues|wednes|thurs|fri|satur|sun)day|parso|kal|aaj)")
 _AGAIN = re.compile(r"^(?P<lead>(?:(?:ok(?:ay)?|so)\s+)?(?:(?:(?:and|aur|or)\s+)?(?:what|how)\s+about|and|aur|ane)\s+)?(?P<x>\S.*?)(?:\s+(?:mein|me|main|ma|ka|ki|ke|nu|no|ni|too|also))?$", re.I)
 _AGAIN_NOT = re.compile(rf"^(?:why|how|when|who|what|where|which|you|me|it|that|this|him|her|them|us|we|they|he|she|i|then|now|if|not|don'?t|the\s+(?:other|rest|next|last)|{_CLAUSE_START})\b", re.I)
+# "Again", "do that again", "once more" (2027-01-01: Jev found it unclear, and the chat asked what). Only what is harmless twice, or said to be done twice anyway; a mail, a reminder, Enter: said in full.
+_DO_AGAIN = re.compile(r"^(?:(?:and|ok(?:ay)?|now|yes)\s+)*(?:(?:do|try)\s+(?:it|that|this|the\s+same(?:\s+thing)?)\s+(?:again|once\s+more|one\s+more\s+time)|(?:once|one)\s+more(?:\s+time)?|again|(?:repeat|redo)\s+(?:my|the)\s+last\s+(?:command|request|thing)|"
+                       r"(?:ph?ir|fir)\s*(?:se|thi)\s+kar(?:o|jo|\s*do)|(?:dobara|dubara|fari(?:\s*thi)?)\s+kar(?:o|jo|\s*do))$", re.I)
+_REPEATS = {("computer", "volume"), ("computer", "brightness"), ("computer", "scroll"), ("computer", "media"), ("computer", "screenshot"), ("computer", "key"), ("browser", "close_tab")}
 _AGAIN_OF = {("analysis", "rate"), ("analysis", "weather"), ("filesystem", "size"), ("filesystem", "list"), ("filesystem", "newest"), ("filesystem", "find"), ("computer", "processes"), ("terminal", "port"), ("notes", "find")}
 
 
@@ -5853,6 +5877,13 @@ def same_again(text, was, read):
     st = old.get("steps") or []
     a = st[0]["args"] if st else old
     kind = lambda d: (d["intent"], [(s["tool"], s["action"]) for s in d.get("steps") or []] or d["rule"])  # noqa: E731
+    if _DO_AGAIN.match(c):
+        ok = exact(old) and (old["intent"] == "TIME" or old["intent"] == "REMIND" and (old["remind"].get("op"), old["remind"].get("kind")) == ("set", "timer") or st and all((s["tool"], s["action"]) in _REPEATS and not {"enter", "delete", "backspace", "f4"} & set(map(str.lower, s["args"].get("keys") or ())) for s in st))
+        if ok:
+            return {**old, "request": was, "again": True, "sure": True}
+        # (a reminder, a mail, a file moved, Enter: after "remind me to …", "do that again" went to the calendar)
+        return {"source": "deterministic", "confidence": None, "project": None, "intent": "CLARIFY", "agent": None, "tool": None, "steps": None, "rule": "again:say", "request": text, "prompt": text, "again": True, "sure": True,
+                "clarify": f"I don't repeat “{was[:80]}” on a word like “again” alone. Say it in full, please."} if exact(old) and old["intent"] in ("TOOL", "REMIND", "MAIL", "MINUTES") else None
     if kind(old)[1] in ([("filesystem", "size")], [("filesystem", "list")]) and re.fullmatch(r"[\w -]{2,40}", a.get("folder") or "") and a["folder"].lower() not in ("this", "here", "front") and _OPEN_FOLDER_IT.match(c):
         d = read(f"open my {a['folder']} folder")  # ("how big is my downloads folder", then "open it", 2027-01-01)
         return {**d, "again": True, "sure": True} if kind(d)[1] == [("computer", "open")] else None
@@ -6118,7 +6149,7 @@ def _fast(t, projects):
         return {"intent": "SYSTEM", "rule": "system-status"}
     m = _SOUND_ASK.match(c)
     if m:
-        return {"intent": "SYSTEM", "rule": "system-sound", "sound": "system" if m["out"] else "mic", **({"muted": True} if m["muted"] else {})}
+        return {"intent": "SYSTEM", "rule": "system-sound", "sound": "system" if m["out"] or m["out2"] else "mic", **({"muted": True} if m["muted"] else {})}
     if _JUDGE_DEMO.match(c):  # a canned fabricated claim through the real judge (Monday.cmd_judge_demo)
         return {"intent": "JUDGE_DEMO", "rule": "judge-demo"}
     for kind, rx in _AI_TOOLS:
@@ -7608,8 +7639,8 @@ def plan_fit(jev):
 # What these small steps do, for Jev's `plan_fits`: their labels said too little ("Mute", "Play lofi" for YouTube), so "mute" fitted at 0.39-0.54 and "open youtube
 # and play lofi" at 0.12, and went to the screen agent (2026-12-23). LIGHT ones pass from PLAN_LIGHT_P: a wrong one is undone with a word, a needless agent
 # costs minutes. Measured live on 32 requests that fit and 9 that don't ("mute the family group on whatsapp", "pause the download"): the nine at most 0.18.
-_VOLUME_WORDS = {"mute": "mute this PC's sound", "unmute": "turn this PC's sound back on", "up": "turn this PC's volume up, for whatever is playing",
-                 "down": "turn this PC's volume down, for whatever is playing"}
+_VOLUME_WORDS = {"mute": "mute this PC's sound", "unmute": "turn this PC's sound back on", "up": "turn up the sound of this PC's speakers or headphones, for whatever is playing",  # (measured 2027-01-01: "turn down my headphones" 0.22 -> 0.74, "turn up the video" 0.31 -> 0.59, no other wording under the bar)
+                 "down": "turn down the sound of this PC's speakers or headphones, for whatever is playing"}
 _MEDIA_WORDS = {"play": "play music or video {}: go on with what was paused, or start the music app", "resume": "resume the song or video that is paused {}", "pause": "stop (pause) the song or video that is playing {}",
                 "next": "skip to the next song or video {}", "previous": "go back to the previous song or video {}",
                 "shuffle on": "turn shuffle on {}: the songs play in random order", "shuffle off": "turn shuffle off {}: the songs play one after the other"}
@@ -7747,6 +7778,8 @@ def plan_words(steps):
         elif (t, act) == ("computer", "play") and a.get("query"):
             out.append(f"find “{a['query']}” in the owner's own music or video app and play it" if not a.get("app") else
                        f"play “{a['query']}” in {a['app']}" if out else f"open {a['app']} and play “{a['query']}” in it")  # (an app opened by the step before: not twice)
+        elif (t, act) == ("computer", "volume") and a["op"] == "output":
+            out.append(f"switch the sound of this PC to the {a['to']}, so that it plays through the {a['to']}" if a.get("to") else "switch the sound output of this PC to the other one")
         elif (t, act) == ("computer", "volume") and a.get("mic"):
             out.append("turn this PC's microphone off in Windows (muted), so that no app hears it" if a["op"] == "mute" else "turn this PC's microphone on again in Windows (unmuted)")
         elif (t, act) == ("computer", "volume") and a.get("app"):
@@ -9259,9 +9292,10 @@ if __name__ == "__main__":  # python -m core.router  -> self-check of the routin
     assert route("which folder takes the most space", P)["steps"][0]["args"].get("drive") and plan_words(route("open the last three files i opened", P)["steps"]) == ["open the 3 files the owner opened last"]
     assert explicit(route("send this folder to my phone", P)) and plan_words(route("send this folder to my phone", P)["steps"]) == ["zip this folder, the one open in front of the owner, and send the zip to their phone"]
     page_ = lambda x: next((s["args"].get("page") for s in route(x, P).get("steps") or []), None)  # noqa: E731
-    want_ = {"make the text on screen bigger": "text", "make the text bigger everywhere": "text", "make everything on my screen smaller": "scale", "make the mouse pointer bigger": "pointer", "change the colour of the cursor": "pointer", "turn on night light": "night", "turn the hotspot on": "hotspot",
+    want_ = {"connect my headphones": "pair", "pair my new headphones": "pair", "connect a bluetooth speaker": "pair", "disconnect my earbuds": "pair", "pair a new device": "pair", "connect my mouse over bluetooth": "pair", "connect to my phone's hotspot": "wifis", "make the text on screen bigger": "text", "make the text bigger everywhere": "text", "make everything on my screen smaller": "scale", "make the mouse pointer bigger": "pointer", "change the colour of the cursor": "pointer", "turn on night light": "night", "turn the hotspot on": "hotspot",
              "turn on airplane mode": "plane", "turn off notifications": "quiet", "mute all my notifications": "quiet", "turn on do not disturb": "quiet", "mute whatsapp notifications": "alerts", "stop notifications from chrome": "alerts", "change my lock screen picture": "lockpic", "stop windows from sleeping when i close the lid": "lid", "set the time zone to india": "zone", "change the keyboard language to hindi": "keys",
              "make the text bigger": None, "make it bigger": None, "turn on the light": None, "stop notifications for an hour": None, "turn off your notifications": None, "stop my pc from sleeping": None, "make the cursor blink": None, "change the time": None}
+    assert not any(s["args"].get("page") for x in ("connect my phone", "connect to spotify", "connect the dots", "connect me to asha", "pair programming", "add a device to my router", "disconnect the call") for s in route(x, P).get("steps") or [])
     assert explicit(route("turn on night light", P)) and explicit(route("find my goa photos", P)) and not explicit(route("open sound settings", P))
     assert {x: page_(x) for x in want_} == want_, {x: page_(x) for x in want_ if page_(x) != want_[x]}
     assert route("turn on night light at 8 pm", P)["intent"] == "REMIND"  # (then the page opens, and Monday says what to click)
@@ -10718,6 +10752,10 @@ if __name__ == "__main__":  # python -m core.router  -> self-check of the routin
     for x in ("which models can i use", "which ai is best for coding", "is my friend online", "are you connected to spotify", "is the lamp on", "which model of car is this", "use the fastest model", "did my phone bill arrive"):
         assert not route(x, P).get("about"), (x, route(x, P))
     # about Monday itself (2026-12-26): its own state, whatever a model would say
+    for x in ("what's new in you", "what's new in Monday?", "what is new in this version", "what are your new features", "any new features", "what new things can you do", "what can you do now that you couldn't before", "show me what's new in the latest update", "what changed in you"):
+        assert route(x, P).get("about") == "new", (x, route(x, P))
+    for x in ("what's new", "what's new in python", "what's new on monday", "what's new in my downloads", "any new features in whatsapp", "what changed", "what's new with Asha", "what can you do"):
+        assert route(x, P).get("about") != "new", (x, route(x, P))
     for x, y in (("are you recording", "recording"), ("is the meeting still being recorded", "recording"), ("am i being recorded", "recording"), ("is this being recorded", "recording"), ("how long have you been recording", "recording"),
                  ("is anyone watching my screen", "watched"), ("who's watching my screen right now", "watched"), ("what version are you", "version"), ("which version of monday do i have", "version"),
                  ("are you listening", "ear"), ("can you hear me", "ear"), ("monday, can you hear me now", "ear"), ("why can't you hear me", "ear"), ("can you still hear me", "ear"), ("can you hear me well", "ear"), ("are you always listening", "ear"), ("how long have you been running", "up"), ("when did you last restart", "up"),
@@ -10731,7 +10769,13 @@ if __name__ == "__main__":  # python -m core.router  -> self-check of the routin
     assert tool("is milk on my list") == _mine("has", "milk", whole="milk") and tool("is there anything on my list") == tool("how many things are on my list") == _mine("show")
     assert tool("do i have milk and eggs on my shopping list")[0][2]["items"] == ["milk", "eggs"] and tool("did you save my note") == [("notes", "find", {"last": True})] and tool("how many notes do i have") == [("notes", "find", {})]
     assert tool("show me the desktop") == [("computer", "key", {"keys": ["win", "m"]})]
-    assert all(tool(x) == [("computer", "clipboard", {"op": "restore", "skip": 1}), ("computer", "key", {"keys": ["ctrl", "v"]})] for x in ("paste what I copied before", "paste the thing I copied before that", "paste the second last thing I copied", "paste what I copied earlier"))
+    assert all(tool(x) == [("computer", "clipboard", {"op": "restore", "skip": 1}), ("computer", "key", {"keys": ["ctrl", "v"]})] for x in ("paste what I copied before", "paste the thing I copied before that", "paste the second last thing I copied")) and tool("paste what I copied earlier") == tool("paste")  # ("earlier" can be either copy)
+    for x, to_ in (("play sound through my headphones", "headphones"), ("play the audio through the speakers", "speakers"), ("switch the sound to my headphones", "headphones"), ("use the speakers", "speakers"), ("switch to my wireless earbuds", "headphones"),
+                   ("change the audio output to hdmi", "screen"), ("switch the sound back to the laptop speakers", "speakers"), ("switch audio output", None), ("play this on my headphones", "headphones"), ("use my headphones for the sound", "headphones")):
+        assert tool(x) == [("computer", "volume", {"op": "output", **({"to": to_} if to_ else {})})], (x, tool(x))
+    assert [(a, g.get("to") or g.get("query")) for _t, a, g in tool("play lofi on my headphones")] == [("volume", "headphones"), ("play", "lofi")]
+    assert route("what's my sound output", P).get("sound") == route("where does the sound come out", P).get("sound") == "system" and route("where is the sound coming from", P)["rule"] == "system-status" and not any(  # ("coming from": which program makes it)
+        (s.get("args") or {}).get("op") == "output" for x in ("play headphones by the fox band", "buy headphones", "use the monitor", "switch to the tv", "play on", "turn up the speakers", "research bluetooth speakers", "what are good headphones", "play a song on spotify") for s in route(x, P).get("steps") or [])
     assert plan_words(route("paste what I copied before", P)["steps"]) == ["paste an earlier copy: the thing copied before the last one"]
     assert tool("paste what I copied") == tool("paste") == [("computer", "key", {"keys": ["ctrl", "v"]})]
     assert tool("paste") == [("computer", "key", {"keys": ["ctrl", "v"]})] and tool("select all")[0][2] == {"keys": ["ctrl", "a"]}
@@ -11288,6 +11332,16 @@ if __name__ == "__main__":  # python -m core.router  -> self-check of the routin
                          ("100 dollars in rupees", "what about 250", "250 dollars in rupees"), ("how big is my downloads folder", "and documents", "how big is my documents folder"), ("what did I do yesterday", "and today", "what did I do today")):
         got_ = same_again(x_, was_, rd_)
         assert got_ and got_["request"] == q_ and (got_.get("steps"), got_["intent"]) == (rd_(q_).get("steps"), rd_(q_)["intent"]), (was_, x_, got_ and got_["request"])
+    for w, x, want_ in (("volume up", "again", "volume"), ("scroll down", "do that again", "scroll"), ("next song", "once more", "media"), ("zoom in", "phir se karo", "key"), ("take a screenshot", "one more time", "screenshot"), ("turn the brightness down", "repeat my last command", "brightness")):
+        d_ = same_again(x, w, rd_)
+        assert d_ and d_["sure"] and d_["request"] == d_["prompt"] == w and d_["steps"][0]["action"] == want_, (w, x, d_)
+    assert same_again("do that again", "flip a coin", rd_)["rule"] == "chance" and not any(same_again("again", w, rd_) for w in ("tell me a story", "open the third email and tell me what it says", "thanks", ""))
+    assert same_again("once more", "set a timer for 10 minutes", rd_)["remind"]["for"] == 600
+    for w in ("press enter", "remind me to stretch at 9 pm", "delete my last screenshot", "shut down the pc", "open chrome and press enter"):
+        d_ = same_again("again", w, rd_)
+        assert d_ and d_["intent"] == "CLARIFY" and not d_["steps"] and "remind" not in d_ and w in d_["clarify"] and d_["request"] == "again", (w, d_)
+    assert not any(_DO_AGAIN.match(x) for x in ("say that again", "never again", "try again later", "phir se bolo", "one more coffee"))
+    assert [route(x, P).get("about") for x in ("what was the last thing i asked", "what was my last question", "what was the last thing i asked you")] == ["asked"] * 3
     assert [same_again(x, w, rd_) for w, x in (("what's the weather in Pune", "what about you"), ("what's the weather in Pune", "and why"), ("what's the weather in Pune", "and open chrome"), ("what's the weather in Pune", "thanks"),
                                                ("what's the weather in Pune", "surat"), ("open chrome", "and notepad"), ("explain tea", "and in delhi"), ("what's the weather", "is there a doctor"), ("", "and in delhi"))] == [None] * 9
     assert [asked_about(x, rd_) for x in ("explain in two lines how tea is made", "what is a black hole in simple words", "how does a compass work", "make it shorter", "what is this", "what time is it", "explain my notes")] == [
@@ -11445,7 +11499,7 @@ if __name__ == "__main__":  # python -m core.router  -> self-check of the routin
     assert tool("sound off") == tool("turn off the sound") == [("computer", "volume", {"op": "mute"})] and tool("turn it up a bit") == [("computer", "volume", {"op": "up"})] and \
         tool("turn the sound back on") == [("computer", "volume", {"op": "unmute"})] and tool("whats this song called") == [("computer", "now_playing", {})] and \
         tool("go back to the last song") == [("computer", "media", {"op": "previous"})]
-    for said, op in (("make the music quieter", "down"), ("turn the music down", "down"), ("turn up the video", "up"), ("lower the music a bit", "down"), ("make the video a bit louder", "up")):
+    for said, op in (("turn up the speakers", "up"), ("turn the speakers down", "down"), ("turn down my headphones", "down"), ("turn my headphones up a bit", "up"), ("make the speakers louder", "up"), ("make the music quieter", "down"), ("turn the music down", "down"), ("turn up the video", "up"), ("lower the music a bit", "down"), ("make the video a bit louder", "up")):
         assert tool(said) == [("computer", "volume", {"op": op})], (said, tool(said))
     assert tool("is the video still playing") == tool("is anything playing") == tool("is my music paused right now") == [("computer", "now_playing", {})] and \
         tool("is spotify playing") == [("computer", "now_playing", {"target": "spotify"})], "a question never presses Play"

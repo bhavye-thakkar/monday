@@ -1759,6 +1759,8 @@ async def _act(core, run, s, previous):
             return await asyncio.to_thread(computer_startup_switch, a["name"], bool(a.get("on")))
         if action == "brightness":
             return await c.brightness(a["op"], a.get("level"))
+        if action == "volume" and a["op"] == "output":
+            return await c.sound_to(a.get("to"))
         if action == "volume" and a.get("mic"):
             r = await c.mic(a["op"])
             if r["ok"] and a["op"] == "unmute" and getattr(core, "mic_off", False):

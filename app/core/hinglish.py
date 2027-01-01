@@ -37,7 +37,7 @@ SCRIPT = dict(p.split("=") for p in """
 शॉपिंग=shopping लिस्ट=list ग्रोसरी=grocery डालो=daalo डाल=daal ऐड=add एड=add जोड़ो=jodo जोड़=jod हटाओ=hatao हटा=hata निकालो=nikalo निकाल=nikal
 મારી=mari શોપિંગ=shopping લિસ્ટ=list લિસ્ટમાં=list_ma લિસ્ટમાંથી=list_mathi ઉમેરો=umero ઉમેરી=umeri નાખો=nakho નાખી=nakhi કાઢો=kadho બતાવો=batavo શું=shu મારે=mare કરવાનું=karvanu પ્લાન=plan આજનો=aaj_no કાલનો=kale_no છે=chhe એડ=add
 क्रोम=Chrome यूट्यूब=YouTube युट्यूब=YouTube व्हाट्सएप=WhatsApp व्हाट्सऐप=WhatsApp वॉट्सऐप=WhatsApp वाट्सएप=WhatsApp नोटपैड=Notepad स्पॉटिफाई=Spotify स्पॉटीफाई=Spotify जीमेल=Gmail कैलकुलेटर=Calculator कैलक्यूलेटर=Calculator कैमरा=camera
-वाईफाई=wifi वाइफाइ=wifi वाई-फाई=wifi ब्लूटूथ=bluetooth क्लिपबोर्ड=clipboard आखिरी=aakhri आख़िरी=aakhri नोट=note पढ़ो=padho पढो=padho माइक=mic साफ=saaf साफ़=saaf मैंने=maine किया=kiya વાઇફાઇ=wifi વાઈફાઈ=wifi બ્લૂટૂથ=bluetooth ક્લિપબોર્ડ=clipboard સેટિંગ્સ=settings सेटिंग्स=settings सेटिंग=settings डाउनलोड्स=downloads डाउनलोड=downloads फोल्डर=folder टेलीग्राम=Telegram इंस्टाग्राम=Instagram फेसबुक=Facebook वर्ड=Word एक्सेल=Excel ब्राउज़र=browser ब्राउजर=browser
+वाईफाई=wifi वाइफाइ=wifi वाई-फाई=wifi ब्लूटूथ=bluetooth क्लिपबोर्ड=clipboard आखिरी=aakhri आख़िरी=aakhri नोट=note पढ़ो=padho पढो=padho माइक=mic साफ=saaf साफ़=saaf मैंने=maine किया=kiya વાઇફાઇ=wifi हेडफोन=headphones हेडफ़ोन=headphones स्पीकर=speaker હેડફોન=headphones વાઈફાઈ=wifi બ્લૂટૂથ=bluetooth ક્લિપબોર્ડ=clipboard સેટિંગ્સ=settings सेटिंग्स=settings सेटिंग=settings डाउनलोड्स=downloads डाउनलोड=downloads फोल्डर=folder टेलीग्राम=Telegram इंस्टाग्राम=Instagram फेसबुक=Facebook वर्ड=Word एक्सेल=Excel ब्राउज़र=browser ब्राउजर=browser
 ખોલો=kholo ખોલ=khol ખોલી=kholi ખોલજો=kholjo બંધ=bandh કરો=karo કર=kar કરી=kari દો=do આપો=aapo ચાલુ=chalu વગાડો=vagado વગાડ=vagado ચલાવો=chalavo લગાવો=lagao સંભળાવો=sambhlavo ગીત=geet ગીતો=geet ગાન=geet ગાયન=geet
 અવાજ=awaaz વોલ્યુમ=volume વધારો=vadharo ઓછો=ochho ઓછું=ochhu ધીમો=dhimo રોકો=roko બસ=bas આગલું=aglu આગળનું=aglu બીજું=biju પાછલું=pachhlu પર=par માં=ma ને=ne મને=mane મારું=maru મારા=mara
 તારીખે=tareekh તારીખ=tareekh મહિને=mahine દર=dar દરરોજ=roj રોજ=roj અડધા=aadha અડધો=aadha પરમદિવસે=parmdivse ટાઇમર=timer અલાર્મ=alarm કલાકે=kalak મિનિટનો=minute મિનિટનું=minute કલાકનો=kalak કલાકનું=kalak મૂકો=lagao મુકો=lagao સોમવાર=somvar સોમવારે=somvar મંગળવાર=mangalvar મંગળવારે=mangalvar બુધવાર=budhvar બુધવારે=budhvar ગુરુવાર=guruvar ગુરુવારે=guruvar ગુરૂવાર=guruvar ગુરૂવારે=guruvar શુક્રવાર=shukravar શુક્રવારે=shukravar શનિવાર=shanivar શનિવારે=shanivar રવિવાર=ravivar રવિવારે=ravivar યાદ=yaad કરાવજો=karavjo અપાવજો=apavjo દેવડાવજો=devdavjo કાલે=kale આજે=aaje સવારે=savare બપોરે=bapore સાંજે=saanje રાત્રે=ratre રાતે=ratre વાગ્યે=vagye વાગે=vagye મિનિટ=minute મિનિટમાં=minute_ma કલાક=kalak કલાકમાં=kalak_ma પછી=pachhi અડધો=adadho
@@ -87,7 +87,7 @@ IN = r"(?:pe|par|per|pr|upar|mein|me|main|ma)"  # on / in
 MUSIC = r"(?:(?:koi|kuch|kuchh|kai|kaik|thod[aeiou])\s+(?:s[aei]\s+)?)?(?:(?:achha|accha|acha|sara|saru|ek)\s+)?(?:gaana|gana|gaane|gane|songs?|music|geet|gito|sangeet)"
 BIT = r"(?:(?:thod[aeiou]|zara|jara|halk[aei])(?:\s+s[aei])?)"  # a bit: one step, as "turn it down a bit" is
 LIT = rf"(?:(?:{BIT}\s+)?(?:(?:screen\s+(?:ki|ni)\s+)?(?:brightness|roshni)|screen\s+(?:ki|ni|no|nu)\s+(?:light|prakash))(?:\s+(?:ko|ne))?(?:\s+{BIT})?)"  # ("light" alone is the room's)
-VOL = rf"(?:(?:{BIT}\s+)?(?:(?:gaan[ae]|gan[ae]|gito|song|music|video)\s+(?:ki|ka|ni|no|nu)\s+)?(?:awaaz|awaz|avaaz|avaj|awaj|aawaz|aavaj|volume|sound)(?:\s+(?:ko|ne))?(?:\s+{BIT})?)"
+VOL = rf"(?:(?:{BIT}\s+)?(?:(?:gaan[ae]|gan[ae]|gito|song|music|video|speakers?|head\s?phones?)\s+(?:ki|ka|ni|no|nu)\s+)?(?:awaaz|awaz|avaaz|avaj|awaj|aawaz|aavaj|volume|sound)(?:\s+(?:ko|ne))?(?:\s+{BIT})?)"
 PC = r"(?:(?:my|mera|meri|mere|maru|mara|maara|maro|apna|ye|yeh|pura)\s+)?(?:computer|pc|laptop|system)(?:\s+(?:ko|ne))?"
 SITES = r"(?:youtube|yt|google|spotify|amazon|flipkart|gmail|github|wikipedia|netflix|bing|maps)"
 _BROWSER = r"(?:google\s+chrome|chrome|brave|edge|firefox|opera)"
@@ -371,6 +371,10 @@ def _one(words, said, now):
         if e := preset(re.sub(r"^(?:mera|meri|mere|apna|maru|mari)\s+", "", x["x"], flags=re.I)):
             return f"is {e['title']} connected" if "is" in x.groupdict() else f"connect {e['title']}"
     # what today's features are called (2026-12-28): the owner's mail, the news, research, a whiteboard
+    if m(r"(?:(?:(?:monday|tum|tujh|tumhare|aap|tere)\s*)?(?:mein|me|main)|(?:(?:tara|tamara|monday)\s+)?ma)\s+(?:(?:kya\s+)?nay[ai](?:\s+kya)?\s+hai|(?:shu\s+)?nav[ui](?:\s+shu)?\s+(?:che|chhe))"):
+        return "what's new in you"  # (its name in front is taken for "Monday, …" and cut off: "mein naya kya hai" is what is left)
+    if x := m(rf"(?:(?:mer[aei]|mar[aiou]|apn[aei])\s+)?(?:(?P<l>[a-z][\w-]*(?:\s[a-z][\w-]*)?)\s+list|(?P<a>(?:(?:ye|yeh|aa|aakhri|last)\s+)?(?:jawab|javab|answer)))\s+(?:(?P<me>mujhe|mane)|(?P<to>[\w.+-]+@[\w.-]+\w|[a-z]+)\s*(?:ko|ne|pe|par))\s+(?:e-?)?mail\s+{DO}"):
+        return f"mail {'me ' if x['me'] else ''}{'my ' + x['l'] + ' list' if x['l'] else 'your answer'}{'' if x['me'] else ' to ' + x['to']}"
     if m(rf"(?:(?:mer[aei]|mar[aiu]|apn[aei])\s+)?(?:nay[aei]\s+)?(?:e-?mails?|mails?|inbox)\s+(?:check\s+{DO}|{SHOW}|{OPEN})"):
         return "check my mail"
     if m(rf"(?:(?:aaj|aa?je|taa?za)\s+(?:(?:ki|ka|ke|na|ni)\s+)?)?(?:news|khabar(?:e+i?n?)?|samachar)\s+(?:{SHOW}|{HEAR}|batao|bata\s+do|kaho|kahe)"):
@@ -483,6 +487,11 @@ def _one(words, said, now):
         return "delete my last note"
     if m(r"(?:mera\s+|meri\s+|maru\s+)?(?:last|aakhri|akhri|chhell[ou])\s+download\s+(?:kahan|kaha|kya)\s+(?:hai|he|chhe|che|gaya)"):
         return "where is my last download"
+    if x := m(rf"(?:(?:mer[aei]|mar[aiou]|apn[aei])\s+)?(?:bluetooth\s+)?(?P<w>head\s?phones?|ear\s?phones?|ear\s?buds|speakers?)(?:\s+ko)?\s+(?P<v>connect|disconnect|pair)\s+{DO}"):
+        return f"{x['v'].lower()} my {'speaker' if x['w'].lower().startswith('s') else 'headphones'}"
+    if x := m(rf"(?:(?:mer[aei]|mar[aiou]|apn[aei])\s+)?(?:(?P<g>gaan[ae]|music|songs?|geet)\s+|(?:sound|audio|aawaa?[zj]|awaa?[zj])\s+)?(?:(?:mer[aei]|mar[aiou]|apn[aei])\s+)?(?:(?P<h>head-?\s?phones?|ear-?\s?phones?|earbuds|airpods)|speakers?)\s+(?:{IN}|se|thi)\s+(?:{DO}|chala(?:o|vo|\s+do|\s+de)|{PLAY})"):
+        to = "headphones" if x["h"] else "speakers"  # ("gaana headphones pe chalao" searched for a track called so, 2027-01-01)
+        return f"play music on my {to}" if x["g"] else f"switch the sound to my {to}"
     if x := m(rf"(?:(?:mera|meri|maru|maro|mari|apna)\s+)?(?P<x>mic|mike|microphone|speakers?|internet|net)(?:\s+(?:ko|ne))?\s+(?:(?P<on>{START})|(?:band|bandh|off|mute)\s+{DO})"):  # no apps to open or close
         k = x["x"].lower()
         return f"turn {'on' if x['on'] else 'off'} {'my mic' if k.startswith('mi') else 'the internet'}" if k[0] != "s" else f"{'unmute' if x['on'] else 'mute'} the sound"
@@ -1321,6 +1330,13 @@ if __name__ == "__main__":  # python -m core.hinglish
                          ("lease pdf hata do", "delete my lease pdf"), ("kal wali file kholo", "open the file I was working on yesterday")):
         assert english(said_) == want_ and router.exact(router.route(want_, [], "deepseek_harness", "Monday", "hermes")), (said_, english(said_))
     PAIRS = [
+        ("mere headphones connect karo", "connect my headphones"), ("headphone connect kar do", "connect my headphones"), ("mara headphones connect karo", "connect my headphones"), ("bluetooth speaker disconnect karo", "disconnect my speaker"), ("phone connect karo", None),
+        ("speaker ka volume 40 karo", "set volume to 40"), ("headphone ki awaaz badhao", "volume up"), ("speaker ki awaaz kam karo", "volume down"), ("headphones ka volume kam karo", "volume down"), ("headphone ki awaaz kaisi hai", None), ("speaker ki kimat kya hai", None),
+        ("monday mein naya kya hai", "what's new in you"), ("tum mein kya naya hai", "what's new in you"), ("monday ma navu shu che", "what's new in you"), ("monday ko naya kya hai", None), ("tujhme naya kya hai", "what's new in you"), ("tara ma navu shu che", "what's new in you"), ("whatsapp mein naya kya hai", None),
+        ("meri shopping list Asha ko mail karo", "mail my shopping list to Asha"), ("shopping list mujhe mail kar do", "mail me my shopping list"), ("shopping list ravi@example.com pe mail karo", "mail my shopping list to ravi@example.com"),
+        ("ye jawab Ravi ko mail karo", "mail your answer to Ravi"), ("mari shopping list Asha ne mail karo", "mail my shopping list to Asha"), ("मेरी शॉपिंग लिस्ट मुझे मेल करो", "mail me my shopping list"), ("price list mail karo", None),
+        ("awaaz headphones pe karo", "switch the sound to my headphones"), ("awaaz speaker par kar do", "switch the sound to my speakers"), ("gaana headphones pe chalao", "play music on my headphones"), ("awaj headphone ma karo", "switch the sound to my headphones"),
+        ("आवाज़ हेडफोन पर करो", "switch the sound to my headphones"),
      ("meri last download mere phone par bhejo", "send me my last download"), ("mujhe meri last photo bhejo", "send me my last photo"), ("last screenshot mere mobile pe bhej do", "send me my last screenshot"),
      ("mujhe lease pdf bhejo", "send me my lease pdf"), ("school ki pdf mere phone par bhejo", "send me my school pdf"), ("मेरी आखिरी फोटो मेरे फोन पर भेजो", "send me my last photo"), ("મારો છેલ્લો ફોટો મારા ફોન પર મોકલો", "send me my last photo"), ("mujhe Amit ka number bhejo", None),
      ("lease pdf Amit ko bhejo", None), ("screenshot lo aur mere phone par bhejo", "take a screenshot and send it to my phone"), ("mummy ko last photo bhejo", None), ("phone se mummy ko pdf bhejo", None), ("mujhe Amit ko lease pdf bhejna hai", None), ("last photo bhejo", None),

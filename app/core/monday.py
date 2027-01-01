@@ -2749,6 +2749,12 @@ class Monday:
         if not (FROM_OWNER.get() or str(source).startswith("phone:") or source == "routine" and m["op"] == "list" and not _bot.get()):  # (their own "check my mail every morning at 9": cmd_remind keeps only theirs)
             return self.reply("I only tell you that in my window, by voice or on your phone.", meta={"quiet": True})
         page = lambda **k: self.emit("UI_NAVIGATE", {"page": "mail", "source": source, **k}, persist=False)  # noqa: E731
+        if m["op"] == "write" and m.get("of"):
+            got = self.stands_written(m["of"], d.get("message_id"))
+            if isinstance(got, str):
+                return self.reply(got)
+            m = {**m, "of": None, "subject": got[0], "body": got[1]}
+            d = {**d, "mail": m}  # (asked which address first: the same words still, whatever was said between)
         if m["op"] == "write":
             ids = [a["address"] for a in self.mail.accounts() if a["id"] != "web"] or self.db.setting("mail_ids") or []
             one = m.get("account") or (told if told != "*" else None)
@@ -2867,6 +2873,29 @@ class Monday:
         if not got["text"].strip() or not mailmod.compose_url(to if "@" in to else "", subject, body)[1]:
             return self.reply("That mail is too long, or has no words, for me to send on. Press Forward on the mail itself.", meta={"ui": "mail"})
         return await self.write_mail(to, None, got["account"] if "@" in str(got["account"]) else told, subject, body)
+
+    def stands_written(self, of, before=None):
+        """What "mail my shopping list to …" sends, as it stands and read by no AI: (subject, text), or a sentence about why not (2027-01-01)."""
+        from . import notes as notebook
+        if of.get("answer"):
+            asked, answer, _ = bots.just_said(self.db, before or 1 << 62, self.conv())
+            if not answer:
+                return "I haven't answered anything just now. Ask me first, then say “mail your answer to …”."
+            subject, body = re.sub(r"\s+", " ", asked)[:80].strip(" ?.!") or "From Monday", answer
+        else:
+            if executor.phone_has(self.db, self._came_from(), "personal") is False:
+                return "This phone may not see your notes: that is switched in my window, under Phone."
+            name = router._list_name(of["list"]) if of.get("list") else of["note"]
+            rows = notebook.titled(self.db, name)
+            rows = [r for r in rows if r["title"].strip().lower() == name.lower()] if of.get("list") else rows
+            if len(rows) != 1:
+                return (f"More than one note fits “{name}”: {', '.join('“' + r['title'] + '”' for r in rows[:4])}. Say its whole name, please." if rows else
+                        f"You have no {name[:1].lower()}{name[1:]}." if of.get("list") else f"I found no note called “{name}”. Say “show my notes” to hear which there are.")
+            subject, md = rows[0]["title"], notebook.get(self.db, rows[0]["id"])["body"]
+            body = "\n".join(f"- {words}" for _, words, done in notebook.boxes(md) if not done) if of.get("list") else notebook.text_of(md).strip()
+            if not body:
+                return f"Your {name[:1].lower()}{name[1:]} has nothing open on it." if of.get("list") else f"The note “{subject}” has no words in it."
+        return (subject, body) if mailmod.compose_url("", subject, body)[1] else f"“{subject}” is longer than a mail page takes. Copy it and paste it into the mail."
 
     async def write_mail(self, to, say, account=None, subject=None, body="", was=None, note=None):
         """A mail written as the owner asked (`say`: their words, the only thing an AI gets; `was`: the mail it wrote before, which they want changed) and put into Gmail's own page for writing, in their browser. They read it and press Send: Monday sends nothing."""
@@ -5129,7 +5158,7 @@ class Monday:
             elif intent == "STOP":
                 await self.cmd_stop(d)
             elif intent == "STATUS":
-                self.reply(self.about_me(d["about"], spoken=bool(spoken)) if d.get("about") else self.status_text(d.get("target_agent")))
+                self.reply(await self.whats_new() if d.get("about") == "new" else self.about_me(d["about"], spoken=bool(spoken)) if d.get("about") else self.status_text(d.get("target_agent")))
             elif intent == "CHANGES":
                 await self.cmd_changes(d)
             elif intent == "MODEL":
@@ -6692,6 +6721,20 @@ class Monday:
             self.reply(f"Graphify update failed for {project['name']}: {r.get('output', '')[-300:]}", kind="error")
 
     # -- command handlers ----------------------------------------------------------------------
+    async def whats_new(self):
+        """“What's new in you” (2027-01-01: a chat AI made something up): this version's own notes, else the last rounds in the history its code is kept in. Nothing there: when the code changed, and that no note tells."""
+        latest = (self.update_state or {}).get("latest") or {}
+        if latest.get("version") == VERSION and (told := str(latest.get("notes") or "").strip()):
+            return f"New in {VERSION}:\n{told}"
+        here = Path(__file__).parent
+        code, out, _ = await probes.run(*probes.GIT, "-C", str(here), "log", "-n", "3", "--no-show-signature", "--format=%ct%x09%s", "--", ".", timeout=10)
+        rows = [(int(at), words) for at, _, words in (ln.partition("\t") for ln in out.splitlines()) if at.isdigit() and words] if code == 0 else []
+        if not rows:
+            return self.about_me("updated") + " No note tells what is new in it."
+        day = lambda at: time.strftime("%d %B", time.localtime(at)).lstrip("0")  # noqa: E731
+        later = max(p.stat().st_mtime for p in here.glob("*.py")) > rows[0][0] + 60
+        return "My last changes, newest first:\n" + "\n".join(f"- {day(at)}: {re.sub(r'^Monday:\s*', '', words)}" for at, words in rows) + ("\nI have changed since then too; there is no note on that yet." if later else "")
+
     def about_me(self, what, spoken=False):
         """What the owner asks about Monday itself (router._ABOUT_ME): from its own state, no AI asked. spoken: they said it out loud."""
         if what == "version":
@@ -12580,6 +12623,20 @@ if __name__ == "__main__":  # python -m core.monday: the pure rules here (the re
                 assert _tell("ear").startswith(_x), (_w, _tell("ear"))
             assert Monday.about_me(_own, "ear", spoken=True) == "Yes, I heard you."
             _own.started_at, _own.update_state = time.time() - 7200, None
+            _run, _log = probes.run, {"out": (0, "1767200000\tMonday: lists you can change\n1767100000\tThe clock\n", "")}
+
+            async def _git(*a, **k):
+                return _log["out"]
+            _own.about_me, probes.run = _tell, _git
+            try:
+                _new = lambda: asyncio.run(Monday.whats_new(_own))  # noqa: E731
+                assert "lists you can change\n- " in _new() and "Monday:" not in _new() and "no note on that yet" in _new(), _new()
+                _log["out"] = (128, "", "not a git repository")
+                assert _new().endswith("No note tells what is new in it."), _new()
+                _own.update_state = {"latest": {"version": VERSION, "notes": "It sings."}}
+                assert _new() == f"New in {VERSION}:\nIt sings."
+            finally:
+                probes.run, _own.update_state = _run, None
             assert "haven't looked" in _tell("newest")
             _own.update_state = {"detail": "Monday 9.9.9 is the newest.", "checked_at": time.time() - 60}
             assert _tell("newest").startswith("Monday 9.9.9 is the newest. I looked "), _tell("newest")
@@ -16008,6 +16065,14 @@ if __name__ == "__main__":  # python -m core.monday: the pure rules here (the re
             for who, what in (("user", "send me the plan, moss@stranger.example"), ("monday", "Will do."), ("user", "thanks")):
                 db.insert("messages", role=who, kind="text", text=what, created_at=time.time())
             assert recall.address_of(db, "me")[0] == "moss@stranger.example", "what the check is about"
+            from . import notes as _nb
+            for title, md in (("Shopping list", "- [ ] milk\n- [x] bread\n- [ ] tea\n"), ("Garden ideas", "Roses by the *wall*."), ("Trip plan", "Nine."), ("Trip plan May", "Ten."), ("Packing list", "- [x] socks\n")):
+                _nb.create(db, title, md)
+            assert m.stands_written({"list": "shopping"}) == ("Shopping list", "- milk\n- tea") and m.stands_written({"note": "garden ideas"}) == ("Garden ideas", "Roses by the wall."), m.stands_written({"note": "garden ideas"})
+            assert "no gift list" in m.stands_written({"list": "gift"}) and "nothing open" in m.stands_written({"list": "packing"}) and "no note called" in m.stands_written({"note": "roof"}) and m.stands_written({"note": "trip plan"})[1] == "Nine."
+            assert "From which one" in (await ask("mail my shopping list to ravi@example.com"))[0]
+            await ask("asha@example.com")
+            assert "to=ravi@example.com" in opened[-1] and "su=Shopping list" in opened[-1] and "- milk" in opened[-1] and "bread" not in opened[-1], (opened[-1], said[-1])
             await m.write_mail("me", None, "asha@example.com", "Minutes", "All of it")
             assert "stranger" not in opened[-1] and "your own address" in said[-1][0], (opened[-1], said[-1])
             await m.cmd_mail({"mail": {"op": "write", "to": "me", "say": None, "account": "asha@example.com"}})

@@ -541,6 +541,9 @@ _WRITE = [re.compile(p, re.I) for p in (
     rf"^(?:write|send|compose|draft)\s+(?:out\s+)?(?:an?\s+|another\s+)?(?:(?:new|short|quick|polite)\s+)*(?:e-?)?mail\s+(?:to|for)\s+(?P<my>my\s+|the\s+)?(?P<to>{ADDRESS}|{_WHO})"
     r"(?P<say>\s*[,:]?\s+(?:about|regarding|saying|say|that|to\s+say|and\s+(?:say|tell|ask|thank)|telling|asking|thanking|inviting)\s+\S.*)?$",
     rf"^(?:e-?)?mail\s+(?P<my>my\s+)?(?P<to>{ADDRESS}|{_WHO})(?P<say>\s*[,:]?\s+(?:(?P<on>about|regarding)|saying|say|that|to\s+say|and\s+(?:say|tell|ask|thank)|telling|asking|thanking|inviting)\s+\S.*)$")]
+# What stands written already, mailed as it is (2027-01-01: "mail me my shopping list" went to the chat): one of the owner's lists, a note by its name, Monday's last answer. “It” and “that” may be a file: not read here.
+_MAIL_IT = re.compile(rf"^(?:(?:e-?)?mail|(?:send|share)(?=\s.*(?:@|\bby\s+(?:e-?)?mail$)))\s+(?P<me>me\s+)?(?:(?P<answer>(?:this|that|the|your)\s+(?:last\s+)?(?:answer|reply))|(?:my|the|our)\s+(?P<list>[^\W\d][\w-]*(?:\s[\w-]+)?)\s+list|"
+                      rf"(?:my|the)\s+note\s+(?:called\s+|named\s+)?(?P<note>\S.*?)|(?:my|the)\s+(?P<note2>\S.*?)\s+note)(?(me)|\s+to\s+(?:my\s+)?(?P<to>me|myself|{ADDRESS}|{_WHO}))(?:\s+by\s+(?:e-?)?mail)?$", re.I)
 _FORWARD = re.compile(rf"^forward\s+(?P<w>\S.*?)\s+to\s+(?P<my>my\s+|the\s+)?(?P<to>{ADDRESS}|{_WHO})(?:\s*,?\s+(?:and\s+)?say(?:ing)?\s+(?P<say>\S.*))?$", re.I)
 _CANT = re.compile(r"^(?:(?:delete|archive|trash|block|report)\s+(?:it|this|that|him|her|them|the\s+sender|(?:this|that|the)\s+(?:e-?)?mail)|unsubscribe(?:\s+(?:me\s+)?from\s+(?:it|this|that|them))?|"
                    r"mark\s+(?:it|this|that|(?:this|that|the)\s+(?:e-?)?mail)\s+as\s+(?:read|unread|spam|junk|important))$", re.I)
@@ -716,6 +719,8 @@ def parse(c):
         return {"op": "from", "account": (m.groupdict().get("a") or "").lower() or None}
     if (m := _OF_ONE.search(c)) and (got := parse(c[:m.start()])) and got["op"] in ("list", "read"):  # ("show the mail of asha@example.com": this once)
         return {**got, "account": m["a"].lower()}
+    if (m := _MAIL_IT.match(c)) and not _SECOND.search(c) and not _ELSEWHERE.search(c):
+        return {"op": "write", "to": "me" if m["me"] or m["to"].lower() in ("me", "myself") else m["to"], "say": None, "of": {"answer": True} if m["answer"] else {"list": m["list"]} if m["list"] else {"note": m["note"] or m["note2"]}}
     if (got := _about(c)) and not got.get("it"):  # (“it” is a mail only right after one was told: `follow`)
         return got
     if _LOGIN.match(c):
@@ -1241,6 +1246,12 @@ if __name__ == "__main__":
                        "show today's mail": ("list", "inbox", None, "today"), "any mail from Asha about the lease": ("list", "inbox", "from:Asha about:lease", None), "open the mail from Asha about the lease": ("read", "inbox", "from:Asha about:lease", None),
                        "mera mail dikhao": ("list", "inbox", None, None), "mail check karo": ("list", "inbox", None, None), "koi naya mail aaya kya": ("list", "unread", None, None), "kya koi mail aaya hai": ("list", "inbox", None, None)}.items():
         assert tuple((parse(said) or {}).get(k) for k in ("op", "view", "q", "when")) == want, (said, parse(said))
+    for said, to, of in (("mail me my shopping list", "me", {"list": "shopping"}), ("mail my to-do list to ravi@example.com", "ravi@example.com", {"list": "to-do"}), ("email my shopping list to Asha", "Asha", {"list": "shopping"}),
+                         ("mail your answer to Ravi", "Ravi", {"answer": True}), ("mail me that answer", "me", {"answer": True}), ("mail the note garden ideas to Asha", "Asha", {"note": "garden ideas"}), ("send my packing list to ravi@example.com", "ravi@example.com", {"list": "packing"}),
+                         ("send the last answer to Asha by mail", "Asha", {"answer": True}), ("mail my garden ideas note to myself", "me", {"note": "garden ideas"})):
+        assert parse(said) == {"op": "write", "to": to, "say": None, "of": of}, (said, parse(said))
+    for said in ("mail it to Asha", "mail me the list", "send my shopping list to Asha", "send me my shopping list", "mail my shopping list to Asha and open chrome", "mail the price list", "mail me my answer"):
+        assert not (parse(said) or {}).get("of"), (said, parse(said))
     for said in ("add a mail account", "connect my gmail", "set up my email account", "add another gmail account"):
         assert parse(said) == {"op": "add"}, said
     for said in ("open mail", "open gmail", "open my gmail", "open the mail app", "mail", "send a message to Asha", "find my mail address", "show me the mail address of Asha", "reply to my last message", "delete my mails", "mail kholo",

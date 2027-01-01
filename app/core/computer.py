@@ -4315,6 +4315,33 @@ class Computer:
         tap(VK[vk], max(1, round((level or VOLUME_STEP) / 2)) if op in ("up", "down") else 1)
         return done({"up": "Volume up.", "down": "Volume down.", "mute": "Toggled mute.", "unmute": "Toggled mute."}[op], verified=None)
 
+    async def sound_to(self, to=None, mixer=None):
+        """Every app's sound comes out of `to` from now on ("headphones", "speakers", "screen", a part of a name; None: the other one), read back
+        (2027-01-01: "play sound through my headphones" played a track of that name). mixer: a stand-in for the self-check."""
+        if mixer is None:
+            from . import mixer
+        try:
+            rows = await asyncio.to_thread(mixer.outputs)
+            now = next((r["name"] for r in rows if r["default"]), None)
+            if not now:
+                return failed("Windows has nothing to play sound through right now.")
+            fit = [r for r in rows if re.search(mixer.OUTPUTS.get(to) or re.escape(to), r["name"], re.I)] if to else [r for r in rows if not r["default"]]
+            others = [r["name"] for r in rows if not r["default"]]
+            if not fit:
+                return failed((f"Windows sees no {to} right now" if to else "There is nothing else to switch to") + f", so the sound stays on {now}."
+                              + (f" It could also go to {' or '.join(others)}." if others else " Plug them in or connect them by Bluetooth, then say it again." if to != "screen" else ""))
+            if any(r["default"] for r in fit):
+                return done(f"The sound already comes out of {now}.", verified=True)
+            if len(fit) > 1:
+                return failed(f"Which one: {' or '.join(r['name'] for r in fit)}? Say it like “switch the sound to {fit[0]['name'].split(' (')[0].lower()}”, or pick it in Windows' sound settings.")
+            await asyncio.to_thread(mixer.use_output, fit[0]["id"])
+            now = next((r for r in await asyncio.to_thread(mixer.outputs) if r["default"]), None)
+        except (mixer.AudioError, OSError) as e:
+            return failed(f"Windows didn't let me switch the sound: {short(e)}")
+        if not now or now["id"] != fit[0]["id"]:
+            return failed(f"I asked Windows for {fit[0]['name']}, and the sound stayed on {now['name'] if now else 'nothing'}.")
+        return done(f"The sound comes out of {now['name']} now.", verified=True)
+
     async def mic(self, op, mixer=None):
         """The microphone muted or on again in Windows, for every app, read back (2026-12-27). mixer: a stand-in for the self-check."""
         if mixer is None:
@@ -5030,6 +5057,27 @@ if __name__ == "__main__":  # python -m core.computer [--live]
                                           ("unmute", _Mic(True, stuck=True), False, "left it muted", [False]), ("mute", _Mic(None), False, "no microphone", [])):
             _r = asyncio.run(_tc.mic(_op, _m))
             assert _r["ok"] is _ok and _says in _r["text"] and _m.set == _set, (_op, _r, _m.set)
+        class _Out:
+            AudioError = OSError
+            from .mixer import OUTPUTS
+
+            def __init__(self, *names, on=0, stuck=False):
+                self.rows, self.stuck = [{"id": n, "name": n, "default": i == on} for i, n in enumerate(names)], stuck
+
+            def outputs(self):
+                return [dict(r) for r in self.rows]
+
+            def use_output(self, dev_id):
+                for r in self.rows:
+                    r["default"] = r["default"] if self.stuck else r["id"] == dev_id
+        _S, _H, _B, _T = "Speakers (Made Audio)", "Headphones (Made Audio)", "Headset (Blue Buds)", "Big TV (Made Display)"
+        for _to, _m, _ok, _says, _now in (("headphones", _Out(_S, _H), True, f"comes out of {_H} now", _H), ("headphones", _Out(_S), False, f"no headphones right now, so the sound stays on {_S}", _S),
+                                          ("headphones", _Out(_S, _H, on=1), True, "already comes out", _H), ("headphones", _Out(_S, _H, _B), False, f"Which one: {_H} or {_B}?", _S),
+                                          ("screen", _Out(_S, _T), True, f"out of {_T} now", _T), ("blue buds", _Out(_S, _H, _B), True, f"out of {_B} now", _B), ("headphones", _Out(_S, _T), False, f"could also go to {_T}", _S),
+                                          (None, _Out(_S, _H), True, f"out of {_H} now", _H), (None, _Out(_S), False, "nothing else to switch to", _S), ("speakers", _Out(), False, "nothing to play sound through", None),
+                                          ("headphones", _Out(_S, _H, stuck=True), False, f"stayed on {_S}", _S)):
+            _r = asyncio.run(_tc.sound_to(_to, _m))
+            assert _r["ok"] is _ok and _says in _r["text"] and next((r["name"] for r in _m.rows if r["default"]), None) == _now, (_to, _r, _m.rows)
         assert _nf([4] * 10, [], online=True).startswith("The way to your router is fine, but") and _nf([], [], online=True).startswith("The internet answers, but"), "pages load: no ping gets out here, nobody's fault"
         assert _nf([4] * 10, [], online=False).startswith("Your own network is fine; the trouble is beyond") and _nf([900] * 6, [], online=True).startswith("The weak spot")
         assert "neither your router nor the internet" in _nf([], []) and "isn't connected to a router" in _nf([], [], gate=None)
