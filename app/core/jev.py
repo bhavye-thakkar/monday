@@ -853,7 +853,8 @@ class JevService:
 
     # -- client ---------------------------------------------------------------------------
     def configured(self):
-        return resolve_key()[0] is not None
+        """Is there a model to decide? Jev, or Gemini's Decisions API: either one (the owner, 2027-01-02)."""
+        return resolve_key()[0] is not None or bool(setting("GEMINI_API_KEY"))
 
     def _get_client(self):
         key, _ = resolve_key()
@@ -922,7 +923,10 @@ class JevService:
 
     async def _first(self, client, state, questions, budget, away=False, **extra):
         """Jev's answer, or Gemini's when Jev is late or fails (GEMINI_AFTER_S): the first good one within `budget`. With neither, what went
-        wrong with Jev is raised, as if Gemini weren't there. away: Jev was unreachable seconds ago, so only Gemini is asked."""
+        wrong with Jev is raised, as if Gemini weren't there. away: Jev was unreachable seconds ago, or has no key (client None), so only Gemini is asked.
+        Every question to either of them passes here, so here a password, code or card number in it is left out (recall.masked)."""
+        from .recall import masked
+        state = masked(state)
         req = gemini_request(state, questions, self.gemini_pictures()) if self._gemini_can() else None
         from typesafe_sdk import TypeSafeAPIConnectionError, TypeSafeAPITimeoutError
 
@@ -951,6 +955,8 @@ class JevService:
                 for t in tries:
                     t.cancel()
                     t.add_done_callback(lambda t: t.cancelled() or t.exception())  # (the loser's error is nobody's: not a page of traceback in core.log)
+        if req is None and client is None:
+            raise ValueError("there is no Jev key, and Gemini can't be asked this")
         if req is None:
             return await asyncio.wait_for(ask_twice(), budget + 0.25)
         end = loop.time() + budget + 0.25
@@ -1004,10 +1010,10 @@ class JevService:
             self._cache.move_to_end(key)
             return self._finish({**base, **hit[1], "status": "cached", "latency_ms": round((time.perf_counter() - t0) * 1000, 3)})
         client = self._get_client()
-        if client is None:
+        if client is None and not self._gemini_can():
             return self._finish({**base, "status": "not_configured", "error": "No TYPESAFE_API_KEY configured."})
         h = self._health
-        away = bool(h and h["status"] == "offline" and time.monotonic() - self._health_at < OFFLINE_SKIP_S)
+        away = client is None or bool(h and h["status"] == "offline" and time.monotonic() - self._health_at < OFFLINE_SKIP_S)
         if away and not self._gemini_can():
             # Unreachable or key rejected seconds ago: answer from the rules instead of waiting out a timeout on
             # every command. Slow checks never land here (they are "degraded"), and this lapses after OFFLINE_SKIP_S.
@@ -1059,10 +1065,10 @@ class JevService:
         Never raises. Never cached: the screen it judges changes between steps. model / headers: a picture request's (look)."""
         t0 = time.perf_counter()
         client = self._get_client()
-        if client is None:
+        if client is None and not self._gemini_can():
             return {"status": "not_configured", "answers": {}, "error": "No TYPESAFE_API_KEY configured."}
         h = self._health
-        away = bool(h and h["status"] == "offline" and time.monotonic() - self._health_at < OFFLINE_SKIP_S)
+        away = client is None or bool(h and h["status"] == "offline" and time.monotonic() - self._health_at < OFFLINE_SKIP_S)
         if away and not self._gemini_can():
             return {"status": "offline", "answers": {}, "error": h.get("detail")}
         from typesafe_sdk import TypeSafeAPIError, TypeSafeAPITimeoutError
@@ -1094,7 +1100,7 @@ class JevService:
     wants_images = staticmethod(lambda: True)  # Monday sets this to its `jev_images` setting
 
     def images_on(self):
-        return self.configured() and bool(self.wants_images())
+        return resolve_key()[0] is not None and bool(self.wants_images())
 
     async def look(self, state, questions, budget=IMAGE_TIMEOUT_S):
         """ask() for a request with pictures in it (picture() values in `state`, `instructions` or `criteria`) or a Box question: Jev 1.14,
@@ -1908,6 +1914,20 @@ if __name__ == "__main__":
     said = gemini_answer({"answers": {"a": {"type": "noul", "noul": 0.9, "confidence": 0.9}, "b": {"type": "choice", "choice": "x", "probabilities": {"x": 1.0, "y": 0.0},
                                       "confidence": 1.0}, "c": {"type": "score", "score": 0.4, "probabilities": {}, "confidence": 0.7}}, "usage": {"total_input_tokens": 7}})
     ours = SimpleNamespace(model="jev", usage=said.usage, choices={}, nouls={"a": SimpleNamespace(noul=0.1)}, scores={}, boxes={})
+
+    async def alone(gem):  # no Jev key: Gemini decides, and neither ever reads a password
+        k, seen = JevService(), []
+
+        async def gemini(req, b):
+            seen.append(json.dumps(req))
+            return said
+        k._get_client, k._gemini, k._gemini_can = (lambda: None), gemini, (lambda: gem)
+        r = await k.ask({"request": "remember my wifi password is Kite7-Lamp3", "previous": {"reply": "my locker code is 4821"}}, asked)
+        box = await k.ask({"request": "hi"}, {"w": Box(instructions="where")}) if gem else {}
+        return r["status"], r.get("model"), "".join(seen), box.get("status")
+    r = asyncio.run(alone(True))
+    assert r[:2] == ("ok", GEMINI_MODEL) and "wifi password is [left out]" in r[2] and not re.search("Kite7|4821", r[2]) and r[3] == "error", r
+    assert asyncio.run(alone(False))[0] == "not_configured", "no key at all: said so"
 
     async def race(jev_s, gem_s, key=True, budget=0.4, jev_ok=True, gem_ok=True):
         k, n = JevService(), []

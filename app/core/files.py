@@ -744,6 +744,7 @@ def listing(folder):
 KINDS = {"PDF": ".pdf", "document": ".pdf .doc .docx .odt .rtf .txt .md", "Word document": ".doc .docx", "spreadsheet": ".xls .xlsx .csv .ods", "presentation": ".ppt .pptx",
          "picture": ".jpg .jpeg .png .webp .gif .heic .bmp", "video": ".mp4 .mkv .mov .avi .webm", "song": ".mp3 .m4a .aac .wav .flac .ogg", "zip file": ".zip .rar .7z", "text file": ".txt .md"}
 _OPENS = {e for v in KINDS.values() for e in v.split()}
+_BY_DAY = {**KINDS, "own file": " ".join(sorted(_OPENS - set(KINDS["zip file"].split())))}  # ("the files I made last week": what people make, no programs, nothing zipped; apart from KINDS, which names files)
 _UNFINISHED = re.compile(r"\.(?:crdownload|part|partial|tmp|download|opdownload)$|^desktop\.ini$|^~\$", re.I)
 
 
@@ -1234,9 +1235,9 @@ def day_taken(path):
 def _from_days(kind, start, end):
     """Paths from Windows' own file index, newest first, of the user folder: a photo has the day it was taken there, any other file the day it changed."""
     utc = lambda t: time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(t))  # noqa: E731
-    home, ends = str(Path.home()).replace("\\", "/").replace("'", "''"), " OR ".join(f"System.FileExtension = '{e}'" for e in KINDS[kind].split())
+    home, ends = str(Path.home()).replace("\\", "/").replace("'", "''"), " OR ".join(f"System.FileExtension = '{e}'" for e in _BY_DAY[kind].split())
     got = ask_index(f"SELECT System.ItemPathDisplay FROM SystemIndex WHERE scope='file:{home}' AND ({ends}) AND System.ItemDate >= '{utc(start)}' AND System.ItemDate < '{utc(end)}' ORDER BY System.ItemDate DESC")
-    more = [p for p, at in _beside_index(KINDS[kind].split(), deep=2, within=4) if start <= at < end]
+    more = [p for p, at in _beside_index(_BY_DAY[kind].split(), deep=2, within=4) if start <= at < end]
     return sorted([*got, *more], key=lambda p: os.path.getmtime(p) if os.path.isfile(p) else 0, reverse=True) if more else got
 
 
@@ -1246,7 +1247,7 @@ def dated(kind, start, end=None, shots=False):
     try:
         rows = [(p, -i) for i, p in enumerate(_from_days(kind, start, end))]
     except Exception:  # noqa: BLE001 (no Windows, or its search is switched off)
-        rows, exts, until = [], KINDS[kind].split(), time.monotonic() + SIZE_S
+        rows, exts, until = [], _BY_DAY[kind].split(), time.monotonic() + SIZE_S
         for root in {str(p) for n in ("pictures", "camera roll", "screenshots", "downloads", "desktop", "videos", "documents") if (p := known_folder(n)) and p.is_dir()}:
             for at, dirs, names in os.walk(root):
                 dirs[:] = [d for d in dirs if not d.startswith(".") and not os.path.isjunction(os.path.join(at, d))] if time.monotonic() < until else []
@@ -2111,13 +2112,14 @@ def rows(path):
                     at, n, wide = to.get(s.get(rid)) or "", 0, 0
                     if "worksheets" not in at:  # (a sheet that is only a chart)
                         continue
-                    for _, row in ET.iterparse(z.open(at.lstrip("/") if at.startswith("/") else "xl/" + at)):
-                        if row.tag == _S + "row":
-                            full = sum(1 for c in row if c.find(_S + "v") is not None or c.find(_S + "is") is not None)
-                            last = next((c.get("r") for c in reversed(row) if c.find(_S + "v") is not None or c.find(_S + "is") is not None), None) or ""
-                            wide = max(wide, functools.reduce(lambda a, x: a * 26 + ord(x) - 64, re.sub(r"[^A-Z]", "", last), 0) or full)
-                            n += bool(full)
-                            row.clear()
+                    with z.open(at.lstrip("/") if at.startswith("/") else "xl/" + at) as sheet:  # (2027-01-01: left open, it kept the owner's Excel file locked until the collector came by)
+                        for _, row in ET.iterparse(sheet):
+                            if row.tag == _S + "row":
+                                full = sum(1 for c in row if c.find(_S + "v") is not None or c.find(_S + "is") is not None)
+                                last = next((c.get("r") for c in reversed(row) if c.find(_S + "v") is not None or c.find(_S + "is") is not None), None) or ""
+                                wide = max(wide, functools.reduce(lambda a, x: a * 26 + ord(x) - 64, re.sub(r"[^A-Z]", "", last), 0) or full)
+                                n += bool(full)
+                                row.clear()
                     got.append((s.get("name"), n, wide))
             return done(f"{p.name} has {many(len(got), 'sheet')}: " + "; ".join(f"{name}, {many(n, 'row')} and {many(wide, 'column')}" for name, n, wide in got) + ". The headings count as a row; empty rows don't.", verified=True, path=str(p))
         if ext in (".csv", ".tsv"):
@@ -3543,5 +3545,10 @@ if __name__ == "__main__":  # python -m core.files: everything in a throwaway fo
         assert nl.index("setup.exe") < nl.index("pic.png") < nl.index("new.PDF") < nl.index("old.pdf") and ".env" not in nl and "crdownload" not in nl, nl
     finally:
         import shutil
-        shutil.rmtree(tmp, ignore_errors=True)
+        for _ in range(30):  # (a virus scanner may hold a new file for a moment)
+            shutil.rmtree(tmp, ignore_errors=True)
+            if not tmp.exists():
+                break
+            time.sleep(0.1)
+    assert not tmp.exists(), f"a file is still held open: {[str(x.relative_to(tmp)) for x in tmp.rglob('*')]}"  # (132 such folders lay in the owner's home folder)
     print("files self-check: OK (create, read, list, rename, move, write, recycle; user folder only; secrets never read)")

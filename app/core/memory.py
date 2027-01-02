@@ -38,7 +38,10 @@ _ITEM = re.compile(r"^- (?P<at>\d{4}-\d{2}-\d{2} \d{2}:\d{2}) · (?P<text>.+?)(?
 MAX_CODE_NODES = 60
 _SCOPE = (r"backend|frontend|front\s*end|back\s*end|api|database|db|auth(?:entication)?|login|ui|styling|css|tests?|testing|"
           r"deployment|deploys?|hosting|server|storage|state|routing|framework|stack|mobile\s+app|web\s*app|cache|queue|logging|payments?")
+_NOT_A_NAME = (r"(?!(?:back|later|again|now|soon|today|tomorrow|tonight|when(?:ever)?|if|once|twice|after|before|at|on|in|an?|the|my|your|his|her|by|from|for|up|out|over|off|any\w*|every\w*|some\w*|maybe|crazy|mad|stupid|old|lazy|lucky|whatever|asap|as|"
+               r"and|or|to|via|with|first|instead|it|that|this|what|how|names?|please|right|immediately|urgently|(?:mon|tues|wednes|thurs|fri|satur|sun)day|taxi|cab|uber|through|using|because|but|not|only|just|quickly|directly|daily|one|then|while|during|around|about|ok(?:ay)?)\b)")
 _RULES = [
+    ("preference", re.compile(rf"^(?:(?:please|just|you\s+(?:can|may))\s+)*(?P<text>call\s+me\s+{_NOT_A_NAME}[^\W\d_][\w'’-]*(?:\s+{_NOT_A_NAME}[^\W\d_][\w'’-]*)?)(?:\s+(?:from\s+now\s+on|please))*$", re.I)),  # (2027-01-01: a chat AI said "sure, Asha", and nothing was kept)
     ("decision", re.compile(r"^(?:let'?s\s+|we'?ll\s+|we\s+will\s+|i'?ll\s+|going\s+to\s+)?(?:use|go\s+with|stick\s+with|switch\s+to|standardi[sz]e\s+on)\s+"
                             r"(?P<what>[\w.+#/-]+(?:\s+[\w.+#/-]+){0,2})\s+(?:for|as|in)\s+(?:the\s+|our\s+|my\s+)?(?P<scope>(?:[\w-]+\s+){0,3}(?:"
                             + _SCOPE + r"))$", re.I)),
@@ -222,8 +225,12 @@ def context(question, session=(), limit=4, chars=CONTEXT_CHARS):
     lines += [f"Right now: {s}" for s in session]
     seen = set(lines)
     lines += [f"{h['note']}: {h['text']}" for h in search(question, limit) if f"{h['note']}: {h['text']}" not in seen]
+    from .recall import clean  # (here: it reads this module)
     out = ""
     for l in lines:
+        l = clean(l)  # (a password or code they had Monday remember is theirs to ask for, no model's to read: 2027-01-02, any question with a word of it took it along)
+        if not l.strip():
+            continue
         if len(out) + len(l) + 3 > chars:
             break
         out += f"- {l}\n"
@@ -267,7 +274,8 @@ def _item_id(note, line):
 
 def _telling(t):
     """The words of a line or a question that say what it is about."""
-    return {w.replace("favorite", "favourite") for w in re.findall(r"[^\W_]+", re.sub(r"['’]s\b", "", t.lower()))} - {"when", "what", "who", "is", "am", "are", "i", "m", "my", "our", "to", "the", "called", "named", "name"}
+    return {w.replace("favorite", "favourite") for w in re.findall(r"[^\W_]+", re.sub(r"['’]s\b", "", t.lower()))} - {"when", "what", "who", "is", "was", "am", "are", "i", "m", "my", "our", "to", "the", "called", "named", "name",
+                                                                                                                      "tell", "show", "give", "me", "do", "you", "know", "remember", "have"}
 
 
 def _own_lines():
@@ -278,13 +286,24 @@ def told(question):
     """What the owner told Monday about themselves, asked back: the kept lines ({id, text}, newest first) of the same thing and the same person ("when is my sister's
     birthday"), else those with every word that matters in the question. (2026-12-31: "when is my birthday" was answered with a brother's.)"""
     of, words = about(question), _telling(question)
-    return [i for i in _own_lines() if (about(i["text"]) == of if of else words and words <= _telling(i["text"]))]
+    return [i for i in _own_lines() if (about(i["text"]) == of if of else words and words <= _telling(i["text"]))] or \
+        [i for i in _own_lines() if of == ("name", "") and re.match(r"call me\b", i["text"], re.I)]  # (no name told, but what to call them)
+
+
+_DAY_MONTH = re.compile(r"\b((?:\d{1,2}(?:st|nd|rd|th)?\s+(?:of\s+)?MON|MON\s+(?:the\s+)?\d{1,2}(?:st|nd|rd|th)?)\b)(?:\s*,?\s*(?:of\s+|in\s+)?((?:1[89]|20)\d\d)\b)?".replace("MON", r"(?:jan|feb|mar|apr|may|june?|july?|aug|sep|oct|nov|dec)[a-z]*"), re.I)
+
+
+def told_date(text):
+    """The day in a kept line ("my birthday is on March 4th, 1990") -> (its words, its year or None), or None."""
+    m = _DAY_MONTH.search(text)
+    return m and (m[1], m[2] and int(m[2]))
 
 
 def whole(said, text):
     """Does `said` name this kept line as a whole: its thing and person, or all its words? Never forgotten for a part of it ("forget I am allergic to peanuts" took the milk along, "forget my email" a line that had the word in it)."""
+    from .recall import masked
     of = about(said)
-    return bool(of and of == about(text) and not _telling(said) - _telling(" ".join(of))) or _telling(said) == _telling(text)
+    return bool(of and of == about(text) and not _telling(said) - _telling(" ".join(of))) or _telling(said) in (_telling(text), _telling(masked(text).replace("[left out]", "")))  # ("forget my locker code": the code itself needn't be said)
 
 
 def near(question, n=3):
@@ -532,6 +551,15 @@ if __name__ == "__main__":  # python -m core.memory
     assert any("blank" in h["text"] for h in search("garbacircle blank")), "the bullets of a kept report are found too"
     keep("preference", "I prefer short answers", "", source="message 7")
     ctx = context("garbacircle seo", ["opened the Monday project"])
+    _n = VAULT / "Notes.md"
+    _was = _n.read_bytes() if _n.exists() else None
+    for _t in ("my wifi password is Kite7-Lamp3", "my locker code is 4821", "my sister likes tea"):
+        remember("fact", _t, source="message 8")
+    _c = context("how do I change the wifi password of a router, a locker code, and tea for my sister")
+    assert "likes tea" in _c and not re.search("Kite7|4821", _c), ("a kept password goes to no model", _c)
+    assert [i["text"] for q in ("what's my locker code", "do you remember my wifi password", "show me my wifi password") for i in told(q)] == ["my locker code is 4821", *["my wifi password is Kite7-Lamp3"] * 2], "and they get it back"
+    assert whole("my locker code", "my locker code is 4821") and not whole("my code", "my locker code is 4821")
+    _n.write_bytes(_was) if _was else _n.unlink()
     assert "Preference: " in ctx and "I prefer short answers" in ctx and "Right now: opened the Monday project" in ctx and "garbacircle" in ctx, ctx
     assert len(ctx) < CONTEXT_CHARS + 300 and "garbacircle" not in context("unrelated words here"), "only what the question shares words with"
     class _NoDB:
@@ -625,6 +653,11 @@ if __name__ == "__main__":  # python -m core.memory
         remember("fact", "my sister's birthday is on 4 March", source="message 12"), remember("fact", "my wife is called Ana"), remember("fact", "my brother's birthday is on 9 May")
         says_ = lambda q: [i["text"] for i in told(q)]  # noqa: E731
         assert says_("when is my sister's birthday") == ["my sister's birthday is on 4 March"] and says_("what's my wife's name?") == ["my wife is called Ana"] and not says_("when is my mother's birthday") and not says_("what is my name")
+        assert classify("Monday, please call me Ravi from now on") == ("preference", "call me Ravi") and classify("call me Asha Rao") == ("preference", "call me Asha Rao") and classify("from now on call me Ravi") == ("preference", "call me Ravi")
+        for x in ("call me back", "call me later", "call me a taxi", "call me when it's done", "call me tomorrow", "call me on WhatsApp", "call me Ravi tomorrow", "don't call me Ravi", "call me maybe", "call me at 5", "call me", "what do you call me", "call me if anything breaks", "call mom"):
+            assert classify(x) is None, x
+        assert told_date("my sister's birthday is on 4 March") == ("4 March", None) and told_date("my birthday is March 4th, 1990") == ("March 4th", 1990) and told_date("my birthday is 4 March 1990") == ("4 March", 1990) and told_date("my birthday falls on the 4th of March")[0] == "4th of March" and not told_date("my wife is called Ana") and not told_date("my birthday is 4/3")
+        assert remember("preference", "call me Ravi") and says_("what's my name") == ["call me Ravi"] and not says_("what's my brother's name")
         assert remember("fact", "my name is Kiran") and says_("what's my name") == ["my name is Kiran"]
         assert not says_("my birthday") and len(near("my birthday")) == 2 and forget(told("my wife's name")[0]["id"]) and not says_("what is my wife called"), (says_("my birthday"), near("my birthday"))  # (another's is no answer, 2026-12-31)
         for x_ in ("I am allergic to peanuts and milk", "I am allergic to penicillin", "the client wants every email in Hindi", "my aunt was born on 2 June"):

@@ -115,7 +115,6 @@ def same(w):
 def clean(text):
     """The words as they may be searched, shown and sent: without the lines about a password, a key or a code, and with what looks like one taken out. Under a heading or a
     table's head about them (“Passwords”, “Site | User | Password”) everything to the next empty line goes; the line after any other one, and near it each with letters and digits in one word."""
-    from .computer import _SECRETISH
     text = _CARD4.sub(lambda m: "[left out]" if clips._luhn(m.group()) else m.group(), str(text or "").replace("\0", "").encode("utf-8", "replace").decode("utf-8"))  # (a PDF's half characters)
     out, one, block, near, bare = [], False, False, False, False
     for line in text.splitlines():
@@ -139,9 +138,53 @@ def clean(text):
         if one or near and _MIXED.search(line):
             one = False
             continue
-        line = _IDS.sub("[left out]", _LONG.sub("[left out]", line) if _ACCOUNT.search(line) else line)
-        out.append(" ".join("[left out]" if len(w) >= 8 and not w.isalpha() and clips.looks_secret(w) else w for w in _SECRETISH.sub("[left out]", line).split(" ")))
+        out.append(_numbers_out(line))
     return "\n".join(out)
+
+
+def _numbers_out(line, digits=False):
+    """A line without the numbers and keys that need no word beside them to be private. digits: of the odd words only one with a digit (a decision needs “Restart-safe” as it was said)."""
+    from .computer import _SECRETISH
+    odd = lambda w: len(w) >= 8 and not w.isalpha() and (not digits or re.search(r"\d", w)) and clips.looks_secret(w)  # noqa: E731
+    line = _IDS.sub("[left out]", _LONG.sub("[left out]", line) if _ACCOUNT.search(line) else line)
+    return " ".join("[left out]" if odd(w.strip("“”\"',.;:()")) else w for w in _SECRETISH.sub("[left out]", line).split(" "))  # (“Understanding,” is no password for its comma: 12 of the owner's requests, 2027-01-02)
+
+
+_VALUE = re.compile(r"(?<!\S)(?=\S*\d)(?!\d{1,2}(?:st|nd|rd|th)\b)[^\s:]{4,}")
+_V = r"(?P<v>(?!\[left out\])[^\s,;?]+)"
+_GIVEN = re.compile(r"(?P<j>(?:\s*[:=]\s*|\s+[-–]\s+|['’]s\s+|(?:\s*,)?\s+(?:and\s+)?(?:it|that)(?:\s+is|['’]s)\s+|(?:\s+[\w'’-]+){0,4}?\s+(?:is|was|are|hai|che|chhe)\s+)(?:(?:now|actually|just|simply|really|probably)\s+)*)" + _V + r"[^,;?]*", re.I)
+_BEFORE = re.compile(r"(?P<a>.*?)(?<!\S)(?P<v>(?!out\])[^\s,;?]+)(?P<j>\s+(?:is\s+(?:my|our|the)|as(?:\s+(?:my|our|the))?)\s)", re.I)
+_HAI = re.compile(r"(?P<j>\s*)(?<!\S)" + _V + r"(?=\s+(?:hai|hain|che|chhe|है|छे|છે|yaad\s+rakh)(?!\w)|\s+yaad\s+rakh)", re.I)  # (“mera wifi password … hai”: the value stands before the verb)
+_TO = re.compile(r"(?P<j>(?:\s+[\w'’-]+){0,3}?\s+to\s+)" + _V + r"[^,;?]*", re.I)  # only after a word of changing it: “send the password to Asha” names a person
+_CHANGES = re.compile(r"\b(?:chang|set|reset|switch|updat|mak)", re.I)
+_LAST = re.compile(r"(?P<j>\s+)" + _V + r"\s*$")  # “remember my wifi password …”, no verb at all
+_KEEP = re.compile(r"\W*(?:(?:please|hey|okay|ok|monday)\W+)*(?:remember|save|note|keep|store)\b", re.I)
+_SAYS_HOW = frozenset("wrong incorrect invalid expired weak strong stolen hacked leaked blocked locked saved stored required needed different same secure unsafe safe old new long short hard easy forgotten lost changed reset "
+                      "asked asking being written kept used shared public private visible hidden correct right fine good bad not no working which who where when how here today tomorrow tonight later again please yaad pata क्या गलत याद શું ખોટો યાદ my our your his her their kya kab kahan kaun kitna shu su galat sahi what".split())
+
+
+def masked(v):
+    """What may go to a model that only decides (Jev, Gemini: jev.JevService._first): the same words, but a password, code or card number itself is left out. Not clean(), which
+    drops the whole line: “change my wifi password” has to arrive as it was said (2027-01-02: “remember my wifi password is …”, and the request after it, carried the password along)."""
+    if isinstance(v, dict):
+        return {k: masked(x) for k, x in v.items()}
+    if isinstance(v, (list, tuple)):
+        return [masked(x) for x in v]
+    return "\n".join(_mask(line) for line in v.split("\n")) if isinstance(v, str) else v
+
+
+def _mask(line):
+    line = _CARD4.sub(lambda m: "[left out]" if clips._luhn(m.group()) else m.group(), line)
+    if hits := [0, *(h.end() for h in _PRIVATE.finditer(line))][::-1]:
+        word = lambda m: (w := m["v"].lower().strip("“”\"'.!…")) != "" and w not in _SAYS_HOW | memory._NO_FACT  # noqa: E731
+        rules = [_GIVEN, _HAI] + [_TO] * bool(_CHANGES.search(line)) + [_LAST] * bool(_KEEP.match(line))
+        for end, start in zip(hits, hits[1:]):  # every one named, the last first: “my wifi password is …, the laptop password is …” sent the second along (2027-01-02)
+            if m := next((m for rx in rules if (m := rx.match(line, end)) and word(m)), None):
+                line = f"{line[:end]}{m['j']}[left out]{line[m.end():]}"
+            elif (m := _BEFORE.match(line, start, end)) and word(m):
+                line = f"{line[:start]}{m['a']}[left out]{line[m.start('j'):]}"
+        line = _VALUE.sub("[left out]", line) if len(hits) > 1 else line
+    return _numbers_out(line, True)
 
 
 def clean_mail(subject, text):
@@ -489,6 +532,26 @@ def _check():
         assert clean(line) == "", line
     for line in ("pin the note to the top", "The boarding pass is in the bag", "the door is locked", "Security guard Ravi, 5 pm", "a combination of both"):
         assert clean(line) == line, line
+    for said, want in (("remember my wifi password is Kite7-Lamp3", "remember my wifi password is [left out]"), ("my locker code is 482", "my locker code is [left out]"), ("the password for my router is mangotree", "the password for my router is [left out]"),
+                       ("mera wifi password Kite7-Lamp3 yaad rakhna", "mera wifi password [left out] yaad rakhna"), ("Kite7-Lamp3 is my wifi password", "[left out] is my wifi password"), ("mangotree is our gate code", "[left out] is our gate code"),
+                       ("my card is 4111 1111 1111 1111", "my card is [left out]"), ("my pan number is ABCDE1234F", "my pan number is [left out]"), ("my account number is 00123456789", "my account number is [left out]"), ("password: mangotree", "password: [left out]"),
+                       ("You told me: “my locker code is 4821”.", "You told me: “my locker code is [left out]")):
+        assert masked(said) == want == masked(want), (said, masked(said), masked(want))
+    for line in ("what is my wifi password", "how do I change my wifi password", "my password is wrong", "my wifi password is not working", "remind me at 10:30 pm on 4 march to change my password", "pin chrome to the taskbar", "open my password manager", "is my password strong",
+                 "remind me on the 28th to reset my password", "my flight is AI-2034", "call 98250 00000 at 5", "what was my locker code", "turn it up to 40%", "the door code is in my notes", "मेरा नाम किरण है", "", "Understanding, then Whiteboards.", "make it Restart-safe-again", "open “Lease_Draft_2026.10.pdf”", "Forgotten: “my locker code is …”. The line is gone."):
+        assert masked(line) == line, (line, masked(line))
+    for said in ("my wifi password is mangotree, my locker password is mangotree", "my wifi password is mangotree and my locker password is mangotree", "remember my wifi password is mangotree, and the laptop password is mangotree", "wifi password: mangotree; router password: mangotree",
+                 "the password is wrong, the new password is mangotree", "the password is wrong and the new password is mangotree", "change my wifi password, it is mangotree", "mangotree is my wifi password, mangotree is my laptop password", "mangotree is my wifi password and mangotree is my locker password",
+                 "use mangotree as the wifi password", "my wifi password changed to mangotree", "change my wifi password to mangotree", "my password's mangotree", "my wifi password is now mangotree", "remember my wifi password mangotree", "mera wifi password mangotree hai", "mera wifi password mangotree yaad rakhna",
+                 "wifi password - mangotree", "मेरा वाईफाई पासवर्ड mangotree है", "my wifi password is mangotree. my laptop password is mangotree."):
+        assert "mangotree" not in masked(said) and masked(masked(said)) == masked(said) and "[left out]" in masked(said), (said, masked(said))
+    for said in ("send the wifi password to Asha", "remind me to change my password tomorrow", "my password is not working", "mera wifi password kya hai", "mujhe mera password yaad nahi hai", "मेरा वाईफाई पासवर्ड क्या है", "I forgot my password, how do I reset it", "open my password manager",
+                 "how do I change my wifi password", "is my password strong", "set a reminder to renew the access card", "where is my password kept", "remember to ask Ravi about it"):
+        assert masked(said) == said, (said, masked(said))
+    assert clean("Understanding, he said.") == "Understanding, he said." and masked("it is Kite7Lamp3Moss9.") == "it is [left out]" == clean("it is Kite7Lamp3Moss9.")
+    assert masked({"request": "my locker code is 4821", "previous": {"reply": "ok"}, "plan": ["pin code: 4829", 3, None]}) == {"request": "my locker code is [left out]", "previous": {"reply": "ok"}, "plan": ["pin code: [left out]", 3, None]}
+    t = time.perf_counter()
+    assert masked("the password " + "is a " * 4000) and masked("x is " * 4000 + "my password") and time.perf_counter() - t < 3, "no pattern that hangs"
     assert clean("bad \ud835 letter").startswith("bad ") and clean("bad \ud835 letter").encode("utf-8")
     assert clean_mail("482913 is your Lamp Bank verification code", "Use 482913 to sign in before 5 May 2027.\nThanks") == ("", "Use [left out] to sign in before 5 May 2027.\nThanks") and clean_mail("Order 4829", "It is 4829.") == ("Order 4829", "It is 4829.")
     assert all(len(x) <= PASSAGE for x in pieces("word " * 900 + "\n" + "x" * 2000)) and "".join(pieces("a\nb\n\nc")) == "a\nb\nc"

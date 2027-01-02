@@ -201,6 +201,7 @@ _PC_FACTS = [(k, re.compile(rx, re.I)) for k, rx in (
     ("new", r"^(?:(?:which|what)\s+(?:(?:new\s+)?(?:apps?|programs?|software)\s+)?(?:did|have)\s+i\s+(?:(?:recently|last|just)\s+)?install(?:ed)?(?:\s+(?:recently|lately|last))?|(?:show|list|tell)\s+(?:me\s+)?(?:the\s+|my\s+)?(?:recently|last|newly)\s+installed\s+(?:apps?|programs?|software))$"),
     ("users", r"^(?:(?:which|what)\s+(?:apps?|programs?)\s+(?:is|are)|(?:is\s+)?(?:any(?:thing|one|body)|some(?:thing|one|body)|(?:any|some)\s+(?:apps?|programs?))(?:\s+is)?|who(?:'s|\s+is)|what(?:'s|\s+is))\s+(?:currently\s+|still\s+|now\s+)?"
               r"(?:using|accessing|recording\s+(?:with|through)|listening\s+(?:to|through)|watching\s+(?:me\s+)?through)\s+(?:my\s+|the\s+)?(?:web\s?cam(?:era)?|camera|mic(?:rophone)?)(?:\s+(?:right\s+)?now)?$|"
+              r"^(?:who|can\s+any\s?(?:one|body))\s+(?:can\s+)?hear\s+me(?:\s+(?:right\s+)?now)?$|^(?:is\s+(?:any|some)\s?(?:one|body)|who(?:'s|\s+is))\s+listening(?:\s+to\s+me|\s+in)?(?:\s+(?:right\s+)?now)?$|"
               r"^is\s+(?:my|the)\s+(?:web\s?cam(?:era)?|camera|mic(?:rophone)?)\s+(?:being\s+used|in\s+use)(?:\s+(?:by\s+\w+(?:\s+\w+)?|(?:right\s+)?now))?$|^(?:which|what)\s+(?:app|program)\s+(?:last\s+used|used)\s+(?:my|the)\s+(?:web\s?cam(?:era)?|camera|mic(?:rophone)?)(?:\s+last)?$"),
     ("loud", r"^(?:(?:which|what)\s+(?:app|program|window|tab)s?\s+(?:is|are)\s+(?:making|playing|causing)\s+(?:(?:the|this|that|all|any|some)\s+)*(?:sounds?|noises?|audio)|where(?:'s|\s+is)\s+(?:this|that|the)\s+(?:sound|noise|music|audio)\s+coming\s+from|"
              r"what(?:'s|\s+is)\s+(?:making|playing)\s+(?:(?:the|this|that|all)\s+)*(?:sounds?|noises?|audio))(?:\s+(?:right\s+)?now)?$"),
@@ -334,7 +335,7 @@ def used_words(asked, got=None):
     """Who has the microphone open, by Windows' own list of its programs. The camera has no such list: since Windows 11 24H2 its record is a file only administrators may read, and the old
     one in the registry stopped (2026-12-29: here it says October), so that is said instead of a "nobody" that can't be known."""
     from . import mixer
-    if not re.search(r"\bmic", asked, re.I):
+    if not re.search(r"\b(?:mic|hear|listen)", asked, re.I):
         return "Windows keeps who uses the camera in a file that programs like me can't read. Windows' own Settings show it: Privacy & security, Camera, “Recent activity”."
     try:
         got = mixer.recording() if got is None else got
@@ -4782,6 +4783,8 @@ if __name__ == "__main__":  # python -m core.computer [--live]
                   "what's the temperature", "how hot is it outside", "when does the meeting start", "amount specification"):
         assert pc_fact(_said) is None, (_said, pc_fact(_said))
     # who uses the camera and the microphone, and what makes the sound (2026-12-29)
+    assert all(fact_kind(x) == "users" and "microphone" in used_words(x, {}) for x in ("who can hear me", "is anyone listening to me", "can anyone hear me right now?", "who is listening"))
+    assert not any(fact_kind(x) for x in ("can you hear me", "who can hear me in the next room", "is anyone listening to music", "who is listening to this song"))
     assert used_words("which app is using my camera").startswith("Windows keeps who uses the camera in a file") and used_words("who is using my mic", {}).startswith("No app has your microphone open")
     assert used_words("who is using my mic", {"monday.exe": 0}).startswith("Only I have your microphone open") and used_words("who is using my mic", {"zoom.exe": 0, "monday.exe": 0}).startswith("Zoom has your microphone open right now. So do I, to hear my name.")
     _s = lambda exe, p: type("S", (), {"exe": exe, "pid": 0, "peak": lambda self: p})()  # noqa: E731

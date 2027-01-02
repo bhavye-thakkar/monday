@@ -988,6 +988,8 @@ def parse_json_object(text, anthropic_envelope=False):
     return value
 
 
+
+
 class Monday:
     def __init__(self):
         self.db = DB(Path(os.environ.get("MONDAY_DB") or ROOT / "data" / "monday.db"))  # MONDAY_DB: test instances
@@ -2940,6 +2942,10 @@ class Monday:
         """The owner's words about one (router REMIND intent): the row is made before anything is said, so nothing is promised that won't ring."""
         d = remindmod.about(d["remind"], *bots.just_said(self.db, msg["id"], self.conv())[:2]) if msg else d["remind"]
         source = str((msg or {}).get("source") or "")
+        if d["op"] == "told":  # ("remind me a week before my sister's birthday": the day is the one they told Monday)
+            if not self._own_way(source):
+                return self.reply("Only you can ask me that: in my window, by voice or on your phone.", meta={"quiet": True})
+            d = remindmod.on_told(d, next((x["text"] for x in await asyncio.to_thread(memory.told, d["of"])), None))
         if d.get("kind") == "job" and d["op"] == "set" and not (FROM_OWNER.get() or source.startswith("phone:")):  # (what runs later runs as the owner's own: nobody else sets it)
             return self.reply("Only you can give me something to do later: in my window, by voice or on your phone.", meta={"quiet": True})
         clause = re.sub(r"[\s,]+(?:and|then)?\s*$", "", (getattr(self, "_early", {}).get(((msg or {}).get("meta") or {}).get("utterance")) or {}).get("clause") or "", flags=re.I)
@@ -5261,8 +5267,11 @@ class Monday:
                 self.reply("Only you can ask me that: in my window, by voice or on your phone.", meta={"quiet": True})
             elif intent == "MEMORY" and d.get("items"):
                 self.reply(memory_words(await asyncio.to_thread(memory.items)))
+            elif intent == "MEMORY" and d.get("till"):
+                self.reply(await asyncio.to_thread(self.told_day, d["till"], bool(d.get("age")), None, bool(d.get("weeks"))), meta={"memory": True})
             elif intent == "MEMORY" and d.get("rule") in ("memory:ask", "memory:forget"):
-                self.reply(await asyncio.to_thread(self.told_text, d.get("about") or d["request"], bool(d.get("about"))), meta={"memory": True})
+                said = await asyncio.to_thread(self.told_text, d.get("about") or d["request"], bool(d.get("about")))
+                self.reply(said, meta={"memory": True, **({"speak": "It's on your screen."} if recall.masked(said) != said else {})})  # (a password is shown, never said aloud)
             elif intent == "MEMORY":
                 said = await self.recall_meeting(d["request"])  # a saved MOM that speaks of it answers first (docs/adr/0032)
                 self.reply(said or self.recall(d["request"], msg["id"]), meta={"memory": True, **({"answer": True} if said else {})})
@@ -6757,6 +6766,19 @@ class Monday:
                 return "Not yet: my ear is still starting."
             return ("My microphone is open, but no sound has come from it yet." if st["stage"] == "open" else "Yes, my microphone is on and sound comes in.") + \
                 (f" I act on what starts with {st['wake']}." if st.get("wake") else "")
+        if what == "kept":  # ("are you recording what i say": from the settings and the ear, 2027-01-01. A MOM's words have a reader of their own)
+            st, mom, flow = self.ear.status(), self.db.setting("minutes_reader") or "flow", self.db.setting("default_stt") == "flow"
+            return " ".join(x for x in (
+                "What my microphone hears isn't kept as sound.",
+                {"closed": "My microphone is off now.", "blocked": "My microphone is off or muted in Windows now.", "unavailable": "My ear isn't working right now."}.get(st["stage"]) or (
+                    f"My microphone is on. What it hears before “{st['wake']}” is dropped and written down nowhere." if st.get("wake") else
+                    "My microphone is on, and what it hears and I don't act on can still be read in our chat."),
+                f"To be turned into words, what you say to me goes to Google{' and Wispr Flow' if flow else ''}; Settings, Voice can keep it on this PC." if st["reads"] == "google" else
+                "What you say to me is turned into words on this PC.",
+                ("A meeting I take the minutes of is read on this PC too" if mom == "pc" else f"The sound of a meeting I take the minutes of does go to Google{' and Wispr Flow' if mom == 'flow' else ''} to be read, unless you set “Words read by” to This PC")
+                + (", like the one running now." if self.minutes.on else "."),
+                "The words you say or type to me stand in our chat on this PC and go to the AIs that help me answer.",
+                "I also keep a voice print here, the numbers by which I know it's you." if self.db.setting("my_voiceprint") is not None else "") if x)
         if what == "recording":
             mom = self.minutes
             if not mom.on:
@@ -7723,6 +7745,12 @@ class Monday:
         """“Open my garden ideas note”, “delete the note trip plan” -> that note, when there is one called so; several: asked which. Else `d` as it is (2027-01-01: a program of that name was looked for)."""
         from . import notes as notebook
         said = router._name_lead(self.name).sub("", text.strip(), count=1)
+        if [(s["action"], s["args"].get("page")) for s in d.get("steps") or []] == [("open", "wifikey")] and self._own_way(self._came_from()) and memory.told(ask := d.get("hinglish") or said):  # "what's my wifi password": Windows' own page shows it, unless they told Monday
+            return {**d, "intent": "MEMORY", "tool": None, "agent": None, "rule": "memory:ask", "steps": None, "request": ask}
+        # "add socks to packing": their list of that name, when there is one (2027-01-01: a chat AI said "added", and nothing was)
+        if d["intent"] == "CHAT" and (it := re.fullmatch(r"(?:please\s+)?(?:add|put)\s+(\S.*?)\s+(?:to|on|onto|in)\s+(?:(?:my|the)\s+)?([^\W_][\w' -]{1,30}?)\s*[.!]?", said, re.I)) and not re.search(r"\blist$", it[2], re.I) \
+                and executor.phone_has(self.db, self._came_from(), "personal") is not False and [r["title"].casefold() for r in notebook.titled(self.db, f"{it[2]} list")] == [f"{it[2]} list".casefold()]:
+            return {**router.route(f"add {it[1]} to my {it[2]} list", []), "request": d.get("request") or said}
         new = router.note_renamed(said) or (None, None)
         m = (new[0], False) if new[0] else router.note_named(said) if d["intent"] in ("CHAT", "TASK", "TOOL", "CLARIFY") and (d.get("tool") != "notes" or d.get("rule") == "notes:find") else None
         rows = notebook.titled(self.db, m[0]) if m and executor.phone_has(self.db, self._came_from(), "personal") is not False else []  # (a phone that may not see the notes hears no title)
@@ -9017,11 +9045,14 @@ class Monday:
             text = " → ".join(x if len(x) <= 200 else x[:200].rsplit(" ", 1)[0] + "…" for x in (re.sub(r"\s+", " ", re.sub(r"[*_`#]", "", x)).strip() for x in (asked, answer)) if x)
             if not text:
                 return self.reply("Nothing was said here just before, so there's nothing for me to remember. Say it in one sentence, like “remember that my locker is number 12”.")
+        if not kind:  # (memory:secret: told, but not to be kept)
+            return self.reply("That looks like a password or a private number, so I sent it to no chat AI and didn't keep it. Say “remember that …” with it, and I keep it on this PC and show it when you ask.", meta={"memory": True})
         note = memory.remember(kind, text, self.known_names(), source=f"message {msg['id']}")
-        self.receipt(None, "memory.remember", "success", {"kind": kind, "note": str(note.relative_to(ROOT)) if note.is_relative_to(ROOT) else str(note), "text": text})
-        self.emit("MEMORY_SAVED", {"kind": kind, "text": text, "note": note.stem})
+        shown = recall.masked(text)  # (a password or code: kept as it was said, in the vault on this PC only, and repeated nowhere)
+        self.receipt(None, "memory.remember", "success", {"kind": kind, "note": str(note.relative_to(ROOT)) if note.is_relative_to(ROOT) else str(note), "text": shown})
+        self.emit("MEMORY_SAVED", {"kind": kind, "text": shown, "note": note.stem})
         if not quiet:
-            self.reply(f"Noted: {text}. Saved to {note.stem} in your Obsidian vault.", meta={"memory": True})
+            self.reply(f"Noted: {text}. Saved to {note.stem} in your Obsidian vault." if shown == text else f"Noted, in {note.stem} on this PC. I leave it out of everything I send to the AIs, and I don't say it aloud: ask me for it by name and it's on your screen.", meta={"memory": True})
 
     def cmd_ui(self, d, source):
         """Show brain / messages / home. Since 2026-10-13 Monday is a desktop app only: the brain page and the phone's control center were
@@ -9772,7 +9803,21 @@ class Monday:
         for g in got:
             memory.forget(g["id"])
         self.receipt(None, "memory.forget", "success", {"lines": len(got)})
-        return f"Forgotten: “{got[0]['text']}”. The line now stands in Forgotten.md in your vault, where I don't look."
+        return f"Forgotten: “{recall.masked(got[0]['text']).replace('[left out]', '…')}”. The line now stands in Forgotten.md in your vault, where I don't look."
+
+    def told_day(self, of, age=False, now=None, weeks=False):
+        """“How many days until my sister's birthday”, “how old am I”: from the day the owner told Monday, counted by the calendar; a day it doesn't know is asked for, never guessed."""
+        got = memory.told(of)
+        if not got:
+            return f"I don't know when {re.sub(r'^(?:my|our)', 'your', of, flags=re.I)} is. Tell me once, like “{of} is on 4 March{' 1990' if age else ''}”, and I can count it."
+        said, day = got[0]["text"], memory.told_date(got[0]["text"])
+        on = day and remindmod.day_of(day[0], now)
+        if not on:
+            return f"You told me: “{said}”. I can't read a day of the calendar in that."
+        on = f"{on.day} {on:%B}"
+        if age:
+            return remindmod.years_since(f"{on} {day[1]}", born=True, now=now) if day[1] else f"You told me: “{said}”, without the year. Say it once more with the year and I can count."
+        return f"{remindmod.time_until(on, now, weeks=weeks)} You told me: “{said}”."
 
     async def recall_meeting(self, text):
         """"What did we decide about the website?": when a saved MOM speaks of it, the answer comes from that MOM's record (docs/adr/0032). None: memory's own search answers."""
@@ -11406,7 +11451,7 @@ def memory_words(items):
     own, rest = [m for m in items if m["kind"] in ("preference", "fact")], [m for m in items if m["kind"] not in ("preference", "fact")]
     if not items:
         return "Nothing yet. Say “remember that …” and I keep it."
-    said = "\n".join(f"• {memory.gist(m['text'])}" for m in own[:12]) if own else ""
+    said = "\n".join(f"• {recall.masked(memory.gist(m['text']))}" for m in own[:12]) if own else ""  # (a whole list is read aloud: a password in it isn't)
     more = [f"{len(own) - 12} more about you"] * (len(own) > 12) + [f"{len(rest)} about your research and projects"] * bool(rest)
     return (f"About you I remember:\n{said}\n" if own else "About you yourself nothing yet. ") + (f"And {' and '.join(more)}. " if more else "") + "The Library page shows all of it, and there you can correct or forget a line."
 
@@ -11750,6 +11795,20 @@ if __name__ == "__main__":  # python -m core.monday: the pure rules here (the re
     globals()["EAR_TICK_S"], tick_ = 0, EAR_TICK_S
     asyncio.run(_ear_check())
     globals()["EAR_TICK_S"] = tick_
+    _told, memory.told = memory.told, lambda q: [{"text": t} for k, t in (("my birthday", "my birthday is March 4th, 1990"), ("my sister's birthday", "my sister's birthday is on 2 January"), ("our anniversary", "our anniversary is 9/5")) if k == q]
+    try:  # a day they told Monday, counted (2027-01-02)
+        _day = lambda of, age=False: Monday.told_day(None, of, age, now=time.mktime((2027, 1, 2, 12, 0, 0, 0, 0, -1)))  # noqa: E731
+        assert _day("my birthday") == "Thursday, 4 March 2027: 61 days from now. You told me: “my birthday is March 4th, 1990”." and _day("my birthday", True).startswith("Born on 4 March 1990, a Sunday: 36 years old now, and 37 in 61 days"), (_day("my birthday"), _day("my birthday", True))
+        assert "2 January 2027: today." in _day("my sister's birthday") and "without the year" in _day("my sister's birthday", True) and "can't read a day" in _day("our anniversary") and _day("my brother's birthday").startswith("I don't know when your brother's birthday is."), _day("my sister's birthday")
+    finally:
+        memory.told = _told
+    _kept = lambda said="local", stage="speech", wake="okay Monday", mom=False, print_=None, reader=None: Monday.about_me(_ty.SimpleNamespace(  # noqa: E731  ("are you recording what i say", 2027-01-01)
+        ear=_ty.SimpleNamespace(status=lambda: {"stage": stage, "wake": wake, "reads": "whisper" if said == "local" else "google"}), minutes=_ty.SimpleNamespace(on=mom),
+        db=_ty.SimpleNamespace(setting=lambda k: {"default_stt": said, "my_voiceprint": print_, "minutes_reader": reader}.get(k))), "kept")
+    assert "say to me is turned into words on this PC" in _kept() and "before “okay Monday” is dropped" in _kept() and "voice print" not in _kept() and "running now" not in _kept(), _kept()
+    assert "meeting I take the minutes of does go to Google and Wispr Flow" in _kept() and "does go to Google to be read" in _kept(reader="google") and "Google" not in _kept(reader="pc"), _kept()  # (the unset choice sends a MOM's sound out: said)
+    assert "say to me goes to Google;" in _kept(None) and "goes to Google and Wispr Flow;" in _kept("flow") and "voice print" in _kept(print_=[1.0]) and "running now" in _kept(mom=True), _kept(None)
+    assert "is off now" in _kept(stage="closed") and "muted" in _kept(stage="blocked") and "isn't working" in _kept(stage="unavailable") and all("microphone is on" not in _kept(stage=x) for x in ("closed", "blocked", "unavailable")) and "read in our chat" in _kept(wake=None)
 
     since = [0]
 
@@ -16289,7 +16348,25 @@ if __name__ == "__main__":  # python -m core.monday: the pure rules here (the re
             db.set_setting("last_listed", {})
             from . import notes as notebook
             _ids = [notebook.create(db, t, "roses")["id"] for t in ("Garden ideas", "Garden ideas for May", "Trip plan")]
+            _told, _way = memory.told, FROM_OWNER.set(True)
+            try:  # "what's my wifi password": what they told, else Windows' own page
+                memory.told = lambda q: [{"id": 1, "text": "my wifi password is Kite7-Lamp3"}]
+                _w = router.route("what's my wifi password", [])
+                assert (m.note_by_name(_w, "what's my wifi password")["rule"], m.told_text("what's my wifi password")) == ("memory:ask", "You told me: “my wifi password is Kite7-Lamp3”.")
+                assert m.note_by_name({**_w, "hinglish": "what is my wifi password"}, "mera wifi password kya hai")["request"] == "what is my wifi password"
+                memory.told = lambda q: []
+                assert m.note_by_name(_w, "what's my wifi password")["steps"][0]["args"]["page"] == "wifikey"
+            finally:
+                memory.told = _told
+                FROM_OWNER.reset(_way)
+            _kept = []
+            _r = types.SimpleNamespace(reply=lambda t, **k: _kept.append(t), receipt=lambda *a, **k: _kept.append(str(a)), emit=lambda *a, **k: _kept.append(str(a)), known_names=lambda: [], db=db)
+            Monday.cmd_remember(_r, None, "", {"id": 1})
+            assert "no chat AI" in _kept[-1] and "my wifi password is [left out]" in memory_words([{"kind": "fact", "text": "my wifi password is Kite7-Lamp3"}]), _kept
             _by = lambda t: m.note_by_name({"intent": "CHAT", "rule": "fallback"}, t)  # noqa: E731
+            assert _by("add socks to packing")["intent"] == "CHAT"  # (no such list: not made unasked)
+            notebook.create(db, "Packing list", "- hat")
+            assert _by("add socks to packing")["steps"][0]["args"] == _by("Monday, put socks on my packing")["steps"][0]["args"] == {"name": "Packing list", "op": "add", "items": ["socks"]} and _by("add music to my video")["intent"] == "CHAT"
             assert m.note_by_name({"intent": "TOOL", "tool": "notes", "rule": "notes:find", "steps": []}, "read the note called trip plan")["steps"][0]["args"] == {"note": _ids[2]}
             assert _by("rename my note trip plan to Goa")["steps"][0]["args"] == {"note": _ids[2], "title": "Goa"} and _by("rename my delivery note to parcels")["clarify"].startswith("I found no note called “delivery”")
             assert "rename the first one to roses" in _by("rename my garden note to roses")["clarify"]

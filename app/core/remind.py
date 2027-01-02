@@ -141,6 +141,8 @@ _MOVE = (re.compile(rf"^(?:move|change|shift|push|reschedule|postpone|delay|upda
          re.compile(rf"^add\s+(?P<len>{_DUR})\s+(?:to|on)\s+{_WHICH}$", re.I))
 _RANG = re.compile(r"^(?:(?:did|have)\s+i\s+miss(?:ed)?\s+(?:any|an?|my|the)\s+(?P<a>reminder|alarm|timer)s?|(?:what|which)\s+(?P<b>reminder|alarm|timer)s?\s+(?:(?:did|have)\s+i\s+miss(?:ed)?|rang|went\s+off)|"
                    r"(?:(?:any|my|show(?:\s+me)?(?:\s+my)?)\s+)?missed\s+(?P<c>reminder|alarm|timer)s?|did\s+(?:my|the|any|an?)\s+(?P<d>reminder|alarm|timer)s?\s+(?:already\s+)?(?:ring|go\s+off))(?:\s+(?:today|this\s+morning|last\s+night|yet))?$", re.I)
+_LAST = re.compile(r"^(?:(?:what(?:'s|\s+is|\s+was)|show(?:\s+me)?|tell\s+me|read(?:\s+me)?)\s+(?:my|the|your)\s+last\s+(?P<a>reminder|alarm)(?:\s+(?:about|for|that\s+rang))?|(?:what|which)\s+(?P<b>reminder|alarm)\s+(?:just\s+rang|rang\s+last|was\s+that)|"
+                   r"what\s+(?:did\s+you\s+(?:just|last)\s+remind\s+me\s+(?:of|about)|was\s+that\s+(?P<c>reminder|alarm)(?:\s+(?:about|for))?))(?:\s+just\s+now)?$", re.I)  # (2027-01-01: "what was my last reminder" went to the calendar)
 _AGAIN = re.compile(rf"^(?:snooze(?:\s+(?:it|that|this|(?:the|my|that|this)\s+(?:alarm|reminder|timer)))?|remind\s+me\s+(?:(?:about|of)\s+(?:it|that|this)\s+)?again)"
                     rf"(?:\s+(?:(?:for|until|till)\s+)?(?:(?P<len>{_DUR})|(?P<when>{_TIMES})))?$", re.I)
 AGAIN_S, JUST_RANG_S = 600, 3600  # "snooze" with no length; one that rang longer ago than this isn't what "again" means
@@ -560,6 +562,30 @@ def happened_words(r, how):
     return f"Reminder: {yours(what)}. {how}" if what else f"You wanted to know: {how}"
 
 
+# a reminder on a day they told Monday, its parts in any order: "remind me (every year) (at 6 pm) (to call her) 3 days before my sister's birthday (every year) (at 6 pm) (to call her)"
+_TOLD_WHEN = r"(?:\s+(?:every|each)\s+year|\s+at\s+\d{1,2}(?:[:.]\d\d)?(?:\s*[ap]\.?m\.?)?(?:\s+(?:in\s+the\s+(?:morning|afternoon|evening)|at\s+night))?)*"
+_TOLD_BACK = r"(?:(?:the|an?|one|two|three|four|five|six|seven|ten|\d{1,2})\s+(?:day|week|month)s?\s+(?:before|ahead\s+of|in\s+advance\s+of|in\s+advance|earlier))"
+_TOLD = re.compile(rf"^(?:please\s+|(?:can|could)\s+you\s+)?(?:remind\s+me|(?:don'?t|do\s+not)\s+let\s+me\s+forget|(?:set|make|add|create)\s+(?:me\s+)?(?:a\s+)?(?P<y>yearly\s+)?reminder(?:\s+for\s+me)?)(?P<w1>{_TOLD_WHEN})(?:\s+to\s+(?P<to1>\S.*?))?"
+                   rf"(?:\s+(?:(?P<b1>{_TOLD_BACK})|(?P<on>on)|of|about|for|(?:when|that)\s+it(?:'s|\s+is)))?\s+(?P<x>(?:my|our)\s+(?:[\w'’-]+\s+){{0,3}}?(?:birthday|anniversary))(?:\s+(?P<b2>{_TOLD_BACK}))?(?P<w2>{_TOLD_WHEN})(?:\s+to\s+(?P<to2>\S.*?))?\s*[.!?]?$", re.I)
+
+
+def on_told(d, line, now=None):
+    """The reminder `parse` read as "told", on the day in `line` ("my sister's birthday is on 9 May", what they told Monday); no such line, or no day in it: what to say instead (2027-01-02)."""
+    from . import memory
+    now = now or time.time()
+    day = line and memory.told_date(line)
+    on = day and day_of(day[0], now)
+    if not on:  # (before, it spoke of Google Calendar and that "nothing was changed")
+        return {"op": "cant", "kind": "reminder", "why": (f"You told me: “{line}”. I can't read a day of the calendar in that." if line else f"I don't know when {re.sub(r'^(?:my|our)', 'your', d['of'], flags=re.I)} is.") + f" Say it with the day, like “remind me of {d['of']} on 4 March”."}
+    n, unit = d["back"] or (0, "day")
+    y, mo = divmod(on.year * 12 + on.month - 1 - n, 12)
+    ring = on.replace(year=y, month=mo + 1, day=min(on.day, calendar.monthrange(y, mo + 1)[1])) if unit == "month" else on - timedelta(days=n * (7 if unit == "week" else 1))
+    if ring.date() <= datetime.fromtimestamp(now).date():  # (today's, or its week before has begun: next year's)
+        ring, on = (day_of(f"{z.day} {_MONTHS[z.month - 1]} {z.year + 1}", now) or z.replace(year=z.year + 1, month=3, day=1) for z in (ring, on))
+    it = parse(f"remind me {'every year ' if d['yearly'] else ''}on {ring.day} {_MONTHS[ring.month - 1]}{'' if d['yearly'] else f' {ring.year}'}{' ' + d['at'] if d['at'] else ''} to remember it", now)
+    return {**it, "what": d["what"] or d["of"] + (f" on {on.day} {on:%B}" if n else "")} if it and it["op"] == "set" else {"op": "cant", "kind": "reminder", "why": "I couldn't make that reminder. Say it with the day, like “remind me on 4 March at 9 to call her”."}
+
+
 def parse(c, now=None):
     """One clause -> {"op": "set", "kind", "what", "at", "every", "for"} | {"op": "cant", "why"} | {"op": "list"} | {"op": "cancel", "kind", "what", "all"}, or None:
     not about these (or for another app's list)."""
@@ -567,6 +593,11 @@ def parse(c, now=None):
     c = spaced(_in_words(re.sub(r"\s+", " ", (c or "").replace("’", "'")).strip()))
     for rx, full in _SHORT:
         c = rx.sub(full, c)
+    if (m := _TOLD.match(c)) and not (m["to1"] and m["to2"]):
+        back, at = (m["b1"] or m["b2"] or "").lower().split()[:2], re.search(r"\bat\s+.*?(?=\s+(?:every|each)\s|$)", m["w1"] + m["w2"], re.I)
+        if m["on"] or back or not (at or m["to1"]):  # ("… of my sister's birthday at 9": today at 9; "to buy a gift for …": no day said. Both as before)
+            return {"op": "told", "kind": "reminder", "of": m["x"], "back": back and [int(back[0]) if back[0].isdigit() else _N.get(back[0], 1), back[1].rstrip("s")], "at": at and at[0],
+                    "yearly": bool(m["y"] or re.search(r"\b(?:every|each)\s+year", m["w1"] + m["w2"], re.I)), "what": m["to1"] or m["to2"]}
     ahead = _MONTHS[datetime.fromtimestamp(now).month % 12]  # ("the 30th of next month" was set in this one until 2026-12-26)
     c = re.sub(rf"\b(?:on\s+)?(?:the\s+)?({_TH})\s+(?:of\s+)?next\s+month\b|\bnext\s+month\s+on\s+(?:the\s+)?({_TH})\b", lambda m: f"on {m[1] or m[2]} {ahead}", c, flags=re.I)
     m = _QUIET.match(c)
@@ -659,6 +690,8 @@ def parse(c, now=None):
         to = f"in {g['whole']}" if g.get("whole") else g.get("to")
         return {"op": "move", "kind": m["kind"].lower(), "what": " ".join(filter(None, (m["name"], g.get("what")))), "next": bool(m["next"]),
                 "to": re.sub(rf"^(?={_HOURS})(?!at\b)", "at ", to, flags=re.I) if to else None, "by": seconds(m["len"]) * (-1 if g.get("early") else 1) if m["len"] else None}
+    if m := _LAST.match(c):
+        return {"op": "rang", "kind": next(filter(None, m.groups()), "reminder").lower(), "last": True}
     m = _RANG.match(c)
     if m:
         return {"op": "rang", "kind": next(filter(None, m.groups())).lower()}
@@ -1100,6 +1133,9 @@ def answer(db, d, now=None):
         if rows[0]["rung_at"] is None:
             db.update("reminders", "id", rows[0]["id"], cancelled_at=now)
         return answer(db, {"op": "set", "kind": "timer", "what": rows[0]["text"], "at": now + rows[0]["at"] - rows[0]["created_at"], "every": None}, now)
+    if d["op"] == "rang" and d.get("last"):
+        r = db.one("SELECT * FROM reminders WHERE rung_at IS NOT NULL AND kind=? ORDER BY rung_at DESC, id DESC LIMIT 1", d["kind"])
+        return f"Your last {d['kind']}" + (f", “{r['text']}”," if r["text"] else "") + f" rang {re.sub(r'^(?=\d)', 'at ', say_time(r['rung_at'], now))}." if r else f"No {d['kind']} has rung yet."
     if d["op"] == "rang":
         rows = [r for r in db.all("SELECT * FROM reminders WHERE rung_at>? ORDER BY rung_at, id", now - 86400) if r["kind"] == d["kind"]]
         clock = lambda t: ("" if datetime.fromtimestamp(t).date() == datetime.fromtimestamp(now).date() else "yesterday at ") + datetime.fromtimestamp(t).strftime("%H:%M")  # noqa: E731
@@ -1334,6 +1370,21 @@ def time_between(ask, now=None):
 def _selfcheck():
     import tempfile
     from pathlib import Path
+    # a reminder on a day they told Monday (2027-01-02)
+    _noon, _told = datetime(2027, 1, 2, 12).timestamp(), {"my birthday": "my birthday is on March 4th, 1990", "my sister's birthday": "my sister's birthday is on 2 January", "our anniversary": "our anniversary is 9/5"}
+
+    def _on(x):
+        d = parse(x, _noon)
+        d = d and d["op"] == "told" and on_told(d, _told.get(d["of"]), _noon)
+        return d and ((d["what"], datetime.fromtimestamp(d["at"]).strftime("%Y-%m-%d %H:%M"), (d["every"] or {}).get("month")) if d["op"] == "set" else d["why"])
+    for x, want_ in (("remind me of my birthday", ("my birthday", "2027-03-04 09:00", None)), ("remind me a week before my birthday to book a table", ("book a table", "2027-02-25 09:00", None)), ("remind me the day before my birthday", ("my birthday on 4 March", "2027-03-03 09:00", None)),
+                     ("remind me on my birthday every year at 7 pm to call mom", ("call mom", "2027-03-04 19:00", 3)), ("remind me to call her on my sister's birthday", ("call her", "2028-01-02 09:00", None)), ("remind me to order a cake 2 days before my birthday at 18:30", ("order a cake", "2027-03-02 18:30", None)),
+                     ("remind me of my birthday a week before", ("my birthday on 4 March", "2027-02-25 09:00", None)), ("remind me every year on my birthday", ("my birthday", "2027-03-04 09:00", 3)), ("set a yearly reminder for my birthday", ("my birthday", "2027-03-04 09:00", 3)), ("remind me when it's my birthday", ("my birthday", "2027-03-04 09:00", None)),
+                     ("remind me at 7 pm to pack one day before my birthday", ("pack", "2027-03-03 19:00", None)), ("remind me one day before my birthday at 8 in the evening", ("my birthday on 4 March", "2027-03-03 20:00", None)), ("remind me 1 month before my birthday", ("my birthday on 4 March", "2027-02-04 09:00", None)),
+                     ("remind me of my brother's birthday", "I don't know when your brother's birthday is. Say it with the day, like “remind me of my brother's birthday on 4 March”.")):
+        assert _on(x) == want_, (x, _on(x), want_)
+    assert "9/5" in _on("remind me of our anniversary") and parse("remind me of my brother's birthday on 4 March", _noon)["op"] == "set"
+    assert not any(_on(x) for x in ("remind me of my birthday at 9", "remind me about my birthday party tomorrow", "remind me to buy a gift for my birthday", "remind me to call mom on my birthday to say hi", "when is my birthday"))
 
     from .db import DB
     now = datetime(2026, 12, 23, 14, 0).timestamp()  # a Wednesday, 2 pm
@@ -1537,6 +1588,9 @@ def _selfcheck():
             drop(db, r["id"])
         assert say("did i miss any reminders", t2 + 5 * 86400).startswith("No reminder rang in the last 24 hours")
         add(db, {"kind": "reminder", "what": "call Mia", "at": t2, "every": None}, t2 - 60), due(db, t2 + 3600)
+        last_ = [say("what was my last reminder", t2 + 5 * 86400), say("what did you just remind me of", t2 + 3700), say("which alarm just rang", t2 + 3700)]
+        assert last_ == ["Your last reminder, “call Mia”, rang on 28 December at 15:40.", "Your last reminder, “call Mia”, rang at 15:40.", "Your last alarm, “wake up”, rang on 26 December at 12:00."] and answer(db, {"op": "rang", "kind": "timer", "last": True}, 0).startswith(("No timer has rung", "Your last timer")), last_
+        assert not any(_LAST.match(x) for x in ("what was my last meeting", "what's my next reminder", "delete my last reminder", "what was that", "show my last alarm clock app"))
         assert say("did i miss any reminders", t2 + 3700) == "In the last 24 hours: “call Mia” rang 15:40, late: it was for 14:40 and I wasn't running then."
         db.c.execute("DELETE FROM reminders WHERE text='call Mia'")
         assert say("snooze it for 5 minutes", t1 + 80).startswith("I'll remind you at 13:06") and say("cancel all reminders", t1 + 81).startswith("Cancelled")

@@ -87,7 +87,7 @@ IN = r"(?:pe|par|per|pr|upar|mein|me|main|ma)"  # on / in
 MUSIC = r"(?:(?:koi|kuch|kuchh|kai|kaik|thod[aeiou])\s+(?:s[aei]\s+)?)?(?:(?:achha|accha|acha|sara|saru|ek)\s+)?(?:gaana|gana|gaane|gane|songs?|music|geet|gito|sangeet)"
 BIT = r"(?:(?:thod[aeiou]|zara|jara|halk[aei])(?:\s+s[aei])?)"  # a bit: one step, as "turn it down a bit" is
 LIT = rf"(?:(?:{BIT}\s+)?(?:(?:screen\s+(?:ki|ni)\s+)?(?:brightness|roshni)|screen\s+(?:ki|ni|no|nu)\s+(?:light|prakash))(?:\s+(?:ko|ne))?(?:\s+{BIT})?)"  # ("light" alone is the room's)
-VOL = rf"(?:(?:{BIT}\s+)?(?:(?:gaan[ae]|gan[ae]|gito|song|music|video|speakers?|head\s?phones?)\s+(?:ki|ka|ni|no|nu)\s+)?(?:awaaz|awaz|avaaz|avaj|awaj|aawaz|aavaj|volume|sound)(?:\s+(?:ko|ne))?(?:\s+{BIT})?)"
+VOL = rf"(?:(?:{BIT}\s+)?(?:(?:gaan[ae]|gan[ae]|gito|song|music|video|speakers?|head\s?phones?)\s+(?:ki|ka|ni|no|nu)\s+)?(?:awaaz|awaz|avaaz|avaj|avaaj|awaj|aawaz|aavaj|volume|sound)(?:\s+(?:ko|ne))?(?:\s+{BIT})?)"
 PC = r"(?:(?:my|mera|meri|mere|maru|mara|maara|maro|apna|ye|yeh|pura)\s+)?(?:computer|pc|laptop|system)(?:\s+(?:ko|ne))?"
 SITES = r"(?:youtube|yt|google|spotify|amazon|flipkart|gmail|github|wikipedia|netflix|bing|maps)"
 _BROWSER = r"(?:google\s+chrome|chrome|brave|edge|firefox|opera)"
@@ -487,6 +487,35 @@ def _one(words, said, now):
         return "delete my last note"
     if m(r"(?:mera\s+|meri\s+|maru\s+)?(?:last|aakhri|akhri|chhell[ou])\s+download\s+(?:kahan|kaha|kya)\s+(?:hai|he|chhe|che|gaya)"):
         return "where is my last download"
+    if x := m(r"(?:kya\s+|shu\s+)?(?:tum|tu|aap|tame)\s+(?:hamesha\s+)?(?:(?P<all>sab(?:\s*kuch)?|badhu)|(?:mer[iae]|mar[iau]|mujhe)(?:\s+(?:aa?wa+[zj]|baat(?:ein|e|en)?|vaato))?)\s+(?P<v>record\s+kar|sun|save\s+kar|store\s+kar)(?:t[aei]|o)?(?:\s+rah[aei])?(?:\s+(?:ho|hai|cho|che|hain))"):
+        return "do you listen to everything i say" if x["all"] and x["v"].lower().startswith("sun") else "do you record what i say"
+    if x := m(r"(?:(?:mer[aei]|mar[uio])\s+)?(?:a+khri|akhiri|last|pichhl[ai]|chh?ell[uoi])\s+(?P<k>reminder|alarm)\s+(?:kya|kaun\s?sa|shu|su|kayu)\s+(?:tha|thi|hatu|hato)"):
+        return f"what was my last {x['k'].lower()}"
+    if m(r"(?:mer[iae]|mar[iuo])\s+(?:baat(?:ein|e|en)?|vaat|aa?wa+[zj]|ava+[zj])\s+(?:kaun|kon|koi)\s+(?:sun|sambh(?:a|e)?l)\w*(?:\s+raha)?(?:\s+(?:hai|che|chhe))?"):
+        return "who can hear me"
+    if x := m(r"(?:(?:mer[aei]|mar[aiu])\s+)?(?P<k>downloads|documents|photos|videos|screenshots)\s+(?:kaha+n?|kya+)\s+ja+(?:t[ei]|y)(?:\s+(?:hai+n?|che|chhe))?"):
+        return f"where do my {x['k'].lower()} go"
+    if m(rf"(?:mer[aei]|mar[aiou])\s+(?:birthday|bday|jana?m\s?din|jana?mdivas)\s+(?:{IN}|ko|ke\s+liye|tak|aane\s+mein)\s+(?:kitn[ae]|ketl[ao])\s+(?:din|divas)(?:\s+(?:baa?ki|bach[ae]|rah[aei]))?(?:\s+(?:hai+n?|che|chhe))?"):
+        return "how many days until my birthday"
+    if x := m(r"(?:mer[aei]|mar[aiou]|hamar[aei]|amar[aiou])\s+(?P<k>(?:[a-z][\w-]*\s+){1,2}(?:password|pass\s?code|pin|otp|code))\s+(?:(?P<q>kya|shu|su)\s+(?:hai|che|chhe|tha|hatu|hato)|(?P<v>(?=\S*\d)\S{3,40})(?:\s+(?:hai|che|chhe)|\s+(?P<keep>yaad\s+(?:rakh\w*|raakh\w*))))"):
+        return f"what is my {x['k'].lower()}" if x["q"] else f"{'remember ' if x['keep'] else ''}my {x['k'].lower()} is {x['v']}"
+    if m(r"(?:mer[iae]|mar[iu])\s+(?:umm?ar|umr|age)\s+(?:kitn[ia]|kya|ketli|shu)(?:\s+(?:hai|che|chhe))?"):
+        return "how old am i"
+    if x := m(rf"(?:(?:mujhe|mane)\s+)?{_MINE}{_WHAT}(?:\s+(?:se|na|thi|ke|ka|nu|ko)(?:\s+(?P<n>ek|do|teen|be|tran|\d{{1,2}})\s+(?P<u>din|divas|hafte|hafta|athvadi[ya]+)\s+(?:pehle|pahle|pehla|pahela|aagal))?)?\s+(?:yaad\s+(?:dila(?:na|o|\s?dena)|karana|karav(?:jo|ajo|o|vanu))|remind\s+kar(?:na|o|jo))"):
+        if x["day"]:
+            n = {"ek": "one", "do": "two", "be": "two", "teen": "three", "tran": "three"}.get((x["n"] or "").lower(), x["n"])
+            back = f"{n} {'day' if x['u'][0].lower() == 'd' else 'week'}{'' if n in ('one', '1') else 's'} before" if n else "of"
+            return f"remind me {back} {_whose(x)}"
+    if x := m(r"(?:(?:mujhe|mane)\s+)?(?P<n>(?!(?:(?:is|us|un|in|sab)(?:ko|e|se)?|mere|apne|ene|emne|tene|badha\w*|kis)\b)[^\W\d_]+)\s+(?:ke\s+|na\s+)?na+m\s+(?:se|thi)\s+(?:bula(?:o|na|ya\s+karo)|bolav(?:o|jo))"):
+        return f"call me {x['n']}"
+    if m(r"(?:mer[iae]|mar[iau])\s+aa?wa+[zj]\s+(?:kaha+n?|kya)\s+ja+(?:ti|y|i)(?:\s+(?:hai|che))?"):
+        return "where does my voice go"
+    d_ = r"(?P<d>aaj|aaje|kal|gaikale)"
+    if (x := m(rf"(?:maine\s+|me\s+)?(?:jo\s+)?{d_}\s+(?:maine\s+|me\s+)?(?:jo\s+)?(?P<k>file|pdf|document|photo)\s+(?:maine\s+)?(?:bana(?:yi|i|ya)|save\s+ki)(?:\s+(?:thi|tha|hai))?\s+(?:(?:wo|woh|use|usko)\s+)?(?P<v>{SHOW}|{FIND})")) or \
+       (x := m(rf"{d_}\s+banav(?:eli|elo|elu|i\s+hati\s+(?:e|te))\s+(?P<k>file|pdf|document|photo)\s+(?P<v>{SHOW}|{FIND})")) or (x := m(rf"{d_}\s+wal[ia]\s+(?P<k>file|pdf|document)\s+(?P<v>(?!{OPEN}){SHOW}|{FIND})")):
+        return f"{'open' if re.match(OPEN, x['v'], re.I) else 'find'} the {x['k'].lower()} i {'had open' if re.search(r'wal[ia]', x[0], re.I) else 'made'} {'today' if x['d'].lower().startswith('aaj') else 'yesterday'}"
+    if x := m(rf"{d_}\s+(?:ki|ke|ni|na)\s+(?:sab\s+|saari\s+|badhi\s+)?files?\s+(?:{SHOW}|{FIND})"):
+        return f"which files did i open {'today' if x['d'].lower().startswith('aaj') else 'yesterday'}"
     if x := m(rf"(?:(?:mer[aei]|mar[aiou]|apn[aei])\s+)?(?:bluetooth\s+)?(?P<w>head\s?phones?|ear\s?phones?|ear\s?buds|speakers?)(?:\s+ko)?\s+(?P<v>connect|disconnect|pair)\s+{DO}"):
         return f"{x['v'].lower()} my {'speaker' if x['w'].lower().startswith('s') else 'headphones'}"
     if x := m(rf"(?:(?:mer[aei]|mar[aiou]|apn[aei])\s+)?(?:(?P<g>gaan[ae]|music|songs?|geet)\s+|(?:sound|audio|aawaa?[zj]|awaa?[zj])\s+)?(?:(?:mer[aei]|mar[aiou]|apn[aei])\s+)?(?:(?P<h>head-?\s?phones?|ear-?\s?phones?|earbuds|airpods)|speakers?)\s+(?:{IN}|se|thi)\s+(?:{DO}|chala(?:o|vo|\s+do|\s+de)|{PLAY})"):
@@ -882,6 +911,8 @@ def _one(words, said, now):
         return "what can you do"
     if m(rf"(?:(?:mer[aei]|mar[ou])\s+)?timer\s+(?:(?:khatam\s+hone\s+|puru\s+thava\s+)?{IN}\s+|ka\s+|no\s+)?(?:(?:abhi|haju|aur|hji)\s+)?(?:kitn[aei]|ketl[aiou])\s+(?:(?:time|samay|der|minutes?)\s+)?(?:(?:baa?ki|bach[aei]|bachyo)(?:\s+(?:hua|hai|he|chh?e))*|hai|he|chh?e)"):
         return "how much time is left on the timer"
+    if x := m(rf"(?:speakers?|head\s?phones?)\s+(?:ko\s+)?(?:(?P<u>{UP})|{DOWN})"):
+        return f"volume {'up' if x['u'] else 'down'}"
     if m(rf"{VOL}\s+{UP}"):
         return "volume up"
     if m(rf"{VOL}\s+{DOWN}"):
@@ -1016,6 +1047,8 @@ def _one(words, said, now):
         return f"make this {x['x'].lower()}"
     if x := m(rf"(?:(?P<w>notepad|word)\s+(?:{IN})\s+)?(?:aa?j\s+k[ia]|aaj\s?ni|today'?s)\s+(?:date|tarikh|taarikh)\s+(?:likho|likh\s*do|likh\s*de|lakho|lakhi\s*do|type\s+{DO}|daa?lo|daa?l\s*do)"):
         return "write today's date" + (f" in {x['w'].lower()}" if x["w"] else "")
+    if x := m(rf"(?:(?P<d>(?:aa?j\s+k[ia]|aaj\s?ni|today'?s)\s+(?:date|tarikh|taarikh))|(?P<t>(?:abhi\s+ka\s+|atyar\s?no\s+)?(?:time|samay))|(?:(?:mer[aei]|mar[aiou])\s+)?(?P<p>ip(?:\s+address)?|(?:pc|laptop|computer)\s+(?:ka|nu)\s+naam))\s+(?:copy|kopi)\s+{DO}"):
+        return "copy " + ("today's date" if x["d"] else "the current time" if x["t"] else "my ip address" if x["p"].lower().startswith("ip") else "this pc's name")
     office = r"(?:word|excel|power\s?point)"
     if x := m(rf"(?:ek\s+)?(?:naya|nayi|nay[aei]|nav[aiu]|blank|khaa?li)\s+(?P<x>{office}(?:\s+(?:document|doc|file|sheet|page|presentation))?|presentation|document|spreadsheet)(?:\s+(?:ko|ne))?\s+(?:{OPEN}|{START})"):
         return f"open a new {x['x'].lower()}" + (" document" if re.fullmatch(office, x["x"], re.I) else "")
@@ -1330,6 +1363,13 @@ if __name__ == "__main__":  # python -m core.hinglish
                          ("lease pdf hata do", "delete my lease pdf"), ("kal wali file kholo", "open the file I was working on yesterday")):
         assert english(said_) == want_ and router.exact(router.route(want_, [], "deepseek_harness", "Monday", "hermes")), (said_, english(said_))
     PAIRS = [
+        ("speaker up karo", "volume up"), ("headphone kam karo", "volume down"), ("headphone no avaaj ochho karo", "volume down"), ("speaker kharido", None), ("mera aakhri reminder kya tha", "what was my last reminder"), ("maru chhellu reminder shu hatu", "what was my last reminder"), ("meri baat kaun sun raha hai", "who can hear me"), ("maro avaj kon sambhle che", "who can hear me"), ("downloads kahan jate hain", "where do my downloads go"),
+        ("meri photos kahan jati hain", "where do my photos go"), ("mera dost kahan jata hai", None), ("gaana kaun sun raha hai", None),
+        ("meri behen ka birthday yaad dilana", "remind me of my sister's birthday"), ("mere birthday se ek din pehle yaad dilana", "remind me one day before my birthday"), ("mara bhai na birthday na be divas pehla yaad karavjo", "remind me two days before my brother's birthday"), ("meri behen ka number yaad dilana", None),
+        ("mere birthday mein kitne din baki hain", "how many days until my birthday"), ("mara birthday ma ketla divas baki che", "how many days until my birthday"), ("meri umar kitni hai", "how old am i"), ("uski umar kitni hai", None),
+        ("mujhe Ravi naam se bulao", "call me Ravi"), ("mane Ravi naam thi bolavjo", "call me Ravi"), ("mujhe kal bulao", None), ("isko naam se bulao", None), ("kya tum meri awaaz record kar rahe ho", "do you record what i say"), ("kya tum sab sunte ho", "do you listen to everything i say"), ("tum meri baatein record karte ho", "do you record what i say"), ("meri awaaz kahan jati hai", "where does my voice go"), ("meri awaaz record karo", None),
+        ("kal jo file banayi thi wo kholo", "open the file i made yesterday"), ("maine kal jo file banayi thi wo dikhao", "find the file i made yesterday"), ("aaj jo pdf banayi wo kholo", "open the pdf i made today"), ("gaikale banaveli file kholo", "open the file i made yesterday"), ("kal wali file dikhao", "find the file i had open yesterday"),
+        ("aaj ki files dikhao", "which files did i open today"), ("kal ki files dikhao", "which files did i open yesterday"), ("kal jo gaana banaya tha wo bajao", None), ("kal wali baat batao", None),
         ("mere headphones connect karo", "connect my headphones"), ("headphone connect kar do", "connect my headphones"), ("mara headphones connect karo", "connect my headphones"), ("bluetooth speaker disconnect karo", "disconnect my speaker"), ("phone connect karo", None),
         ("speaker ka volume 40 karo", "set volume to 40"), ("headphone ki awaaz badhao", "volume up"), ("speaker ki awaaz kam karo", "volume down"), ("headphones ka volume kam karo", "volume down"), ("headphone ki awaaz kaisi hai", None), ("speaker ki kimat kya hai", None),
         ("monday mein naya kya hai", "what's new in you"), ("tum mein kya naya hai", "what's new in you"), ("monday ma navu shu che", "what's new in you"), ("monday ko naya kya hai", None), ("tujhme naya kya hai", "what's new in you"), ("tara ma navu shu che", "what's new in you"), ("whatsapp mein naya kya hai", None),
@@ -1355,7 +1395,7 @@ if __name__ == "__main__":  # python -m core.hinglish
      ("YouTube pe lofi chalao", "play lofi on YouTube"), ("youtube par lofi music laga do", "play lofi on youtube"), ("Spotify par Kesariya bajao", "play Kesariya on Spotify"),
      ("gaana band karo", "pause the music"), ("gaana roko", "pause the music"), ("music pause karo", "pause the music"), ("video rok do", "pause the video"),
      ("is page pe price kya hai", "what's the price on this page"), ("is page ki keemat batao", "what's the price on this page"), ("is site pe phone number dhundo", "what's the phone number on this site"), ("is article mein battery ke baare mein kya likha hai", "what does this article say about battery"),
-     ("ise bold karo", "make this bold"), ("text ko underline kar do", "make this underline"), ("aaj ki date likho", "write today's date"), ("notepad mein aaj ki date likh do", "write today's date in notepad"),
+     ("ise bold karo", "make this bold"), ("text ko underline kar do", "make this underline"), ("aaj ki date likho", "write today's date"), ("aaj ki date copy karo", "copy today's date"), ("mera ip address copy karo", "copy my ip address"), ("time copy kar do", "copy the current time"), ("pc ka naam copy karo", "copy this pc's name"), ("notepad mein aaj ki date likh do", "write today's date in notepad"),
      ("meri pdf files dikhao", "find my PDF files"), ("mere saare excel sheets dikhao", "find my excel sheets"), ("sabse badi files kaunsi hai", "what are my biggest files"), ("1 gb se badi files dikhao", "find files bigger than 1 gb"), ("badi files dhundo", "find big files"), ("big photos dikhao", "find big photos"), ("downloads mein 500 mb se badi files dikhao", "find files bigger than 500 mb in my downloads"),
      ("500 mb thi moti files batavo", "find files bigger than 500 mb"), ("sabse bade videos dikhao", "what are my biggest videos"),
      ("photos wala folder kholo", "open my photos folder"), ("jis file pe kaam kar raha tha wo kholo", "open the file i was working on"),
@@ -1564,6 +1604,8 @@ if __name__ == "__main__":  # python -m core.hinglish
     assert english("mera alarm baja kya?") == "did my alarm ring" and english("kal ke notes dikhao?") and english("gaana band karu?") is None
     assert english("kal main kya kar raha tha") == english("kal maine kahan chhoda tha") == "what was I doing yesterday" and english("main kahan tak pahuncha tha") == "where did I leave off" == english("me shu karto hato")
     for said, want in (("meri behen ka birthday 4 march ko hai", "my sister's birthday is on 4 March"), ("meri behen ka janamdin kab hai", "when is my sister's birthday"), ("mera birthday 9 may ko aata hai", "my birthday is on 9 May"),
+                       ("mera wifi password kya hai", "what is my wifi password"), ("maro locker code shu che", "what is my locker code"), ("mera locker code 4821 hai", "my locker code is 4821"), ("mera wifi password Kite7-Lamp3 yaad rakhna", "remember my wifi password is Kite7-Lamp3"),
+                       ("mera password galat hai", None), ("mera pin 4821 hai", None), ("mera code chal nahi raha hai", None),
                        ("mera naam Kiran hai", "my name is Kiran"), ("mera naam hai Kiran", "my name is Kiran"), ("mera naam kya hai", "what is my name"), ("meri biwi ka naam Ana hai", "my wife's name is Ana"), ("mere plumber ka naam kya hai", "what is my plumber's name"),
                        ("mere plumber ka naam bhool jao", "forget my plumber's name"), ("mujhe peanuts se allergy hai", "I am allergic to peanuts"), ("mujhe kis cheez se allergy hai", "what am I allergic to"), ("mera naam kahan hai", None), ("mera naam aata hai", None), ("mere bhai ka naam aa raha hai", None), ("mera favourite gaana chal raha hai", None),
                        ("mera favourite rang konsa hai", "what's my favourite colour"), ("mujhe bahut allergy hai", None), ("mujhe bachpan se allergy hai", None), ("mujhe usse allergy hai", None), ("mera naam Ankita hai", "my name is Ankita"),
